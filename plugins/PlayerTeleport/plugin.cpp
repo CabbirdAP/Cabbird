@@ -779,24 +779,6 @@ void DrawTrackedTab(Context& c, const Model* model, bool live, bool available) {
             }
         }
     }
-    const bool can_bind =
-        c.input && c.input->snapshot && c.input->register_hotkey && c.input->release_hotkey;
-    std::string hotkey = c.capturingHotkey.load(std::memory_order_relaxed)
-                             ? c.text.Text("hotkey.capture", "Press a key...")
-                             : Format(c.text, "hotkey.label", "Hotkey: {0}",
-                                      {VirtualKeyName(c, c.settings.trackedKey)});
-    hotkey += "###player-teleport.hotkey";
-    if (ui->button_enabled(ui->user, StringView(hotkey), 0, 0, can_bind)) {
-        if (c.capturingHotkey.load(std::memory_order_relaxed)) {
-            c.capturingHotkey.store(false);
-        } else {
-            CabbirdInputSnapshotV1 snapshot{sizeof(snapshot)};
-            if (Succeeded(c.input->snapshot(c.input->user, &snapshot))) {
-                c.captured = snapshot;
-                c.capturingHotkey.store(true);
-            }
-        }
-    }
     const bool can_read = live && c.il2cpp && c.dictionaryStride != 0;
     if (ui->button_enabled(ui->user,
                            StringView(c.text.Text("tracked.read", "Read tracked target position")), 0, 0,
@@ -809,6 +791,26 @@ void DrawTrackedTab(Context& c, const Model* model, bool live, bool available) {
             StringView(c.text.Text("tracked.teleport", "Teleport controlled player to tracked target")), 0, 0,
             can_teleport))
         c.teleportTracked.store(true);
+    const bool can_bind =
+        c.input && c.input->snapshot && c.input->register_hotkey && c.input->release_hotkey;
+    std::string hotkey = c.capturingHotkey.load(std::memory_order_relaxed)
+                             ? c.text.Text("hotkey.capture", "Press a key...")
+                             : Format(c.text, "hotkey.label", "Hotkey: {0}",
+                                      {VirtualKeyName(c, c.settings.trackedKey)});
+    hotkey += "###player-teleport.hotkey";
+    if (ui->same_line)
+        ui->same_line(ui->user, 0.0f, 8.0f);
+    if (ui->button_enabled(ui->user, StringView(hotkey), 0, 0, can_bind)) {
+        if (c.capturingHotkey.load(std::memory_order_relaxed)) {
+            c.capturingHotkey.store(false);
+        } else {
+            CabbirdInputSnapshotV1 snapshot{sizeof(snapshot)};
+            if (Succeeded(c.input->snapshot(c.input->user, &snapshot))) {
+                c.captured = snapshot;
+                c.capturingHotkey.store(true);
+            }
+        }
+    }
 }
 void DrawContent(Context& c) {
     auto& s = c.settings;
@@ -972,7 +974,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
           cabbird::sdk::StringView("cabbird.player-teleport"),
           cabbird::sdk::StringView("Player Teleport"),
           cabbird::sdk::StringView("Cabbird"),
-          cabbird::sdk::StringView("1.2.0"),
+          cabbird::sdk::StringView("1.2.1"),
           Load,
           Start,
           Stop,
