@@ -97,6 +97,12 @@ void LogInfo(Context& c, std::string_view message) {
     if (c.core && c.core->log)
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
 }
+bool TrackedPositionReady(const TrackedTarget& target) noexcept {
+    return target.status == TrackedTarget::Status::Tracking &&
+           std::isfinite(target.position[0]) && std::isfinite(target.position[1]) &&
+           std::isfinite(target.position[2]) &&
+           (target.position[0] != 0.0 || target.position[1] != 0.0 || target.position[2] != 0.0);
+}
 bool KeyDown(const CabbirdInputSnapshotV1& snapshot, std::uint32_t vk) noexcept {
     return vk < 256 && (snapshot.keys[vk / 8] & (1U << (vk % 8))) != 0;
 }
@@ -246,6 +252,10 @@ void QueueToPosition(Context& c, const CabbirdUnityPlayerSnapshotV1& player,
     c.intent.store(std::move(intent));
 }
 void StartTrackedTeleport(Context& c, const CabbirdUnityPlayerSnapshotV1& player, const TrackedTarget& target) {
+    if (!TrackedPositionReady(target)) {
+        LogFailure(c, c.text.Text("log.no_tracked_target", "No tracked target is available for teleport"));
+        return;
+    }
     if (!c.busy.load(std::memory_order_relaxed))
         BeginMotionHold(c, player);
     QueueToPosition(c, player, target.position);
@@ -377,6 +387,12 @@ class TrackedReader final {
         Vector3 position{};
         if (!GetScalar(current, nodeInfoClass, "pos", &position))
             return Fail(generation, "pos");
+        if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
+            (position.x == 0.0f && position.y == 0.0f && position.z == 0.0f)) {
+            target->status = TrackedTarget::Status::Idle;
+            context_.tracked.store(std::move(target));
+            return;
+        }
         target->status = TrackedTarget::Status::Tracking;
         target->position = {position.x, position.y, position.z};
         GetScalar(current, nodeInfoClass, "id", &target->id);
@@ -567,6 +583,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             live && c.il2cpp && c.il2cpp->with_runtime && c.dictionaryStride != 0;
         if (buttonRead || hotkeyRead) {
             if (can_read) {
+                c.tracked.store(std::shared_ptr<const TrackedTarget>{});
                 c.readGeneration = player.generation;
                 const auto status = c.il2cpp->with_runtime(c.il2cpp->user, ReadTrackedCallback, &c);
                 const auto target = c.tracked.load();
@@ -578,7 +595,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
                 }
                 if (hotkeyRead) {
                     const auto fresh = c.tracked.load();
-                    if (fresh && fresh->status == TrackedTarget::Status::Tracking && c.teleport &&
+                    if (fresh && TrackedPositionReady(*fresh) && c.teleport &&
                         fresh->generation == player.generation)
                         StartTrackedTeleport(c, player, *fresh);
                     else
@@ -592,7 +609,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         }
         if (c.teleportTracked.exchange(false)) {
             const auto target = c.tracked.load();
-            if (target && target->status == TrackedTarget::Status::Tracking && live && c.teleport &&
+            if (target && TrackedPositionReady(*target) && live && c.teleport &&
                 target->generation == player.generation)
                 StartTrackedTeleport(c, player, *target);
         }
@@ -784,8 +801,8 @@ void DrawTrackedTab(Context& c, const Model* model, bool live, bool available) {
                            StringView(c.text.Text("tracked.read", "Read tracked target position")), 0, 0,
                            can_read))
         c.readTracked.store(true);
-    const bool can_teleport =
-        available && c.teleport && tracking && model && target->generation == model->player.generation;
+    const bool can_teleport = available && c.teleport && tracking && model && TrackedPositionReady(*target) &&
+                              target->generation == model->player.generation;
     if (ui->button_enabled(
             ui->user,
             StringView(c.text.Text("tracked.teleport", "Teleport controlled player to tracked target")), 0, 0,
@@ -974,7 +991,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
           cabbird::sdk::StringView("cabbird.player-teleport"),
           cabbird::sdk::StringView("Player Teleport"),
           cabbird::sdk::StringView("Cabbird"),
-          cabbird::sdk::StringView("1.2.1"),
+          cabbird::sdk::StringView("1.2.2"),
           Load,
           Start,
           Stop,

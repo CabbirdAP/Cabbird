@@ -4,7 +4,7 @@
   "name": "Player Teleport",
   "author": "Cabbird",
   "license": "AGPL-3.0-only",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Teleport the controlled player or host-classified role entities using Game-domain intents and later position verification. Reads the currently tracked map target on request, supports an optional persisted hotkey that reads the current target before teleporting, and holds player motion during the jump. Coordinate, rotation, list and window settings persist across restarts.",
   "entry": "plugin.dll",
   "api": {
