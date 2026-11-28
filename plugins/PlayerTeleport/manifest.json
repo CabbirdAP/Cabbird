@@ -4,8 +4,8 @@
   "name": "Player Teleport",
   "author": "Cabbird",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
-  "description": "Teleport the controlled player or host-classified role entities using Game-domain intents and later position verification. Coordinate, rotation, list and window settings persist across restarts.",
+  "version": "1.1.1",
+  "description": "Teleport the controlled player or host-classified role entities using Game-domain intents and later position verification. Reads the currently tracked map target on request and teleports to it. Coordinate, rotation, list and window settings persist across restarts.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -69,6 +69,16 @@
       "id": "cabbird.unity.metadata",
       "minVersion": 1,
       "optional": true
+    },
+    {
+      "id": "cabbird.profile",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.json",
+      "minVersion": 1,
+      "optional": true
     }
   ],
   "capabilities": [
@@ -79,7 +89,8 @@
     "unity-transform",
     "configuration",
     "scheduler",
+    "unity-metadata",
     "unity-il2cpp",
-    "unity-metadata"
+    "json"
   ]
 }
