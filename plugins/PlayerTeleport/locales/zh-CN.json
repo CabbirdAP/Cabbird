@@ -47,6 +47,15 @@
     "tracked.state.tracking": "追踪中",
     "tracked.state.idle": "未追踪",
     "tracked.state.failed": "读取失败",
+    "hotkey.label": "快捷键：{0}",
+    "hotkey.unbound": "未绑定",
+    "hotkey.capture": "按下按键…",
+    "hotkey.key": "按键 {0}",
+    "log.no_tracked_target": "当前没有可追踪的目标",
+    "error.hotkey": "无法注册快捷键",
+    "error.hold": "无法锁定玩家位置（状态 {0}）",
+    "error.hold_release": "无法释放玩家位置锁定（状态 {0}）",
+    "error.hold_unavailable": "玩家位置锁定不可用",
     "value.empty": "-",
     "error.tracked_unavailable": "追踪目标读取不可用"
   }

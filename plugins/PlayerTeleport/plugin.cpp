@@ -1,17 +1,20 @@
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/sdk/profile.hpp"
+#include "cabbird/sdk/services/player_motion.h"
+
+#include <Windows.h>
 
 namespace {
 using namespace cabbird::plugins;
 struct Settings {
     int relative{1}, setRotation{}, trackRoles{};
     std::array<double, 3> position{}, rotation{};
-    std::uint32_t page{}, pageSize{8};
+    std::uint32_t page{}, pageSize{8}, trackedKey{};
     float width{600}, height{670};
     bool operator==(const Settings&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Settings, relative, setRotation, trackRoles, position, rotation, page,
-                                   pageSize, width, height)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, relative, setRotation, trackRoles, position,
+                                                rotation, page, pageSize, trackedKey, width, height)
 Json Schema() {
     return ObjectSchema({{"relative", ToggleSchema()},
                          {"setRotation", ToggleSchema()},
@@ -20,13 +23,15 @@ Json Schema() {
                          {"rotation", ArraySchema(3, NumberSchema(-1e6, 1e6))},
                          {"page", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000000}}},
                          {"pageSize", {{"type", "integer"}, {"minimum", 1}, {"maximum", 64}}},
+                         {"trackedKey", {{"type", "integer"}, {"minimum", 0}, {"maximum", 255}}},
                          {"width", NumberSchema(100, 8192)},
                          {"height", NumberSchema(100, 8192)}});
 }
 bool Valid(const Settings& s) {
     return Toggle(s.relative) && Toggle(s.setRotation) && Toggle(s.trackRoles) &&
            InRange(s.position, -1e6, 1e6) && InRange(s.rotation, -1e6, 1e6) && s.page <= 1000000 &&
-           s.pageSize >= 1 && s.pageSize <= 64 && Range(s.width, 100, 8192) && Range(s.height, 100, 8192);
+           s.pageSize >= 1 && s.pageSize <= 64 && Range(s.width, 100, 8192) && Range(s.height, 100, 8192) &&
+           s.trackedKey <= 255;
 }
 struct Intent {
     bool controlled{};
@@ -59,9 +64,16 @@ struct Context {
     const CabbirdUnityEntitiesServiceV1* entities{};
     const CabbirdUnityTransformServiceV1* transforms{};
     const CabbirdIl2CppServiceV1* il2cpp{};
+    const CabbirdInputServiceV1* input{};
+    const CabbirdUnityPlayerMotionServiceV1* motion{};
     Settings settings;
     std::atomic_bool tracking{}, rescan{}, busy{};
-    std::atomic_bool readTracked{}, teleportTracked{};
+    std::atomic_bool readTracked{}, teleportTracked{}, hotkeyTeleport{}, capturingHotkey{};
+    std::mutex hotkeyMutex;
+    CabbirdGenerationHandleV1 trackedHotkey{}, motionHold{};
+    CabbirdInputSnapshotV1 captured{sizeof(CabbirdInputSnapshotV1)};
+    std::uint32_t boundKey{};
+    double holdRemaining{};
     std::atomic<std::shared_ptr<const Intent>> intent;
     std::atomic<std::shared_ptr<const Model>> model;
     std::atomic<std::shared_ptr<const TrackedTarget>> tracked;
@@ -84,6 +96,100 @@ void LogFailure(Context& c, std::string_view message) {
 void LogInfo(Context& c, std::string_view message) {
     if (c.core && c.core->log)
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+}
+bool KeyDown(const CabbirdInputSnapshotV1& snapshot, std::uint32_t vk) noexcept {
+    return vk < 256 && (snapshot.keys[vk / 8] & (1U << (vk % 8))) != 0;
+}
+std::string VirtualKeyName(Context& c, std::uint32_t key) {
+    if (key == 0)
+        return c.text.Text("hotkey.unbound", "Unassigned");
+    if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9'))
+        return std::string(1, static_cast<char>(key));
+    const UINT scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX);
+    const LONG parameter =
+        static_cast<LONG>(((scan & 0xFFU) << 16U) | ((scan & 0xFF00U) ? (1U << 24U) : 0U));
+    wchar_t name[64]{};
+    if (GetKeyNameTextW(parameter, name, static_cast<int>(sizeof(name) / sizeof(name[0]))) > 0) {
+        char bytes[256]{};
+        if (WideCharToMultiByte(CP_UTF8, 0, name, -1, bytes, sizeof(bytes), nullptr, nullptr) > 1)
+            return bytes;
+    }
+    return Format(c.text, "hotkey.key", "Key {0}", {std::to_string(key)});
+}
+void CABBIRD_CALL OnTrackedHotkey(void* raw, CabbirdGenerationHandleV1 handle,
+                                 const CabbirdInputSnapshotV1*) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    try {
+        if (c.capturingHotkey.load(std::memory_order_relaxed))
+            return;
+        {
+            std::scoped_lock lock(c.hotkeyMutex);
+            if (handle.id == 0 || handle.id != c.trackedHotkey.id)
+                return;
+        }
+        c.hotkeyTeleport.store(true, std::memory_order_release);
+    } catch (...) {
+    }
+}
+CabbirdStatusV1 BindTrackedHotkey(Context& c, std::uint32_t key) {
+    if (!c.input || !c.input->register_hotkey || !c.input->release_hotkey)
+        return cabbird::sdk::Ok();
+    CabbirdGenerationHandleV1 next{};
+    if (key != 0) {
+        const std::string id = "player-teleport.tracked." + std::to_string(key);
+        CabbirdHotkeySpecV1 spec{sizeof(spec)};
+        spec.id = StringView(id);
+        spec.virtual_key = key;
+        spec.flags = CABBIRD_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS;
+        const auto status = c.input->register_hotkey(c.input->user, &spec, OnTrackedHotkey, &c, &next);
+        if (!Succeeded(status))
+            return status;
+    }
+    std::scoped_lock lock(c.hotkeyMutex);
+    if (c.trackedHotkey.id != 0) {
+        const auto status = c.input->release_hotkey(c.input->user, c.trackedHotkey);
+        if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) {
+            if (next.id != 0)
+                static_cast<void>(c.input->release_hotkey(c.input->user, next));
+            return status;
+        }
+    }
+    c.trackedHotkey = next;
+    c.boundKey = key;
+    return cabbird::sdk::Ok();
+}
+void ReleaseMotionHold(Context& c) {
+    if (!c.motion || c.motionHold.id == 0) {
+        c.motionHold = {};
+        c.holdRemaining = 0;
+        return;
+    }
+    const auto status = c.motion->release(c.motion->user, c.motionHold);
+    if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+        status.code != CABBIRD_STATUS_V1_UNAVAILABLE)
+        LogFailure(c, Format(c.text, "error.hold_release", "Could not release the movement hold (status {0})",
+                             {std::to_string(status.code)}));
+    c.motionHold = {};
+    c.holdRemaining = 0;
+}
+void BeginMotionHold(Context& c, const CabbirdUnityPlayerSnapshotV1& player) {
+    if (!c.motion || !c.motion->acquire) {
+        LogFailure(c, c.text.Text("error.hold_unavailable", "Player movement hold is unavailable"));
+        return;
+    }
+    ReleaseMotionHold(c);
+    CabbirdUnityPlayerMotionRequestV1 request{sizeof(request)};
+    request.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_HOLD_POSITION;
+    request.entity_id = player.entity_id;
+    CabbirdGenerationHandleV1 handle{};
+    const auto status = c.motion->acquire(c.motion->user, &request, &handle);
+    if (!Succeeded(status)) {
+        LogFailure(c, Format(c.text, "error.hold", "Could not hold the player in place (status {0})",
+                             {std::to_string(status.code)}));
+        return;
+    }
+    c.motionHold = handle;
+    c.holdRemaining = 5.0;
 }
 void ReportMoveFailure(Context& c, MoveState state) {
     std::string message;
@@ -139,11 +245,19 @@ void QueueToPosition(Context& c, const CabbirdUnityPlayerSnapshotV1& player,
     intent->move.setRotation = false;
     c.intent.store(std::move(intent));
 }
+void StartTrackedTeleport(Context& c, const CabbirdUnityPlayerSnapshotV1& player, const TrackedTarget& target) {
+    if (!c.busy.load(std::memory_order_relaxed))
+        BeginMotionHold(c, player);
+    QueueToPosition(c, player, target.position);
+    if (!c.busy.load(std::memory_order_relaxed))
+        ReleaseMotionHold(c);
+}
 void PollControlled(Context& c, const CabbirdUnityPlayerSnapshotV1& player) {
     if (!c.controlled)
         return;
     if (!PlayerValid(player) || player.generation != c.controlled->scene ||
         player.entity_id != c.controlled->entity) {
+        ReleaseMotionHold(c);
         c.controlled.reset();
         c.busy.store(false);
         return;
@@ -165,11 +279,19 @@ void PollControlled(Context& c, const CabbirdUnityPlayerSnapshotV1& player) {
         return;
     if (result.result_code == CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_PENDING)
         return;
-    if (result.result_code != CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_OK)
+    const bool landed =
+        std::equal(c.controlled->position.begin(), c.controlled->position.end(), result.applied_position);
+    const bool refusedButApplied = result.result_code == CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_REFUSED &&
+                                   landed && result.position_error <= 1.0f;
+    if (result.result_code != CABBIRD_UNITY_PLAYER_WRITE_V1_RESULT_OK && !refusedButApplied) {
         LogFailure(c, Format(c.text, "error.result",
                              "Player teleport failed (result {0}, request {1}, offset {2} m)",
                              {std::to_string(result.result_code), std::to_string(result.request_sequence),
                               Number(result.position_error)}));
+        ReleaseMotionHold(c);
+    } else if (c.motionHold.id != 0) {
+        c.holdRemaining = std::min(c.holdRemaining, 0.5);
+    }
     c.controlled.reset();
     c.busy.store(false);
 }
@@ -417,6 +539,11 @@ CabbirdStatusV1 CABBIRD_CALL ReadTrackedCallback(void* raw, const CabbirdIl2CppA
 void CABBIRD_CALL Update(void* raw, double delta) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
+        if (c.motionHold.id != 0) {
+            c.holdRemaining -= std::max(0.0, delta);
+            if (c.holdRemaining <= 0)
+                ReleaseMotionHold(c);
+        }
         const auto player = ReadPlayer(c.player);
         const bool live = PlayerValid(player);
         if (c.scene != player.generation || !live) {
@@ -427,28 +554,47 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             c.tracked.store(std::shared_ptr<const TrackedTarget>{});
             c.readTracked.store(false);
             c.teleportTracked.store(false);
+            c.hotkeyTeleport.store(false);
+            ReleaseMotionHold(c);
         }
         if (live && (!c.worldActive || !c.gameRoles))
             c.rescan.store(true);
         c.worldActive = live;
         PollControlled(c, player);
-        if (c.readTracked.exchange(false) && live && c.il2cpp && c.il2cpp->with_runtime &&
-            c.dictionaryStride != 0) {
-            c.readGeneration = player.generation;
-            const auto status = c.il2cpp->with_runtime(c.il2cpp->user, ReadTrackedCallback, &c);
-            const auto target = c.tracked.load();
-            if (!Succeeded(status) && (!target || target->generation != player.generation)) {
-                auto failed = std::make_shared<TrackedTarget>();
-                failed->status = TrackedTarget::Status::Failed;
-                failed->generation = player.generation;
-                c.tracked.store(std::move(failed));
+        const bool hotkeyRead = c.hotkeyTeleport.exchange(false);
+        const bool buttonRead = c.readTracked.exchange(false);
+        const bool can_read =
+            live && c.il2cpp && c.il2cpp->with_runtime && c.dictionaryStride != 0;
+        if (buttonRead || hotkeyRead) {
+            if (can_read) {
+                c.readGeneration = player.generation;
+                const auto status = c.il2cpp->with_runtime(c.il2cpp->user, ReadTrackedCallback, &c);
+                const auto target = c.tracked.load();
+                if (!Succeeded(status) && (!target || target->generation != player.generation)) {
+                    auto failed = std::make_shared<TrackedTarget>();
+                    failed->status = TrackedTarget::Status::Failed;
+                    failed->generation = player.generation;
+                    c.tracked.store(std::move(failed));
+                }
+                if (hotkeyRead) {
+                    const auto fresh = c.tracked.load();
+                    if (fresh && fresh->status == TrackedTarget::Status::Tracking && c.teleport &&
+                        fresh->generation == player.generation)
+                        StartTrackedTeleport(c, player, *fresh);
+                    else
+                        LogFailure(c, c.text.Text("log.no_tracked_target",
+                                                  "No tracked target is available for teleport"));
+                }
+            } else if (hotkeyRead) {
+                LogFailure(c, c.text.Text("error.tracked_unavailable",
+                                          "Tracked target reading is unavailable"));
             }
         }
         if (c.teleportTracked.exchange(false)) {
             const auto target = c.tracked.load();
             if (target && target->status == TrackedTarget::Status::Tracking && live && c.teleport &&
                 target->generation == player.generation)
-                QueueToPosition(c, player, target->position);
+                StartTrackedTeleport(c, player, *target);
         }
         if (c.mover.Busy()) {
             c.mover.Tick(player, c.entities, c.transforms);
@@ -614,6 +760,43 @@ void DrawTrackedTab(Context& c, const Model* model, bool live, bool available) {
     ui->text(ui->user,
              StringView(Format(c.text, "tracked.state", "State: {0}",
                                {TrackedStateText(c, target ? target->status : TrackedTarget::Status::NotRead)})));
+    if (c.capturingHotkey.load(std::memory_order_relaxed)) {
+        if (ui->frame_state && !(ui->frame_state(ui->user) & CABBIRD_UI_FRAME_V1_WINDOW_FOCUSED)) {
+            c.capturingHotkey.store(false);
+        } else if (c.input && c.input->snapshot) {
+            CabbirdInputSnapshotV1 snapshot{sizeof(snapshot)};
+            if (Succeeded(c.input->snapshot(c.input->user, &snapshot))) {
+                for (std::uint32_t vk = VK_BACK; vk <= 255; ++vk) {
+                    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || !KeyDown(snapshot, vk) ||
+                        KeyDown(c.captured, vk))
+                        continue;
+                    c.capturingHotkey.store(false);
+                    if (vk == VK_ESCAPE)
+                        break;
+                    c.settings.trackedKey = vk == VK_BACK ? 0 : vk;
+                    break;
+                }
+            }
+        }
+    }
+    const bool can_bind =
+        c.input && c.input->snapshot && c.input->register_hotkey && c.input->release_hotkey;
+    std::string hotkey = c.capturingHotkey.load(std::memory_order_relaxed)
+                             ? c.text.Text("hotkey.capture", "Press a key...")
+                             : Format(c.text, "hotkey.label", "Hotkey: {0}",
+                                      {VirtualKeyName(c, c.settings.trackedKey)});
+    hotkey += "###player-teleport.hotkey";
+    if (ui->button_enabled(ui->user, StringView(hotkey), 0, 0, can_bind)) {
+        if (c.capturingHotkey.load(std::memory_order_relaxed)) {
+            c.capturingHotkey.store(false);
+        } else {
+            CabbirdInputSnapshotV1 snapshot{sizeof(snapshot)};
+            if (Succeeded(c.input->snapshot(c.input->user, &snapshot))) {
+                c.captured = snapshot;
+                c.capturingHotkey.store(true);
+            }
+        }
+    }
     const bool can_read = live && c.il2cpp && c.dictionaryStride != 0;
     if (ui->button_enabled(ui->user,
                            StringView(c.text.Text("tracked.read", "Read tracked target position")), 0, 0,
@@ -666,6 +849,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         DrawContent(c);
         if (c.settings != before) {
             c.tracking.store(c.settings.trackRoles != 0);
+            if (c.settings.trackedKey != before.trackedKey &&
+                !Succeeded(BindTrackedHotkey(c, c.settings.trackedKey))) {
+                LogFailure(c, c.text.Text("error.hotkey", "Could not register the hotkey"));
+                c.settings.trackedKey = before.trackedKey;
+            }
             if (!c.config.Queue(Json(c.settings)))
                 LogFailure(c, c.text.Text("error.save", "Could not save player teleport settings"));
         }
@@ -709,6 +897,12 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
         if (c->il2cpp && !c->il2cpp->with_runtime)
             c->il2cpp = nullptr;
+        c->input = Query<CabbirdInputServiceV1>(host, CABBIRD_INPUT_SERVICE_V1_ID);
+        if (c->input && (!c->input->snapshot || !c->input->register_hotkey || !c->input->release_hotkey))
+            c->input = nullptr;
+        c->motion = Query<CabbirdUnityPlayerMotionServiceV1>(host, CABBIRD_UNITY_PLAYER_MOTION_SERVICE_V1_ID);
+        if (c->motion && (!c->motion->acquire || !c->motion->release))
+            c->motion = nullptr;
         const auto profile = cabbird::sdk::LoadProfile(
             cabbird::sdk::Host(host), "compatibility.profile.json",
             cabbird::sdk::ProfileContract{"ap", "GameAssembly.dll", "il2cpp",
@@ -737,11 +931,26 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
 }
-CabbirdStatusV1 CABBIRD_CALL Start(void*) noexcept {
+CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    if (c.input && c.settings.trackedKey != 0 && !Succeeded(BindTrackedHotkey(c, c.settings.trackedKey)))
+        LogFailure(c, c.text.Text("error.hotkey", "Could not register the hotkey"));
     return cabbird::sdk::Ok();
 }
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     auto& c = *static_cast<Context*>(raw);
+    c.capturingHotkey.store(false);
+    ReleaseMotionHold(c);
+    if (c.input) {
+        std::scoped_lock lock(c.hotkeyMutex);
+        if (c.trackedHotkey.id != 0) {
+            const auto status = c.input->release_hotkey(c.input->user, c.trackedHotkey);
+            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND)
+                LogFailure(c, c.text.Text("error.hotkey", "Could not register the hotkey"));
+            c.trackedHotkey = {};
+            c.boundKey = 0;
+        }
+    }
     if (c.config.Stop())
         return cabbird::sdk::Ok();
     try { LogFailure(c, c.text.Text("error.save", "Could not save player teleport settings")); } catch (...) {}
@@ -763,7 +972,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
           cabbird::sdk::StringView("cabbird.player-teleport"),
           cabbird::sdk::StringView("Player Teleport"),
           cabbird::sdk::StringView("Cabbird"),
-          cabbird::sdk::StringView("1.1.1"),
+          cabbird::sdk::StringView("1.2.0"),
           Load,
           Start,
           Stop,
