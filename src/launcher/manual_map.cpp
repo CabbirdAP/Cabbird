@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <cstdio>
 #include <cwchar>
 #include <cwctype>
 #include <fstream>
@@ -1010,7 +1011,7 @@ std::optional<std::uintptr_t> RemoteAddressForLocalProcedure(
 
 bool RemoteLoadLibrary(
     HANDLE process, const std::filesystem::path& path,
-    RemoteModuleMap& modules, std::string& failure) {
+    RemoteModuleMap& modules, std::string& failure, DWORD& loader_result) {
     const FARPROC local_load_library = GetProcAddress(
         GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
     const auto remote_load_library =
@@ -1043,6 +1044,9 @@ bool RemoteLoadLibrary(
         failure = "remote dependency loader did not complete";
         return false;
     }
+    // The thread's exit code is LoadLibraryW's result in the target: zero means the target's
+    // loader refused the module, which is a different fault from "loaded but not enumerable".
+    static_cast<void>(GetExitCodeThread(thread.Get(), &loader_result));
     DWORD snapshot_error{};
     modules = SnapshotModules(process, snapshot_error);
     if (snapshot_error != ERROR_SUCCESS) {
@@ -1057,11 +1061,16 @@ bool EnsureRemoteModule(
     RemoteModuleMap& modules, std::string& failure) {
     const std::wstring name = Fold(requested.filename().wstring());
     if (FindRemoteModule(modules, requested) != modules.end()) return true;
-    if (!RemoteLoadLibrary(process, requested, modules, failure)) return false;
+    DWORD loader_result{};
+    if (!RemoteLoadLibrary(process, requested, modules, failure, loader_result)) return false;
     if (FindRemoteModule(modules, requested) != modules.end()) return true;
     const bool api_set = name.starts_with(L"api-ms-") || name.starts_with(L"ext-ms-");
     if (api_set) return true;
-    failure = "remote dependency was not visible after loading";
+    char result_text[32]{};
+    std::snprintf(result_text, sizeof(result_text), "0x%llx",
+        static_cast<unsigned long long>(loader_result));
+    failure = "remote dependency was not visible after loading: " +
+        std::string(name.begin(), name.end()) + " (remote loader returned " + result_text + ")";
     return false;
 }
 
