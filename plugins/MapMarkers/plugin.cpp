@@ -566,7 +566,7 @@ CabbirdStatusV1 Status(std::uint32_t code) { return {code, 0, {nullptr, 0}}; }
 // ---------------------------------------------------------------------------
 
 // The map manager of the game. It holds the lists of the markers.
-Object* MapManager(const Runtime& runtime, Context& c) {
+Object* MapManager(const Runtime& runtime, Context&) {
     const auto* worldClass = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
     const auto* getMapMgr = worldClass
         ? runtime.FindMethodBySignature(const_cast<Class*>(worldClass), "get_MapMgr", {}) : nullptr;
@@ -590,9 +590,7 @@ Object* MapManager(const Runtime& runtime, Context& c) {
 // The manager takes an id, and the map holds three of them: the three big
 // maps of the game. The ids were found by asking the map, so they are used
 // as they are.
-std::vector<std::int32_t> MapIds(const Runtime& runtime, Context& c, Object* manager) {
-    (void)runtime;
-    (void)manager;
+std::vector<std::int32_t> MapIds(const Runtime&, Context&, Object*) {
     return {100, 101, 200};
 }
 
@@ -618,7 +616,8 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
         return;
     }
     for (const auto mapId : mapIds) {
-        for (const auto showAll : {false, true}) {            auto id = mapId;
+        for (const auto showAll : {false, true}) {
+            auto id = mapId;
             bool all = showAll;
             void* args[]{&id, &all};
             Object* dictionary{};
@@ -752,7 +751,8 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
     // The icons of every kind. A goal that is finished shows another icon,
     // so the icons of a kind tell the finished ones from the rest.
     Json icons = Json::object();
-    std::map<std::int32_t, std::map<std::string, std::uint32_t>> iconCount;    std::map<std::string, Json> countsByArea;
+    std::map<std::int32_t, std::map<std::string, std::uint32_t>> iconCount;
+    std::map<std::string, Json> countsByArea;
     // And by the area they stand in: the panel of the game counts them per
     // area, so the areas tell the kinds apart.
     Json byScene = Json::object();
@@ -1065,7 +1065,7 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
     // Every area and every kind of goal in it.
     std::map<std::int32_t, std::map<std::int32_t, std::array<std::uint32_t, 5>>> perArea;
     Json sample = Json::array();
-    ForEachIntObjectDictionary(runtime, mapData, [&](std::int32_t mapId, Object* list) -> bool {
+    ForEachIntObjectDictionary(runtime, mapData, [&](std::int32_t, Object* list) -> bool {
         if (!list) return true;
         Root listRoot(runtime, list);
         const auto* countMethod = Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32");
@@ -1094,8 +1094,8 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
                         const auto header = api.il2cpp_array_object_header_size();
                         auto* base = reinterpret_cast<Object**>(
                             reinterpret_cast<char*>(array) + header);
-                        for (std::uint32_t index = 0; index < length; ++index) {
-                            Object* text = base[index];
+                        for (std::uint32_t iconIndex = 0; iconIndex < length; ++iconIndex) {
+                            Object* text = base[iconIndex];
                             if (!text) continue;
                             const auto held = runtime.ReadString(text, 256);
                             if (!held) continue;
@@ -1111,22 +1111,25 @@ void ReadExploreTable(const Runtime& runtime, Context& c) {
             {
                 auto* method = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row),
                     "get_kibo", {});
-                Object* list{};
-                if (method && Invoke(runtime, method, row, nullptr, list) && list) {
-                    Root listRoot(runtime, list);
-                    const auto* countMethod = Member(runtime, listRoot.get(), "get_Count", {},
+                Object* kiboList{};
+                if (method && Invoke(runtime, method, row, nullptr, kiboList) && kiboList) {
+                    Root kiboRoot(runtime, kiboList);
+                    const auto* kiboCountMethod = Member(runtime, kiboRoot.get(), "get_Count", {},
                         "System.Int32");
-                    std::int32_t count{};
-                    if (countMethod) Value(runtime, countMethod, listRoot.get(), nullptr, count);
-                    const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"},
+                    std::int32_t kiboCount{};
+                    if (kiboCountMethod) {
+                        Value(runtime, kiboCountMethod, kiboRoot.get(), nullptr, kiboCount);
+                    }
+                    const auto* kiboItem = Member(runtime, kiboRoot.get(), "get_Item", {"System.Int32"},
                         "System.Int32");
-                    if (item) {
-                        for (std::int32_t index = 0; index < count && index < 40; ++index) {
+                    if (kiboItem) {
+                        for (std::int32_t kiboIndex = 0; kiboIndex < kiboCount && kiboIndex < 40;
+                             ++kiboIndex) {
                             Object* number{};
-                            void* numberArgs[]{&index};
-                            if (!Invoke(runtime, item, listRoot.get(), numberArgs, number)) continue;
+                            void* numberArgs[]{&kiboIndex};
+                            if (!Invoke(runtime, kiboItem, kiboRoot.get(), numberArgs, number)) continue;
                             std::int32_t value{};
-                            if (!StructValue(runtime, item, listRoot.get(), value)) continue;
+                            if (!StructValue(runtime, kiboItem, kiboRoot.get(), value)) continue;
                             if (kibo.size() < 40) kibo.push_back(value);
                         }
                     }
@@ -1595,7 +1598,8 @@ void ReadPanel(const Runtime& runtime, Context& c) {
             auto* bigMapClass = runtime.FindClassAnyImage("Lens.Gameplay.UI", "PageBigMap");
             Object* found = c.pageBigMap_;
             // The top page of every group of the game.
-            for (std::int32_t group = 0; group < 4 && !found; ++group) {                for (const auto* getter : {"GetShowedTopPage", "GetTopPage", "GetPreTopPage",
+            for (std::int32_t group = 0; group < 4 && !found; ++group) {
+                for (const auto* getter : {"GetShowedTopPage", "GetTopPage", "GetPreTopPage",
                          "GetRootPage"}) {
                     const auto* method = runtime.FindMethodBySignature(managerClass, getter,
                         {"Azur.Gameplay.EUIGroup"});
@@ -2030,12 +2034,13 @@ void WriteDump(const Runtime& runtime, Context& c) {
             {"position", {marker.position.x, marker.position.y, marker.position.z}}});
     }
     dump["markers"] = std::move(markers);
-    const auto path = c.stateDirectory_ + L"map-markers-dump.json";    try {
+    const auto path = c.stateDirectory_ + L"map-markers-dump.json";
+    try {
         std::ofstream file(path, std::ios::binary | std::ios::trunc);
         if (!file) return;
         file << dump.dump(2);
         if (c.core && c.core->log) {
-            const std::string detail = "RarityMap: dump written to map-markers-dump.json";
+            const std::string detail = "MapMarkers: dump written to map-markers-dump.json";
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
         }
     } catch (...) {}
@@ -2161,7 +2166,9 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV1* ap
         auto& c = *static_cast<Context*>(raw);
         const Runtime runtime(*api);
         if (c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning) {
-            const auto walk = Scan(runtime, c);            if (walk == Walk::Fatal) {                c.phase_ = Phase::Unavailable;
+            const auto walk = Scan(runtime, c);
+            if (walk == Walk::Fatal) {
+                c.phase_ = Phase::Unavailable;
                 c.detail_ = "the map could not be read";
                 if (c.core && c.core->log) {
                     const std::string detail = "MapMarkers: the map could not be read: " + c.detail_;
@@ -2404,13 +2411,13 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             if (!c.teleport) failure = "the teleport is unavailable";
             else if (!c.player) failure = "the player is unavailable";
             else {
-                CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-                const auto status = c.player->snapshot(c.player->user, &player);
+                CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
+                const auto status = c.player->snapshot(c.player->user, &snapshot);
                 if (!Succeeded(status)) failure = "the player could not be read";
                 else {
                     const auto position = c.manualPosition.load();
                     CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
-                    request.entity_id = player.entity_id;
+                    request.entity_id = snapshot.entity_id;
                     request.position[0] = position[0];
                     request.position[1] = position[1];
                     request.position[2] = position[2];
