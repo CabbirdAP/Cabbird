@@ -120,6 +120,13 @@ cabbird_add_plugin(AutoLoot
     PACKAGE_NAME AutoLoot)
 target_link_libraries(AutoLoot PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(RarityScan
+    SOURCES plugins/RarityScan/plugin.cpp
+    MANIFEST plugins/RarityScan/manifest.json
+    PACKAGE_NAME RarityScan)
+target_link_libraries(RarityScan PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(RarityScan PRIVATE /utf-8)
+
 endif()
 
 # Each preview build refreshes the same package inventory as the release.

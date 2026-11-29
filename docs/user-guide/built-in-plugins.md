@@ -23,6 +23,7 @@
 | 更好的动作（BetterPose） | `cabbird.better-pose` | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | 清除当前角色与奇波的技能冷却与充能 |
+| 稀有度扫描（Rarity Scan） | `cabbird.rarity-scan` | 扫描整张地图的野奇波，显示稀有度并可逐个传送 |
 
 ## 设置保存
 
@@ -47,12 +48,13 @@
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
+| 稀有度扫描（Rarity Scan） | `config-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
 例如 Move Speed 的完整路径为
 `Cabbird/config/plugins/cabbird.move-speed/config-movement-settings.json`。
-Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose 和 Camera Tools 使用宿主管理的窗口，其位置、尺寸与开合状态另存于
+Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Flight、Collectibles、Auto Puzzle、Auto Loot、BetterPose、Camera Tools 和 Rarity Scan 使用宿主管理的窗口，其位置、尺寸与开合状态另存于
 `Cabbird/state/ui-window-state.json`。
 当前实体、列表选择、运行计数和排队中的游戏操作不保存，也不会在下次加载时重复执行。
 插件窗口只展示功能控件与业务数据。诊断说明和运行统计不显示在窗口底部；实际失败按事件或状态变化写入日志，正常等待和持续运行不刷日志。
@@ -283,6 +285,14 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 ## No Skill Cooldown
 
 清除当前角色与奇波的技能冷却与充能，在插件管理器中加载即生效，由宿主开关控制。
+
+## 稀有度扫描（Rarity Scan）
+
+扫描整张大地图上的野奇波，列出它们的稀有度（普通、异色、闪光、星彩等），并可以逐个传送到它身边。
+扫描只读取服务端下发的地图数据与配置表，不会收集或捕获任何奇波。
+稀有度名称与地图名称是游戏自己的文字，与运行时数据逐字一致。
+
+保存项：关键词、分页、收集物、稀有度筛选、显示已捕获的奇波、名称筛选、仅当前地图与显示其他地图。
 
 ## 插件包更新
 
