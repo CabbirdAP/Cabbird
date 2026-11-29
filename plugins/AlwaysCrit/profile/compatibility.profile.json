@@ -1,0 +1,24 @@
+{
+  "$schema": "../../../schemas/plugin-profile.schema.json",
+  "schemaVersion": 1,
+  "game": "ap",
+  "module": "GameAssembly.dll",
+  "section": "il2cpp",
+  "contract": "cabbird.always-crit.v1",
+  "layout": {
+    "criticalRandom": 724
+  },
+  "symbols": [
+    {
+      "name": "createCriticalRandom",
+      "candidates": [
+        {
+          "entry": "48 8B CB 4C 8B E0 E8 B5 01 FD FF 80 3D 2C 36 E5 0F 00 4C 8B E8 75 13 48",
+          "values": {
+            "rva": 26734672
+          }
+        }
+      ]
+    }
+  ]
+}

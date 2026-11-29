@@ -1,0 +1,13 @@
+{
+  "$schema": "../../../schemas/plugin-profile.schema.json",
+  "schemaVersion": 1,
+  "game": "ap",
+  "module": "GameAssembly.dll",
+  "section": "il2cpp",
+  "contract": "cabbird.action-speed.v1",
+  "layout": {
+    "avatarController": 168,
+    "animator": 40
+  },
+  "symbols": []
+}
