@@ -1440,7 +1440,8 @@ struct Context {
     std::uint32_t recheckWait_{};
     std::vector<std::string> wholeMapIdKinds_;
     std::string kindName_;
-    std::vector<Object*> nodeLists_;    Json rareDetail_ = Json::array();
+    std::vector<Object*> nodeLists_;
+    Json rareDetail_ = Json::array();
     std::uint32_t appearanceNodes_{};
     bool nodesReady_{};
     bool exportPending_{};
@@ -1709,7 +1710,7 @@ Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapServic
     if (!cache) { c.detail_ = "MapService.m_RemoteServerDataCache is null"; return Walk::Fatal; }
 
     std::uint32_t groups = 0, rareGroups = 0;
-    ForEachIntDictionary(runtime, cache, [&](std::int32_t mapId, Object* inner) -> bool {
+    ForEachIntDictionary(runtime, cache, [&](std::int32_t , Object* inner) -> bool {
         if (!inner) return true;
         ForEachIntDictionary(runtime, inner, [&](std::int32_t objectId, Object* serverData) -> bool {
             if (!serverData) return true;
@@ -1898,16 +1899,16 @@ Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
     // The map store's mark dictionary: its keys are the map ids the game knows.
     Object* mapStore{};
     {
-        auto* azurWorld = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
-        const auto* getMapMgr = azurWorld ? runtime.FindMethodBySignature(azurWorld, "get_MapMgr", {}) : nullptr;
-        Object* manager{};
-        if (getMapMgr && Invoke(runtime, getMapMgr, nullptr, nullptr, manager) && manager) {
-            auto* managerClass = const_cast<Class*>(api.il2cpp_object_get_class(manager));
-            const auto* getStore = runtime.FindMethodBySignature(managerClass, "GetMapStore", {});
-            if (getStore) Invoke(runtime, getStore, manager, nullptr, mapStore);
+        auto* storeWorld = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
+        const auto* getStoreMgr = storeWorld ? runtime.FindMethodBySignature(storeWorld, "get_MapMgr", {}) : nullptr;
+        Object* storeManager{};
+        if (getStoreMgr && Invoke(runtime, getStoreMgr, nullptr, nullptr, storeManager) && storeManager) {
+            auto* storeManagerClass = const_cast<Class*>(api.il2cpp_object_get_class(storeManager));
+            const auto* getStore = runtime.FindMethodBySignature(storeManagerClass, "GetMapStore", {});
+            if (getStore) Invoke(runtime, getStore, storeManager, nullptr, mapStore);
             if (!mapStore) {
-                const auto* getStoreProperty = runtime.FindMethodBySignature(managerClass, "get_mapStore", {});
-                if (getStoreProperty) Invoke(runtime, getStoreProperty, manager, nullptr, mapStore);
+                const auto* getStoreProperty = runtime.FindMethodBySignature(storeManagerClass, "get_mapStore", {});
+                if (getStoreProperty) Invoke(runtime, getStoreProperty, storeManager, nullptr, mapStore);
             }
         }
     }
@@ -2117,7 +2118,7 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
         }
     }
 
-    const auto* item = Member(runtime, dict, "get_Item", {"System.Int32"}, "Lens.Gameplay.UI.MapNodeBase");
+
     const auto readNodes = [&](Object* list) {
         if (!list) return;
         Root listRoot(runtime, list);
@@ -2203,9 +2204,9 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
         for (auto& entry : c.nodes_) {
             GroupAppearance appearance{};
             auto id = entry.first;
-            void* args[]{&id, &appearance};
+            void* appearanceArgs[]{&id, &appearance};
             bool found{};
-            if (!Value(runtime, getAppearance, nullptr, args, found) || !found) continue;
+            if (!Value(runtime, getAppearance, nullptr, appearanceArgs, found) || !found) continue;
             entry.second.hasAppearance = true;
             entry.second.specialType = appearance.specialType;
             entry.second.specialIndex = appearance.specialIndex;
@@ -2476,7 +2477,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                 if (Value(runtime, Member(runtime, resultsRoot.get(), "get_Count", {}, "System.Int32"),
                         resultsRoot.get(), nullptr, count) && count > 0) {
                     ++c.wholeMapWithResults_;
-                    const auto* pair = Member(runtime, resultsRoot.get(), "get_Current", {});
+
                     const auto* enumerator = Member(runtime, resultsRoot.get(), "GetEnumerator", {});
                     Object* enumeratorObject{};
                     if (enumerator && Invoke(runtime, enumerator, resultsRoot.get(), nullptr, enumeratorObject) &&
@@ -2576,8 +2577,8 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             {
                 Object* row{};
                 std::int32_t rowId = objectId;
-                std::int32_t world = c.worldId_;
-                void* rowArgs[]{&rowId, &world};
+                std::int32_t rowWorld = c.worldId_;
+                void* rowArgs[]{&rowId, &rowWorld};
                 if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MapRow)], nullptr, rowArgs, row) && row) {
                     Root rowRoot(runtime, row);
                     Vector3 mapped{};
@@ -2654,7 +2655,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             // caught member can be found in the data instead of by guesswork.
             if (sync) {
                 Json syncFields = Json::object();
-                auto* syncClass = api.il2cpp_object_get_class(sync);
+                auto* syncDataClass = api.il2cpp_object_get_class(sync);
                 static const char* const kSyncFields[] = {
                     "SpecialType", "SpecialIndex", "SpecialValue", "ColorfulId", "HaveSpecial",
                     "IsActive", "IsComplete", "IsLocalObjectActive", "Alive", "Dead", "Captured",
@@ -2663,7 +2664,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                     "completeState", "m_Complete", "m_Active", "m_State", "m_Index", "m_Id",
                 };
                 for (const auto* name : kSyncFields) {
-                    auto* field = runtime.FindField(syncClass, name);
+                    auto* field = runtime.FindField(syncDataClass, name);
                     if (!field) continue;
                     const auto typeName = runtime.TypeName(api.il2cpp_field_get_type(field));
                     const auto flags = api.il2cpp_field_get_flags(field);
@@ -3080,7 +3081,7 @@ std::string LocalizedName(const Runtime& runtime, Context& c, Object* row, const
     return value ? *value : std::string{};
 }
 template <class Fn>
-bool WalkTable(const Runtime& runtime, Context& c, const char* tableName, const char* rowType,
+bool WalkTable(const Runtime& runtime, Context& , const char* tableName, const char* rowType,
     Fn&& visit, std::string* failure = nullptr) {
     const auto fail = [&](const char* reason) {
         if (failure) *failure = reason;
@@ -3155,7 +3156,7 @@ std::map<std::int32_t, std::string> BuildAreaNames(const Runtime& runtime, Conte
     std::map<std::int32_t, std::string> names;
     std::string failure;
     WalkTable(runtime, c, "TDWorldAreaTable", "Azur.Gameplay.Table.TDWorldArea",
-        [&](std::int32_t id, Object* row) -> bool {
+        [&](std::int32_t , Object* row) -> bool {
             const auto& api = runtime.Functions();
             auto* rowClass = api.il2cpp_object_get_class(row);
             const auto* sceneGetter = runtime.FindMethodBySignature(rowClass, "get_sceneId", {});
@@ -3488,7 +3489,7 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
             c.probeJson["hasIsSpecial"] = isSpecial != nullptr;
             c.probeJson["hasIsFlash"] = isFlash != nullptr;
             c.probeJson["hasIsColor"] = isColor != nullptr;
-            ForEachObjectDictionary(runtime, dict, [&](Object* key, Object* pet) -> bool {
+            ForEachObjectDictionary(runtime, dict, [&](Object* , Object* pet) -> bool {
                 if (!pet) return true;
                 ++caught;
                 auto* petClass = api.il2cpp_object_get_class(pet);
@@ -3941,11 +3942,11 @@ void Publish(Context& c) {
     model.petKnown = c.petKnown_;
     model.areas = c.areas_.empty() ? c.cells_ : c.areas_;
     // The object-type breakdown: which kinds are on this map and how many.
-    for (std::size_t index = 0; index < c.kinds_.size(); ++index) {
-        const auto value = c.kinds_[index];
+    for (std::size_t kindIndex = 0; kindIndex < c.kinds_.size(); ++kindIndex) {
+        const auto value = c.kinds_[kindIndex];
         const auto found = c.kindCounts_.find(value);
         if (found == c.kindCounts_.end() || found->second == 0) continue;
-        const auto name = index < c.kindNames_.size() ? c.kindNames_[index] : std::string("kind");
+        const auto name = kindIndex < c.kindNames_.size() ? c.kindNames_[kindIndex] : std::string("kind");
         model.kindRows.push_back(name + "=" + std::to_string(found->second));
     }
     c.model.store(std::make_shared<Model>(std::move(model)));
@@ -4593,31 +4594,31 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 // answered, and it must not be pushed out of the window.
                 if (model->remoteGroups || model->storePets || model->phase == Phase::Ready ||
                     model->phase == Phase::Catalogue || model->phase == Phase::Scanning) {
-                    const std::string objects = std::to_string(model->remoteGroups),
+                    const std::string cacheObjects = std::to_string(model->remoteGroups),
                         rare = std::to_string(model->remoteRareGroups), store = std::to_string(model->storePets);
-                    const std::string_view args[]{objects, rare, store};
+                    const std::string_view mapArgs[]{cacheObjects, rare, store};
                     c.ui->text(c.ui->user, StringView(c.text.Format("state.mapdata",
-                        "server map cache: {0} objects, {1} rare groups; map list: {2}", args)));
+                        "server map cache: {0} objects, {1} rare groups; map list: {2}", mapArgs)));
                 }
                 // The whole-map walk: how many objects the map holds, how many
                 // the server has state for, and how many of those are rare.
                 if (model->mapObjects) {
-                    const std::string objects = std::to_string(model->mapObjects),
+                    const std::string mapObjects = std::to_string(model->mapObjects),
                         known = std::to_string(model->mapKnown), rare = std::to_string(model->mapRare),
                         unknown = std::to_string(model->mapObjects > model->mapKnown
                             ? model->mapObjects - model->mapKnown : 0);
-                    const std::string_view args[]{objects, known, rare, unknown};
+                    const std::string_view walkArgs[]{mapObjects, known, rare, unknown};
                     c.ui->text(c.ui->user, StringView(c.text.Format("state.wholemap",
-                        "whole map: {0} objects, {1} with server state, {2} rare, {3} unknown", args)));
+                        "whole map: {0} objects, {1} with server state, {2} rare, {3} unknown", walkArgs)));
                 }
                 // The rare pets of the map, and how many of them are taken.
                 if (model->rareTotal || model->rareTaken) {
                     const std::string total = std::to_string(model->rareTotal),
                         taken = std::to_string(model->rareTaken),
                         left = std::to_string(model->rareTotal - model->rareTaken);
-                    const std::string_view args[]{total, left, taken};
+                    const std::string_view rareArgs[]{total, left, taken};
                     c.ui->text(c.ui->user, StringView(c.text.Format("state.rare",
-                        "rare pets: {0} in total, {1} still there, {2} taken", args)));
+                        "rare pets: {0} in total, {1} still there, {2} taken", rareArgs)));
                 }
                 // The object-type breakdown tells which kinds this map holds --
                 // including the pet kinds, which are not known ahead of time.
