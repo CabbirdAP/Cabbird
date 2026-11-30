@@ -230,6 +230,21 @@ void LogDiagnosticsSummaryFailure(
         thread_domain);
 }
 
+// Whether this client's protection refuses an overlay that hooks inside the game process.
+//
+// The Japan client terminates the process when the embedded (in-process swapchain) platform
+// starts, while the same image runs embedded on the other clients, so the region is a property
+// of the client and not of the user's configuration.  This is the composition root's decision
+// to make: the runtime kernel stays game-agnostic, and `[Platform] Embedded` keeps deciding for
+// every client that does not appear here.  Remove the entry once embedded mode works there.
+bool GameClientRefusesEmbeddedOverlay(HMODULE game_module) noexcept {
+    wchar_t path[32768]{};
+    const DWORD length = GetModuleFileNameW(game_module, path, ARRAYSIZE(path));
+    if (length == 0 || length >= ARRAYSIZE(path)) return false;
+    const std::wstring_view module(path, length);
+    return module.ends_with(L"AzurPromiliaJP.exe");
+}
+
 DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
     if (stop_token.stop_requested()) return ERROR_CANCELLED;
 
@@ -296,6 +311,12 @@ DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_toke
         RuntimeLog(
             context, cabbird::LogLevel::Warning, "config.invalid_value",
             "config_key=" + diagnostic.key + " reason=" + diagnostic.message);
+    }
+    if (context->config.platform_embedded && GameClientRefusesEmbeddedOverlay(context->game_module)) {
+        context->config.platform_embedded = false;
+        RuntimeLog(
+            context, cabbird::LogLevel::Warning, "platform.embedded_unsupported",
+            "platform_embedded=disabled reason=this game client runs the overlay in its own window");
     }
     const auto locale = cabbird::ResolveUserLocale(context->config.platform_language);
     if (locale.system_query_failed) {
