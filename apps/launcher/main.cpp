@@ -873,6 +873,8 @@ public:
             cabbird::launcher::ManualMapLaunchOptions options;
             options.launcher_path = launcher;
             options.working_directory = launcher.parent_path();
+            options.target_executable_name =
+                std::wstring(cabbird::launcher::GameExecutableName(SelectedClient()));
             options.manual_map.core_path = selected.core_path;
             options.manual_map.runtime_root = selected.runtime_root;
             options.manual_map.log_directory = options.manual_map.runtime_root / L"logs";
@@ -892,6 +894,28 @@ public:
                 state_.message = MakeLauncherMessage(
                     cabbird::MessageId::LauncherStatusLaunchAttachFailed, {error},
                     result.mapping.message);
+                state_.message_kind = MessageKind::Error;
+            }
+        });
+    }
+
+    // The Yostar launcher downloads and starts the game, so a client that is not
+    // installed yet is opened there instead of waiting for a process that cannot appear.
+    void OpenOfficialLauncher() {
+        Queue(cabbird::MessageId::LauncherStatusOpeningOfficialLauncher, [this] {
+            const auto launcher = LauncherExecutable();
+            const auto opened = launcher.empty() ? static_cast<INT_PTR>(SE_ERR_FNF)
+                : reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", launcher.c_str(),
+                    nullptr, launcher.parent_path().c_str(), SW_SHOWNORMAL));
+            std::scoped_lock lock(state_mutex_);
+            if (opened > 32) {
+                state_.message = MakeLauncherMessage(
+                    cabbird::MessageId::LauncherStatusOfficialLauncherRequested);
+                state_.message_kind = MessageKind::Success;
+            } else {
+                state_.message = MakeLauncherMessage(
+                    cabbird::MessageId::LauncherStatusOpenOfficialLauncherFailed, {},
+                    std::to_string(static_cast<DWORD>(opened)));
                 state_.message_kind = MessageKind::Error;
             }
         });
@@ -1410,6 +1434,11 @@ private:
         return state_.game_directory;
     }
 
+    [[nodiscard]] cabbird::launcher::AzurPromiliaClient SelectedClient() const {
+        std::scoped_lock lock(state_mutex_);
+        return state_.selected_client;
+    }
+
     [[nodiscard]] std::filesystem::path LauncherExecutable() const {
         std::scoped_lock lock(state_mutex_);
         return state_.launcher_executable;
@@ -1523,9 +1552,12 @@ private:
     void InitializePathsImpl() {
         cabbird::launcher::RemoveUpdateLeftovers(payload_root_);
         const auto loaded = cabbird::launcher::LoadLauncherConfiguration(configuration_path_);
-        const auto game_processes = cabbird::launcher::EnumerateAttachableProcesses();
+        const auto game_processes = cabbird::launcher::EnumerateAttachableProcesses(
+            cabbird::launcher::GameExecutableName(loaded.configuration.selected_client));
         const auto launcher_processes =
             cabbird::launcher::EnumerateAttachableProcesses(L"launcher.exe");
+        const auto japanese_launcher_processes = cabbird::launcher::EnumerateAttachableProcesses(
+            cabbird::launcher::LauncherExecutableName(cabbird::launcher::AzurPromiliaClient::Japan));
         auto configuration = loaded.configuration;
         if (configuration.language.empty()) {
             const auto config = unitymem::AnalyzerConfig::Load(runtime_directory_ / L"cabbird.ini");
@@ -1560,6 +1592,8 @@ private:
             cabbird::launcher::AzurPromiliaClient::MainlandChina, launcher_processes);
         configuration.global = discover(
             cabbird::launcher::AzurPromiliaClient::Global, launcher_processes);
+        configuration.japan = discover(
+            cabbird::launcher::AzurPromiliaClient::Japan, japanese_launcher_processes);
         {
             std::scoped_lock lock(state_mutex_);
             configuration_ = std::move(configuration);
@@ -1646,7 +1680,8 @@ private:
     }
 
     void RefreshProcessesImpl(ProcessAnnounce announce = ProcessAnnounce::Always) {
-        auto processes = cabbird::launcher::EnumerateAttachableProcesses();
+        auto processes = cabbird::launcher::EnumerateAttachableProcesses(
+            cabbird::launcher::GameExecutableName(SelectedClient()));
         const auto game_directory = GameDirectory();
         if (!game_directory.empty()) {
             std::erase_if(processes, [&game_directory](const auto& process) {
@@ -2079,9 +2114,23 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
+const char* Text(const cabbird::Translator& translator, cabbird::MessageId id) noexcept {
+    return translator.Text(id).data();
+}
+
+std::string StableLabel(const cabbird::Translator& translator, cabbird::MessageId id,
+    std::string_view stable_id) {
+    return cabbird::StableDisplayLabel(translator.Text(id), stable_id);
+}
+
+std::string Format(const cabbird::Translator& translator, cabbird::MessageId id,
+    std::initializer_list<std::string_view> arguments) {
+    return translator.Format(id, std::span<const std::string_view>(arguments.begin(), arguments.size()));
+}
+
 std::optional<std::filesystem::path> ChooseGameDirectory(
     HWND owner, const std::filesystem::path& current,
-    const cabbird::Translator& translator) {
+    const cabbird::launcher::AzurPromiliaClient client, const cabbird::Translator& translator) {
     ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(
             CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -2092,8 +2141,9 @@ std::optional<std::filesystem::path> ChooseGameDirectory(
     if (SUCCEEDED(dialog->GetOptions(&options))) {
         dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     }
-    const std::wstring title = Utf8Wide(
-        translator.Text(cabbird::MessageId::LauncherDialogGameDirectory));
+    const std::wstring title = Utf8Wide(Format(translator,
+        cabbird::MessageId::LauncherDialogGameDirectory,
+        {WideUtf8(cabbird::launcher::GameExecutableName(client))}));
     dialog->SetTitle(title.c_str());
     if (!current.empty()) {
         ComPtr<IShellItem> folder;
@@ -2130,18 +2180,20 @@ std::optional<std::filesystem::path> ChooseLauncherExecutable(
     }
     const std::wstring executable_filter = Utf8Wide(
         translator.Text(cabbird::MessageId::LauncherDialogExecutableFilter));
-    const wchar_t* launcher_name = client == cabbird::launcher::AzurPromiliaClient::Global
-        ? L"launcher.exe" : L"launcher.exe";
+    const auto launcher_name = std::wstring(cabbird::launcher::LauncherExecutableName(client));
+    // The Japanese launcher has no UNITY label; its own executable name identifies it.
     const wchar_t* launcher_label = client == cabbird::launcher::AzurPromiliaClient::Global
-        ? L"UNITY Global Launcher" : L"UNITY Launcher";
+        ? L"UNITY Global Launcher"
+        : client == cabbird::launcher::AzurPromiliaClient::Japan
+            ? launcher_name.c_str() : L"UNITY Launcher";
     const COMDLG_FILTERSPEC filters[]{
-        {launcher_label, launcher_name},
+        {launcher_label, launcher_name.c_str()},
         {executable_filter.c_str(), L"*.exe"},
     };
     static_cast<void>(dialog->SetFileTypes(
         static_cast<UINT>(std::size(filters)), filters));
-    const std::wstring title = Utf8Wide(
-        translator.Text(cabbird::MessageId::LauncherDialogUnityLauncher));
+    const std::wstring title = Utf8Wide(Format(translator,
+        cabbird::MessageId::LauncherDialogUnityLauncher, {WideUtf8(launcher_name)}));
     dialog->SetTitle(title.c_str());
     if (!current.empty()) {
         ComPtr<IShellItem> folder;
@@ -2175,20 +2227,6 @@ ImVec4 LauncherInk() noexcept {
 ImVec4 LauncherMutedInk() noexcept {
     return LauncherSurfaceIsLight() ? ImVec4(0.29f, 0.30f, 0.29f, 1.0f)
         : ThemeColor(unitymem::CabbirdUiTheme().text_muted);
-}
-
-const char* Text(const cabbird::Translator& translator, cabbird::MessageId id) noexcept {
-    return translator.Text(id).data();
-}
-
-std::string StableLabel(const cabbird::Translator& translator, cabbird::MessageId id,
-    std::string_view stable_id) {
-    return cabbird::StableDisplayLabel(translator.Text(id), stable_id);
-}
-
-std::string Format(const cabbird::Translator& translator, cabbird::MessageId id,
-    std::initializer_list<std::string_view> arguments) {
-    return translator.Format(id, std::span<const std::string_view>(arguments.begin(), arguments.size()));
 }
 
 std::string RenderMessage(const cabbird::Translator& translator, const LauncherMessage& message) {
@@ -2298,6 +2336,7 @@ struct LauncherActions final {
     std::function<void()> check_for_updates;
     std::function<void()> install_update;
     std::function<void()> launch_and_attach;
+    std::function<void()> open_official_launcher;
     std::function<void(std::uint32_t)> set_toggle_key;
     std::function<void(std::string)> set_theme;
     std::function<void(const unitymem::CabbirdUiCustomColors&)> set_custom_colors;
@@ -2320,6 +2359,7 @@ LauncherActions ActionsFor(LauncherController& controller) {
         [&controller] { controller.CheckForUpdates(); },
         [&controller] { controller.InstallUpdate(); },
         [&controller] { controller.LaunchAndAttach(); },
+        [&controller] { controller.OpenOfficialLauncher(); },
         [&controller](std::uint32_t key) { controller.SetToggleKey(key); },
         [&controller](std::string theme) { controller.SetTheme(std::move(theme)); },
         [&controller](const unitymem::CabbirdUiCustomColors& colors) { controller.SetCustomColors(colors); },
@@ -2392,6 +2432,16 @@ void DrawLauncherTitleBar(HWND window, Graphics& graphics) {
     ImGui::PopStyleVar();
 }
 
+constexpr std::array<cabbird::launcher::AzurPromiliaClient, 3> kClientOrder{
+    cabbird::launcher::AzurPromiliaClient::MainlandChina,
+    cabbird::launcher::AzurPromiliaClient::Japan,
+    cabbird::launcher::AzurPromiliaClient::Global};
+
+int ClientIndex(const cabbird::launcher::AzurPromiliaClient client) noexcept {
+    const auto found = std::ranges::find(kClientOrder, client);
+    return found == kClientOrder.end() ? 0 : static_cast<int>(found - kClientOrder.begin());
+}
+
 void DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
     const LauncherSnapshot& snapshot, const cabbird::Translator& translator) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Scale(16.0f, 9.0f));
@@ -2408,16 +2458,16 @@ void DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
     }
     ImGui::SameLine(0.0f, Scale(12.0f));
     const std::array clients{Text(translator, cabbird::MessageId::LauncherClientMainlandChina),
+        Text(translator, cabbird::MessageId::LauncherClientJapan),
         Text(translator, cabbird::MessageId::LauncherClientGlobal)};
     cabbird::glass::SegmentedOptions client_options;
     client_options.height = 54.0f;
     client_options.padding_x = 26.0f;
     client_options.scale = g_launcher_dpi_scale;
-    client_options.disabled_mask = snapshot.busy ? 0b11U : 0U;
-    int client = snapshot.selected_client == cabbird::launcher::AzurPromiliaClient::Global ? 1 : 0;
+    client_options.disabled_mask = snapshot.busy ? 0b111U : 0U;
+    int client = ClientIndex(snapshot.selected_client);
     if (cabbird::glass::SegmentedControl("launcher-client", clients, client, client_options)) {
-        actions.select_client(client == 1 ? cabbird::launcher::AzurPromiliaClient::Global
-                                         : cabbird::launcher::AzurPromiliaClient::MainlandChina);
+        actions.select_client(kClientOrder[static_cast<std::size_t>(client)]);
         g_launcher_hotkey_capture = false;
     }
     ImGui::EndChild();
@@ -2452,7 +2502,8 @@ void DrawLauncherPaths(HWND window, const LauncherActions& actions,
     ImGui::SameLine(0.0f, Scale(12.0f));
     if (IconButton("choose-game-directory", 0xe838,
             Text(translator, cabbird::MessageId::LauncherChooseGameDirectory), !snapshot.busy)) {
-        if (const auto selected = ChooseGameDirectory(window, snapshot.game_directory, translator))
+        if (const auto selected = ChooseGameDirectory(window, snapshot.game_directory,
+                snapshot.selected_client, translator))
             actions.select_game_directory(*selected);
     }
 }
@@ -2555,13 +2606,24 @@ void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherS
     DrawLauncherPaths(window, actions, snapshot, translator);
     DrawProcessOverview(actions, snapshot, translator);
     ImGui::EndChild();
-    const bool can_launch = !snapshot.busy && snapshot.core_available && !snapshot.launcher_executable.empty() && snapshot.processes.empty();
-    const char* launch_label = Text(translator, cabbird::MessageId::LauncherLaunchAttach);
+    // A Japanese client that is not installed yet has no game process to attach to:
+    // the button starts the Yostar launcher and lets it download the client first.
+    const bool open_launcher_only =
+        snapshot.selected_client == cabbird::launcher::AzurPromiliaClient::Japan &&
+        snapshot.game_directory.empty();
+    const bool can_launch = !snapshot.busy && !snapshot.launcher_executable.empty() &&
+        (open_launcher_only || (snapshot.core_available && snapshot.processes.empty()));
+    const char* launch_label = Text(translator, open_launcher_only
+        ? cabbird::MessageId::LauncherOpenJapaneseLauncher
+        : cabbird::MessageId::LauncherLaunchAttach);
     const float launch_width = std::max(240.0f, CommandButtonWidth(0xe768, launch_label));
     ImGui::SetCursorPosY(action_y);
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetContentRegionMax().x - Scale(launch_width)));
     if (CommandButton("launch-attach-core", 0xe768, launch_label, true, can_launch,
-            {launch_width, kLaunchActionRowHeight})) actions.launch_and_attach();
+            {launch_width, kLaunchActionRowHeight})) {
+        if (open_launcher_only) actions.open_official_launcher();
+        else actions.launch_and_attach();
+    }
 }
 
 void DrawAppearanceSettings(const LauncherActions& actions, const LauncherSnapshot& snapshot,

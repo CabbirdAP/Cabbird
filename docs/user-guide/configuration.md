@@ -56,7 +56,7 @@ Game=ap
 | `[Analyzer] PipePrefix` | 诊断命名管道前缀；`cabbird-cli` 连的是 `\\.\pipe\LOCAL\<前缀>-<pid>` |
 | `[Analyzer] MaxScanResults` | 内存扫描结果上限 |
 | `[Platform] Enabled` / `Visible` | 平台是否启用 / 界面是否默认可见 |
-| `[Platform] Embedded` | 使用嵌入渲染（游戏内覆盖层） |
+| `[Platform] Embedded` | 使用嵌入渲染（游戏内覆盖层）；日服客户端会忽略该键并改用独立覆盖窗口 |
 | `[Platform] AttachToProcessWindow` | 把界面挂到目标进程窗口 |
 | `[Platform] ToggleKey` | 主窗口快捷键，**Win32 虚拟键码**；`45` = `VK_INSERT` |
 | `[Platform] HideAllKey` | 隐藏或恢复全部 UI，**Win32 虚拟键码**；`46` = `VK_DELETE` |
