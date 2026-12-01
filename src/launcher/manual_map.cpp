@@ -1529,7 +1529,7 @@ std::vector<AttachableProcess> EnumerateAttachableProcesses(
         do {
             if (folded_requested.empty() || Fold(entry.szExeFile) == folded_requested) {
                 auto process = InspectAttachableProcess(entry.th32ProcessID);
-                if (!process.executable_path.empty()) result.push_back(std::move(process));
+                result.push_back(std::move(process));
             }
             entry.dwSize = sizeof(entry);
         } while (Process32NextW(snapshot.Get(), &entry) != FALSE);

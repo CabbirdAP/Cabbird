@@ -264,7 +264,8 @@ bool GameClientRefusesEmbeddedOverlay(HMODULE game_module) noexcept {
                 path.resize(length);
                 break;
             }
-            path.resize(path.size() * 2);
+            if (path.size() >= 32768) return false;
+            path.resize((std::min)(path.size() * 2, std::size_t{32768}));
         }
         const auto separator = path.find_last_of(L"\\/");
         const std::wstring_view name = std::wstring_view(path).substr(

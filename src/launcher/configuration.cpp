@@ -397,8 +397,11 @@ void ApplyRegisteredLauncher(LauncherClientConfiguration& result) {
         }
     }
     if (candidates.size() == 1) {
-        result.launcher_executable = std::move(candidates.front());
-        result.launcher_executable_approved = true;
+        if (result.launcher_executable.empty()) {
+            result.launcher_executable = candidates.front();
+        }
+        result.launcher_executable_approved =
+            PathKey(result.launcher_executable) == PathKey(candidates.front());
     }
 }
 

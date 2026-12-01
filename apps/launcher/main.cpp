@@ -954,8 +954,8 @@ public:
                 state_.message_kind = MessageKind::Success;
             } else {
                 state_.message = MakeLauncherMessage(
-                    cabbird::MessageId::LauncherStatusOpenOfficialLauncherFailed, {},
-                    std::to_string(static_cast<DWORD>(opened)));
+                    cabbird::MessageId::LauncherStatusOpenOfficialLauncherFailed,
+                    {std::to_string(static_cast<DWORD>(opened))});
                 state_.message_kind = MessageKind::Error;
             }
         });
