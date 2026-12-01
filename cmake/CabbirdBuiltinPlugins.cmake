@@ -138,12 +138,6 @@ cabbird_add_plugin(AlwaysCrit
     PACKAGE_NAME AlwaysCrit)
 target_link_libraries(AlwaysCrit PRIVATE nlohmann_json::nlohmann_json)
 
-cabbird_add_plugin(ActionSpeed
-    SOURCES plugins/ActionSpeed/plugin.cpp
-    MANIFEST plugins/ActionSpeed/manifest.json
-    PACKAGE_NAME ActionSpeed)
-target_link_libraries(ActionSpeed PRIVATE nlohmann_json::nlohmann_json)
-
 endif()
 
 # Each preview build refreshes the same package inventory as the release.
