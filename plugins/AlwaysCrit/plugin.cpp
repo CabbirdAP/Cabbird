@@ -106,7 +106,7 @@ void CABBIRD_CALL CritDetour(std::uintptr_t self, std::uintptr_t method) noexcep
         CabbirdByteSpanV1{reinterpret_cast<const std::uint8_t*>(&zero), sizeof(zero)}));
 }
 
-bool FieldsMatch(Context& c) noexcept {
+CabbirdStatusV1 FieldsMatch(Context& c) noexcept {
     struct Field { std::string_view owner, name, type; std::uint32_t size, offset; };
     const Field fields[]{
         {kType, "<criticalRandom>k__BackingField", "System.Int32", sizeof(std::int32_t), c.layout.critical_random},
@@ -118,9 +118,11 @@ bool FieldsMatch(Context& c) noexcept {
             StringView(field.owner), StringView(field.name), StringView(field.type)};
         CabbirdUnityFieldResultV1 result{sizeof(result)};
         const auto status = c.metadata->resolve_instance_field(c.metadata->user, &request, &result);
-        if (!Succeeded(status) || result.offset != field.offset || result.storage_size != field.size) return false;
+        if (!Succeeded(status)) return status;
+        if (result.offset != field.offset || result.storage_size != field.size)
+            return Status(CABBIRD_STATUS_V1_CONFLICT);
     }
-    return true;
+    return Ok();
 }
 
 // Game domain only: metadata resolution, field validation and the hook install all belong to the
@@ -133,7 +135,9 @@ CabbirdStatusV1 EnsureWork(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
         const auto now = std::chrono::steady_clock::now();
         if (now < c.nextBind) return Ok();
         c.nextBind = now + std::chrono::seconds(2);
-        if (!FieldsMatch(c)) {
+        const auto fields = FieldsMatch(c);
+        if (fields.code == CABBIRD_STATUS_V1_NOT_FOUND || fields.code == CABBIRD_STATUS_V1_UNAVAILABLE) return Ok();
+        if (!Succeeded(fields)) {
             LogOnce(c, 1, "log.mismatch", "Always Crit: the damage fields do not match the compatibility profile.");
             return Ok();
         }
@@ -224,8 +228,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         if (!c.running.load()) return;
-        RefreshControlled(c);
         EnsureHook(c);
+        if (c.hook.id) RefreshControlled(c);
     } catch (...) {}
 }
 
