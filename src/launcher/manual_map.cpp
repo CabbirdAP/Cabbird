@@ -22,6 +22,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -291,6 +292,20 @@ std::wstring Fold(std::wstring value) {
         return static_cast<wchar_t>(std::towlower(ch));
     });
     return value;
+}
+
+// Dependency file names reach the diagnostics as UTF-8; widening to the ANSI code page would
+// mangle any name the installation path spells outside it.
+std::string WideUtf8(const std::wstring_view value) {
+    if (value.empty()) return {};
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return {};
+    std::string result(static_cast<std::size_t>(size), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+            static_cast<int>(value.size()), result.data(), size, nullptr, nullptr) != size)
+        return {};
+    return result;
 }
 
 bool SameUser(HANDLE process, DWORD& error) noexcept {
@@ -1046,6 +1061,8 @@ bool RemoteLoadLibrary(
     }
     // The thread's exit code is LoadLibraryW's result in the target: zero means the target's
     // loader refused the module, which is a different fault from "loaded but not enumerable".
+    // GetExitCodeThread only carries a DWORD, so a non-zero value identifies "accepted" without
+    // reproducing the 64-bit HMODULE; the module snapshot below stays authoritative.
     static_cast<void>(GetExitCodeThread(thread.Get(), &loader_result));
     DWORD snapshot_error{};
     modules = SnapshotModules(process, snapshot_error);
@@ -1067,10 +1084,10 @@ bool EnsureRemoteModule(
     const bool api_set = name.starts_with(L"api-ms-") || name.starts_with(L"ext-ms-");
     if (api_set) return true;
     char result_text[32]{};
-    std::snprintf(result_text, sizeof(result_text), "0x%llx",
-        static_cast<unsigned long long>(loader_result));
+    std::snprintf(result_text, sizeof(result_text), "0x%lx",
+        static_cast<unsigned long>(loader_result));
     failure = "remote dependency was not visible after loading: " +
-        std::string(name.begin(), name.end()) + " (remote loader returned " + result_text + ")";
+        WideUtf8(name) + " (remote loader thread exit code " + result_text + ")";
     return false;
 }
 
