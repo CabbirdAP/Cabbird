@@ -47,6 +47,8 @@ set_source_files_properties(
     src/render/dx11/shaders/glass_pass.hlsl src/render/dx11/shaders/glass_surface.hlsl
     src/render/dx11/shaders/imgui_dx11.hlsl
     PROPERTIES HEADER_FILE_ONLY TRUE)
+# The generated ImGui blobs (`kImguiDx11Vs`/`kImguiDx11Ps`) are produced for this target;
+# cabbird_core includes them through the link dependency on cabbird_ui, so they are mounted once.
 
 add_library(cabbird_runtime STATIC
     src/runtime/dispatcher.cpp
@@ -75,9 +77,6 @@ set(CABBIRD_CORE_SOURCES
     src/render/dx11/embedded_input.cpp
     src/render/dx11/embedded_ui_resource_render_backend.cpp
     src/render/dx11/imgui_shader_shim.cpp
-    src/render/dx11/shaders/imgui_dx11.hlsl
-    "${CABBIRD_GENERATED_DIR}/cabbird/shaders/kImguiDx11Vs.h"
-    "${CABBIRD_GENERATED_DIR}/cabbird/shaders/kImguiDx11Ps.h"
     src/ui/embedded_ui.cpp
 
     ${CABBIRD_IMGUI_DX11_SOURCES}
@@ -87,6 +86,9 @@ set(CABBIRD_CORE_SOURCES
 )
 
 add_library(cabbird_core STATIC ${CABBIRD_CORE_SOURCES})
+# imgui_shader_shim.cpp includes the AOT blobs that cabbird_ui generates; keep the compile of
+# this target behind that generation and mount each generated header only once.
+add_dependencies(cabbird_core cabbird_ui)
 
 target_include_directories(cabbird_core PUBLIC
     include

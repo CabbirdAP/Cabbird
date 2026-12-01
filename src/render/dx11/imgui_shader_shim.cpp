@@ -18,17 +18,18 @@
 #include <atomic>
 #include <cstring>
 #include <new>
-#include <vector>
 
 #include "cabbird/shaders/kImguiDx11Ps.h"
 #include "cabbird/shaders/kImguiDx11Vs.h"
 
 namespace {
 
-// Minimal ID3DBlob over bytes that live for the process lifetime.
+// Minimal ID3DBlob over the ahead-of-time bytecode, which lives for the process lifetime.
+// It holds the pointer instead of copying the bytes: the compile entry point is noexcept, and
+// a failing std::vector allocation there would terminate the process.
 class ShaderBlob final : public ID3DBlob {
 public:
-    ShaderBlob(const BYTE* data, SIZE_T size) : bytes_(data, data + size) {}
+    ShaderBlob(const BYTE* data, const SIZE_T size) noexcept : data_(data), size_(size) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID interface_id, void** object) override {
         if (object == nullptr) return E_POINTER;
@@ -46,12 +47,15 @@ public:
         if (remaining == 0) delete this;
         return remaining;
     }
-    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return bytes_.data(); }
-    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return bytes_.size(); }
+    LPVOID STDMETHODCALLTYPE GetBufferPointer() override {
+        return const_cast<BYTE*>(data_);
+    }
+    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return size_; }
 
 private:
     ~ShaderBlob() = default;
-    std::vector<BYTE> bytes_;
+    const BYTE* data_;
+    SIZE_T size_;
     std::atomic<ULONG> references_{1};
 };
 
