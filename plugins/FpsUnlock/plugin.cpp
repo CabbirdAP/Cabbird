@@ -87,11 +87,10 @@ bool Resolve(Runtime& runtime, Methods& methods) noexcept {
     if (!app || !quality) return false;
     const auto* set_target = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(app), "set_targetFrameRate", {"System.Int32"});
     const auto* set_vsync = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(quality), "set_vSyncCount", {"System.Int32"});
-    if (!set_target || !set_vsync) return false;
-    methods.set_target = set_target;
-    methods.set_vsync = set_vsync;
-    methods.get_target = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(app), "get_targetFrameRate", {});
-    methods.get_vsync = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(quality), "get_vSyncCount", {});
+    const auto* get_target = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(app), "get_targetFrameRate", {});
+    const auto* get_vsync = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(quality), "get_vSyncCount", {});
+    if (!set_target || !set_vsync || !get_target || !get_vsync) return false;
+    methods = {set_target, set_vsync, get_target, get_vsync};
     return true;
 }
 
@@ -270,18 +269,18 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.enabled.store(false);
-        if (!c.config.Stop()) return Status(CABBIRD_STATUS_V1_FAILED);
+        auto result = c.config.Stop() ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         if (c.window.id) {
-            const auto released = c.windows->release_window(c.windows->user, c.window);
-            if (!Succeeded(released) && released.code != CABBIRD_STATUS_V1_NOT_FOUND) return released;
-            c.window = {};
+            const auto status = c.windows->release_window(c.windows->user, c.window);
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.window = {};
+            else if (Succeeded(result)) result = status;
         }
         if (c.cleanup.id) {
             const auto status = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
-            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
-            c.cleanup = {};
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.cleanup = {};
+            else if (Succeeded(result)) result = status;
         }
-        return Ok();
+        return result;
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 void CABBIRD_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*>(raw); } catch (...) {} }

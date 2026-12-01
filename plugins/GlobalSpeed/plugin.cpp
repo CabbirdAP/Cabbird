@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -38,6 +39,11 @@ bool Valid(const Settings& s) {
     return Toggle(s.enabled) && std::isfinite(s.factor) && s.factor >= kMinimumFactor && s.factor <= kMaximumFactor;
 }
 
+struct ScaleOverride {
+    float original;
+    float applied;
+};
+
 struct Context {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
     cabbird::sdk::Localizer text;
@@ -53,11 +59,10 @@ struct Context {
     const Method* get_scale{};
     std::atomic_bool enabled{false};
     std::atomic<float> factor{kDefaultFactor};
-    // The game's own time scale, so pausing and its own slow-motion survive the restore.
-    std::atomic<float> original_scale{1.0f};
-    std::atomic_bool original_known{false};
-    std::atomic_bool applied{false};
     std::atomic_bool refresh{false};
+    // Game domain only, including the stop cleanup callback.
+    std::optional<ScaleOverride> scale_override;
+    bool apply_requested{true};
     std::chrono::steady_clock::time_point nextApply{};
     std::atomic_bool apply_failure_logged{}, save_failure_logged{}, draw_failure_logged{}, restore_failure_logged{},
         cleanup_failure_logged{};
@@ -75,9 +80,10 @@ bool Resolve(Runtime& runtime, Context& c) noexcept {
     const auto* time = runtime.FindClassAnyImage("UnityEngine", "Time");
     if (!time) return false;
     const auto* set_scale = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(time), "set_timeScale", {"System.Single"});
-    if (!set_scale) return false;
+    const auto* get_scale = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(time), "get_timeScale", {});
+    if (!set_scale || !get_scale) return false;
     c.set_scale = set_scale;
-    c.get_scale = runtime.FindMethodBySignature(const_cast<Il2CppClass*>(time), "get_timeScale", {});
+    c.get_scale = get_scale;
     return true;
 }
 
@@ -104,14 +110,19 @@ CabbirdStatusV1 CABBIRD_CALL Apply(void* raw, const CabbirdIl2CppApiV1* api) noe
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 1) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         Runtime runtime(*api);
         if (!Resolve(runtime, c)) return Status(CABBIRD_STATUS_V1_NOT_FOUND);
-        if (!c.original_known.load(std::memory_order_acquire)) {
-            float scale{};
-            if (!ReadScale(runtime, api, c.get_scale, scale)) return Status(CABBIRD_STATUS_V1_FAILED);
-            c.original_scale.store(scale);
+        float scale{};
+        if (!ReadScale(runtime, api, c.get_scale, scale)) return Status(CABBIRD_STATUS_V1_FAILED);
+        // The game owns any value other than the one we last wrote, including a pause.
+        if (c.scale_override && scale != c.scale_override->applied) c.scale_override.reset();
+        if (!c.apply_requested || !std::isfinite(scale) || scale <= 0.0f) return Ok();
+
+        const float requested = c.factor.load();
+        if (scale != requested) {
+            const float original = c.scale_override ? c.scale_override->original : scale;
+            if (!WriteScale(runtime, c.set_scale, requested)) return Status(CABBIRD_STATUS_V1_FAILED);
+            c.scale_override = ScaleOverride{original, requested};
         }
-        if (!WriteScale(runtime, c.set_scale, c.factor.load())) return Status(CABBIRD_STATUS_V1_FAILED);
-        c.original_known.store(true, std::memory_order_release);
-        c.applied.store(true, std::memory_order_release);
+        c.apply_requested = false;
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -120,25 +131,22 @@ CabbirdStatusV1 CABBIRD_CALL Restore(void* raw, const CabbirdIl2CppApiV1* api) n
     try {
         auto& c = *static_cast<Context*>(raw);
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 1) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        if (!c.original_known.load(std::memory_order_acquire)) {
-            c.applied.store(false, std::memory_order_release);
-            return Ok();
-        }
+        if (!c.scale_override) return Ok();
         Runtime runtime(*api);
-        if (!Resolve(runtime, c)) return Status(CABBIRD_STATUS_V1_NOT_FOUND);
-        if (!WriteScale(runtime, c.set_scale, c.original_scale.load())) return Status(CABBIRD_STATUS_V1_FAILED);
-        c.original_known.store(false, std::memory_order_release);
-        c.applied.store(false, std::memory_order_release);
+        float scale{};
+        if (!ReadScale(runtime, api, c.get_scale, scale)) return Status(CABBIRD_STATUS_V1_FAILED);
+        if (scale == c.scale_override->applied && !WriteScale(runtime, c.set_scale, c.scale_override->original))
+            return Status(CABBIRD_STATUS_V1_FAILED);
+        c.scale_override.reset();
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 
-// Game domain under a lifecycle lease: the only place a restore may still call into IL2CPP once
-// Stop() has begun on the lifecycle domain.
+// The host runs this cleanup on the Game domain before Lifecycle Stop().
 CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     auto& c = *static_cast<Context*>(raw);
     c.enabled.store(false);
-    if (!c.applied.load(std::memory_order_acquire) || !c.il2cpp) return Ok();
+    if (!c.scale_override) return Ok();
     const auto status = c.il2cpp->with_runtime(c.il2cpp->user, Restore, &c);
     if (!Succeeded(status)) LogOnce(c, c.cleanup_failure_logged, "log.restore_failed",
         "Global speed could not restore the normal time scale.");
@@ -148,9 +156,12 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
 void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (c.refresh.exchange(false)) c.nextApply = {};
+        if (c.refresh.exchange(false)) {
+            c.apply_requested = true;
+            c.nextApply = {};
+        }
         if (!c.enabled.load()) {
-            if (!c.applied.load(std::memory_order_acquire)) return;
+            if (!c.scale_override) return;
             // Retried every tick until it succeeds; clearing the flag first would strand the
             // scaled time scale for the rest of the session.
             const auto status = c.il2cpp->with_runtime(c.il2cpp->user, Restore, &c);
@@ -158,6 +169,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 LogOnce(c, c.restore_failure_logged, "log.restore_failed", "Global speed could not restore the normal time scale.");
             return;
         }
+        if (!c.apply_requested && !c.scale_override) return;
         const auto now = std::chrono::steady_clock::now();
         if (now < c.nextApply) return;
         c.nextApply = now + std::chrono::milliseconds(500);
@@ -245,18 +257,18 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.enabled.store(false);
-        if (!c.config.Stop()) return Status(CABBIRD_STATUS_V1_FAILED);
+        auto result = c.config.Stop() ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         if (c.window.id) {
-            const auto released = c.windows->release_window(c.windows->user, c.window);
-            if (!Succeeded(released) && released.code != CABBIRD_STATUS_V1_NOT_FOUND) return released;
-            c.window = {};
+            const auto status = c.windows->release_window(c.windows->user, c.window);
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.window = {};
+            else if (Succeeded(result)) result = status;
         }
         if (c.cleanup.id) {
             const auto status = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
-            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
-            c.cleanup = {};
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.cleanup = {};
+            else if (Succeeded(result)) result = status;
         }
-        return Ok();
+        return result;
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 void CABBIRD_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*>(raw); } catch (...) {} }

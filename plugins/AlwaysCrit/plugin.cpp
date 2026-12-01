@@ -25,7 +25,6 @@ using namespace cabbird::sdk;
 using namespace cabbird::plugins;
 
 constexpr std::string_view kModule = "GameAssembly.dll";
-constexpr std::string_view kNamespace = "Lens.Gameplay.Modules.BigWorld";
 constexpr std::string_view kType = "Lens.Gameplay.Modules.BigWorld.DamageElementBase";
 constexpr std::string_view kElementType = "Lens.Gameplay.Modules.BigWorld.BaseElement";
 constexpr std::string_view kData = "Lens.Gameplay.Modules.BigWorld.BaseData";

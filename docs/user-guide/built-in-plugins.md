@@ -19,7 +19,7 @@
 | Story Tools | `cabbird.story-tools` | 剧情跳过、自动播放与播放速度 |
 | Free Flight | `cabbird.free-flight` | 镜头方向自由移动、升降与悬停 |
 | God Mode | `cabbird.god-mode` | 当前受控英雄的游戏原生无敌效果 |
-| 必定暴击（Always Crit） | `cabbird.always-crit` | 让受控玩家的伤害必定暴击 |
+| 必定暴击（Always Crit） | `cabbird.always-crit` | 调整受控玩家伤害的暴击随机值 |
 | 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 无视距离同时显示多个特殊奇波的原生引导图标 |
 | Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
 | Auto Puzzle | `cabbird.auto-puzzle` | 原生解谜完成流程与可选的附近修理确认 |
@@ -127,9 +127,9 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 
 ## 全局速度（Global Speed）
 
-通过 `UnityEngine.Time.timeScale` 缩放全局时间，倍率 0.1–20，默认 2，每半秒重写一次。
-它同时影响动画、移动、技能和界面计时；取消启用、重置或停止插件时写回进入前的原始时间缩放，
-因此游戏自身的暂停与慢放不会被固定成 1 覆盖。恢复失败逐帧重试。
+通过 `UnityEngine.Time.timeScale` 设置全局时间倍率，范围 0.1–20，默认 2，影响动画、移动、技能和界面计时。
+启用或调整倍率时应用设置，游戏暂停时等恢复运行再应用。游戏之后改写时间比例时，插件让出控制。
+取消启用、重置或停止插件时，只有当前时间比例仍由插件控制，才恢复应用前的值。恢复失败逐帧重试。
 需要只改移动而不改全局时间时使用 Move Speed，两者不互相替代。保存项：启用状态与倍率。
 
 ## Player Teleport
@@ -232,9 +232,8 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 
 ## 必定暴击（Always Crit）
 
-在游戏自身的 `DamageElementBase.CreateCriticalRandom` 返回后，把该伤害元素的暴击随机值改写为 0，
-使已经具备暴击率的这次伤害必定暴击。启用时原调用照常执行，暴击率、伤害公式和元素判定都不改动；
-没有暴击率时不会产生暴击。
+在游戏自身的 `DamageElementBase.CreateCriticalRandom` 返回后，把该伤害元素的暴击随机值改写为 0。
+功能针对已有暴击率的伤害，原调用照常执行，暴击率、伤害公式与元素判定仍由游戏处理。
 
 只对当前受控玩家的伤害生效：伤害元素的攻击者或来源不是受控角色时保持游戏原本的随机值，
 怪物与 Boss 的暴击率不受影响。方法按完整类型与签名在运行时元数据中解析，暴击随机值、攻击者与来源字段在安装钩子前
