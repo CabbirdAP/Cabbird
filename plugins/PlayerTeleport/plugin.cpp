@@ -13,18 +13,22 @@ namespace {
 using namespace cabbird::plugins;
 struct Settings {
     int relative{1}, setRotation{}, trackRoles{};
+    // Whether the game is asked to take the player to another map when the
+    // traced task stands in one.
+    int crossMap{1};
     std::array<double, 3> position{}, rotation{};
     std::uint32_t page{}, pageSize{8}, trackedKey{}, tracedKey{}, sideKey{};
     float width{600}, height{670};
     bool operator==(const Settings&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, relative, setRotation, trackRoles, position,
-                                                rotation, page, pageSize, trackedKey, tracedKey, sideKey, width,
-                                                height)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, relative, setRotation, trackRoles, crossMap,
+                                                position, rotation, page, pageSize, trackedKey, tracedKey, sideKey,
+                                                width, height)
 Json Schema() {
     return ObjectSchema({{"relative", ToggleSchema()},
                          {"setRotation", ToggleSchema()},
                          {"trackRoles", ToggleSchema()},
+                         {"crossMap", ToggleSchema()},
                          {"position", ArraySchema(3, NumberSchema(-1e6, 1e6))},
                          {"rotation", ArraySchema(3, NumberSchema(-1e6, 1e6))},
                          {"page", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000000}}},
@@ -37,6 +41,7 @@ Json Schema() {
 }
 bool Valid(const Settings& s) {
     return Toggle(s.relative) && Toggle(s.setRotation) && Toggle(s.trackRoles) &&
+           Toggle(s.crossMap) &&
            InRange(s.position, -1e6, 1e6) && InRange(s.rotation, -1e6, 1e6) && s.page <= 1000000 &&
            s.pageSize >= 1 && s.pageSize <= 64 && Range(s.width, 100, 8192) && Range(s.height, 100, 8192) &&
            s.trackedKey <= 255 && s.tracedKey <= 255 && s.sideKey <= 255;
@@ -100,7 +105,60 @@ struct Context {
     std::atomic_bool tracedTargetValid{};
     std::atomic<std::int32_t> tracedTargetTask{};
     std::atomic<double> tracedTargetX{}, tracedTargetY{}, tracedTargetZ{};
+    // The node of a task flickers: for a frame it can miss `hasTaskTracePos`, and a read would then
+    // fall back to the node of another scene and name a place far away. The last place that belonged
+    // to the player's own scene is kept briefly so such a frame does not move the target.
+    struct LastPlace {
+        std::int32_t task{};
+        std::int32_t scene{};
+        double x{}, y{}, z{};
+        std::chrono::steady_clock::time_point at{};
+    };
+    LastPlace lastMainPlace{}, lastSidePlace{};
     std::atomic_bool teleportTracedTarget{}, hotkeyTracedTarget{}, pendingTracedTarget{};
+    // The traced task stands in another map, so the game has to take the
+    // player there instead of the player being moved inside the map.
+    std::atomic_bool tracedTargetCrossMap{};
+    std::atomic_bool transferTracedTarget{};
+    // The question of the game is answered a moment after it was asked.
+    std::atomic_bool confirmTransfer{};
+    // The jump screen has to be confirmed once per transfer, or it is pressed again every tick.
+    // The map page stalls while it opens, so the press waits until the page has been seen twice,
+    // and is repeated once at most if the game never asks its question.
+    std::int32_t jumpAttempts{};
+    double jumpTimer{};
+    std::int32_t pageSeen{};
+    std::atomic_bool jumpAnswered{};
+    // After a cross-map jump the map changes; the target is read and teleported again once it does.
+    std::atomic_bool awaitingArrival{};
+    std::atomic<std::uint32_t> mapBeforeTransfer{};
+    double arrivalTimer{};
+    double arrivalDeadline{};
+    // Right after a scene change the player is not readable for a moment; the target read waits for it.
+    std::atomic_bool awaitingRead{};
+    // After the jump the game is still placing the player; a write in that window is ignored.
+    std::atomic_bool settleArmed{};
+    double settleTimer{};
+    std::atomic_bool verifyArmed{};
+    // Counts the reads of one click. The first read of the game can still answer with the step that
+    // was just finished, so a click reads once more before anything is moved.
+    int confirmReads{};
+    // The last place the plugin moved the player to. A read that answers with it again is the step
+    // that was just finished, so only that case is worth a second look before moving.
+    std::array<double, 3> lastMoveTarget{};
+    bool lastMoveValid{};
+    // Where the player stood when the teleport was queued. The check asks whether the player moved
+    // at all, not whether the landing point equals the target: a dungeon floor or a wall can leave a
+    // few metres between the two, and repeating the write would only move the player again.
+    std::array<double, 3> verifyFrom{};
+    double verifyTimer{};
+    std::array<double, 3> expected{};
+    std::int32_t retries{};
+    double readDeadline{};
+    double confirmDelay{};
+    double confirmWait_{};
+    // The pages of the game are told once, so the search can be followed.
+    std::atomic_bool pagesLogged{};
     // Display names, read from the task metadata the manager already loads.
     std::atomic<std::shared_ptr<const std::string>> tracedTargetName;
     std::atomic<std::shared_ptr<const std::string>> sideTargetName;
@@ -388,6 +446,7 @@ void ApplyControlled(Context& c, const EntityMove& move, const CabbirdUnityPlaye
         return;
     }
     if (!PlayerValid(player) || move.entity != player.entity_id || move.scene != player.generation) {
+
         c.busy.store(false);
         return;
     }
@@ -565,40 +624,7 @@ class TrackedReader final {
                 list->push_back(std::move(mark));
             }
         }
-        {
-            // The current map id lives behind AzurWorld's static service:
-            // SceneService.map (MapService) -> m_Local (LocalMap) -> m_CacheMapId.
-            context_.currentMapId.store(0);
-            auto* worldClass = api_->il2cpp_class_from_name(image, "Lens.Gameplay.Modules.Azur", "AzurWorld");
-            CabbirdIl2CppObjectV1* sceneService = nullptr;
-            if (worldClass != nullptr) {
-                if (auto* field = api_->il2cpp_class_get_field_from_name(worldClass, "<service>k__BackingField"))
-                    api_->il2cpp_field_static_get_value(field, &sceneService);
-            }
-            CabbirdIl2CppObjectV1* mapService = nullptr;
-            if (sceneService != nullptr) {
-                if (auto* serviceClass = api_->il2cpp_object_get_class(sceneService)) {
-                    if (auto* field = api_->il2cpp_class_get_field_from_name(serviceClass, "map"))
-                        api_->il2cpp_field_get_value(sceneService, field, &mapService);
-                }
-            }
-            CabbirdIl2CppObjectV1* localMap = nullptr;
-            if (mapService != nullptr) {
-                if (auto* mapClass = api_->il2cpp_object_get_class(mapService)) {
-                    if (auto* field = api_->il2cpp_class_get_field_from_name(mapClass, "m_Local"))
-                        api_->il2cpp_field_get_value(mapService, field, &localMap);
-                }
-            }
-            std::int32_t mapId{};
-            if (localMap != nullptr) {
-                if (auto* localClass = api_->il2cpp_object_get_class(localMap)) {
-                    if (auto* field = api_->il2cpp_class_get_field_from_name(localClass, "m_CacheMapId"))
-                        api_->il2cpp_field_get_value(localMap, field, &mapId);
-                }
-            }
-            if (mapId > 0) context_.currentMapId.store(static_cast<std::uint32_t>(mapId));
-            LogInfo(context_, "current map: " + (mapId > 0 ? std::to_string(mapId) : std::string("unknown")));
-        }
+        ReadCurrentMap();
         LogInfo(context_, "manual marks: " + std::to_string(list->size()));
         context_.marks.store(std::move(list));
     }
@@ -607,6 +633,381 @@ class TrackedReader final {
     // manager turns that id into a position. Field reads plus one read-only game query.
     // Resolves one traced task target: the main-line task is always traced, a side task only when
     // the player picked it, so each is read and stored on its own.
+    // The map the player is in right now.
+    //
+    // The current map id lives behind AzurWorld's static service:
+    // SceneService.map (MapService) -> m_Local (LocalMap) -> m_CacheMapId.
+    std::int32_t ReadCurrentMap() {
+        context_.currentMapId.store(0);
+        auto* image = FindImage("Assembly-CSharp.dll");
+        if (image == nullptr) return 0;
+        auto* worldClass = api_->il2cpp_class_from_name(image, "Lens.Gameplay.Modules.Azur", "AzurWorld");
+        if (worldClass == nullptr) return 0;
+        CabbirdIl2CppObjectV1* sceneService = nullptr;
+        if (auto* field = api_->il2cpp_class_get_field_from_name(worldClass, "<service>k__BackingField"))
+            api_->il2cpp_field_static_get_value(field, &sceneService);
+        if (sceneService == nullptr) return 0;
+        CabbirdIl2CppObjectV1* mapService = nullptr;
+        if (auto* serviceClass = api_->il2cpp_object_get_class(sceneService)) {
+            if (auto* field = api_->il2cpp_class_get_field_from_name(serviceClass, "map"))
+                api_->il2cpp_field_get_value(sceneService, field, &mapService);
+        }
+        if (mapService == nullptr) return 0;
+        CabbirdIl2CppObjectV1* localMap = nullptr;
+        if (auto* mapClass = api_->il2cpp_object_get_class(mapService)) {
+            if (auto* field = api_->il2cpp_class_get_field_from_name(mapClass, "m_Local"))
+                api_->il2cpp_field_get_value(mapService, field, &localMap);
+        }
+        std::int32_t mapId{};
+        if (localMap != nullptr) {
+            if (auto* localClass = api_->il2cpp_object_get_class(localMap)) {
+                if (auto* field = api_->il2cpp_class_get_field_from_name(localClass, "m_CacheMapId"))
+                    api_->il2cpp_field_get_value(localMap, field, &mapId);
+            }
+        }
+        // The map cache is empty inside a task scene, but the world still knows which scene it runs.
+        // Reading it here keeps every scene comparison on real ids instead of guessing a layer.
+        if (mapId <= 0) {
+            if (const auto* get = api_->il2cpp_class_get_method_from_name(worldClass, "get_CurWorldId", 0)) {
+                CabbirdIl2CppObjectV1* exception = nullptr;
+                auto* boxed = api_->il2cpp_runtime_invoke(get, nullptr, nullptr, &exception);
+                if (boxed != nullptr && exception == nullptr) {
+                    mapId = *static_cast<std::int32_t*>(api_->il2cpp_object_unbox(boxed));
+                }
+            }
+        }
+        if (mapId > 0) context_.currentMapId.store(static_cast<std::uint32_t>(mapId));
+        return mapId;
+    }
+
+    // The place of the traced task, from the node of the map that stands for it.
+    //
+    // The map keeps a node for every task, and the node of the task that is
+    // followed knows where the task wants the player to go to. The node asks
+    // the game to refresh that place first, so the place the plugin reads is
+    // the place the player sees on the map.
+    bool ReadTracedNode(Vector3& position, std::int32_t& sceneId, std::string& name,
+                        std::int32_t scene = 0) {
+        auto* image = FindImage("Assembly-CSharp.dll");
+        if (image == nullptr) return false;
+        // The manager of the map.
+        auto* worldClass = api_->il2cpp_class_from_name(image, "Lens.Gameplay.Modules.Azur", "AzurWorld");
+        if (worldClass == nullptr) return false;
+        const auto* getMapMgr = api_->il2cpp_class_get_method_from_name(worldClass, "get_MapMgr", 0);
+        if (getMapMgr == nullptr) return false;
+        CabbirdIl2CppObjectV1* exception = nullptr;
+        CabbirdIl2CppObjectV1* manager =
+            api_->il2cpp_runtime_invoke(getMapMgr, nullptr, nullptr, &exception);
+        if (manager == nullptr || exception != nullptr) return false;
+        auto* managerClass = api_->il2cpp_object_get_class(manager);
+        const auto* getDic = api_->il2cpp_class_get_method_from_name(managerClass, "GetMapNodeDic", 2);
+        if (getDic == nullptr) return false;
+        // The scene the player stands in first: inside a task scene the world maps only hold the
+        // place of the open world, while the scene itself holds the node of the followed task.
+        for (const std::int32_t mapId : {scene, 100, 101, 200}) {
+            if (mapId <= 0) continue;
+            auto id = mapId;
+            std::uint8_t all = 1;
+            void* arguments[]{&id, &all};
+            CabbirdIl2CppObjectV1* dictionary = nullptr;
+            exception = nullptr;
+            dictionary = api_->il2cpp_runtime_invoke(getDic, manager, arguments, &exception);
+            if (dictionary == nullptr) continue;
+            // The nodes of the map, one list for every kind of node.
+            auto* dictionaryClass = api_->il2cpp_object_get_class(dictionary);
+            std::int32_t count{};
+            CabbirdIl2CppObjectV1* entries = nullptr;
+            if (!GetScalar(dictionary, dictionaryClass, "_count", &count) ||
+                !GetObject(dictionary, dictionaryClass, "_entries", &entries) || entries == nullptr)
+                continue;
+            const auto* base = reinterpret_cast<const std::uint8_t*>(entries) +
+                               api_->il2cpp_array_object_header_size();
+            const std::int32_t limit = std::min<std::int32_t>(count, 4096);
+            for (std::int32_t row{}; row < limit; ++row) {
+                CabbirdIl2CppObjectV1* list = nullptr;
+                std::memcpy(&list, base + static_cast<std::size_t>(row) * context_.dictionaryStride +
+                    context_.dictionaryValueOffset, sizeof(list));
+                if (list == nullptr) continue;
+                // The items of the list.
+                auto* listClass = api_->il2cpp_object_get_class(list);
+                std::int32_t size{};
+                CabbirdIl2CppObjectV1* items = nullptr;
+                if (!GetScalar(list, listClass, "_size", &size) ||
+                    !GetObject(list, listClass, "_items", &items) || items == nullptr)
+                    continue;
+                const auto* itemBase = reinterpret_cast<const std::uint8_t*>(items) +
+                                       api_->il2cpp_array_object_header_size();
+                for (std::int32_t index{}; index < size; ++index) {
+                    CabbirdIl2CppObjectV1* node = nullptr;
+                    std::memcpy(&node, itemBase + static_cast<std::size_t>(index) * sizeof(void*),
+                                sizeof(node));
+                    if (node == nullptr) continue;
+                    auto* nodeClass = api_->il2cpp_object_get_class(node);
+                    if (nodeClass == nullptr) continue;
+                    // Only the node of the task that is followed carries a place.
+                    std::uint8_t has = 0;
+                    if (!GetScalar(node, nodeClass, "hasTaskTracePos", &has) || has == 0) continue;
+                    // The node refreshes its own place, the way the game does.
+                    const auto* refresh =
+                        api_->il2cpp_class_get_method_from_name(nodeClass, "RefreshNodeTraceState", 0);
+                    if (refresh != nullptr) {
+                        exception = nullptr;
+                        api_->il2cpp_runtime_invoke(refresh, node, nullptr, &exception);
+                    }
+                    Vector3 found{};
+                    if (!GetScalar(node, nodeClass, "taskTracePos", &found)) continue;
+                    if (!std::isfinite(found.x) || !std::isfinite(found.y) || !std::isfinite(found.z))
+                        continue;
+                    if (found.x == 0.0f && found.y == 0.0f && found.z == 0.0f) continue;
+                    position = found;
+                    GetScalar(node, nodeClass, "taskTraceSceneId", &sceneId);
+                    name = ReadString(node, nodeClass, "name");
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The class with the given name, in any of the images of the game.
+    //
+    // The game is built from many images, and a class is not always in the
+    // one the plugin starts with.
+    CabbirdIl2CppClassV1* FindClassAnyImage(const char* namespaze, const char* name) {
+        auto* domain = api_->il2cpp_domain_get();
+        if (domain == nullptr) return nullptr;
+        std::size_t count = 0;
+        const CabbirdIl2CppAssemblyV1** assemblies = api_->il2cpp_domain_get_assemblies(domain, &count);
+        if (assemblies == nullptr) return nullptr;
+        for (std::size_t index = 0; index < count; ++index) {
+            auto* image = api_->il2cpp_assembly_get_image(assemblies[index]);
+            if (image == nullptr) continue;
+            auto* cls = api_->il2cpp_class_from_name(image, namespaze, name);
+            if (cls != nullptr) return cls;
+        }
+        return nullptr;
+    }
+
+    // The plays of the game, by the name of their class.
+    //
+    // The game keeps every one of its managers in one dictionary, and the
+    // name of the class tells them apart.
+    CabbirdIl2CppObjectV1* FindPlay(const char* className) {
+        auto* image = FindImage("Assembly-CSharp.dll");
+        if (image == nullptr) return nullptr;
+        auto* playClass = api_->il2cpp_class_from_name(image, "Azur.Gameplay.Core.Play", "AzurPlay");
+        if (playClass == nullptr) return nullptr;
+        CabbirdIl2CppObjectV1* plays = nullptr;
+        if (auto* field = api_->il2cpp_class_get_field_from_name(playClass, "m_AzurPlaysDict"))
+            api_->il2cpp_field_static_get_value(field, &plays);
+        if (plays == nullptr) return nullptr;
+        auto* playsClass = api_->il2cpp_object_get_class(plays);
+        std::int32_t count{};
+        CabbirdIl2CppObjectV1* entries = nullptr;
+        if (!GetScalar(plays, playsClass, "_count", &count) ||
+            !GetObject(plays, playsClass, "_entries", &entries) || entries == nullptr)
+            return nullptr;
+        const auto* base = reinterpret_cast<const std::uint8_t*>(entries) +
+                           api_->il2cpp_array_object_header_size();
+        for (std::int32_t row{}; row < count; ++row) {
+            CabbirdIl2CppObjectV1* value = nullptr;
+            std::memcpy(&value, base + static_cast<std::size_t>(row) * context_.dictionaryStride +
+                context_.dictionaryValueOffset, sizeof(value));
+            if (value != nullptr && ClassName(value) == className)
+                return value;
+        }
+        return nullptr;
+    }
+
+    // The jump types of the game, by the name of their class.
+    //
+    // The manager of the jumps holds one of them for every kind of jump.
+    CabbirdIl2CppObjectV1* FindJumpType(const char* className) {
+        auto* manager = FindPlay("Azur.Gameplay.Jump.JumpManager");
+        if (manager == nullptr) return nullptr;
+        auto* managerClass = api_->il2cpp_object_get_class(manager);
+        CabbirdIl2CppObjectV1* dictionary = nullptr;
+        if (!GetObject(manager, managerClass, "m_jumpDict", &dictionary) || dictionary == nullptr)
+            return nullptr;
+        auto* dictionaryClass = api_->il2cpp_object_get_class(dictionary);
+        std::int32_t count{};
+        CabbirdIl2CppObjectV1* entries = nullptr;
+        if (!GetScalar(dictionary, dictionaryClass, "_count", &count) ||
+            !GetObject(dictionary, dictionaryClass, "_entries", &entries) || entries == nullptr)
+            return nullptr;
+        const auto* base = reinterpret_cast<const std::uint8_t*>(entries) +
+                           api_->il2cpp_array_object_header_size();
+        for (std::int32_t row{}; row < count; ++row) {
+            CabbirdIl2CppObjectV1* value = nullptr;
+            std::memcpy(&value, base + static_cast<std::size_t>(row) * context_.dictionaryStride +
+                context_.dictionaryValueOffset, sizeof(value));
+            if (value != nullptr && ClassName(value) == className)
+                return value;
+        }
+        return nullptr;
+    }
+
+    // Whether the task stands in the map the player is in.
+    //
+    // The game answers the question itself, so the answer is the same as the
+    // one the button of the task gives.
+    bool TaskInCurrentScene(std::int32_t task) {
+        auto* image = FindImage("Assembly-CSharp.dll");
+        if (image == nullptr) return true;
+        auto* pageTask = api_->il2cpp_class_from_name(image, "Azur.Gameplay.UI", "PageTask");
+        if (pageTask == nullptr) return true;
+        const auto* method = api_->il2cpp_class_get_method_from_name(pageTask,
+                                                                      "IsTaskTargetInCurrentScene", 1);
+        if (method == nullptr) return true;
+        auto value = task;
+        void* arguments[]{&value};
+        CabbirdIl2CppObjectV1* exception = nullptr;
+        auto* boxed = api_->il2cpp_runtime_invoke(method, nullptr, arguments, &exception);
+        if (boxed == nullptr || exception != nullptr) return true;
+        return *static_cast<bool*>(api_->il2cpp_object_unbox(boxed));
+    }
+
+    // Ask the game to take the player to the traced task in another map.
+    //
+    // The button of the task opens the place of the task, and the game asks
+    // the player before it sends the request to the server. The plugin asks
+    // for the same thing and answers the question of the game by itself, so
+    // the player is taken there without the question and without the wait.
+    bool RequestCrossMapTransfer(std::int32_t task) {
+        auto* image = FindImage("Assembly-CSharp.dll");
+        if (image == nullptr) return false;
+        auto* pageTask = FindClassAnyImage("Azur.Gameplay.UI", "PageTask");
+        if (pageTask == nullptr) {
+            LogFailure(context_, "cross map: the page of the task is missing");
+            return false;
+        }
+        const auto* open = api_->il2cpp_class_get_method_from_name(pageTask, "OpenTaskJumpTarget", 3);
+        if (open == nullptr) {
+            LogFailure(context_, "cross map: the entry of the task is missing");
+            return false;
+        }
+        auto id = task;
+        std::uint8_t guide = 0;
+        void* arguments[]{&id, nullptr, &guide};
+        CabbirdIl2CppObjectV1* exception = nullptr;
+        api_->il2cpp_runtime_invoke(open, nullptr, arguments, &exception);
+        if (exception != nullptr) {
+            LogFailure(context_, "cross map: the game refused to open the task");
+            return false;
+        }
+        LogInfo(context_, "cross map: the place of the task " + std::to_string(task) +
+                           " was opened");
+        return true;
+    }
+
+    // The question the game asks, and the button that answers it.
+    //
+    // The game asks the player before it sends the request to the server. The
+    // question is a page of the game, and its button of confirmation is
+    // pressed here, so the player is taken there without a question.
+    bool ConfirmTransferPrompt() {
+        auto* image = FindImage("Assembly-CSharp.dll");
+        if (image == nullptr) return false;
+        // The manager of the pages.
+        auto* managerClass = FindClassAnyImage("Azur.Gameplay.UI", "UIManager");
+        if (managerClass == nullptr) return false;
+        const auto* getAll = api_->il2cpp_class_get_method_from_name(managerClass, "GetAllPages", 1);
+        if (getAll == nullptr) {
+            LogFailure(context_, "cross map: the pages of the game cannot be read");
+            return false;
+        }
+        CabbirdIl2CppObjectV1* candidate = nullptr;
+        const CabbirdMethodInfoV1* candidateConfirm = nullptr;
+        std::string candidateName;
+        bool pressedThisPoll{};
+
+        // The game keeps its pages in two groups.
+        for (std::int32_t group = 0; group < 2; ++group) {
+            auto value = group;
+            void* arguments[]{&value};
+            CabbirdIl2CppObjectV1* exception = nullptr;
+            auto* list = api_->il2cpp_runtime_invoke(getAll, nullptr, arguments, &exception);
+            if (list == nullptr) continue;
+            // The pages of the group.
+            auto* listClass = api_->il2cpp_object_get_class(list);
+            std::int32_t size{};
+            CabbirdIl2CppObjectV1* items = nullptr;
+            if (!GetScalar(list, listClass, "_size", &size) ||
+                !GetObject(list, listClass, "_items", &items) || items == nullptr)
+                continue;
+            const auto* base = reinterpret_cast<const std::uint8_t*>(items) +
+                               api_->il2cpp_array_object_header_size();
+            for (std::int32_t index = 0; index < size; ++index) {
+                CabbirdIl2CppObjectV1* page = nullptr;
+                std::memcpy(&page, base + static_cast<std::size_t>(index) * sizeof(void*), sizeof(page));
+                if (page == nullptr) continue;
+                const auto name = ClassName(page);
+                auto* pageClass = api_->il2cpp_object_get_class(page);
+                // The jump screen of the big map has to be confirmed by pressing its own entry, the
+                // same call its button makes; the question that follows is answered below.
+                if (!context_.jumpAnswered.load() && !pressedThisPoll && context_.jumpAttempts < 4 &&
+                    name.find("BigMap") != std::string::npos) {
+                    // The page is counted once per poll: pressing while it is still opening is what
+                    // gets swallowed, so the first press waits for a second sighting. The scan for
+                    // the question continues in this same poll.
+                    ++context_.pageSeen;
+                    if (context_.pageSeen >= 2 && context_.jumpTimer <= 0.0) {
+                        if (const auto* jump = api_->il2cpp_class_get_method_from_name(
+                                pageClass, "TeleportAndTraceNodeLogic", 0)) {
+                            CabbirdIl2CppObjectV1* jumpException = nullptr;
+                            api_->il2cpp_runtime_invoke(jump, page, nullptr, &jumpException);
+                            pressedThisPoll = true;
+                            ++context_.jumpAttempts;
+                            context_.jumpTimer = 1.0;
+                            LogInfo(context_, "cross map: the entry of the big map was pressed (attempt " +
+                                std::to_string(context_.jumpAttempts) + ")" +
+                                (jumpException != nullptr ? " (failed)" : ""));
+                        }
+                    }
+                }
+                // The button of confirmation of the question.
+                const auto* confirm = api_->il2cpp_class_get_method_from_name(pageClass, "OnClick_Confirm", 0);
+                if (confirm == nullptr) continue;
+                // The question of the game is a tip of the game, and not
+                // another window of the game.
+                if (name.find("Tip") != std::string::npos) {
+                    if (!AnswerQuestion(page, confirm))
+                        return false;
+                    context_.jumpAnswered.store(true);
+                    LogInfo(context_, "cross map: the question of the game was answered, the tip is " + name);
+                    return true;
+                }
+                if (candidate == nullptr) {
+                    candidate = page;
+                    candidateName = name;
+                    candidateConfirm = confirm;
+                }
+            }
+        }
+
+        // The question of the game is not always a tip, and when there is no
+        // tip the only window that can be answered is taken.
+        if (candidate != nullptr) {
+            if (!AnswerQuestion(candidate, candidateConfirm))
+                return false;
+            LogInfo(context_, "cross map: the question of the game was answered, the window is " +
+                                  candidateName);
+            return true;
+        }
+        return false;
+    }
+
+    // The button of confirmation of a window of the game is pressed.
+    bool AnswerQuestion(CabbirdIl2CppObjectV1* page, const CabbirdMethodInfoV1* confirm) {
+        CabbirdIl2CppObjectV1* error = nullptr;
+        api_->il2cpp_runtime_invoke(confirm, page, nullptr, &error);
+        if (error != nullptr) {
+            LogFailure(context_, "cross map: the question of the game could not be answered");
+            return false;
+        }
+        return true;
+    }
+
     void ReadTracedTarget(std::uint64_t generation, bool side) {
         if (side) {
             context_.sideTargetValid.store(false);
@@ -751,6 +1152,47 @@ class TrackedReader final {
             return out;
 
         };
+        // The node of the followed task knows where the task stands, and unlike the trace info it is
+        // there inside task scenes as well - the game only creates the trace info outside them.
+        const auto here = ReadCurrentMap();
+        struct NodePlace {
+            bool found{};
+            Vector3 position{};
+            std::int32_t scene{};
+            std::string name;
+        };
+        // Nodes are read for the scenes that matter and remembered for this read only: the scene of
+        // the player and the scene of the task at hand, both known at run time. Only when a task
+        // names no scene are the world maps of the game tried, so a map added later needs no edit.
+        std::map<std::int32_t, NodePlace> nodes;
+        const auto nodeFor = [&](std::int32_t scene) -> const NodePlace& {
+            const auto found = nodes.find(scene);
+            if (found != nodes.end()) return found->second;
+            NodePlace place{};
+            if (scene > 0) {
+                place.found = ReadTracedNode(place.position, place.scene, place.name, scene);
+                // The node of a task can miss its trace flag for the frame a read lands on. Asking
+                // once more costs one dictionary walk and keeps the click on a real place.
+                if (!place.found) {
+                    NodePlace again{};
+                    if (ReadTracedNode(again.position, again.scene, again.name, scene)) place = again;
+                }
+            }
+            return nodes.emplace(scene, place).first->second;
+        };
+        // The world maps of the game are only a fallback for a task that names no scene. When the
+        // player stands somewhere else, a node of those maps names a place in a scene the player is
+        // not in, so nothing is reported instead of something wrong.
+        const bool worldLayer = here == 100 || here == 101 || here == 200;
+        const auto anyWorldNode = [&]() -> const NodePlace& {
+            static const NodePlace none{};
+            if (here > 0 && !worldLayer) return none;
+            for (const std::int32_t scene : {100, 101, 200}) {
+                const auto& place = nodeFor(scene);
+                if (place.found) return place;
+            }
+            return none;
+        };
         std::string tried;
         for (const auto task : candidates) {
             CabbirdIl2CppObjectV1* traceInfo = nullptr;
@@ -781,41 +1223,221 @@ class TrackedReader final {
                     }
                 }
             }
-            if (traceInfo == nullptr) {
-                tried += " " + std::to_string(task) + ":no-info";
-                continue;
-            }
+            // A candidate without a trace info is still worth reading: the node of the task may name
+            // the place even when the game created no trace info for it.
             std::int32_t worldMapId{};
-            if (auto* klass = api_->il2cpp_object_get_class(traceInfo)) {
-                if (auto* hudField = api_->il2cpp_class_get_field_from_name(klass, "m_HudContext")) {
-                    // HudContext is a value type: copy it out, then read the id at its offset.
-                    std::array<std::uint8_t, 512> hud{};
-                    api_->il2cpp_field_get_value(traceInfo, hudField, hud.data());
-                    std::memcpy(&worldMapId, hud.data() + 0x04, sizeof(worldMapId));
+            // The HUD context of the trace info carries the scene and the map of the objective. The
+            // scene is the only scene reading that works inside a task scene, where the map service
+            // reports none.
+            std::int32_t hudScene{};
+            std::uint8_t hudType{};
+            if (traceInfo != nullptr) {
+                if (auto* klass = api_->il2cpp_object_get_class(traceInfo)) {
+                    if (auto* hudField = api_->il2cpp_class_get_field_from_name(klass, "m_HudContext")) {
+                        // HudContext is a value type: copy it out, then read the ids at their offsets.
+                        std::array<std::uint8_t, 512> hud{};
+                        api_->il2cpp_field_get_value(traceInfo, hudField, hud.data());
+                        std::memcpy(&hudScene, hud.data(), sizeof(hudScene));
+                        std::memcpy(&worldMapId, hud.data() + 0x04, sizeof(worldMapId));
+                        std::memcpy(&hudType, hud.data() + 0x08, sizeof(hudType));
+                    }
+                }
+            }
+            // The trigger data of the trace info names the objective itself: the scene it stands in
+            // and its position. Inside a task scene this is the only source the game fills in - the
+            // world map id stays 0 there.
+            Vector3 triggerPos{};
+            Vector3 triggerPosValue{};
+            std::int32_t triggerScene{};
+            std::int64_t triggerTarget{};
+            bool triggerGuide{};
+            bool haveTrigger{};
+            if (traceInfo != nullptr) {
+                if (auto* klass = api_->il2cpp_object_get_class(traceInfo)) {
+                    if (auto* field = api_->il2cpp_class_get_field_from_name(
+                            klass, "<TriggerData>k__BackingField")) {
+                        CabbirdIl2CppObjectV1* trigger = nullptr;
+                        api_->il2cpp_field_get_value(traceInfo, field, &trigger);
+                        if (trigger != nullptr) {
+                            auto* triggerClass = api_->il2cpp_object_get_class(trigger);
+                            GetScalar(trigger, triggerClass, "<sceneId>k__BackingField", &triggerScene);
+                            GetScalar(trigger, triggerClass, "<targetId>k__BackingField", &triggerTarget);
+                            std::int32_t guideFlag{};
+                            GetScalar(trigger, triggerClass, "<isGuide>k__BackingField", &guideFlag);
+                            triggerGuide = guideFlag != 0;
+                            CabbirdIl2CppObjectV1* position = nullptr;
+                            if (auto* positionField = api_->il2cpp_class_get_field_from_name(
+                                    triggerClass, "<targetPos>k__BackingField"))
+                                api_->il2cpp_field_get_value(trigger, positionField, &position);
+                            if (position != nullptr) {
+                                auto* positionClass = api_->il2cpp_object_get_class(position);
+                                GetScalar(position, positionClass, "<x>k__BackingField", &triggerPosValue.x);
+                                GetScalar(position, positionClass, "<y>k__BackingField", &triggerPosValue.y);
+                                GetScalar(position, positionClass, "<z>k__BackingField", &triggerPosValue.z);
+                                haveTrigger = std::isfinite(triggerPosValue.x) &&
+                                    std::isfinite(triggerPosValue.y) && std::isfinite(triggerPosValue.z) &&
+                                    !(triggerPosValue.x == 0.0f && triggerPosValue.y == 0.0f &&
+                                      triggerPosValue.z == 0.0f);
+                            }
+                        }
+                    }
                 }
             }
             Vector3 found{};
             bool resolved{};
-            if (worldMapId != 0 && mapManager != nullptr && mapClass != nullptr) {
-                if (const auto* resolve =
-                        api_->il2cpp_class_get_method_from_name(mapClass, "GetWorldMapCreatePos", 2)) {
-                    auto id = worldMapId;
-                    void* arguments[]{&id, &found};
-                    CabbirdIl2CppObjectV1* exception = nullptr;
-                    auto* boxed = api_->il2cpp_runtime_invoke(resolve, mapManager, arguments, &exception);
-                    resolved = boxed != nullptr && exception == nullptr &&
-                        *static_cast<bool*>(api_->il2cpp_object_unbox(boxed));
+            // The node of a map is only about the world maps: inside a task scene or a dungeon the
+            // map manager still answers for map 100 and would place the task on the open world. The
+            // task's own trace info is the source that follows the player into those scenes.
+            // The map table holds the place of every object of a map, loaded or not, so it answers
+            // for objectives that stand in a scene this one cannot place locally.
+            const auto byTable = [&]() {
+                if (worldMapId == 0) return false;
+                auto* tableClass = api_->il2cpp_class_from_name(image, "Azur.Gameplay.Table", "TDWorldmapTable");
+                if (tableClass == nullptr) return false;
+                const auto* getData = api_->il2cpp_class_get_method_from_name(tableClass, "GetData", 2);
+                if (getData == nullptr) return false;
+                auto id = worldMapId;
+                auto scene = hudScene != 0 ? hudScene : here;
+                void* arguments[]{&id, &scene};
+                CabbirdIl2CppObjectV1* exception = nullptr;
+                auto* row = api_->il2cpp_runtime_invoke(getData, nullptr, arguments, &exception);
+                if (row == nullptr || exception != nullptr) return false;
+                auto* rowClass = api_->il2cpp_object_get_class(row);
+                const auto* getPosition = api_->il2cpp_class_get_method_from_name(rowClass, "get_Position", 0);
+                if (getPosition == nullptr) return false;
+                exception = nullptr;
+                auto* boxed = api_->il2cpp_runtime_invoke(getPosition, row, nullptr, &exception);
+                if (boxed == nullptr || exception != nullptr) return false;
+                const auto* value = static_cast<const float*>(api_->il2cpp_object_unbox(boxed));
+                if (value == nullptr) return false;
+                found = {value[0], value[1], value[2]};
+                if (!std::isfinite(found.x) || !std::isfinite(found.y) || !std::isfinite(found.z)) return false;
+                // A row without a place answers with zeros, and an id of another layer answers with a
+                // number no place of this game has. The world coordinates sit within a few thousand.
+                const auto plausible = [](double v) { return std::abs(v) <= 5000.0; };
+                if (!plausible(found.x) || !plausible(found.y) || !plausible(found.z) ||
+                    (found.y == 0.0f && found.z == 0.0f)) {
+                    LogInfo(context_, "traced target: the map table has no usable place for " +
+                                       std::to_string(worldMapId) + " (" + Number(found.x) + ',' +
+                                       Number(found.y) + ',' + Number(found.z) + ")");
+                    return false;
                 }
-            }
-            if (!resolved) {
+                LogInfo(context_, "traced target: the map table gave the place of the task");
+                return true;
+            };
+            const auto byMap = [&]() {
+                if (worldMapId == 0 || mapManager == nullptr || mapClass == nullptr) return false;
+                const auto* resolve =
+                    api_->il2cpp_class_get_method_from_name(mapClass, "GetWorldMapCreatePos", 2);
+                if (resolve == nullptr) return false;
+                auto id = worldMapId;
+                void* arguments[]{&id, &found};
+                CabbirdIl2CppObjectV1* exception = nullptr;
+                auto* boxed = api_->il2cpp_runtime_invoke(resolve, mapManager, arguments, &exception);
+                if (boxed == nullptr || exception != nullptr) {
+                    LogInfo(context_, "traced target: the map call failed for " + std::to_string(worldMapId) +
+                                       (exception != nullptr ? " (exception)" : " (no result)"));
+                    return false;
+                }
+                if (!*static_cast<bool*>(api_->il2cpp_object_unbox(boxed))) {
+                    LogInfo(context_, "traced target: the map knows no place for " + std::to_string(worldMapId));
+                    return false;
+                }
+                LogInfo(context_, "traced target: the map gave the place of the task");
+                return true;
+            };
+            const bool triggerInScene = haveTrigger && (triggerScene == 0 || here <= 0 || triggerScene == here);
+            // The node of the player's own scene is the exact place of a task standing there; the node
+            // of the task's scene is the only source for a task of another scene. Everything else is
+            // asked from the map, which knows exact places within the scene it belongs to.
+            const auto& inSceneNode = nodeFor(here);
+            const auto& taskNode = hudScene != 0 ? nodeFor(hudScene) : inSceneNode;
+            std::int32_t chosenScene{};
+            const auto useNode = [&](const NodePlace& place) {
+                found = place.position;
+                resolved = true;
+                chosenScene = place.scene;
+                worldMapId = 0;
+                LogInfo(context_, "traced target: the node of the task gave the place, scene " +
+                                   std::to_string(place.scene));
+            };
+            // A task that stands in the player's own scene is read from the map first: the map entry
+            // is static and cannot flicker, while the node of a task can miss its flag for a frame.
+            // The node is the source for a task of another scene, where the map only knows the
+            // entrance of that scene.
+            const bool inSceneTask = hudScene == 0 || hudScene == here;
+            const auto takeMap = [&]() {
+                if (!(byMap() || byTable())) return false;
+                resolved = true;
+                chosenScene = hudScene != 0 ? hudScene : here;
+                return true;
+            };
+            if (triggerInScene) {
+                found = triggerPosValue;
+                resolved = true;
+                chosenScene = triggerScene != 0 ? triggerScene : here;
+                worldMapId = 0;
+                LogInfo(context_, "traced target: the trigger of the task gave the place, scene " +
+                                   std::to_string(triggerScene));
+            } else if (inSceneTask) {
+                // The node of the task holds the place the game marks for the objective, which is the
+                // exact point; the map entry is the place the object is created at and can sit a few
+                // metres off it, so it is only the fallback.
+                if (inSceneNode.found && inSceneNode.scene == here) useNode(inSceneNode);
+                else if (!takeMap()) {
+                    if (taskNode.found) useNode(taskNode);
+                    else if (const auto& world = anyWorldNode(); world.found) useNode(world);
+                }
+            } else if (taskNode.found) {
+                useNode(taskNode);
+                LogInfo(context_, "traced target: the task stands in another scene");
+            } else if (inSceneNode.found && inSceneNode.scene == here) {
+                useNode(inSceneNode);
+            } else if (!takeMap()) {
+                if (const auto& world = anyWorldNode(); world.found) useNode(world);
+            }            if (!resolved) {
                 tried += " " + std::to_string(task) + ":no-pos(" + std::to_string(worldMapId) + ")";
                 continue;
             }
-            const auto name = std::make_shared<const std::string>(task_name(task));
+            // A node can miss its trace flag for a single frame, and the fallback would then name a
+            // place of another scene. The last place of this scene is kept for a moment instead.
+            {
+                auto& last = side ? context_.lastSidePlace : context_.lastMainPlace;
+                const auto now = std::chrono::steady_clock::now();
+                const bool inPlayerScene = here > 0 && chosenScene == here;
+                if (inPlayerScene) {
+                    last = {task, chosenScene, found.x, found.y, found.z, now};
+                } else if (last.task == task && last.scene == here &&
+                           now - last.at < std::chrono::seconds(3)) {
+                    found = {static_cast<float>(last.x), static_cast<float>(last.y),
+                             static_cast<float>(last.z)};
+                    chosenScene = last.scene;
+                    worldMapId = 0;
+                    LogInfo(context_, "traced target: kept the last place of this scene, the node was "
+                                       "not readable this time");
+                }
+            }
+            auto label = task_name(task);
+            if (label.empty()) {
+                const auto& place = taskNode.found ? taskNode : inSceneNode;
+                if (!place.name.empty()) label = place.name;
+            }
+            const auto name = std::make_shared<const std::string>(label);
             if (side)
                 context_.sideTargetName.store(name);
             else
                 context_.tracedTargetName.store(name);
+            // The task stands in another map, so the player has to be taken
+            // there by the game instead of being moved inside the map.
+            if (!side) {
+                // The node of the task knows the map it stands in, and that
+                // is the same kind of number as the map the player is in.
+                // An unreadable current map is not a different map: inside task scenes the game
+                // reports none, and treating that as "elsewhere" would block the local teleport.
+                context_.tracedTargetCrossMap.store(chosenScene != 0 && here > 0 && chosenScene != here);
+                LogInfo(context_, "traced target: the task is in the map " + std::to_string(chosenScene) +
+                                   ", the player is in the map " + std::to_string(here));
+            }
             if (side) {
                 context_.sideTargetX.store(found.x);
                 context_.sideTargetY.store(found.y);
@@ -1019,6 +1641,39 @@ CabbirdStatusV1 CABBIRD_CALL ReadTracedTargetCallback(void* raw, const CabbirdIl
     }
     return cabbird::sdk::Ok();
 }
+CabbirdStatusV1 CABBIRD_CALL TransferTracedTargetCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    if (api == nullptr)
+        return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
+    try {
+        TrackedReader(c, api).RequestCrossMapTransfer(c.tracedTargetTask.load());
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+    return cabbird::sdk::Ok();
+}
+CabbirdStatusV1 CABBIRD_CALL PollMapCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    if (api == nullptr)
+        return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
+    try {
+        TrackedReader(c, api).ReadCurrentMap();
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+    return cabbird::sdk::Ok();
+}
+CabbirdStatusV1 CABBIRD_CALL ConfirmTransferCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    if (api == nullptr)
+        return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
+    try {
+        TrackedReader(c, api).ConfirmTransferPrompt();
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+    return cabbird::sdk::Ok();
+}
 CabbirdStatusV1 CABBIRD_CALL ReadSideTargetCallback(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
     if (api == nullptr)
@@ -1071,6 +1726,19 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         const bool buttonRead = c.readTracked.exchange(false);
         const bool can_read =
             live && c.il2cpp && c.il2cpp->with_runtime && c.dictionaryStride != 0;
+        if (c.awaitingRead.load()) {
+            c.readDeadline -= std::max(0.0, delta);
+            if (can_read) {
+                c.awaitingRead.store(false);
+                c.settleArmed.store(true);
+                c.settleTimer = 2.0;
+                c.retries = 0;
+                LogInfo(c, "arrival: the player is readable, waiting for the game to settle");
+            } else if (c.readDeadline <= 0.0) {
+                c.awaitingRead.store(false);
+                LogFailure(c, c.text.Text("error.tracked_unavailable", "Tracked target reading is unavailable"));
+            }
+        }
         if (buttonRead || hotkeyRead) {
             if (can_read) {
                 c.tracked.store(std::shared_ptr<const TrackedTarget>{});
@@ -1097,16 +1765,77 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
                                           "Tracked target reading is unavailable"));
             }
         }
+        if (c.settleArmed.load()) {
+            c.settleTimer -= std::max(0.0, delta);
+            if (c.settleTimer <= 0.0) {
+                c.settleArmed.store(false);
+                c.pendingTracedTarget.store(true);
+                c.readTracedTarget.store(true);
+                LogInfo(c, "arrival: reading the target after the wait");
+            }
+        }
+        if (c.verifyArmed.load()) {
+            c.verifyTimer -= std::max(0.0, delta);
+            if (c.verifyTimer <= 0.0) {
+                c.verifyArmed.store(false);
+                const auto placed = ReadPlayer(c.player);
+                if (PlayerValid(placed)) {
+                    const auto dx = placed.position[0] - c.expected[0];
+                    const auto dy = placed.position[1] - c.expected[1];
+                    const auto dz = placed.position[2] - c.expected[2];
+                    const auto distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const auto mx = placed.position[0] - c.verifyFrom[0];
+                    const auto my = placed.position[1] - c.verifyFrom[1];
+                    const auto mz = placed.position[2] - c.verifyFrom[2];
+                    const auto moved = std::sqrt(mx * mx + my * my + mz * mz);
+                    // A write that did not take leaves the player where it stood; a write that landed
+                    // somewhere a few metres off is still the teleport the player asked for.
+                    if (moved < 2.0 && c.retries < 2) {
+                        ++c.retries;
+                        LogInfo(c, "arrival: the teleport did not take (the player did not move), retrying");
+                        // Put the player on the place that was asked for. Reading the target again
+                        // would follow the task to its next step and keep moving the player on.
+                        if (!c.busy.load(std::memory_order_relaxed)) BeginMotionHold(c, placed);
+                        QueueToPosition(c, placed, c.expected);
+                        if (!c.busy.load(std::memory_order_relaxed)) ReleaseMotionHold(c);
+                        c.verifyTimer = 2.5;
+                        c.verifyArmed.store(true);
+                    } else {
+                        LogInfo(c, "arrival: the teleport is done (" + Number(distance) + " m)");
+                        c.retries = 0;
+                    }
+                }
+            }
+        }
         if (c.readTracedTarget.exchange(false)) {
             if (can_read) {
                 c.readGeneration = player.generation;
                 static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, ReadTracedTargetCallback, &c));
                 if (c.pendingTracedTarget.exchange(false)) {
-                    if (c.tracedTargetValid.load())
-                        c.teleportTracedTarget.store(true);
-                    else
+                    if (!c.tracedTargetValid.load()) {
+                        c.confirmReads = 0;
                         LogFailure(c, c.text.Text("log.no_traced_target", "No traced target position is available"));
+                    } else if (c.confirmReads < 1 && c.lastMoveValid &&
+                               std::abs(c.lastMoveTarget[0] - c.tracedTargetX.load()) < 2.0 &&
+                               std::abs(c.lastMoveTarget[1] - c.tracedTargetY.load()) < 2.0 &&
+                               std::abs(c.lastMoveTarget[2] - c.tracedTargetZ.load()) < 2.0) {
+                        // The game can still answer with the step that was just finished. Read once
+                        // more after a short wait and move on the answer of that read.
+                        ++c.confirmReads;
+                        LogInfo(c, "reached the target, reading it once more before moving");
+                        c.pendingTracedTarget.store(true);
+                        c.settleArmed.store(true);
+                        c.settleTimer = 0.3;
+                    } else {
+                        c.confirmReads = 0;
+                        c.teleportTracedTarget.store(true);
+                    }
                 }
+            } else if (c.pendingTracedTarget.load()) {
+                // The world is still being placed after the jump, so the read cannot happen yet. Keep
+                // waiting instead of dropping the second half of the trip.
+                c.awaitingRead.store(true);
+                c.readDeadline = 20.0;
             } else {
                 LogFailure(c, c.text.Text("error.tracked_unavailable", "Tracked target reading is unavailable"));
             }
@@ -1143,16 +1872,105 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             c.readSideTarget.store(true);
         }
         if (c.teleportTracedTarget.exchange(false)) {
-            const std::array<double, 3> position{c.tracedTargetX.load(), c.tracedTargetY.load(),
-                                                 c.tracedTargetZ.load()};
-            if (live && c.teleport && c.tracedTargetValid.load()) {
-                if (!c.busy.load(std::memory_order_relaxed))
-                    BeginMotionHold(c, player);
-                QueueToPosition(c, player, position);
-                if (!c.busy.load(std::memory_order_relaxed))
-                    ReleaseMotionHold(c);
+            const bool crossMap = c.tracedTargetCrossMap.load();
+
+            LogInfo(c, crossMap ? "the traced task stands in another map"
+                                 : "the traced task stands in the map of the player");
+            if (crossMap && c.settings.crossMap != 0) {
+                // The task stands in another map. The game has to load that
+                // map, so it is the game that takes the player there.
+                c.transferTracedTarget.store(true);
             } else {
-                LogFailure(c, c.text.Text("log.no_traced_target", "No traced target position is available"));
+                const std::array<double, 3> position{c.tracedTargetX.load(), c.tracedTargetY.load(),
+                                                     c.tracedTargetZ.load()};
+                const auto tx = player.position[0] - position[0];
+                const auto ty = player.position[1] - position[1];
+                const auto tz = player.position[2] - position[2];
+                const auto toTarget = std::sqrt(tx * tx + ty * ty + tz * tz);
+                // A place that is where the player already stands is the step that was just finished:
+                // the game has not published the next one yet, and moving there would go backwards.
+                if (live && c.tracedTargetValid.load() && toTarget < 3.0 && c.retries < 2) {
+                    ++c.retries;
+                    LogInfo(c, "the place of the task is where the player stands, reading it again");
+                    c.settleArmed.store(true);
+                    c.settleTimer = 1.0;
+                } else if (live && c.teleport && c.tracedTargetValid.load()) {
+                    c.retries = 0;
+                    if (!c.busy.load(std::memory_order_relaxed))
+                        BeginMotionHold(c, player);
+                    QueueToPosition(c, player, position);
+                    if (!c.busy.load(std::memory_order_relaxed))
+                        ReleaseMotionHold(c);
+                    c.expected = position;
+                    c.lastMoveTarget = position;
+                    c.lastMoveValid = true;
+                    c.verifyFrom = {player.position[0], player.position[1], player.position[2]};
+                    c.verifyTimer = 2.5;
+                    c.verifyArmed.store(true);
+                } else {
+                    LogFailure(c, c.text.Text("log.no_traced_target", "No traced target position is available"));
+                }
+            }
+        }
+        // Once the game has moved the player to the other map, read the target again there and let
+        // the ordinary position teleport finish the trip.
+        if (c.awaitingArrival.load()) {
+            c.arrivalDeadline -= std::max(0.0, delta);
+            c.arrivalTimer -= std::max(0.0, delta);
+            if (c.arrivalDeadline <= 0.0) {
+                c.awaitingArrival.store(false);
+                LogInfo(c, "arrival: the map never changed");
+            } else if (c.arrivalTimer <= 0.0) {
+                c.arrivalTimer = 0.5;
+                if (c.il2cpp && c.il2cpp->with_runtime)
+                    c.il2cpp->with_runtime(c.il2cpp->user, PollMapCallback, &c);
+                const auto now = c.currentMapId.load();
+                const auto before = c.mapBeforeTransfer.load();
+                if (now != 0 && before != 0 && now != before) {
+                    c.awaitingArrival.store(false);
+                    c.confirmTransfer.store(false);
+                    c.awaitingRead.store(true);
+                    c.readDeadline = 20.0;
+                    LogInfo(c, "arrival: map " + std::to_string(before) + " -> " + std::to_string(now) +
+                        ", the target is read once the player is readable");
+                }
+            }
+        }
+        if (c.transferTracedTarget.exchange(false)) {
+            if (c.il2cpp && c.il2cpp->with_runtime)
+                c.il2cpp->with_runtime(c.il2cpp->user, TransferTracedTargetCallback, &c);
+            // The question of the game is looked for from the start, because
+            // the player may press the button of the task at any moment.
+            c.confirmDelay = 20.0;
+            c.confirmWait_ = 1.0;
+            c.jumpAttempts = 0;
+            c.jumpTimer = 0.0;
+            c.pageSeen = 0;
+            c.jumpAnswered.store(false);
+            c.confirmTransfer.store(true);
+            c.mapBeforeTransfer.store(c.currentMapId.load());
+            c.arrivalTimer = 1.0;
+            c.arrivalDeadline = 120.0;
+            c.awaitingArrival.store(true);
+        }
+        // The question of the game is looked for while the player is on the
+        // way to the task. The player may need a moment to press the button
+        // of the task, and the question of the game comes after that.
+        if (c.confirmTransfer.load()) {
+            c.confirmDelay -= std::max(0.0, delta);
+            c.jumpTimer -= std::max(0.0, delta);
+            if (c.confirmDelay <= 0.0) {
+                c.confirmTransfer.store(false);
+                LogInfo(c, "cross map: the game was not asked, so nothing was answered");
+            } else if (c.confirmWait_ <= 0.0) {
+                // The question of the game is looked for again and again,
+                // because the player may need a moment for the button of the
+                // task.
+                c.confirmWait_ = 0.25;
+                if (c.il2cpp && c.il2cpp->with_runtime)
+                    c.il2cpp->with_runtime(c.il2cpp->user, ConfirmTransferCallback, &c);
+            } else {
+                c.confirmWait_ -= std::max(0.0, delta);
             }
         }
         if (c.teleportSideTarget.exchange(false)) {
@@ -1442,6 +2260,11 @@ void DrawTrackedTab(Context& c, const Model* model, bool live, bool available) {
         } else {
             ui->text(ui->user, StringView(c.text.Text("tracked.target_none", "No target read yet")));
         }
+        // The task stands in another map, so the game has to take the player
+        // there. The game asks the player first; the plugin answers that
+        // question by itself.
+        if (!side && c.tracedTargetCrossMap.load() && valid)
+            ui->text(ui->user, StringView(c.text.Text("tracked.other_map", "The task stands in another map")));
         if (ui->button_enabled(
                 ui->user,
                 StringView(c.text.Text(side ? "tracked.teleport_side" : "tracked.teleport_target",
@@ -1449,6 +2272,19 @@ void DrawTrackedTab(Context& c, const Model* model, bool live, bool available) {
                 0, 0, can_teleport && valid))
             (side ? c.teleportSideTarget : c.teleportTracedTarget).store(true);
     };
+
+    // Whether the game is asked to take the player to another map.
+    {
+        int on = c.settings.crossMap != 0 ? 1 : 0;
+        if (ui->checkbox(ui->user,
+                         StringView(c.text.Text("settings.cross_map",
+                                               "Let the game take the player to another map")),
+                         &on)) {
+            c.settings.crossMap = on;
+            if (!c.config.Queue(Json(c.settings)))
+                LogFailure(c, c.text.Text("error.save", "Could not save player teleport settings"));
+        }
+    }
 
     section("tracked.section_main_task", "Main task target");
     if (ui->button_enabled(ui->user, StringView(c.text.Text("tracked.read_main_task", "Read main task")), 0, 0,
