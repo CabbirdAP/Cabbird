@@ -1496,17 +1496,17 @@ AttachableProcess InspectAttachableProcess(DWORD process_id) noexcept {
         return result;
     }
     DWORD error{};
+    result.owned_by_current_user = SameUser(process.Get(), error);
+    if (error != ERROR_SUCCESS || !result.owned_by_current_user) {
+        result.inspection_error = error;
+        return result;
+    }
     result.executable_path = ProcessPath(process.Get(), error);
     if (error != ERROR_SUCCESS) {
         result.inspection_error = error;
         return result;
     }
     result.executable_name = result.executable_path.filename().wstring();
-    result.owned_by_current_user = SameUser(process.Get(), error);
-    if (error != ERROR_SUCCESS || !result.owned_by_current_user) {
-        result.inspection_error = error;
-        return result;
-    }
     result.x64 = IsX64Process(process.Get(), error);
     if (error != ERROR_SUCCESS || !result.x64) {
         result.inspection_error = error;
@@ -1528,7 +1528,8 @@ std::vector<AttachableProcess> EnumerateAttachableProcesses(
         const std::wstring folded_requested = Fold(std::wstring(executable_name));
         do {
             if (folded_requested.empty() || Fold(entry.szExeFile) == folded_requested) {
-                result.push_back(InspectAttachableProcess(entry.th32ProcessID));
+                auto process = InspectAttachableProcess(entry.th32ProcessID);
+                if (!process.executable_path.empty()) result.push_back(std::move(process));
             }
             entry.dwSize = sizeof(entry);
         } while (Process32NextW(snapshot.Get(), &entry) != FALSE);

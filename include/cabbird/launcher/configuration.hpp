@@ -22,6 +22,8 @@ enum class AzurPromiliaClient : std::uint8_t {
 struct LauncherClientConfiguration final {
     std::filesystem::path game_directory;
     std::filesystem::path launcher_executable;
+    // Japan only, for this session; a cached path does not establish approval.
+    bool launcher_executable_approved{};
 };
 
 struct LauncherThemeArtwork final {
@@ -64,20 +66,28 @@ struct LauncherConfiguration final {
     LauncherClientConfiguration global;
     LauncherClientConfiguration japan;
 
-    [[nodiscard]] LauncherClientConfiguration& Selected() noexcept {
-        switch (selected_client) {
+    [[nodiscard]] LauncherClientConfiguration& For(const AzurPromiliaClient client) noexcept {
+        switch (client) {
         case AzurPromiliaClient::Global: return global;
         case AzurPromiliaClient::Japan: return japan;
         default: return mainland_china;
         }
     }
 
-    [[nodiscard]] const LauncherClientConfiguration& Selected() const noexcept {
-        switch (selected_client) {
+    [[nodiscard]] const LauncherClientConfiguration& For(const AzurPromiliaClient client) const noexcept {
+        switch (client) {
         case AzurPromiliaClient::Global: return global;
         case AzurPromiliaClient::Japan: return japan;
         default: return mainland_china;
         }
+    }
+
+    [[nodiscard]] LauncherClientConfiguration& Selected() noexcept {
+        return For(selected_client);
+    }
+
+    [[nodiscard]] const LauncherClientConfiguration& Selected() const noexcept {
+        return For(selected_client);
     }
 };
 

@@ -172,6 +172,7 @@ struct LauncherSnapshot final {
         cabbird::launcher::AzurPromiliaClient::MainlandChina};
     std::filesystem::path game_directory;
     std::filesystem::path launcher_executable;
+    bool launcher_executable_approved{};
     std::optional<cabbird::RuntimeRecoveryState> recovery;
     std::string recovery_message;
     std::vector<cabbird::launcher::AttachableProcess> processes;
@@ -768,14 +769,16 @@ public:
     }
 
     void SelectGameDirectory(std::filesystem::path directory) {
+        cabbird::launcher::AzurPromiliaClient client;
         {
             std::scoped_lock lock(state_mutex_);
             if (state_.busy) return;
+            client = state_.selected_client;
             state_.game_directory = std::move(directory);
-            configuration_.Selected().game_directory = state_.game_directory;
+            configuration_.For(client).game_directory = state_.game_directory;
         }
-        Queue(cabbird::MessageId::LauncherStatusInspectingCore, [this] {
-            ReconcileRelatedPathsImpl();
+        Queue(cabbird::MessageId::LauncherStatusInspectingCore, [this, client] {
+            ReconcileRelatedPathsImpl(client);
             const auto saved = PersistConfigurationImpl();
             RefreshHotkeyImpl();
             RefreshRecoveryImpl();
@@ -796,15 +799,36 @@ public:
     }
 
     void RefreshProcesses() {
-        Queue(cabbird::MessageId::LauncherStatusScanningProcesses,
-            [this] { RefreshProcessesImpl(); });
+        const auto client = SelectedClient();
+        Queue(cabbird::MessageId::LauncherStatusScanningProcesses, [this, client] {
+            cabbird::launcher::LauncherConfigurationSaveResult saved;
+            bool discover{};
+            {
+                std::scoped_lock lock(state_mutex_);
+                discover = client == cabbird::launcher::AzurPromiliaClient::Japan &&
+                    configuration_.For(client).game_directory.empty();
+            }
+            if (discover) {
+                ReconcileRelatedPathsImpl(client);
+                saved = PersistConfigurationImpl();
+                RefreshHotkeyImpl();
+                RefreshRecoveryImpl();
+            }
+            RefreshProcessesImpl();
+            if (!saved.Ok()) {
+                PublishMessage(cabbird::MessageId::LauncherStatusUnexpectedFailure,
+                    MessageKind::Error, saved.message);
+            }
+        });
     }
 
     void PollProcesses() {
         constexpr auto interval = std::chrono::seconds(2);
+        cabbird::launcher::AzurPromiliaClient client;
         {
             std::scoped_lock lock(state_mutex_);
             if (state_.busy) return;
+            client = state_.selected_client;
             const auto now = std::chrono::steady_clock::now();
             if (last_process_poll_ != std::chrono::steady_clock::time_point{} &&
                 now - last_process_poll_ < interval) return;
@@ -812,20 +836,27 @@ public:
         }
         {
             std::scoped_lock lock(queue_mutex_);
-            queue_.push_back([this] { RefreshProcessesImpl(ProcessAnnounce::OnChange); });
+            queue_.push_back({[this, client] {
+                RefreshProcessesImpl(ProcessAnnounce::OnChange, client);
+            }, false});
         }
         queue_changed_.notify_one();
     }
 
     void SelectLauncherExecutable(std::filesystem::path executable) {
+        cabbird::launcher::AzurPromiliaClient client;
         {
             std::scoped_lock lock(state_mutex_);
             if (state_.busy) return;
+            client = state_.selected_client;
             state_.launcher_executable = std::move(executable);
-            configuration_.Selected().launcher_executable = state_.launcher_executable;
+            state_.launcher_executable_approved = client == cabbird::launcher::AzurPromiliaClient::Japan;
+            auto& selected = configuration_.For(client);
+            selected.launcher_executable = state_.launcher_executable;
+            selected.launcher_executable_approved = state_.launcher_executable_approved;
         }
-        Queue(cabbird::MessageId::LauncherStatusScanningLocal, [this] {
-            ReconcileRelatedPathsImpl();
+        Queue(cabbird::MessageId::LauncherStatusScanningLocal, [this, client] {
+            ReconcileRelatedPathsImpl(client);
             const auto saved = PersistConfigurationImpl();
             RefreshProcessesImpl();
             if (!saved.Ok()) {
@@ -844,13 +875,14 @@ public:
             state_.selected_client = client;
             state_.game_directory = selected.game_directory;
             state_.launcher_executable = selected.launcher_executable;
+            state_.launcher_executable_approved = selected.launcher_executable_approved;
             state_.processes.clear();
             state_.attached_process = 0;
             state_.recovery.reset();
             state_.recovery_message.clear();
         }
-        Queue(cabbird::MessageId::LauncherStatusScanningLocal, [this] {
-            ReconcileRelatedPathsImpl();
+        Queue(cabbird::MessageId::LauncherStatusScanningLocal, [this, client] {
+            ReconcileRelatedPathsImpl(client);
             const auto saved = PersistConfigurationImpl();
             RefreshHotkeyImpl();
             RefreshRecoveryImpl();
@@ -864,7 +896,15 @@ public:
 
     void LaunchAndAttach() {
         Queue(cabbird::MessageId::LauncherStatusLaunchingAttach, [this] {
-            const auto launcher = LauncherExecutable();
+            const auto launcher = ApprovedLauncherExecutable();
+            if (launcher.empty() && SelectedClient() == cabbird::launcher::AzurPromiliaClient::Japan) {
+                std::scoped_lock lock(state_mutex_);
+                const std::string error = std::to_string(ERROR_FILE_NOT_FOUND);
+                state_.message = MakeLauncherMessage(
+                    cabbird::MessageId::LauncherStatusLaunchAttachFailed, {error});
+                state_.message_kind = MessageKind::Error;
+                return;
+            }
             const auto selected = ResolveLaunchRuntime();
             if (!selected.Ok()) {
                 PublishRuntimeFailure(selected);
@@ -903,7 +943,7 @@ public:
     // installed yet is opened there instead of waiting for a process that cannot appear.
     void OpenOfficialLauncher() {
         Queue(cabbird::MessageId::LauncherStatusOpeningOfficialLauncher, [this] {
-            const auto launcher = LauncherExecutable();
+            const auto launcher = ApprovedLauncherExecutable();
             const auto opened = launcher.empty() ? static_cast<INT_PTR>(SE_ERR_FNF)
                 : reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", launcher.c_str(),
                     nullptr, launcher.parent_path().c_str(), SW_SHOWNORMAL));
@@ -1057,6 +1097,10 @@ public:
 
 private:
     using Work = std::function<void()>;
+    struct WorkItem {
+        Work run;
+        bool owns_busy;
+    };
 
     bool StartUpdateCheck() {
         {
@@ -1082,7 +1126,7 @@ private:
         }
         {
             std::scoped_lock lock(queue_mutex_);
-            queue_.push_back(std::move(work));
+            queue_.push_back({std::move(work), true});
         }
         queue_changed_.notify_one();
         return true;
@@ -1439,9 +1483,18 @@ private:
         return state_.selected_client;
     }
 
-    [[nodiscard]] std::filesystem::path LauncherExecutable() const {
-        std::scoped_lock lock(state_mutex_);
-        return state_.launcher_executable;
+    [[nodiscard]] std::filesystem::path ApprovedLauncherExecutable() const {
+        constexpr auto japan = cabbird::launcher::AzurPromiliaClient::Japan;
+        std::filesystem::path executable;
+        {
+            std::scoped_lock lock(state_mutex_);
+            if (state_.selected_client != japan) return state_.launcher_executable;
+            if (!state_.launcher_executable_approved) return {};
+            executable = state_.launcher_executable;
+        }
+        return executable.is_absolute() &&
+            cabbird::launcher::IsAzurPromiliaLauncherExecutable(executable, japan)
+            ? executable : std::filesystem::path{};
     }
 
     [[nodiscard]] std::filesystem::path RuntimeSettingsRoot() const {
@@ -1481,7 +1534,7 @@ private:
         }
         {
             std::scoped_lock lock(queue_mutex_);
-            queue_.push_back(std::move(work));
+            queue_.push_back({std::move(work), true});
         }
         queue_changed_.notify_one();
         return true;
@@ -1489,7 +1542,7 @@ private:
 
     void WorkerMain(std::stop_token stop) {
         while (!stop.stop_requested()) {
-            Work work;
+            WorkItem work{};
             {
                 std::unique_lock lock(queue_mutex_);
                 queue_changed_.wait(lock, stop, [this] { return !queue_.empty(); });
@@ -1498,15 +1551,19 @@ private:
                 queue_.pop_front();
             }
             try {
-                work();
+                work.run();
             } catch (...) {
                 std::scoped_lock lock(state_mutex_);
-                state_.message = MakeLauncherMessage(
-                    cabbird::MessageId::LauncherStatusUnexpectedFailure);
-                state_.message_kind = MessageKind::Error;
+                if (work.owns_busy || !state_.busy) {
+                    state_.message = MakeLauncherMessage(
+                        cabbird::MessageId::LauncherStatusUnexpectedFailure);
+                    state_.message_kind = MessageKind::Error;
+                }
             }
-            std::scoped_lock lock(state_mutex_);
-            state_.busy = false;
+            if (work.owns_busy) {
+                std::scoped_lock lock(state_mutex_);
+                state_.busy = false;
+            }
         }
     }
 
@@ -1584,9 +1641,7 @@ private:
                 }
             }
             return cabbird::launcher::DiscoverLauncherConfiguration(
-                client == cabbird::launcher::AzurPromiliaClient::Global
-                    ? configuration.global : configuration.mainland_china,
-                options);
+                configuration.For(client), options);
         };
         configuration.mainland_china = discover(
             cabbird::launcher::AzurPromiliaClient::MainlandChina, launcher_processes);
@@ -1608,6 +1663,7 @@ private:
             state_.update.skipped_version = configuration_.update.skipped_version;
             state_.game_directory = selected.game_directory;
             state_.launcher_executable = selected.launcher_executable;
+            state_.launcher_executable_approved = selected.launcher_executable_approved;
         }
         const auto saved = PersistConfigurationImpl();
         RefreshHotkeyImpl();
@@ -1625,14 +1681,11 @@ private:
         }
     }
 
-    void ReconcileRelatedPathsImpl() {
+    void ReconcileRelatedPathsImpl(const cabbird::launcher::AzurPromiliaClient client) {
         cabbird::launcher::LauncherClientConfiguration preferred;
-        cabbird::launcher::AzurPromiliaClient client{};
         {
             std::scoped_lock lock(state_mutex_);
-            preferred.game_directory = state_.game_directory;
-            preferred.launcher_executable = state_.launcher_executable;
-            client = configuration_.selected_client;
+            preferred = configuration_.For(client);
         }
         cabbird::launcher::LauncherDiscoveryOptions options;
         options.client = client;
@@ -1641,9 +1694,12 @@ private:
         const auto discovered = cabbird::launcher::DiscoverLauncherConfiguration(
             preferred, options);
         std::scoped_lock lock(state_mutex_);
-        configuration_.Selected() = discovered;
-        state_.game_directory = discovered.game_directory;
-        state_.launcher_executable = discovered.launcher_executable;
+        configuration_.For(client) = discovered;
+        if (state_.selected_client == client) {
+            state_.game_directory = discovered.game_directory;
+            state_.launcher_executable = discovered.launcher_executable;
+            state_.launcher_executable_approved = discovered.launcher_executable_approved;
+        }
     }
 
     [[nodiscard]] cabbird::launcher::LauncherConfigurationSaveResult
@@ -1679,9 +1735,11 @@ private:
         } catch (...) {}
     }
 
-    void RefreshProcessesImpl(ProcessAnnounce announce = ProcessAnnounce::Always) {
+    void RefreshProcessesImpl(ProcessAnnounce announce = ProcessAnnounce::Always,
+        std::optional<cabbird::launcher::AzurPromiliaClient> polled_client = std::nullopt) {
+        const auto client = polled_client.value_or(SelectedClient());
         auto processes = cabbird::launcher::EnumerateAttachableProcesses(
-            cabbird::launcher::GameExecutableName(SelectedClient()));
+            cabbird::launcher::GameExecutableName(client));
         const auto game_directory = GameDirectory();
         if (!game_directory.empty()) {
             std::erase_if(processes, [&game_directory](const auto& process) {
@@ -1692,6 +1750,7 @@ private:
         const auto runtime = ResolveLaunchRuntime();
         const bool core_available = runtime.Ok();
         std::scoped_lock lock(state_mutex_);
+        if (state_.selected_client != client || (polled_client && state_.busy)) return;
         const bool had_processes = !state_.processes.empty();
         state_.processes = std::move(processes);
         state_.core_available = core_available;
@@ -1737,7 +1796,7 @@ private:
     std::uint64_t theme_revision_{};
     std::mutex queue_mutex_;
     std::condition_variable_any queue_changed_;
-    std::deque<Work> queue_;
+    std::deque<WorkItem> queue_;
     std::chrono::steady_clock::time_point last_process_poll_{};
     bool auto_check_done_{};
     std::jthread update_check_worker_;
@@ -2200,6 +2259,9 @@ std::optional<std::filesystem::path> ChooseLauncherExecutable(
         if (SUCCEEDED(SHCreateItemFromParsingName(
                 current.parent_path().c_str(), nullptr, IID_PPV_ARGS(&folder)))) {
             dialog->SetFolder(folder.Get());
+            if (client == cabbird::launcher::AzurPromiliaClient::Japan) {
+                dialog->SetFileName(current.filename().c_str());
+            }
         }
     }
     if (FAILED(dialog->Show(owner))) return std::nullopt;
@@ -2608,9 +2670,8 @@ void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherS
     ImGui::EndChild();
     // A Japanese client that is not installed yet has no game process to attach to:
     // the button starts the Yostar launcher and lets it download the client first.
-    const bool open_launcher_only =
-        snapshot.selected_client == cabbird::launcher::AzurPromiliaClient::Japan &&
-        snapshot.game_directory.empty();
+    const bool japanese_client = snapshot.selected_client == cabbird::launcher::AzurPromiliaClient::Japan;
+    const bool open_launcher_only = japanese_client && snapshot.game_directory.empty();
     const bool can_launch = !snapshot.busy && !snapshot.launcher_executable.empty() &&
         (open_launcher_only || (snapshot.core_available && snapshot.processes.empty()));
     const char* launch_label = Text(translator, open_launcher_only
@@ -2621,7 +2682,10 @@ void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherS
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetContentRegionMax().x - Scale(launch_width)));
     if (CommandButton("launch-attach-core", 0xe768, launch_label, true, can_launch,
             {launch_width, kLaunchActionRowHeight})) {
-        if (open_launcher_only) actions.open_official_launcher();
+        if (japanese_client && !snapshot.launcher_executable_approved) {
+            if (const auto selected = ChooseLauncherExecutable(window, snapshot.launcher_executable,
+                    snapshot.selected_client, translator)) actions.select_launcher_executable(*selected);
+        } else if (open_launcher_only) actions.open_official_launcher();
         else actions.launch_and_attach();
     }
 }
