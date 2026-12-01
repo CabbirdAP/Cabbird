@@ -26,6 +26,7 @@
     { "id": "cabbird.scheduler", "minVersion": 1 },
     { "id": "cabbird.window", "minVersion": 1 },
     { "id": "cabbird.unity.il2cpp", "minVersion": 1 },
+    { "id": "cabbird.game-lifecycle", "minVersion": 1 },
     { "id": "cabbird.core", "minVersion": 1, "optional": true }
   ],
   "capabilities": [

@@ -45,6 +45,10 @@
       "minVersion": 1
     },
     {
+      "id": "cabbird.game-lifecycle",
+      "minVersion": 1
+    },
+    {
       "id": "cabbird.core",
       "minVersion": 1,
       "optional": true
