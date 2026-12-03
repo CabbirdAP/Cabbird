@@ -16,7 +16,6 @@
 #include "cabbird/sdk/config_save_queue.hpp"
 #include "cabbird/sdk/services/core.h"
 #include "cabbird/sdk/services/platform.h"
-#include "cabbird/sdk/services/plugin_state.h"
 #include "cabbird/sdk/services/ui.h"
 #include "cabbird/sdk/services/ui_resources.h"
 #include "cabbird/sdk/services/unity.h"
@@ -30,11 +29,9 @@
 #include <limits>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <initializer_list>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -5857,7 +5854,6 @@ Walk Scan(const Runtime& runtime, Context& c) {
     return Walk::Progress;
 }
 
-
 // ---------------------------------------------------------------------------
 // Plugin lifecycle
 // ---------------------------------------------------------------------------
@@ -6223,7 +6219,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (!visible) return;
 
         const auto model = c.model.load();
-        c.ui->text(c.ui->user, StringView(c.text.Text("state.title", "Map markers")));
 
         // The refresh, by hand and by itself.
         {
