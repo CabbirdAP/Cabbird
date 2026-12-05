@@ -27,6 +27,7 @@
 | 更好的动作（BetterPose） | `cabbird.better-pose` | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | 清除当前角色与奇波的技能冷却与充能 |
+| 奇波放生（Kibo Release） | `cabbird.kibo-release` | 按安全规则放生仓库奇波，并导出包裹、家园与奇波数据 |
 
 ## 设置保存
 
@@ -54,6 +55,7 @@
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
+| 奇波放生（Kibo Release） | `config-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -330,6 +332,14 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 ## No Skill Cooldown
 
 清除当前角色与奇波的技能冷却与充能，在插件管理器中加载即生效，由宿主开关控制。
+
+## 奇波放生（Kibo Release）
+
+按安全规则放生仓库里的奇波：列表逐行显示名称、阶级与不能放生的原因，默认只选可安全放生的个体，需要二次确认才会执行。
+放生走游戏自身的放生流程，不使用本地修改。
+同时可把包裹、家园与奇波数据导出为 JSON，文件写在插件的状态目录，按账号分目录保存。
+
+保存项：自动刷新与刷新间隔、放生规则。
 
 ## 插件包更新
 
