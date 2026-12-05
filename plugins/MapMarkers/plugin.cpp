@@ -6064,10 +6064,14 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV1* ap
                 // game does not name, are left out.
                 ReadDailyChests(runtime, c);
                 const auto maps = MapIds(runtime, c, nullptr);
-                const auto world = CurrentWorldId(runtime);
+                // Whether the map service has told this round's chests. It is
+                // told by the objects it lists, and a chest that is opened
+                // already is still listed: the list is complete from the moment
+                // any object of it is there. The places are then not walked one
+                // by one, for the round has no chest at most of them.
                 bool listed = false;
                 for (const auto& chest : c.dailyChests_)
-                    if (chest.pickable && chest.mapId == world) listed = true;
+                    if (chest.objectId != 0) listed = true;
                 c.pickupDailyListKnown_ = listed;
                 std::size_t chests = 0, places = 0, done = 0, unnamed = 0;
                 for (const auto& chest : c.dailyChests_) {
@@ -6083,9 +6087,11 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV1* ap
                         ++unnamed;
                         continue;
                     }
-                    // The map service lists the chests of the map the player
-                    // is in, and no chest stands at this place.
-                    if (listed && chest.mapId == world && !chest.pickable) continue;
+                    // The map service lists the chests of the round once it
+                    // lists any of them, and a chest that is opened already is
+                    // listed as well. A place it lists no chest for has none
+                    // this round, so it is not walked.
+                    if (listed && !chest.pickable) continue;
                     Pickup item;
                     item.placeId = chest.id;
                     item.objectId = chest.pickable ? chest.objectId : 0;
