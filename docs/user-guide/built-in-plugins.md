@@ -27,6 +27,7 @@
 | 更好的动作（BetterPose） | `cabbird.better-pose` | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | 清除当前角色与奇波的技能冷却与充能 |
+| 稀有度扫描（Rarity Scan） | `cabbird.rarity-scan` | 扫描整张大地图的野生奇波，显示稀有度与抓捕进度，逐行传送与捕捉 |
 
 ## 设置保存
 
@@ -54,6 +55,7 @@
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
+| 稀有度扫描（Rarity Scan） | `config-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -330,6 +332,15 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 ## No Skill Cooldown
 
 清除当前角色与奇波的技能冷却与充能，在插件管理器中加载即生效，由宿主开关控制。
+
+## 稀有度扫描（Rarity Scan）
+
+扫描整张大地图的野生奇波，按稀有度（普通、异色、闪光、星彩等）分类，列表逐行显示种类、抓捕进度（已抓 N/M）、世界坐标、完成状态与来源。
+每行提供传送与捕捉；捕捉通过游戏的捕捉协议完成，不投球也不播放动画，只接受服务器返回的成功结果。
+扫描分单次扫描与全图走图：单次扫描读取玩家周围已加载的奇波，全图走图按游戏自身的地图节点逐个传送读取，记录保存在插件的状态目录，重启后继续。
+筛选包含类别、完成状态、来源、地图与抓捕进度，可只显示当前地图；已抓走的奇波默认隐藏，可在设置中打开显示。
+
+保存项：各类筛选、仅当前地图、显示已抓走、优先显示未抓满、每页行数及窗口尺寸。
 
 ## 插件包更新
 
