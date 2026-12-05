@@ -27,6 +27,7 @@
 | 更好的动作（BetterPose） | `cabbird.better-pose` | 可视化 3D 骨骼姿态编辑、双骨 IK、镜像与姿态导入导出 |
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | 清除当前角色与奇波的技能冷却与充能 |
+| 地图标记（Map Markers） | `cabbird.map-markers` | 显示大地图标记与奇波蛋，按种类筛选并逐个传送 |
 
 ## 设置保存
 
@@ -54,6 +55,7 @@
 | Auto Loot | `config-auto-loot-settings.json` |
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
+| 地图标记（Map Markers） | `config-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -330,6 +332,14 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 ## No Skill Cooldown
 
 清除当前角色与奇波的技能冷却与充能，在插件管理器中加载即生效，由宿主开关控制。
+
+## 地图标记（Map Markers）
+
+读取大地图自身的节点表，按种类列出标记，显示名称、坐标与完成状态，每行可传送。
+奇波蛋单独成表，可一个接一个地拾取；宝箱同样支持连续开启。
+筛选包含仅当前地图与隐藏已完成；列表分页显示。
+
+保存项：仅当前地图、隐藏已完成、每页数量及窗口尺寸。
 
 ## 插件包更新
 
