@@ -91,6 +91,35 @@ cabbird_add_plugin(Collectibles
     PACKAGE_NAME Collectibles)
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(KiboRelease
+    SOURCES plugins/KiboRelease/plugin.cpp
+            plugins/KiboRelease/release_assist.cpp
+            plugins/KiboRelease/release_scan.cpp
+    MANIFEST plugins/KiboRelease/manifest.json
+    PACKAGE_NAME KiboRelease)
+target_link_libraries(KiboRelease PRIVATE nlohmann_json::nlohmann_json)
+set(KIBORELEASE_LUA_DIR "${CMAKE_CURRENT_LIST_DIR}/../plugins/KiboRelease/lua")
+set(KIBORELEASE_LUA_HEADER "${CMAKE_CURRENT_BINARY_DIR}/KiboReleaseLuaScripts.hpp")
+add_custom_command(
+    OUTPUT "${KIBORELEASE_LUA_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+            -DSOURCE_DIR=${KIBORELEASE_LUA_DIR}
+            -DOUTPUT=${KIBORELEASE_LUA_HEADER}
+            -P "${CMAKE_CURRENT_LIST_DIR}/EmbedPluginLua.cmake"
+    DEPENDS ${KIBORELEASE_LUA_DIR}/export.lua
+            ${KIBORELEASE_LUA_DIR}/pet_init.lua
+            ${KIBORELEASE_LUA_DIR}/pet_batch.lua
+            ${KIBORELEASE_LUA_DIR}/pet_finish.lua
+            ${KIBORELEASE_LUA_DIR}/release_scan.lua
+            ${KIBORELEASE_LUA_DIR}/release_do.lua
+            ${KIBORELEASE_LUA_DIR}/release_check.lua
+            "${CMAKE_CURRENT_LIST_DIR}/EmbedPluginLua.cmake"
+            "${CMAKE_CURRENT_LIST_DIR}/EmbedBytes.cmake"
+    COMMENT "Embedding the Lua scripts of KiboRelease"
+    VERBATIM)
+target_sources(KiboRelease PRIVATE "${KIBORELEASE_LUA_HEADER}")
+target_include_directories(KiboRelease PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 cabbird_add_plugin(BetterPose
     SOURCES plugins/BetterPose/plugin.cpp plugins/BetterPose/mmd_retarget.cpp
     MANIFEST plugins/BetterPose/manifest.json
