@@ -91,6 +91,12 @@ cabbird_add_plugin(Collectibles
     PACKAGE_NAME Collectibles)
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(MapMarkers
+    SOURCES plugins/MapMarkers/plugin.cpp
+    MANIFEST plugins/MapMarkers/manifest.json
+    PACKAGE_NAME MapMarkers)
+target_link_libraries(MapMarkers PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(BetterPose
     SOURCES plugins/BetterPose/plugin.cpp plugins/BetterPose/mmd_retarget.cpp
     MANIFEST plugins/BetterPose/manifest.json
