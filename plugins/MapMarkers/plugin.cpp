@@ -891,13 +891,6 @@ struct Context {
     // The things in the bag of the player, counted before the game was asked
     // to take the object, so that the reward of a chest can be seen.
     Bag pickupBag_{};
-    // The things in the bag of the player as they were the last time they
-    // were counted.
-    Bag bagLast_{};
-    // When the bag is counted again.
-    ULONGLONG bagNext_{};
-    // How many times the bag was counted and said out loud.
-    int bagTold_{};
     // When the player was put at the thing the last time.
     double pickupHoldTimer_{};
     // The place the player is asked to go to.
@@ -1187,7 +1180,7 @@ bool EggDynamicData(const Runtime& runtime, Object* map, std::int32_t id, Vector
 void Note(Context& c, std::string_view text) {
     if (c.core && c.core->log) {
         const std::string detail = "MapMarkers: " + std::string(text);
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
     }
 }
 
@@ -2934,7 +2927,7 @@ ChestPress PressChestButton(const Runtime& runtime, Context& c, const Vector3& p
                 (nearest.empty() ? std::string("none at all") : nearest) +
                 ", the player stands at " + std::to_string(player.x) + ", " +
                 std::to_string(player.y) + ", " + std::to_string(player.z);
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
         }
         return ChestPress::NotNearThePlayer;
     }
@@ -2988,7 +2981,7 @@ ChestPress PressChestButton(const Runtime& runtime, Context& c, const Vector3& p
                 ", the game is not in a battle: " + (battleValid ? "yes" : "no") +
                 ", the game can be invoked: " + (invokable ? "yes" : "no") +
                 ", the player is in a fight: " + (state.battle ? "yes" : "no");
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
         }
     }
     // The button of the game is given the interaction itself, with the reason
@@ -3120,15 +3113,6 @@ void ReadEggs(const Runtime& runtime, Context& c) {
             egg.pickable = true;
             eggs.push_back(egg);
         }
-        // The numbers the game gives the eggs that stand in the map.
-        {
-            std::string numbers;
-            for (const auto& egg : eggs) {
-                if (!numbers.empty()) numbers += ",";
-                numbers += std::to_string(egg.id);
-            }
-            Note(c, "the numbers of the eggs that stand in the map: " + numbers);
-        }
     }
     // The eggs of the world.  The place every one of them stands at is the
     // number of the place it was put back at.
@@ -3190,18 +3174,6 @@ void ReadEggs(const Runtime& runtime, Context& c) {
                 }
                 Note(c, "the server knows " + std::to_string(known) + " of them, " +
                     std::to_string(complete) + " taken and " + std::to_string(active) + " in the world");
-            }
-            // The numbers the game gives the eggs of the world are said out
-            // loud, because the game wants one kind of number for the eggs
-            // that stand in the map and another kind for the eggs that are
-            // put back.
-            {
-                std::string numbers;
-                for (const auto id : ids) {
-                    if (!numbers.empty()) numbers += ",";
-                    numbers += std::to_string(id);
-                }
-                Note(c, "the numbers of the eggs the game puts back: " + numbers);
             }
         }
     }
@@ -3316,7 +3288,7 @@ void ReadEggs(const Runtime& runtime, Context& c) {
     if (c.core && c.core->log) {
         const std::string detail = "MapMarkers: read " + std::to_string(c.eggs_.size()) +
             " kibo eggs";
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
     }
 }
 
@@ -3818,7 +3790,7 @@ void RunPickup(const Runtime& runtime, Context& c) {
         const std::string detail = "MapMarkers: the run of the pickups, the object " +
             std::to_string(pickup.isDaily ? pickup.placeId : pickup.objectId) + " of the kind " +
             std::to_string(pickup.objectType) + ": " + std::string(text);
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
     };
 
     switch (static_cast<PickupStep>(c.pickupStep_)) {
@@ -4971,7 +4943,7 @@ void ReadPanelData(const Runtime& runtime, Context& c, Object* data) {
     // the dump.
     const auto tell = [&](const std::string& text) {
         if (!c.core || !c.core->log) return;
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(text));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(text));
     };
     tell("MapMarkers: the panel of the game is open: " + panelTitle);
     // The groups of goals: the four at the top and the sections below.
@@ -5032,7 +5004,7 @@ void PanelState(Context& c, const char* state) {
     c.panelState_ = state;
     if (!c.core || !c.core->log) return;
     const std::string detail = "MapMarkers: the panel of the game is " + c.panelState_;
-    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
 }
 
 void ReadPanel(const Runtime& runtime, Context& c) {
@@ -5108,7 +5080,7 @@ void ReadPanel(const Runtime& runtime, Context& c) {
             }
             if (c.core && c.core->log) {
                 const std::string detail = "MapMarkers: the pages of the game are " + list;
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
             }
         }
         // The groups of the game. Every group holds the pages it shows.
@@ -5600,7 +5572,7 @@ bool TransferToOtherMap(const Runtime& runtime, Context& c, const Marker& marker
             if (runtime.Invoke(method, page, arguments, &result, &exception)) {
                 if (c.core && c.core->log) {
                     const std::string detail = std::string("MapMarkers: the step ") + name + " was done";
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
                 }
                 return true;
             }
@@ -5609,7 +5581,7 @@ bool TransferToOtherMap(const Runtime& runtime, Context& c, const Marker& marker
                 const std::string detail = std::string("MapMarkers: the step ") + name +
                     " was refused by " +
                     runtime.TypeName(api.il2cpp_class_get_type(api.il2cpp_object_get_class(exception)));
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
             }
         }
         if (c.core && c.core->log) {
@@ -5830,7 +5802,7 @@ Walk Scan(const Runtime& runtime, Context& c) {
             detail += "; not ready: ";
             for (const auto* name : c.broken_) detail += std::string(name) + " ";
         }
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
     }
     return Walk::Progress;
 }
@@ -6041,46 +6013,6 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
             }
             c.window = {};
-        }
-        return Ok();
-    } catch (...) {
-        return Status(CABBIRD_STATUS_V1_FAILED);
-    }
-}
-
-// The bag of the player, watched.
-//
-// The bag is counted now and then, and every change is said out loud, so that
-// a reward that arrives is seen even when the player opens the chest by hand.
-CabbirdStatusV1 CABBIRD_CALL BagWatch(void* raw, const CabbirdIl2CppApiV1* api) noexcept {
-    try {
-        auto& c = *static_cast<Context*>(raw);
-        const Runtime runtime(*api);
-        Bag bag;
-        if (!BagFingerprint(runtime, bag)) {
-            if (c.bagTold_ < 3 && c.core && c.core->log) {
-                ++c.bagTold_;
-                const std::string detail = "MapMarkers: the bag of the player could not be counted, it holds " +
-                    std::to_string(bag.total) + " things";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-            }
-            return Ok();
-        }
-        if (c.bagTold_ < 3 && c.core && c.core->log) {
-            ++c.bagTold_;
-            const std::string detail = "MapMarkers: the bag of the player holds " +
-                std::to_string(bag.total) + " things of " + std::to_string(bag.kinds) + " kinds";
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-        }
-        if (bag.total != c.bagLast_.total || bag.kinds != c.bagLast_.kinds) {
-            if (c.bagLast_.total >= 0 && c.core && c.core->log) {
-                const std::string detail = "MapMarkers: the bag holds " + std::to_string(bag.total) +
-                    " things of " + std::to_string(bag.kinds) + " kinds, it held " +
-                    std::to_string(c.bagLast_.total) + " things of " +
-                    std::to_string(c.bagLast_.kinds) + " kinds before";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-            }
-            c.bagLast_ = bag;
         }
         return Ok();
     } catch (...) {
@@ -6429,7 +6361,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                             const std::string detail = "MapMarkers: a traced target of the map " +
                                 std::to_string(target.sceneId) + " was asked for, the player is in the map " +
                                 std::to_string(c.worldId_.load());
-                            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
+                            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_TRACE, StringView(detail));
                         }
                     }
                 }
@@ -6721,15 +6653,6 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
                     const std::string detail = "MapMarkers: the game was not asked, so nothing was answered";
                     c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
                 }
-            }
-        }
-        // The bag is counted now and then, so that a reward that arrives is
-        // seen even when the player opens the chest by hand.
-        {
-            const auto now = GetTickCount64();
-            if (now >= c.bagNext_) {
-                c.bagNext_ = now + 1000;
-                static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, BagWatch, &c));
             }
         }
         if (c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning || c.tracedRequested.load() ||
