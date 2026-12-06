@@ -3341,11 +3341,12 @@ void ReadViewpoints(const Runtime& runtime, Context& c) {
             if (!StructValue(runtime, getExpand, row, expand)) continue;
             if (!expand || !isViewpoint(expand)) continue;
             if (!StructValue(runtime, getPosition, row, place)) continue;
-            // The name of a viewpoint is the name the game gives it: the kind
-            // of play it points at.  The text is the game's own, so it is
-            // kept as the game writes it.
-            const std::string name =
-                "\xE8\xA7\x82\xE6\x99\xAF\xE7\x82\xB9 \xC2\xB7 GJ" + std::to_string(expand);
+            // The name of a viewpoint is put together by the plugin: the name
+            // of the kind, and the number of the play the row points at.  The
+            // game gives a viewpoint no name of its own.
+            const std::string expandText = std::to_string(expand);
+            const std::array<std::string_view, 1> nameParts{expandText};
+            const std::string name = c.text.Format("kind.photo_name", "Photo spot {0}", nameParts);
             Marker marker;
             marker.kind = kPhotoKind;
             marker.id = id;
@@ -5233,21 +5234,18 @@ std::string ReadTargetName(const Runtime& runtime, Object* target) {
 // where it stands.
 void ReadNodeTarget(const Runtime& runtime, Object* target, const char* source,
     std::vector<TracedTarget>& out) {
-    const auto& api = runtime.Functions();
     if (!target) return;
     TracedTarget result;
     result.source = source;
     result.name = ReadTargetName(runtime, target);
     // The place of the target.
     {
-        auto* field = runtime.FindField(api.il2cpp_object_get_class(target), "pos");
-        if (field) {
-            float value[3]{};
-            api.il2cpp_field_get_value(target, field, value);
-            result.position[0] = value[0];
-            result.position[1] = value[1];
-            result.position[2] = value[2];
-            result.hasPosition = value[0] != 0.0f || value[1] != 0.0f || value[2] != 0.0f;
+        Vector3 place{};
+        if (ReadVector(runtime, target, "pos", place)) {
+            result.position[0] = place.x;
+            result.position[1] = place.y;
+            result.position[2] = place.z;
+            result.hasPosition = place.x != 0.0f || place.y != 0.0f || place.z != 0.0f;
         }
     }
     ReadInt(runtime, target, "nodeType", result.nodeType);
@@ -5344,22 +5342,35 @@ void ReadTracedTargets(const Runtime& runtime, Context& c) {
                     continue;
                 TracedTarget result;
                 result.source = "mark";
-                result.name = "Mark " + std::to_string(markKey);
-                auto* posField = runtime.FindField(api.il2cpp_object_get_class(mark), "pos");
-                if (posField) {
-                    float value[3]{};
-                    api.il2cpp_field_get_value(mark, posField, value);
-                    result.position[0] = value[0];
-                    result.position[1] = value[1];
-                    result.position[2] = value[2];
-                    result.hasPosition = value[0] != 0.0f || value[1] != 0.0f ||
-                        value[2] != 0.0f;
+                const auto markText = std::to_string(markKey);
+                const std::array<std::string_view, 1> arguments{markText};
+                result.name = c.text.Format("traced.mark", "Mark {0}", arguments);
+                Vector3 place{};
+                if (ReadVector(runtime, mark, "pos", place)) {
+                    result.position[0] = place.x;
+                    result.position[1] = place.y;
+                    result.position[2] = place.z;
+                    result.hasPosition = place.x != 0.0f || place.y != 0.0f || place.z != 0.0f;
                 }
                 ReadInt(runtime, mark, "mapId", result.worldMapId);
                 c.traced_.push_back(std::move(result));
             }
         }
     }
+}
+
+// The name of the place a traced target came from.
+//
+// The game keeps its targets under names of its own, and those names are not
+// shown: the list says where the target comes from in the words of the plugin.
+std::string TracedSourceText(const Localizer& text, const char* source) {
+    if (!source) return {};
+    const std::string_view name(source);
+    if (name == "current") return text.Text("traced.source.current", "Current trace");
+    if (name == "exploreNodeTargetInfos") return text.Text("traced.source.explore", "Exploration");
+    if (name == "battleExploreTraceInfos") return text.Text("traced.source.battle", "Battle exploration");
+    if (name == "mark") return text.Text("traced.source.mark", "Map mark");
+    return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -6107,8 +6118,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 // the identity of the switch: the identity is the number of
                 // the kind alone, so two kinds with the same name still have
                 // their own switch.
-                const auto label = std::string(c.text.Text(std::string("kind.") + kind.name,
-                    std::string(kind.label))) + " (" + std::to_string(count) + ")" +
+                const auto kindName = c.text.Text(std::string("kind.") + kind.name,
+                    std::string(kind.label));
+                const auto countText = std::to_string(count);
+                const std::array<std::string_view, 2> arguments{kindName, countText};
+                const auto label = c.text.Format("kind.label", "{0} ({1})", arguments) +
                     "##kind" + std::to_string(kind.type);
                 int on = enabled ? 1 : 0;
                 if (c.ui->checkbox(c.ui->user, StringView(label), &on)) {
@@ -6162,7 +6176,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     const auto& target = model->traced[index];
                     c.ui->table_next_row(c.ui->user);
                     cell(target.name.empty() ? std::string("-") : target.name);
-                    cell(target.source);
+                    cell(TracedSourceText(c.text, target.source));
                     cell(std::to_string(target.position[0]) + ", " +
                         std::to_string(target.position[1]) + ", " +
                         std::to_string(target.position[2]));
