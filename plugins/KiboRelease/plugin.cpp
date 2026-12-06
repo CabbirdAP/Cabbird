@@ -157,10 +157,6 @@ struct Report final {
     }
 };
 
-// The number of the safe tier in the rows of the list: the pets that the
-// rules say may be given away.
-constexpr int kSafeTier = 3;
-
 // One row of the list of the pets.
 struct ReleaseRow final {
     // The identity of the pet.  It names the row, for the choice of the
@@ -1530,19 +1526,18 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         // The button that chooses every pet of the list that is shown, and
         // the one that takes the choice away again.
         //
-        // It chooses the pets of the safe tier only, and of the ones that
-        // are shown.  A pet of the hard tier is in use, or the player has
-        // put something into it, or something about it could not be read.
-        // A pet of the two tiers between is worth keeping or is of some use
-        // as fodder.  None of them is chosen by the button, for a button
-        // that chooses them lets two presses give away a species whole.
-        // The player may still mark one of them by hand.
+        // It chooses the pets that may be given away.  A pet of the hard
+        // tier is in use, or the player has put something into it, or
+        // something about it could not be read, and it is not chosen.  A
+        // pet of the other tiers is chosen, for the player asked for a
+        // way to choose many at once, and the tiers are what the list
+        // shows for the player to take away a pet before the second press.
         if (ui->button) {
             std::size_t offered = 0;
             std::size_t picked = 0;
             for (const auto index : c.releaseVisible) {
                 const auto& row = view->rows[index];
-                if (row.hardProtected || row.tier != kSafeTier) continue;
+                if (row.hardProtected) continue;
                 ++offered;
                 if (c.releaseChosen.count(row.guid) != 0) ++picked;
             }
@@ -1556,7 +1551,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                 const std::array<std::string_view, 1> countView{count};
                 c.selectAllLabel = every
                     ? c.text.Format("release.clear_all", "Clear the choice ({0})", countView)
-                    : c.text.Format("release.select_all", "Select all safe to give away ({0})", countView);
+                    : c.text.Format("release.select_all", "Choose every one ({0})", countView);
             }
             const auto& label = c.selectAllLabel;
             if (offered != 0) {
@@ -1568,10 +1563,9 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                             c.releaseChosen.erase(row.guid);
                             continue;
                         }
-                        // The button chooses the pets of the safe tier only.
-                        // The other tiers are not chosen, for the reason
-                        // told above.
-                        if (row.hardProtected || row.tier != kSafeTier) continue;
+                        // The button chooses every pet that may be given
+                        // away.  A pet of the hard tier is not one of them.
+                        if (row.hardProtected) continue;
                         c.releaseChosen.insert(row.guid);
                     }
                     // The choice is not the one that was armed, for it is a
