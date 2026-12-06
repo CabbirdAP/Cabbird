@@ -262,6 +262,11 @@ private:
     CabbirdIl2CppGCHandleV1 handle_{};
 };
 
+// The object a handle keeps, and the way a page of the game is kept rooted.
+// Both are defined with the other readers of the pages.
+Object* Target(const Runtime& runtime, CabbirdIl2CppGCHandleV1 handle);
+void KeepPage(const Runtime& runtime, Object* page, CabbirdIl2CppGCHandleV1& handle);
+
 // Walk a dictionary whose key is an int, and hand every pair to the visitor.
 template <class Fn>
 bool ForEachIntDictionary(const Runtime& runtime, Object* dictionary, Fn&& visit) {
@@ -329,8 +334,9 @@ struct Marker {
     // play of the game.
     std::int32_t expandId{};
     std::int32_t type{};
-        // The node of the game this marker stands for.
-        Object* node{};
+    // The handle of the node of the game this marker stands for. The handle
+    // is owned by the context, which keeps it in its table of the nodes.
+    CabbirdIl2CppGCHandleV1 nodeHandle{};
     Vector3 position{};
     bool hasPosition{};
     // The place of the marker on the screen, as the map draws it. The map
@@ -766,12 +772,22 @@ struct Context {
     std::map<std::int32_t, std::int32_t> goalPet_;
     // The table of the goals is read once, because it never changes.
     bool goalsRead_{};
-    // The live page of the big map, when a node of the map knows it.
-    Object* pageBigMap_{};
     // The page of the big map that the game shows at the moment. The node of
     // the map knows a page too, but that one is only a holder and its panels
     // are not built, so the game refuses to work with it.
-    Object* pageBigMapLive_{};
+    //
+    // A page and a node are objects of the game that outlive the callback
+    // that found them: the player asks for a marker frames after the scan.
+    // A bare pointer does not keep an object alive across a collection, so
+    // every object that is kept is rooted by a GC handle instead. The handles
+    // belong to the context: the nodes are released as one table, the pages
+    // are released when another page takes their place, and Stop gives them
+    // all back through the il2cpp service.
+    CabbirdIl2CppGCHandleV1 pageBigMapHandle_{};
+    // The live page of the big map, when a node of the map knows it.
+    CabbirdIl2CppGCHandleV1 pageBigMapLiveHandle_{};
+    // The handles of the nodes the markers stand for.
+    std::vector<CabbirdIl2CppGCHandleV1> nodeHandles_;
     // The last state of the panel of the game, as it was told in the log.
     std::string panelState_;
     // The state of every kind of the map: whether it is shown and how many
@@ -4280,7 +4296,6 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                     std::snprintf(c.step_, sizeof(c.step_), "fields %d", sieving);
                     Marker marker;
                     marker.mapId = mapId;
-                      marker.node = node;
                     // One node, under the guard. A node that faults is left
                     // out, and the rest of the list is still read.
                     if (!ReadNodeGuarded(runtime, node, marker, c.worldId_)) continue;
@@ -4289,9 +4304,13 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                     const auto identity = std::tuple<std::int32_t, std::int32_t, std::int32_t>{
                         mapId, marker.id, marker.type};
                     if (!seenNodes.insert(identity).second) continue;
+                    // The node is kept for the transfer to another map, which
+                    // the player asks for after this callback is over.
+                    marker.nodeHandle = runtime.Functions().il2cpp_gchandle_new(node, false);
+                    c.nodeHandles_.push_back(marker.nodeHandle);
                     // Some nodes of the map know the live page of the big
                     // map, and the page holds the panel of the explorations.
-                    if (!c.pageBigMap_) {
+                    if (!c.pageBigMapHandle_) {
                         const auto& api = runtime.Functions();
                         for (const auto* fieldName : {"_pageBigMap", "m_pageBigMap",
                                  "pageBigMap", "page"}) {
@@ -4304,7 +4323,7 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                             const auto name = runtime.TypeName(api.il2cpp_class_get_type(
                                 api.il2cpp_object_get_class(held)));
                             if (name == "Lens.Gameplay.UI.PageBigMap") {
-                                c.pageBigMap_ = held;
+                                KeepPage(runtime, held, c.pageBigMapHandle_);
                                 break;
                             }
                         }
@@ -4336,6 +4355,20 @@ void ReadNodesGuarded(const Runtime& runtime, Context& c, Object* manager,
         if (c.core && c.core->log)
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
     }
+}
+
+// The object a handle keeps, or nothing.
+Object* Target(const Runtime& runtime, CabbirdIl2CppGCHandleV1 handle) {
+    return handle ? runtime.Functions().il2cpp_gchandle_get_target(handle) : nullptr;
+}
+
+// A page of the game is kept for the callbacks to come, so it is rooted.
+// The handle of the page that was kept before is given back first, because
+// a page that is not used any more must not be held.
+void KeepPage(const Runtime& runtime, Object* page, CabbirdIl2CppGCHandleV1& handle) {
+    const auto& api = runtime.Functions();
+    if (handle) api.il2cpp_gchandle_free(handle);
+    handle = page ? api.il2cpp_gchandle_new(page, false) : nullptr;
 }
 
 // Walk a dictionary whose key is an object, and hand every value to the
@@ -5009,8 +5042,8 @@ void ReadPanel(const Runtime& runtime, Context& c) {
             // The page of the big map. The game keeps it in the pool of the
             // pages.
             if (name == "Lens.Gameplay.UI.PageBigMap") {
-                c.pageBigMapLive_ = value;
-                if (!c.pageBigMap_) c.pageBigMap_ = value;
+                KeepPage(runtime, value, c.pageBigMapLiveHandle_);
+                if (!c.pageBigMapHandle_) KeepPage(runtime, value, c.pageBigMapHandle_);
             }
             // The modules of the page. One of them knows the live page of
             // the big map.
@@ -5035,7 +5068,7 @@ void ReadPanel(const Runtime& runtime, Context& c) {
                 const auto type = runtime.TypeName(api.il2cpp_class_get_type(
                     api.il2cpp_object_get_class(page)));
                 if (type == "Lens.Gameplay.UI.PageBigMap") {
-                    c.pageBigMap_ = page;
+                    KeepPage(runtime, page, c.pageBigMapHandle_);
                     return false;
                 }
                 return true;
@@ -5065,7 +5098,7 @@ void ReadPanel(const Runtime& runtime, Context& c) {
         // The live big map page. The game keeps it in a place that is not
         // open to the outside, so the game's own search is used.
         {
-            Object* found = c.pageBigMap_;
+            Object* found = Target(runtime, c.pageBigMapHandle_);
             // The top page of every group of the game.
             for (std::int32_t group = 0; group < 4 && !found; ++group) {
                 for (const auto* getter : {"GetShowedTopPage", "GetTopPage", "GetPreTopPage",
@@ -5087,7 +5120,7 @@ void ReadPanel(const Runtime& runtime, Context& c) {
             if (!found) {
                 PanelState(c, "no live big map");
             } else {
-                c.pageBigMap_ = found;
+                KeepPage(runtime, found, c.pageBigMapHandle_);
                 // The module of the panel.
                 Object* module{};
                 auto* moduleField = runtime.FindField(api.il2cpp_object_get_class(found),
@@ -5498,22 +5531,21 @@ std::vector<const Method*> Methods(const Runtime& runtime, Class* cls, const cha
 // player before it sends the request to the server. The question is answered
 // here, so the player is taken there without a question.
 bool TransferToOtherMap(const Runtime& runtime, Context& c, const Marker& marker) {
-    Object* page = c.pageBigMapLive_ ? c.pageBigMapLive_ : c.pageBigMap_;
-    Object* node = marker.node;
-    if (c.core && c.core->log) {
-        const std::string detail = "MapMarkers: the way of the game, the big map is " +
-            std::string(page ? "there" : "missing") + ", the node is " +
-            std::string(node ? "there" : "missing");
-        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-    }
+    // The objects are taken back from their handles here, on the game thread,
+    // because the pointer of a scan that is over is not a thing to trust.
+    const auto& api = runtime.Functions();
+    Object* page = Target(runtime, c.pageBigMapLiveHandle_);
+    if (!page) page = Target(runtime, c.pageBigMapHandle_);
+    Object* node = marker.nodeHandle ? api.il2cpp_gchandle_get_target(marker.nodeHandle) : nullptr;
     if (!page || !node) {
         if (c.core && c.core->log) {
-            const std::string detail = "MapMarkers: the big map of the game is not there";
+            const std::string detail = "MapMarkers: the big map of the game is not there, the page is " +
+                std::string(page ? "there" : "missing") + " and the node is " +
+                std::string(node ? "there" : "missing");
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
         }
         return false;
     }
-    const auto& api = runtime.Functions();
     auto* pageClass = api.il2cpp_object_get_class(page);
     // The node is chosen, so the page of the game knows the way to it.
     const auto setNodes = Methods(runtime, pageClass, "SetCurStaticNode", 2);
@@ -5641,6 +5673,11 @@ Walk Scan(const Runtime& runtime, Context& c) {
         if (worldId > 0) c.worldId_ = worldId;
     }
     c.markers_.clear();
+    // The nodes of the scan before are not used any more, so their handles
+    // are given back before the new ones are made.
+    const auto& api = runtime.Functions();
+    for (const auto handle : c.nodeHandles_) api.il2cpp_gchandle_free(handle);
+    c.nodeHandles_.clear();
     c.kinds_.clear();
     c.broken_.clear();
     try {
@@ -5803,6 +5840,26 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         auto& c = *static_cast<Context*>(raw);
         c.command.store(static_cast<std::int32_t>(Command::None));
         c.phase_ = Phase::Stopped;
+        // The handles of the nodes and of the pages are given back here, after
+        // the callbacks have drained. They are the only things of this plugin
+        // that can outlive its generation, so a refused release is a failure.
+        std::vector<CabbirdIl2CppGCHandleV1> handles = std::move(c.nodeHandles_);
+        c.nodeHandles_.clear();
+        for (const auto handle : {c.pageBigMapHandle_, c.pageBigMapLiveHandle_})
+            if (handle) handles.push_back(handle);
+        if (!handles.empty()) {
+            const auto released = c.il2cpp->release_handles(c.il2cpp->user, handles.data(), handles.size());
+            if (!Succeeded(released)) {
+                if (c.core && c.core->log) {
+                    const std::string detail = "MapMarkers stop: il2cpp handle release refused, code " +
+                        std::to_string(released.code);
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+                }
+                return Status(CABBIRD_STATUS_V1_FAILED);
+            }
+            c.pageBigMapHandle_ = {};
+            c.pageBigMapLiveHandle_ = {};
+        }
         if (!c.saves.Flush() && c.core && c.core->log) {
             const std::string detail = "MapMarkers stop: settings flush refused";
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
