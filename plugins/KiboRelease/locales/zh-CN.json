@@ -73,7 +73,7 @@
     "release.reason.talent_weak": "对口 Lv.3 天赋（非前{0}）：{1}",
     "release.reason.whitelist": "物种白名单",
     "release.search": "搜索名字",
-    "release.select_all": "全选（{0}）",
+    "release.select_all": "全选放心放生（{0}）",
     "release.status.gave_all": "服务器放生了 {0} 只奇波",
     "release.status.gave_some": "服务器放生了 {0} 只，其余被拒绝：{1}",
     "release.status.no_answer": "服务器没有回答",
