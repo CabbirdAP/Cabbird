@@ -51,6 +51,10 @@
     {
       "id": "cabbird.unity.player-teleport",
       "minVersion": 1
+    },
+    {
+      "id": "cabbird.game-lifecycle",
+      "minVersion": 1
     }
   ],
   "capabilities": [

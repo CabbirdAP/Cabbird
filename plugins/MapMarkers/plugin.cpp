@@ -15,6 +15,7 @@
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/config_save_queue.hpp"
 #include "cabbird/sdk/services/core.h"
+#include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/platform.h"
 #include "cabbird/sdk/services/ui.h"
 #include "cabbird/sdk/services/ui_resources.h"
@@ -741,6 +742,11 @@ struct Context {
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdUnityPlayerServiceV1* player{};
     const CabbirdUnityPlayerTeleportServiceV1* teleport{};
+    // The service that restores the state of the game before the plugin stops.
+    // The plugin puts things into the Lua of the game, and they are taken out
+    // again on the game thread when the plugin stops.
+    const CabbirdGameLifecycleServiceV1* lifecycle{};
+    CabbirdGenerationHandleV1 cleanup{};
     Localizer text;
     ConfigSaveQueue saves;
     // The settings are changed by the window, which is drawn on the render
@@ -5833,6 +5839,64 @@ Walk Scan(const Runtime& runtime, Context& c) {
 // Plugin lifecycle
 // ---------------------------------------------------------------------------
 
+// A piece of Lua is run in the Lua of the game.
+bool RunLua(const Runtime& runtime, const char* code) {
+    auto* luaClass = runtime.FindClassAnyImage("Lens.Framework.Managers", "LuaManager");
+    const auto* doString = luaClass
+        ? Static(runtime, luaClass, "DoString", {"System.String"}, "System.Object[]") : nullptr;
+    if (!doString) return false;
+    auto* text = runtime.Functions().il2cpp_string_new(code);
+    if (!text) return false;
+    Root root(runtime, text);
+    void* arguments[]{root.get()};
+    Object* result{};
+    Object* exception{};
+    return runtime.Invoke(doString, nullptr, arguments, &result, &exception);
+}
+
+// The things the plugin put into the Lua of the game are taken out again.
+//
+// The map of the game was put there for the pickups, with the number and the
+// answer of the last request beside it. Left in the table of the globals, they
+// hold on to objects of the game for as long as the Lua lives.
+bool ClearLuaGlobals(const Runtime& runtime) {
+    return RunLua(runtime,
+        "rawset(_G, 'cabbird_map', nil)\n"
+        "rawset(_G, 'cabbird_pick_code', nil)\n"
+        "rawset(_G, 'cabbird_pick_data', nil)\n");
+}
+
+CabbirdStatusV1 CABBIRD_CALL ClearLuaEntry(void*, const CabbirdIl2CppApiV1* api) noexcept {
+    try {
+        const Runtime runtime(*api);
+        return ClearLuaGlobals(runtime) ? Ok() : Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+}
+
+// The state of the game is given back before the plugin stops.
+//
+// This runs on the game thread, inside the frame of the game, so the Lua of
+// the game can be reached here and not in the stop of the plugin. The cleanup
+// itself does not fail when the Lua cannot be reached: nothing is left in a
+// bad state by that, and the globals are set anew when a pickup asks for them.
+CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
+    try {
+        auto& c = *static_cast<Context*>(raw);
+        if (!c.il2cpp || !c.il2cpp->with_runtime) return Ok();
+        const auto cleared = c.il2cpp->with_runtime(c.il2cpp->user, ClearLuaEntry, &c);
+        if (!Succeeded(cleared) && c.core && c.core->log) {
+            const std::string detail = "MapMarkers stop: the globals of the Lua were not taken out, code " +
+                std::to_string(cleared.code);
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+        }
+        return Ok();
+    } catch (...) {
+        return Status(CABBIRD_STATUS_V1_FAILED);
+    }
+}
+
 CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) {
     try {
         if (!host || !out) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
@@ -5845,13 +5909,17 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) {
         c->player = Host(host).Query<CabbirdUnityPlayerServiceV1>(CABBIRD_UNITY_PLAYER_SERVICE_V1_ID).get();
         c->teleport = Host(host).Query<CabbirdUnityPlayerTeleportServiceV1>(
             CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID).get();
+        c->lifecycle = Host(host).Query<CabbirdGameLifecycleServiceV1>(
+            CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_VERSION).get();
         if (!c->ui || !c->ui->text || !c->ui->button_enabled || !c->ui->begin_table ||
             !c->ui->table_next_row || !c->ui->table_next_column || !c->ui->end_table ||
             !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
             !c->windows->begin || !c->windows->end ||
             !c->config || !c->config->register_schema || !c->config->read ||
             !c->il2cpp || !c->il2cpp->with_runtime || !c->il2cpp->release_handles ||
-            !c->player || !c->player->snapshot || !c->teleport || !c->teleport->teleport)
+            !c->player || !c->player->snapshot || !c->teleport || !c->teleport->teleport ||
+            !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
+            !c->lifecycle->unregister_stop_cleanup)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
 
         CabbirdGenerationHandleV1 schema{};
@@ -5897,6 +5965,10 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.default_open = 1;
         const auto registered = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(registered)) return registered;
+        // The cleanup is registered before anything is put into the game, so
+        // that the game is given back what was put there when the plugin stops.
+        const auto cleanup = c.lifecycle->register_stop_cleanup(c.lifecycle->user, Cleanup, &c, &c.cleanup);
+        if (!Succeeded(cleanup)) return cleanup;
         c.phase_ = Phase::Binding;
         c.command.store(static_cast<std::int32_t>(Command::Scan));
         return Ok();
@@ -5910,6 +5982,17 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         auto& c = *static_cast<Context*>(raw);
         c.command.store(static_cast<std::int32_t>(Command::None));
         c.phase_ = Phase::Stopped;
+        // The run of the pickups is ended here, and what it still had to walk
+        // is dropped, so that a start does not go on with a run of before.
+        c.pickupRunActive.store(false);
+        c.pickupRunRequested.store(false);
+        c.pickupRunIndex.store(0);
+        c.pickupRunTotal.store(0);
+        c.pickupQueue_.clear();
+        c.pickupStep_ = PickupStep::Idle;
+        c.crossMapBusy.store(false);
+        c.crossMapRequested.store(false);
+        c.placeTeleportWaiting_ = false;
         // The handles of the nodes and of the pages are given back here, after
         // the callbacks have drained. They are the only things of this plugin
         // that can outlive its generation, so a refused release is a failure.
@@ -5930,9 +6013,34 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
             c.pageBigMapHandle_ = {};
             c.pageBigMapLiveHandle_ = {};
         }
+        // The cleanup of the game ran before this, on the game thread. Its
+        // registration is given up here; the context stays alive until the
+        // unload, which is what the service asks for.
+        if (c.cleanup.id) {
+            const auto cleanup = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
+            if (!Succeeded(cleanup) && cleanup.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+                cleanup.code != CABBIRD_STATUS_V1_UNAVAILABLE && c.core && c.core->log) {
+                const std::string detail = "MapMarkers stop: stop cleanup unregister refused, code " +
+                    std::to_string(cleanup.code);
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+            }
+            c.cleanup = {};
+        }
+        // A reload tears services down around this call, so a refused settings
+        // flush or window release is a teardown race, not a leak of the plugin.
         if (!c.saves.Flush() && c.core && c.core->log) {
             const std::string detail = "MapMarkers stop: settings flush refused";
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+        }
+        if (c.window.id) {
+            const auto released = c.windows->release_window(c.windows->user, c.window);
+            if (!Succeeded(released) && released.code != CABBIRD_STATUS_V1_NOT_FOUND &&
+                released.code != CABBIRD_STATUS_V1_UNAVAILABLE && c.core && c.core->log) {
+                const std::string detail = "MapMarkers stop: window release refused, code " +
+                    std::to_string(released.code);
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+            }
+            c.window = {};
         }
         return Ok();
     } catch (...) {
@@ -6600,16 +6708,8 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
                 }
             }
         }
-        // The host reloads a plugin without starting it again, so the scan
-        // begins on the first frame that runs, not on the start.
-        if (c.phase_ == Phase::Stopped) {
-            c.phase_ = Phase::Binding;
-            c.markers_.clear();
-            if (c.core && c.core->log) {
-                const std::string detail = "MapMarkers: the first frame, the scan begins";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-            }
-        }
+        // The stopped state is left by the start alone: a frame that comes
+        // after the stop must not begin a scan the player did not ask for.
         // The map is read when the player asks for it with the refresh
         // button, and once when the plugin starts. The traced targets are
         // read when the player asks for them.
