@@ -12,12 +12,18 @@ if(NOT script_names)
     message(FATAL_ERROR "No Lua modules found")
 endif()
 
+# The namespace the header puts its names in.  It is given by the one that
+# calls this, for the header is not of one plugin only.
+if(NOT DEFINED NAMESPACE OR NAMESPACE STREQUAL "")
+    message(FATAL_ERROR "EmbedPluginLua.cmake needs the namespace of the header")
+endif()
+
 # The longest text that a compiler takes in one string literal is 65535
 # bytes, and a script that is longer than that does not go into the header.
 # The script says so here, for the message of the compiler is a mystery.
-set(kibo_release_longest 60000)
+set(longest_literal 60000)
 
-set(header "#pragma once\n#include <string_view>\nnamespace cabbird::plugins::kibo_release::scripts {\nstruct Source { std::string_view name; std::string_view text; };\n")
+set(header "#pragma once\n#include <string_view>\nnamespace ${NAMESPACE} {\nstruct Source { std::string_view name; std::string_view text; };\n")
 set(entries "")
 foreach(name IN LISTS script_names)
     set(script "${SOURCE_DIR}/${name}")
@@ -30,7 +36,7 @@ foreach(name IN LISTS script_names)
     endif()
     file(READ "${script}" text)
     string(LENGTH "${text}" length)
-    if(length GREATER kibo_release_longest)
+    if(length GREATER longest_literal)
         message(FATAL_ERROR "The Lua module ${stem} is ${length} bytes, and a string literal holds 65535")
     endif()
     string(REPLACE "\r\n" "\n" text "${text}")

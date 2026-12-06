@@ -30,12 +30,16 @@
 
 #include <Windows.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -1781,15 +1785,9 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
         c.step = 4;
         return Success();
     } catch (const std::exception& e) {
-        {
-            c.report.stage = "failed";
-            c.report.error = c.text.Text("export.error.unexpected", "unexpected failure");
-            if (c.core && c.core->log) {
-                const std::string detail = std::string("KiboRelease: the export failed: ") + e.what();
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            c.step = 4;
-        }
+        c.report.stage = "failed";
+        c.report.error = c.text.Text("export.error.unexpected", "unexpected failure");
+        c.step = 4;
         if (c.core && c.core->log) {
             const std::string detail = std::string("KiboRelease: the export failed: ") + e.what();
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));

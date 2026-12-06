@@ -121,6 +121,7 @@ add_custom_command(
             "-DSOURCE_DIR=${KIBORELEASE_LUA_DIR}"
             "-DSCRIPT_NAMES=${KIBORELEASE_LUA_SCRIPT_NAMES}"
             "-DOUTPUT=${KIBORELEASE_LUA_HEADER}"
+            "-DNAMESPACE=cabbird::plugins::kibo_release::scripts"
             -P "${CMAKE_CURRENT_LIST_DIR}/EmbedPluginLua.cmake"
     DEPENDS ${KIBORELEASE_LUA_DEPENDS}
             "${CMAKE_CURRENT_LIST_DIR}/EmbedPluginLua.cmake"
