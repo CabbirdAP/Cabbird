@@ -861,8 +861,6 @@ struct Context {
     int bagTold_{};
     // When the player was put at the thing the last time.
     double pickupHoldTimer_{};
-    // The map the player was in when the run began.
-    std::int32_t pickupWorld_{};
     // The place the player is asked to go to.
     std::atomic_bool pickupTeleportRequest{false};
     std::atomic<std::array<double, 3>> pickupTeleportPosition{{0.0, 0.0, 0.0}};
@@ -885,7 +883,6 @@ struct Context {
     // Where the scan was when it faulted. A plain buffer, because the guard
     // around the scan may not build anything that needs unwinding.
     char step_[64]{};
-    bool faulted_{};
     // How many frames until the map is read again. The map moves while the
     // player pans it, so the places of the markers are read again and again.
     int rescanIn_{};
@@ -3792,7 +3789,6 @@ void RunPickup(const Runtime& runtime, Context& c) {
                 }
                 return;
             }
-            c.pickupWorld_ = world;
             if (pickup.mapId && pickup.mapId != world) {
                 // The object is in another map.  The game is asked to load
                 // that map, and the player is put at the object when the map
@@ -4220,8 +4216,6 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
     // The nodes that were read already, by the map they are in, the number
     // they carry and the kind of node they are.
     std::set<std::tuple<std::int32_t, std::int32_t, std::int32_t>> seenNodes;
-    Json ids = Json::array();
-    for (const auto id : mapIds) ids.push_back(id);
     if (!getDic) {
         c.detail_ = "the map nodes are unavailable";
         return;
@@ -4250,9 +4244,7 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
             if (!indexer) {
                 continue;
             }
-            Json kinds = Json::object();
             // The kind of node every kind of the dictionary holds.
-            std::map<std::int32_t, std::map<std::int32_t, std::uint32_t>> sievingTypes;
             // The dictionary is keyed by the kind the game files the nodes
             // under, and every node carries the kind of node it is.  Every
             // kind of the dictionary is read, and the nodes are told apart by
@@ -4273,9 +4265,6 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                 const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"},
                     "Lens.Gameplay.UI.MapNodeBase");
                 if (!item) continue;
-                std::uint32_t taken = 0;
-                std::uint32_t listed = 0;
-                Json sample = Json::array();
                 // Every kind is read, so the markers of the map can be told
                 // apart by their names and their icons.
                 const bool wanted = true;
@@ -4322,85 +4311,10 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                     // The marker is grouped by the kind of node it is: that is
                     // the kind the game gives the node itself.
                     marker.kind = marker.type;
-                    if (sample.size() < 6)
-                        sample.push_back({{"name", marker.name}, {"icon", marker.icon},
-                            {"desc", marker.desc}, {"area", marker.area}, {"markId", marker.markId}, {"nodeClass", marker.nodeClass}, {"wmId", marker.spawnMapId}, {"cityId", marker.cityId}, {"entityId", marker.entityId}, {"bossType", marker.bossType}, {"mapNodeId", marker.mapNodeId}, {"hideNode", marker.hideNode}, {"sprite", marker.sprite}, {"mapArea", marker.areaName}, {"complete", marker.complete}, {"hasProgress", marker.hasProgress},
-                            {"id", marker.id}, {"param", marker.param}, {"type", marker.type},
-                            {"unlocked", marker.unlocked}});
-                    // The fields of one node of every kind, so the number the
-                    // goal carries can be found in them.
                     c.markers_.push_back(std::move(marker));
-                    ++taken;
-                    sievingTypes[sieving][marker.type] += 1;
-                }
-                    if (!listed && !wanted) listed = static_cast<std::uint32_t>(count);
-                if (!taken && !wanted) {
-                    if (!listed) continue;
-                    kinds[std::to_string(sieving)] = {{"count", listed}, {"sample", Json::array()}};
-                    continue;
-                }
-                kinds[std::to_string(sieving)] = {{"count", wanted ? taken : listed}, {"sample", std::move(sample)}};
-            }
-            if (!kinds.empty())
-            {
-                Json entry = Json::object();
-                for (const auto& item : sievingTypes) {
-                    Json types = Json::object();
-                    for (const auto& type : item.second) types[std::to_string(type.first)] = type.second;
-                    entry[std::to_string(item.first)] = std::move(types);
                 }
             }
         }
-    }
-    // The markers, grouped by the kind the node itself names.
-    Json byType = Json::object();
-    // The icons of every kind. A goal that is finished shows another icon,
-    // so the icons of a kind tell the finished ones from the rest.
-    Json icons = Json::object();
-    std::map<std::int32_t, std::map<std::string, std::uint32_t>> iconCount;
-    std::map<std::string, Json> countsByArea;
-    // And by the area they stand in: the panel of the game counts them per
-    // area, so the areas tell the kinds apart.
-    Json byScene = Json::object();
-    for (const auto& marker : c.markers_) {
-        const auto key = std::to_string(marker.type);
-        if (!byType.contains(key)) byType[key] = {{"count", 0}, {"sample", Json::array()}, {"kinds", Json::array()}};
-        auto& row = byType[key];
-        row["count"] = row["count"].get<std::uint32_t>() + 1;
-        if (row["sample"].size() < 5)
-            row["sample"].push_back({{"name", marker.name}, {"icon", marker.icon},
-                {"area", marker.area}, {"markId", marker.markId}, {"nodeClass", marker.nodeClass}, {"wmId", marker.spawnMapId}, {"cityId", marker.cityId}, {"entityId", marker.entityId}, {"bossType", marker.bossType}, {"mapNodeId", marker.mapNodeId}, {"hideNode", marker.hideNode}, {"sprite", marker.sprite}, {"mapArea", marker.areaName}, {"complete", marker.complete}, {"hasProgress", marker.hasProgress}, {"id", marker.id}, {"kind", marker.kind}});
-        if (row["kinds"].size() < 6) row["kinds"].push_back(marker.kind);
-        ++iconCount[marker.kind][marker.icon];
-        const auto sceneKey = std::to_string(marker.mapId) + ":" + std::to_string(marker.worldMapId);
-        if (!byScene.contains(sceneKey)) byScene[sceneKey] = Json::object();
-        const auto typeKey = std::to_string(marker.type);
-        byScene[sceneKey][typeKey] = byScene[sceneKey].contains(typeKey)
-            ? byScene[sceneKey][typeKey].get<std::uint32_t>() + 1 : 1;
-        // The node of the star vein carries the name of the area.
-        if (marker.type == 2 && !marker.name.empty()) byScene[sceneKey]["area"] = marker.name;
-    }
-    // The count of every kind in every area, the way the game counts it.
-    for (const auto& marker : c.markers_) {
-        const auto key = marker.area + "|" + std::to_string(marker.kind);
-        if (!countsByArea.contains(key)) countsByArea[key] = {{"total", 0}, {"done", 0}};
-        auto& entry = countsByArea[key];
-        entry["total"] = entry["total"].get<std::uint32_t>() + 1;
-        if (marker.complete) entry["done"] = entry["done"].get<std::uint32_t>() + 1;
-    }
-    // The icons of every kind.
-    {
-        Json rows = Json::object();
-        for (const auto& [kind, list] : iconCount) {
-            Json entry = Json::object();
-            for (const auto& [icon, number] : list) entry[icon] = number;
-            rows[std::to_string(kind)] = std::move(entry);
-        }
-    }
-    // The counts of every kind in every area.
-    {
-        Json areas = Json::object();
-        for (const auto& [key, entry] : countsByArea) areas[key] = entry;
     }
 }
 
@@ -4412,7 +4326,14 @@ void ReadNodesGuarded(const Runtime& runtime, Context& c, Object* manager,
         ReadNodes(runtime, c, manager, mapIds);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         c.broken_.push_back("GetMapNodeDic");
-        c.faulted_ = true;
+        // The place the fault happened is written into the log: it is the one
+        // thing that says where the reading of the game went wrong. The
+        // message is built in a plain buffer, for a fault must not allocate.
+        char message[192]{};
+        std::snprintf(message, sizeof(message),
+            "MapMarkers: a fault in the game's memory while the map was read: %s", c.step_);
+        if (c.core && c.core->log)
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
     }
 }
 
@@ -4503,13 +4424,6 @@ bool WalkTable(const Runtime& runtime, Context& c, const char* tableName, const 
 // The panel of the game, which knows what is finished.
 void ReadPanel(const Runtime& runtime, Context& c);
 void ReadPanelData(const Runtime& runtime, Context& c, Object* data);
-
-// Count one more under a name.
-void Count(Json& object, const std::string& key) {
-    auto& entry = object[key];
-    if (!entry.is_number()) entry = 0;
-    entry = entry.get<std::uint32_t>() + 1;
-}
 
 // Walk a dictionary whose key is a number and whose value is an object.
 template <class Fn>
@@ -5019,12 +4933,10 @@ void ReadPanelData(const Runtime& runtime, Context& c, Object* data) {
             {"System.Int32"}, "Lens.Gameplay.UI.MapExplorationSectionCellData");
         const auto* getter = item ? item : itemSection;
         if (!getter) return;
-        Json groups = Json::array();
         for (std::int32_t index = 0; index < count; ++index) {
             Object* group{};
             void* args[]{&index};
             if (!Invoke(runtime, getter, listRoot.get(), args, group) || !group) continue;
-            Json entry = Json::object();
             const auto readText = [&](const char* name) {
                 auto* textField = runtime.FindField(api.il2cpp_object_get_class(group), name);
                 Object* text{};
@@ -5034,68 +4946,15 @@ void ReadPanelData(const Runtime& runtime, Context& c, Object* data) {
                 const auto value = runtime.ReadString(text, 128);
                 return value ? *value : std::string{};
             };
-            entry["name"] = readText("Name");
-            entry["title"] = readText("Title");
+            const auto name = readText("Name");
+            const auto title = readText("Title");
             std::int32_t current{}, total{};
             ReadInt(runtime, group, "Current", current);
             ReadInt(runtime, group, "Total", total);
-            entry["current"] = current;
-            entry["total"] = total;
             // The kind of the group is told, so the numbers can be read.
-            tell("MapMarkers:   " + entry["title"].get<std::string>() + "  " +
+            tell("MapMarkers:   " + title + "  " +
                 std::to_string(current) + "/" + std::to_string(total) +
-                "  goals=" + std::to_string(entry["name"].get<std::string>().size()));
-            // The goals of the group.
-            Json goals = Json::array();
-            for (const auto* bodyField : {"BodyData", "data"}) {
-                auto* bodyHolder = runtime.FindField(api.il2cpp_object_get_class(group), bodyField);
-                Object* body{};
-                if (!bodyHolder) continue;
-                api.il2cpp_field_get_value(group, bodyHolder, &body);
-                if (!body) continue;
-                for (const auto* listField : {"BigPetItems", "CommonPetItems", "BigBossItems",
-                         "EliteBossItems", "BuildItems", "PhotoItems", "BigTransferItems",
-                         "LittleTransferItems", "Items"}) {
-                    auto* itemsField = runtime.FindField(api.il2cpp_object_get_class(body), listField);
-                    Object* itemsList{};
-                    if (!itemsField) continue;
-                    api.il2cpp_field_get_value(body, itemsField, &itemsList);
-                    if (!itemsList) continue;
-                    Root itemsRoot(runtime, itemsList);
-                    const auto* itemsCount = Member(runtime, itemsRoot.get(), "get_Count", {}, "System.Int32");
-                    std::int32_t itemsCountValue{};
-                    if (!itemsCount || !Value(runtime, itemsCount, itemsRoot.get(), nullptr, itemsCountValue))
-                        continue;
-                    const auto* itemsItem = Member(runtime, itemsRoot.get(), "get_Item", {"System.Int32"},
-                        "Lens.Gameplay.UI.MapExplorationCommonItemData");
-                    if (!itemsItem) continue;
-                    for (std::int32_t itemIndex = 0; itemIndex < itemsCountValue; ++itemIndex) {
-                        Object* goal{};
-                        void* itemArgs[]{&itemIndex};
-                        if (!Invoke(runtime, itemsItem, itemsRoot.get(), itemArgs, goal) || !goal) continue;
-                        std::int32_t id{};
-                        bool finished{};
-                        ReadInt(runtime, goal, "Id", id);
-                        ReadBool(runtime, goal, "Finished", finished);
-                        std::string goalName;
-                        {
-                            auto* nameField = runtime.FindField(api.il2cpp_object_get_class(goal), "Name");
-                            Object* text{};
-                            if (nameField) {
-                                api.il2cpp_field_get_value(goal, nameField, &text);
-                                if (text) {
-                                    const auto value = runtime.ReadString(text, 128);
-                                    if (value) goalName = *value;
-                                }
-                            }
-                        }
-                        if (goals.size() < 500)
-                            goals.push_back({id, finished, goalName, std::string(listField)});
-                    }
-                }
-            }
-            entry["goals"] = std::move(goals);
-            groups.push_back(std::move(entry));
+                "  goals=" + std::to_string(name.size()));
         }
     };
     readGroup("SummaryItems");
@@ -5141,8 +5000,7 @@ void ReadPanel(const Runtime& runtime, Context& c) {
     }
     // The pages of the pool, and the fields of the big map.
     {
-        Json pages = Json::array();
-        Json names = Json::array();
+        std::vector<std::string> names;
         ForEachObjectValue(runtime, pool, [&](Object* value) -> bool {
             if (!value) return true;
             const auto name = runtime.TypeName(api.il2cpp_class_get_type(api.il2cpp_object_get_class(value)));
@@ -5188,7 +5046,7 @@ void ReadPanel(const Runtime& runtime, Context& c) {
             std::string list;
             for (const auto& entry : names) {
                 if (!list.empty()) list += ", ";
-                list += entry.get<std::string>();
+                list += entry;
             }
             if (c.core && c.core->log) {
                 const std::string detail = "MapMarkers: the pages of the game are " + list;
@@ -5774,7 +5632,6 @@ Walk Scan(const Runtime& runtime, Context& c) {
     c.markers_.clear();
     c.kinds_.clear();
     c.broken_.clear();
-    c.faulted_ = false;
     try {
         ReadNodesGuarded(runtime, c, manager, mapIds);
     } catch (...) {
