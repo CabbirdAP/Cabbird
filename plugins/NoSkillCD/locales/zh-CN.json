@@ -6,6 +6,7 @@
     "plugin.description": "通过宿主插件开关，清除当前角色与奇波的技能冷却与充能",
     "log.api_missing": "技能无冷却：IL2CPP 元数据接口不可用",
     "log.method_missing": "技能无冷却：未找到冷却重置方法",
+    "log.entities_missing": "技能无冷却：无法读取游戏实体列表，{0} 缺失或类型不符",
     "log.ready": "技能无冷却：元数据已就绪",
     "log.filled": "技能无冷却：{0} 个活体，其中 {1} 个是玩家的，已清除 {2} 个的冷却",
     "log.runtime_failed": "技能无冷却：运行时访问失败（{0}）"

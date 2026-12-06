@@ -7,7 +7,8 @@
 // are found in the game's own list of the entities.  The host publishes a list of them
 // too, but it refuses to publish it once the game's list has grown past a bound that
 // has nothing to do with the entities, so the game is asked directly and the plugin
-// works with any host.  Classes and methods are looked up by name; no RVA is hard-coded.
+// works with any host.  Classes, methods and fields are looked up by name and
+// checked by type; no RVA and no offset is hard-coded.
 //
 // DOMAIN: every IL2CPP call below runs inside on_update's with_runtime callback
 // (Game domain).  on_draw is a no-op.
@@ -54,6 +55,18 @@ constexpr const char* kClsAliveProperty  = "AliveProperty";
 constexpr const char* kMGetAliveProperty = "get_aliveProperty";
 constexpr const char* kMGetMaxSp         = "get_maxSp";
 constexpr const char* kMSetSp            = "SetSp"; // (MyFloat, Boolean)
+// The entities, namespace Lens.Gameplay.Modules.BigWorld (AzurPromilia dump.cs):
+//   EntityManager.m_entityList          List<EntityHandle>              dump.cs:331382
+//   Singleton<T>.p_instance            static, on the base of the manager
+//   Entity.data                         BaseData                        dump.cs:230248
+//   EntityHandle.IsValid()              Boolean, argc=0                 dump.cs:338593
+//   EntityHandle.get_entity()           Entity, argc=0                  dump.cs:338586
+constexpr const char* kTypeList        = "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>";
+constexpr const char* kTypeEntity      = "Lens.Gameplay.Modules.BigWorld.Entity";
+constexpr const char* kTypeEntityData  = "Lens.Gameplay.Modules.BigWorld.BaseData";
+constexpr const char* kTypeHandle      = "Lens.Gameplay.Modules.BigWorld.EntityHandle";
+// The bit of the flags of a field that says that the field is static.
+constexpr std::uint32_t kFieldStatic = 0x10;
 
 // How often the entities are filled, in milliseconds.
 constexpr uint32_t kFillIntervalMilliseconds = 100;
@@ -116,6 +129,28 @@ bool InvokeBool(const CabbirdIl2CppApiV1* api, const CabbirdMethodInfoV1* method
     return true;
 }
 
+// A method without parameters whose value is of the type named.
+const CabbirdMethodInfoV1* MethodReturning(const cabbird::sdk::il2cpp::Context& runtime,
+                                          CabbirdIl2CppClassV1* klass, const char* name,
+                                          const char* result) {
+    const auto& api = runtime.Functions();
+    const auto* method = runtime.FindMethodBySignature(klass, name, {});
+    if (!method) return nullptr;
+    return runtime.TypeName(api.il2cpp_method_get_return_type(method)) == result ? method : nullptr;
+}
+
+// An instance field that holds a reference to the type named.  The value is
+// read at the size of a pointer, so the type is what says that it is a
+// reference and not a number or a struct that is shorter.
+CabbirdFieldInfoV1* ReferenceField(const cabbird::sdk::il2cpp::Context& runtime,
+                                   CabbirdIl2CppClassV1* klass, const char* name,
+                                   const char* type) {
+    const auto& api = runtime.Functions();
+    auto* field = runtime.FindField(klass, name);
+    if (!field || (api.il2cpp_field_get_flags(field) & kFieldStatic)) return nullptr;
+    return runtime.TypeName(api.il2cpp_field_get_type(field)) == type ? field : nullptr;
+}
+
 // Never trust a pointer: only dereference values in a sane user-mode range.
 inline bool ptr_ok(uintptr_t p) {
     return p > 0x10000 && p < 0x00007FFFFFFFFFFFull;
@@ -165,11 +200,14 @@ struct Ctx {
     // for that.
     const CabbirdMethodInfoV1* m_handle_valid = nullptr;
     const CabbirdMethodInfoV1* m_handle_entity = nullptr;
+    CabbirdIl2CppClassV1* cls_entity_manager = nullptr;
     CabbirdFieldInfoV1* f_manager_instance = nullptr;
     CabbirdFieldInfoV1* f_entity_list = nullptr;
     CabbirdFieldInfoV1* f_entity_data = nullptr;
-    CabbirdFieldInfoV1* f_world_data = nullptr;
     bool entities_ok = false;
+    // What the last lookup of the entities did not find, so that the log says
+    // it once and not ten times a second.
+    const char* entities_missing = nullptr;
     // The data objects of the character, the heroes and the pets.
     std::vector<std::uint64_t> targets;
 };
@@ -362,28 +400,57 @@ void fill_charge(const CabbirdIl2CppApiV1* api, Ctx* ctx, uint64_t aliveData) {
 // classes of the world are not loaded when the plugin starts.
 bool ResolveEntities(const CabbirdIl2CppApiV1* api, Ctx* ctx) {
     cabbird::sdk::il2cpp::Context runtime(*api);
+    // The first thing that is not there or is of another type is what the
+    // log names, for a lookup that says nothing is a plugin that silently
+    // clears nothing.
+    const char* missing = nullptr;
+    const auto found = [&missing](bool ok, const char* what) {
+        if (!ok) missing = what;
+        return ok;
+    };
     auto* manager = runtime.FindClassAnyImage(kNs, "EntityManager");
-    if (!manager) return false;
     auto* handle = runtime.FindClassAnyImage(kNs, "EntityHandle");
-    if (!handle) return false;
-    ctx->m_handle_valid = api->il2cpp_class_get_method_from_name(handle, "IsValid", 0);
-    ctx->m_handle_entity = api->il2cpp_class_get_method_from_name(handle, "get_entity", 0);
-    // The manager is a singleton and keeps itself in a static field of its
-    // base, and the list of the entities is a field of the manager itself.
-    ctx->f_manager_instance = runtime.FindField(manager, "p_instance");
-    ctx->f_entity_list = runtime.FindField(manager, "m_entityList");
     auto* entity = runtime.FindClassAnyImage(kNs, "Entity");
-    if (entity) ctx->f_entity_data = runtime.FindField(entity, "data");
-    auto* world = runtime.FindClassAnyImage(kNs, "WorldEntity");
-    if (world) ctx->f_world_data = runtime.FindField(world, "worldData");
-    const bool ready = ctx->f_manager_instance && ctx->f_entity_list && ctx->m_handle_valid &&
-                       ctx->m_handle_entity && ctx->f_entity_data;
+    if (found(manager && handle && entity, "EntityManager, EntityHandle or Entity")) {
+        ctx->cls_entity_manager = manager;
+        ctx->m_handle_valid = MethodReturning(runtime, handle, "IsValid", "System.Boolean");
+        ctx->m_handle_entity = MethodReturning(runtime, handle, "get_entity", kTypeEntity);
+        // The manager is a singleton and keeps itself in a static field of its
+        // base.  The field is declared on the generic base, where its type is
+        // the parameter of the base and not the manager, so what is checked
+        // here is that the field is static; the value is checked against the
+        // class of the manager when it is read.  The list of the entities is a
+        // field of the manager itself.
+        auto* instance = runtime.FindField(manager, "p_instance");
+        ctx->f_manager_instance = instance && (api->il2cpp_field_get_flags(instance) & kFieldStatic)
+            ? instance : nullptr;
+        ctx->f_entity_list = ReferenceField(runtime, manager, "m_entityList", kTypeList);
+        ctx->f_entity_data = ReferenceField(runtime, entity, "data", kTypeEntityData);
+        found(ctx->m_handle_valid, "EntityHandle.IsValid");
+        found(ctx->m_handle_entity, "EntityHandle.get_entity");
+        found(ctx->f_manager_instance, "EntityManager.p_instance");
+        found(ctx->f_entity_list, "EntityManager.m_entityList");
+        found(ctx->f_entity_data, "Entity.data");
+    }
+    // The lookup is done again until it has found everything, so the fault is
+    // said when it is not the one that was said the last time, and not ten
+    // times a second.
+    if (missing != ctx->entities_missing) {
+        ctx->entities_missing = missing;
+        if (missing) {
+            const std::string_view arguments[]{missing};
+            Log(*ctx, 2, ctx->text.Format("log.entities_missing",
+                "No Skill Cooldown: the entity list of the game is not usable, {0} is missing or of another type",
+                arguments));
+        }
+    }
     // The lookup walks every loaded image of the game, and it is done on the
     // thread of the game, so it is done once and not on every fill.  The
     // classes of the world are not loaded when the plugin starts, so the
     // lookup is done again until it has found them.
-    if (ready) ctx->entities_ok = true;
-    return ready;
+    if (missing) return false;
+    ctx->entities_ok = true;
+    return true;
 }
 
 // The data objects of the character, the heroes and the pets.
@@ -399,16 +466,24 @@ void FindTargets(const CabbirdIl2CppApiV1* api, Ctx& ctx) {
     std::uintptr_t instance = 0;
     api->il2cpp_field_static_get_value(ctx.f_manager_instance, &instance);
     if (!instance) return;
+    // The field is checked for what the lookup could not check: the value
+    // is an object of the manager.  A value of another class would be read
+    // as if its list of entities were at the place of the manager's.
+    auto* instance_object = reinterpret_cast<CabbirdIl2CppObjectV1*>(instance);
+    auto* instance_class = api->il2cpp_object_get_class(instance_object);
+    if (!instance_class || !ctx.cls_entity_manager ||
+        !api->il2cpp_class_is_assignable_from(ctx.cls_entity_manager, instance_class)) return;
     void* list = nullptr;
-    api->il2cpp_field_get_value(reinterpret_cast<CabbirdIl2CppObjectV1*>(instance),
-                                 ctx.f_entity_list, &list);
+    api->il2cpp_field_get_value(instance_object, ctx.f_entity_list, &list);
     if (!list) return;
     cabbird::sdk::il2cpp::Context runtime(*api);
     auto* list_class = api->il2cpp_object_get_class(static_cast<CabbirdIl2CppObjectV1*>(list));
     if (!list_class) return;
     const auto* get_count = runtime.FindMethodBySignature(list_class, "get_Count", {});
     const auto* get_item = runtime.FindMethodBySignature(list_class, "get_Item", {"System.Int32"});
-    if (!get_count || !get_item) return;
+    if (!get_count || !get_item ||
+        runtime.TypeName(api->il2cpp_method_get_return_type(get_count)) != "System.Int32" ||
+        runtime.TypeName(api->il2cpp_method_get_return_type(get_item)) != kTypeHandle) return;
     CabbirdIl2CppObjectV1* boxed_count = nullptr;
     if (!runtime.Invoke(get_count, static_cast<CabbirdIl2CppObjectV1*>(list), nullptr, &boxed_count) ||
         !boxed_count) return;
@@ -429,8 +504,7 @@ void FindTargets(const CabbirdIl2CppApiV1* api, Ctx& ctx) {
         CabbirdIl2CppObjectV1* entity = nullptr;
         if (!runtime.Invoke(ctx.m_handle_entity, handle, nullptr, &entity) || !entity) continue;
         void* data = nullptr;
-        if (ctx.f_entity_data) api->il2cpp_field_get_value(entity, ctx.f_entity_data, &data);
-        if (!data && ctx.f_world_data) api->il2cpp_field_get_value(entity, ctx.f_world_data, &data);
+        api->il2cpp_field_get_value(entity, ctx.f_entity_data, &data);
         if (!data) continue;
         const std::string name = ClassNameOf(api, static_cast<CabbirdIl2CppObjectV1*>(data));
         if (name != "PlayerData" && name != "HeroData" && name != "PetData") continue;
@@ -464,7 +538,8 @@ CabbirdStatusV1 CABBIRD_CALL runtime_tick(void* user, const CabbirdIl2CppApiV1* 
             !api->il2cpp_method_get_param_count || !api->il2cpp_method_get_param ||
             !api->il2cpp_method_get_return_type || !api->il2cpp_class_get_parent ||
             !api->il2cpp_type_get_name || !api->il2cpp_free || !api->il2cpp_object_unbox ||
-            !api->il2cpp_field_get_type)
+            !api->il2cpp_field_get_type || !api->il2cpp_field_get_flags ||
+            !api->il2cpp_class_is_assignable_from)
             return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {}};
 
         if (!ctx->metadata_ok.load(std::memory_order_relaxed)) {
@@ -548,7 +623,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(
         StringView("nekohiko.no-skill-cd"),
         StringView("No Skill Cooldown"),
         StringView("NEKONIKO"),
-        StringView("1.0.0"),
+        StringView("1.0.1"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
