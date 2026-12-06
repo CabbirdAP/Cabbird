@@ -659,8 +659,9 @@ for bi = 1, box_count do
   local comma = (bi < box_count) and "," or ""
   out[#out + 1] = string.format(
     '    {"index": %d, "name": %s, "count": %d, "limit": %d}%s',
-    -- 游戏数据：小屋的名字，必须与游戏里的写法逐字一致，改了会对不上。
-    bi, json_str(box_names[bi] or ("奇波小屋 " .. bi)), box_used[bi] or 0, box_limit, comma
+    -- A house the game did not name gets a name made up by the plugin, so
+    -- it is written in English and is not the data of the game.
+    bi, json_str(box_names[bi] or ("Kibo House " .. bi)), box_used[bi] or 0, box_limit, comma
   )
 end
 out[#out + 1] = "  ],"

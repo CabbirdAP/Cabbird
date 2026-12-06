@@ -527,6 +527,22 @@ std::string FieldOf(const std::string& json, const char* key) {
     return json.substr(index, end == std::string::npos ? std::string::npos : end - index);
 }
 
+// The words of a code a script of the export gives back.
+//
+// A script says what it could not read by a code in English, for a script
+// has no words of the player.  The code is put into the words of the player
+// here, before it is written to the log.
+std::string ScriptErrorText(const sdk::Localizer& text, const std::string& code) {
+    if (code == "no-store")
+        return text.Text("export.script.no_store", "the store of the pets is not there");
+    if (code == "no-list")
+        return text.Text("export.script.no_list", "the list of the pets could not be read");
+    if (code == "no-context")
+        return text.Text("export.script.no_context",
+            "the list of the pets was asked for before the step that opens it ran");
+    return code;
+}
+
 // Makes the directory of a path, and the directories above it.
 bool MakeDirectory(const std::wstring& path) {
     auto index = path.find_first_of(L"\\/");
@@ -698,6 +714,18 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexc
         if (result.empty()) {
             SayRelease(c, "failed", c.text.Text("release.status.scan_empty",
                 "the scan gave nothing back"));
+            return Success();
+        }
+        // A script that could not read the warehouse says so by a code and
+        // not by the data, and the code is written to the log.
+        if (result.find('{') == std::string::npos) {
+            SayRelease(c, "failed", c.text.Text("release.status.scan_failed",
+                "the warehouse could not be read"));
+            if (c.core && c.core->log) {
+                const std::string detail =
+                    "KiboRelease: the warehouse could not be read: " + ScriptErrorText(c.text, result);
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+            }
             return Success();
         }
         std::vector<::homeinventory::release::Pet> pets;
@@ -1694,7 +1722,8 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
                     "the pets could not be read");
                 if (c.core && c.core->log) {
                     const std::string detail =
-                        "KiboRelease: the export failed: the pets could not be read: " + result;
+                        "KiboRelease: the export failed: the pets could not be read: " +
+                        ScriptErrorText(c.text, result);
                     c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
                                 StringView(detail));
                 }
@@ -1712,7 +1741,8 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
                     "the pets could not be read");
                 if (c.core && c.core->log) {
                     const std::string detail =
-                        "KiboRelease: the export failed: the pets could not be read: " + result;
+                        "KiboRelease: the export failed: the pets could not be read: " +
+                        ScriptErrorText(c.text, result);
                     c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
                                 StringView(detail));
                 }

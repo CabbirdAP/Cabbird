@@ -340,12 +340,11 @@ if type(L_PetStore) == "table" then
       local okN2, n2 = pcall(function() return L_PetStore:getPetBoxName(bi) end)
       if okN2 and type(n2) == "string" and #n2 > 0 then bname = n2 end
     end
-    -- The name of the house of the game, as it is written there, so
-    -- it is written as the numbers of its characters.
-    -- The name of the house of the game, as it is written there.  It is
-    -- the data of the game and not a text of the plugin.
-    -- 游戏数据：小屋的名字，必须与游戏里的写法逐字一致，改了会对不上。
-    box_names[bi] = bname or ("奇波小屋" .. bi .. "号")
+    -- A house the game did not name gets a name made up by the plugin, so
+    -- it is written in English and is not the data of the game.  The rules
+    -- match a house by a name the player chose, and a made-up name is
+    -- never one of them.
+    box_names[bi] = bname or ("Kibo House " .. bi)
   end
 end
 

@@ -1,8 +1,9 @@
 -- pet_batch.lua -- the export of the data of the player.
 --
 local c = package.loaded["__home_inv_ctx"]
--- 日志文字：只写进日志，界面上显示的话由插件自己本地化。
-if type(c) ~= "table" then return "缺少奇波导出上下文" end
+-- The words the script gives back are codes in English and not texts, for
+-- the plugin writes them to the log in the words of the player.
+if type(c) ~= "table" then return "no-context" end
 local raw_pets = c.raw_pets
 local total = #raw_pets
 if c.idx > total then return "done" end
@@ -30,8 +31,9 @@ for ri_idx = c.idx, limit do
         local box_raw = tonumber(p.box_id) or 0
         local box_idx = box_raw > 0 and math.floor(box_raw / 100) or 0
         local box_slot = box_raw > 0 and (box_raw % 100) or 0
-        -- 游戏数据：小屋的名字，必须与游戏里的写法逐字一致，改了会对不上。
-        local box_name = (box_idx > 0 and box_names[box_idx]) or (box_idx > 0 and ("奇波小屋 " .. box_idx) or "")
+        -- The name of a house the game did not name is made up here, by
+        -- the plugin and not by the game, so it is written in English.
+        local box_name = (box_idx > 0 and box_names[box_idx]) or (box_idx > 0 and ("Kibo House " .. box_idx) or "")
         if box_idx > 0 then box_used[box_idx] = (box_used[box_idx] or 0) + 1 end
 
         local is_lock = p.is_lock == true

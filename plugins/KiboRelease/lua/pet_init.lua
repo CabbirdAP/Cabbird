@@ -192,16 +192,18 @@ if type(L_PetStore) == "table" then
       local okN2, n2 = pcall(function() return L_PetStore:getPetBoxName(bi) end)
       if okN2 and type(n2) == "string" and #n2 > 0 then bname = n2 end
     end
-    -- 游戏数据：小屋的名字，必须与游戏里的写法逐字一致，改了会对不上。
-    box_names[bi] = bname or ("奇波小屋" .. bi .. "号")
+    -- A house the game did not name gets a name made up by the plugin, so
+    -- it is written in English and is not the data of the game.
+    box_names[bi] = bname or ("Kibo House " .. bi)
     box_used[bi] = 0
   end
 
   local raw_pets = {}
   local okAll, petList = pcall(function() return L_PetStore:getPetList() end)
   if not okAll or type(petList) ~= "table" then
-    -- 日志文字：只写进日志，界面上显示的话由插件自己本地化。
-    return "读取奇波列表失败：" .. tostring(petList)
+    -- A code in English: the plugin writes it to the log in the words of
+    -- the player.
+    return "no-list"
   end
   for _, p in pairs(petList) do
     if type(p) == "table" then raw_pets[#raw_pets + 1] = p end
@@ -233,5 +235,6 @@ if type(L_PetStore) == "table" then
   }
   return "ready"
 end
--- 日志文字：只写进日志，界面上显示的话由插件自己本地化。
-return "未找到奇波数据仓库"
+-- A code in English: the plugin writes it to the log in the words of the
+-- player.
+return "no-store"
