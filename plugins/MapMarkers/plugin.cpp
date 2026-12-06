@@ -1,9 +1,13 @@
 // MapMarkers -- 显示大地图上的标记，并按种类筛选。
 //
 // Derived from the Cabbird RarityScan plugin (AGPL-3.0-only, CabbirdAP/Cabbird).
-// The plugin reads the map's own node lists and shows what is on them. It never
-// collects anything and it never changes the game state: it only reads the map
-// data and moves the player.
+// The plugin reads the map's own node lists and shows what is on them. On the
+// request of the player it changes the state of the game as well: it moves the
+// player to a marker, asks the game to take the player to another map and
+// answers the question of the game for it, takes the player to the kibo eggs
+// and the daily chests and asks the game to pick them up and open them, and
+// puts the map of the game into the Lua of the game as a global for the time of
+// a pickup.
 //
 // The map keeps its markers in separate lists, one per kind. Which list holds
 // which kind is found by reading the lists themselves, so the list can be
@@ -715,10 +719,6 @@ struct Model {
     std::vector<Marker> markers;
     // The kibo eggs of the world.
     std::vector<Egg> eggs;
-    // How many places the daily chests can appear at, and how many of them
-    // have a chest at the moment.
-    std::uint32_t dailyPlaces{};
-    std::uint32_t dailyLive{};
     std::map<std::int32_t, KindState> kinds;
     // The targets the player traces in the game.
     std::vector<TracedTarget> traced;
@@ -5454,11 +5454,6 @@ void Publish(Context& c) {
     // The eggs are a kind of their own, and they are counted apart from the
     // goals of the map.
     model.kinds[kEggKind].count = static_cast<std::uint32_t>(c.eggs_.size());
-    // The daily chests are counted so that the player sees what the last scan
-    // found before the run is asked for.
-    model.dailyPlaces = static_cast<std::uint32_t>(c.dailyChests_.size());
-    for (const auto& chest : c.dailyChests_)
-        if (chest.pickable) ++model.dailyLive;
     {
         std::vector<Egg> eggs;
         eggs.reserve(c.eggs_.size());
@@ -6420,7 +6415,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                         ", " + std::to_string(marker.position.z));
                     c.ui->table_next_column(c.ui->user);
                     if (marker.hasProgress && marker.complete) {
-                        c.ui->text(c.ui->user, StringView(c.text.Text("state.done", "done")));
+                        c.ui->text(c.ui->user, StringView(c.text.Text("state.done", "Done")));
                     } else {
                         const std::string button = std::string(c.text.Text("action.teleport", "Teleport")) +
                             "##teleport" + std::to_string(marker.uid) + "_" + std::to_string(marker.kind);
@@ -6489,18 +6484,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             }
         }
 
-        // The places the chests of the day can appear at.  They are not in the
-        // list of the markers, for no chest stands at them yet; the run walks
-        // them when the map service lists no chest of the map.
-        if (model) {
-            const auto places = std::to_string(model->dailyPlaces);
-            const auto live = std::to_string(model->dailyLive);
-            const std::array<std::string_view, 2> arguments{places, live};
-            const auto label = c.text.Format("state.daily_chests",
-                "Daily chests: {0} places, {1} stand in the world now", arguments);
-            c.ui->text(c.ui->user, StringView(label));
-        }
-
         // The kibo eggs of the world.
         if (model && !model->eggs.empty()) {
             // The run that picks the eggs up, and the way to stop it.
@@ -6548,7 +6531,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     c.ui->table_next_row(c.ui->user);
                     cell(std::to_string(egg.id));
                     if (egg.complete) {
-                        cell(c.text.Text("state.done", "done"));
+                        cell(c.text.Text("state.done", "Done"));
                     } else if (egg.pickable) {
                         cell(c.text.Text("state.egg_live", "spawned now"));
                     } else {

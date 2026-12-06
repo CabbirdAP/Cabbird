@@ -35,7 +35,6 @@
     "plugin.description": "显示大地图上的标记，按种类筛选，并可逐个传送；奇波蛋单独成表，可一个接一个地拾取",
     "settings.current_map": "只显示我所在的地图",
     "settings.hide_done": "只看没完成的",
-    "state.daily_chests": "每日刷新宝箱：{0} 个候选点，{1} 个在世界中",
     "state.done": "已拾取",
     "state.egg_live": "本轮刷新",
     "state.egg_place": "刷新点",
