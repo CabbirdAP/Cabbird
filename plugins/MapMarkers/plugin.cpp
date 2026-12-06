@@ -32,6 +32,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -742,6 +743,12 @@ struct Context {
     const CabbirdUnityPlayerTeleportServiceV1* teleport{};
     Localizer text;
     ConfigSaveQueue saves;
+    // The settings are changed by the window, which is drawn on the render
+    // thread, and read by the scan on the game thread. The mutex keeps the
+    // map of the kinds whole while one side walks it and the other changes
+    // it: the game thread works on a copy, and the render thread changes the
+    // settings and queues the save under the same lock.
+    std::mutex settingsMutex_;
     Settings settings;
     Phase phase_{Phase::Stopped};
     std::string detail_;
@@ -900,7 +907,8 @@ struct Context {
     Egg placeTeleportTarget_{};
     // Whether the traced targets are read again.
     std::atomic<bool> tracedRequested{false};
-    std::int32_t worldId_{};
+    // The map the player is in is written by the scan and read by the window.
+    std::atomic<std::int32_t> worldId_{0};
     std::uint32_t mapId_{};
     // The lists whose system was not ready.
     std::vector<const char*> broken_;
@@ -917,6 +925,22 @@ struct Context {
     int retryIn_{};
     CabbirdGenerationHandleV1 window{};
 };
+
+// The settings as they are, for the game thread to work on a copy.
+Settings Snapshot(Context& c) {
+    std::scoped_lock lock(c.settingsMutex_);
+    return c.settings;
+}
+
+// A change to the settings, made by the window. The change and the saving
+// of it happen under the lock, so the worker is given the settings as they
+// are after the change and nothing in between.
+template <class Fn>
+void Change(Context& c, Fn&& change) {
+    std::scoped_lock lock(c.settingsMutex_);
+    change(c.settings);
+    c.saves.Queue(c.settings.to_json().dump());
+}
 
 bool Succeeded(const CabbirdStatusV1& status) {
     return status.code == CABBIRD_STATUS_V1_OK;
@@ -3118,8 +3142,8 @@ void ReadEggs(const Runtime& runtime, Context& c) {
                 Egg egg;
                 egg.id = id;
                 egg.objectId = id;
-                egg.mapId = c.worldId_;
-                egg.mapName = nameOf(c.worldId_);
+                egg.mapId = c.worldId_.load();
+                egg.mapName = nameOf(c.worldId_.load());
                 Vector3 place{};
                 std::int32_t refresh{};
                 std::int32_t world{};
@@ -4297,7 +4321,7 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                     marker.mapId = mapId;
                     // One node, under the guard. A node that faults is left
                     // out, and the rest of the list is still read.
-                    if (!ReadNodeGuarded(runtime, node, marker, c.worldId_)) continue;
+                    if (!ReadNodeGuarded(runtime, node, marker, c.worldId_.load())) continue;
                     // The game files a node under more than one kind, so the
                     // same node is read more than once.  It is kept once.
                     const auto identity = std::tuple<std::int32_t, std::int32_t, std::int32_t>{
@@ -5405,6 +5429,10 @@ std::string TracedSourceText(const Localizer& text, const char* source) {
 // ---------------------------------------------------------------------------
 
 void Publish(Context& c) {
+    // The settings are taken as they are at this moment. The scan and the
+    // window run on two threads, and the settings are walked from here on.
+    const auto settings = Snapshot(c);
+    const auto worldId = c.worldId_.load();
     Model model;
     model.phase = c.phase_;
     model.failure = c.detail_;
@@ -5423,12 +5451,12 @@ void Publish(Context& c) {
         for (const auto index : kWanted) if (index == marker.kind) { wanted = true; break; }
         if (!wanted) continue;
         // Only the map the player is in.
-        if (c.settings.currentMapOnly && c.worldId_ && marker.mapId != c.worldId_) continue;
+        if (settings.currentMapOnly && worldId && marker.mapId != worldId) continue;
         // Only the goals that are not finished.
-        if (c.settings.hideDone && marker.complete) continue;
+        if (settings.hideDone && marker.complete) continue;
         // Only the goals that are not finished yet.
-        const auto found = c.settings.enabled.find(marker.kind);
-        if (found != c.settings.enabled.end() && found->second == 0) continue;
+        const auto found = settings.enabled.find(marker.kind);
+        if (found != settings.enabled.end() && found->second == 0) continue;
         kept.push_back(marker);
     }
     model.total = static_cast<std::uint32_t>(kept.size());
@@ -5441,8 +5469,8 @@ void Publish(Context& c) {
     for (const auto& kind : kKinds) {
         KindState state;
         state.count = counts.count(kind.type) ? counts[kind.type] : 0;
-        const auto found = c.settings.enabled.find(kind.type);
-        state.enabled = found == c.settings.enabled.end() ? true : found->second != 0;
+        const auto found = settings.enabled.find(kind.type);
+        state.enabled = found == settings.enabled.end() ? true : found->second != 0;
         model.kinds[kind.type] = state;
     }
     // The eggs are a kind of their own, and they are counted apart from the
@@ -5458,12 +5486,12 @@ void Publish(Context& c) {
         eggs.reserve(c.eggs_.size());
         for (const auto& egg : c.eggs_) {
             // Only the map the player is in.
-            if (c.settings.currentMapOnly && c.worldId_ && egg.mapId != c.worldId_) continue;
+            if (settings.currentMapOnly && worldId && egg.mapId != worldId) continue;
             // Only the eggs that are not taken yet.
-            if (c.settings.hideDone && egg.complete) continue;
+            if (settings.hideDone && egg.complete) continue;
             // Only the eggs that are not taken yet.
-            const auto found = c.settings.enabled.find(kEggKind);
-            if (found != c.settings.enabled.end() && found->second == 0) continue;
+            const auto found = settings.enabled.find(kEggKind);
+            if (found != settings.enabled.end() && found->second == 0) continue;
             eggs.push_back(egg);
         }
         model.eggs = std::move(eggs);
@@ -5474,7 +5502,7 @@ void Publish(Context& c) {
         [&](const Marker& left, const Marker& right) {
             // The map the player is in comes first.
             const auto place = [&](std::int32_t mapId) {
-                return c.worldId_ && mapId == c.worldId_ ? 0 : 1;
+                return worldId && mapId == worldId ? 0 : 1;
             };
             const auto a = place(left.mapId);
             const auto b = place(right.mapId);
@@ -5664,7 +5692,7 @@ Walk Scan(const Runtime& runtime, Context& c) {
     // through the middle of the world, and that is the one that knows.
     {
         const auto worldId = CurrentWorldId(runtime);
-        if (worldId > 0) c.worldId_ = worldId;
+        if (worldId > 0) c.worldId_.store(worldId);
     }
     c.markers_.clear();
     // The nodes of the scan before are not used any more, so their handles
@@ -6177,32 +6205,32 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     "##kind" + std::to_string(kind.type);
                 int on = enabled ? 1 : 0;
                 if (c.ui->checkbox(c.ui->user, StringView(label), &on)) {
-                    c.settings.enabled[kind.type] = on;
+                    const int value = on;
+                    Change(c, [type = kind.type, value](Settings& settings) { settings.enabled[type] = value; });
                     c.publishRequested.store(true);
-                    c.saves.Queue(c.settings.to_json().dump());
                 }
             }
         }
 
         // Whether only the map the player is in is listed.
         {
-            int on = c.settings.currentMapOnly ? 1 : 0;
+            int on = Snapshot(c).currentMapOnly ? 1 : 0;
             if (c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.current_map",
                     "Only the map I am in")), &on)) {
-                c.settings.currentMapOnly = on != 0;
+                const int value = on;
+                Change(c, [value](Settings& settings) { settings.currentMapOnly = value != 0; });
                 c.publishRequested.store(true);
-                c.saves.Queue(c.settings.to_json().dump());
             }
         }
 
         // Whether the goals that are finished are left out.
         {
-            int on = c.settings.hideDone ? 1 : 0;
+            int on = Snapshot(c).hideDone ? 1 : 0;
             if (c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.hide_done",
                     "Only what is not finished")), &on)) {
-                c.settings.hideDone = on != 0;
+                const int value = on;
+                Change(c, [value](Settings& settings) { settings.hideDone = value != 0; });
                 c.publishRequested.store(true);
-                c.saves.Queue(c.settings.to_json().dump());
             }
         }
 
@@ -6244,7 +6272,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                         if (c.core && c.core->log) {
                             const std::string detail = "MapMarkers: a traced target of the map " +
                                 std::to_string(target.sceneId) + " was asked for, the player is in the map " +
-                                std::to_string(c.worldId_);
+                                std::to_string(c.worldId_.load());
                             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
                         }
                     }
