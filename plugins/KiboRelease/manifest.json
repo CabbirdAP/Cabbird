@@ -49,10 +49,6 @@
       "minVersion": 1
     },
     {
-      "id": "cabbird.unity.metadata",
-      "minVersion": 1
-    },
-    {
       "id": "cabbird.scheduler",
       "minVersion": 1
     }
@@ -62,7 +58,6 @@
     "ui-window",
     "configuration",
     "unity-il2cpp",
-    "unity-metadata",
     "scheduler"
   ]
 }

@@ -1,6 +1,7 @@
 -- pet_batch.lua -- the export of the data of the player.
 --
 local c = package.loaded["__home_inv_ctx"]
+-- 日志文字：只写进日志，界面上显示的话由插件自己本地化。
 if type(c) ~= "table" then return "缺少奇波导出上下文" end
 local raw_pets = c.raw_pets
 local total = #raw_pets
@@ -29,6 +30,7 @@ for ri_idx = c.idx, limit do
         local box_raw = tonumber(p.box_id) or 0
         local box_idx = box_raw > 0 and math.floor(box_raw / 100) or 0
         local box_slot = box_raw > 0 and (box_raw % 100) or 0
+        -- 游戏数据：小屋的名字，必须与游戏里的写法逐字一致，改了会对不上。
         local box_name = (box_idx > 0 and box_names[box_idx]) or (box_idx > 0 and ("奇波小屋 " .. box_idx) or "")
         if box_idx > 0 then box_used[box_idx] = (box_used[box_idx] or 0) + 1 end
 
@@ -151,7 +153,9 @@ for ri_idx = c.idx, limit do
         local work_status = tonumber(p.work_status) or 0
         local work_pause = p.work_pause == true
         local capacity_id = tonumber(p.capacity_id) or 0
-        local show_build_guid = tonumber(p.show_build_guid) or 0
+        -- The id of a building is sixty-four bits, and it is given as a text so
+  -- that it does not go through a float on the way out.
+  local show_build_guid = tostring(p.show_build_guid or "0")
         local in_home_hub = home_hub_set[guid] == true or work_status == 7
         if in_home_hub and not home_hub_set[guid] then
           home_hub_set[guid] = true

@@ -42,14 +42,30 @@ if not s.done and s.waiting and os.time() > (s.lastAnswer or 0) + 8 then
   s.code = -1
 end
 
+-- The request has a time of its own, and the time is over when it is up.
+--
+-- The budget of the request is twelve seconds and five for every group of
+-- ten pets.  The plugin waits a little longer than that, for the script is
+-- the one that says when the request is over.
+if not s.done and s.deadline and os.time() > s.deadline then
+  s.done = true
+  s.stage = "no-answer"
+  s.code = -1
+end
+
 -- The last answer that was a refusal is the one that is told, for the
 -- server gives one answer for the whole group.
+--
+-- The answer of a server that did not answer at all is -1, and it is not
+-- the same as an answer of 0.  The 0 that is worked out here is the
+-- refusal of nothing, and it must not hide the -1 of a timeout.
 local code = 0
 if type(s.failures) == "table" then
   for _, value in ipairs(s.failures) do
     if tonumber(value) and tonumber(value) ~= 0 then code = tonumber(value) end
   end
 end
+if s.code == -1 then code = -1 end
 s.code = code
 
 -- The parts of the state that are of use, joined by a bar.

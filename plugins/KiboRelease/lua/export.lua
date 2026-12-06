@@ -3,6 +3,7 @@
 local function json_str(s)
   s = tostring(s or "")
   s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", "\\r"):gsub("\n", "\\n"):gsub("\t", "\\t")
+  s = s:gsub("[%z\1-\31]", function(c) return string.format("\\u%04X", string.byte(c)) end)
   return '"' .. s .. '"'
 end
 

@@ -7,6 +7,7 @@ if type(c) ~= "table" or c.idx <= #c.raw_pets then return "" end
 local function json_str(s)
   s = tostring(s or "")
   s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", "\\r"):gsub("\n", "\\n"):gsub("\t", "\\t")
+  s = s:gsub("[%z\1-\31]", function(c) return string.format("\\u%04X", string.byte(c)) end)
   return '"' .. s .. '"'
 end
 
@@ -658,6 +659,7 @@ for bi = 1, box_count do
   local comma = (bi < box_count) and "," or ""
   out[#out + 1] = string.format(
     '    {"index": %d, "name": %s, "count": %d, "limit": %d}%s',
+    -- 游戏数据：小屋的名字，必须与游戏里的写法逐字一致，改了会对不上。
     bi, json_str(box_names[bi] or ("奇波小屋 " .. bi)), box_used[bi] or 0, box_limit, comma
   )
 end

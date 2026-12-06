@@ -100,19 +100,29 @@ cabbird_add_plugin(KiboRelease
 target_link_libraries(KiboRelease PRIVATE nlohmann_json::nlohmann_json)
 set(KIBORELEASE_LUA_DIR "${CMAKE_CURRENT_LIST_DIR}/../plugins/KiboRelease/lua")
 set(KIBORELEASE_LUA_HEADER "${CMAKE_CURRENT_BINARY_DIR}/KiboReleaseLuaScripts.hpp")
+# The list of the scripts is written once here, for the scripts that are put
+# into the header and the ones the header depends on are the same ones.
+set(KIBORELEASE_LUA_SCRIPTS
+    export.lua
+    pet_init.lua
+    pet_batch.lua
+    pet_finish.lua
+    release_scan.lua
+    release_do.lua
+    release_check.lua)
+string(JOIN "," KIBORELEASE_LUA_SCRIPT_NAMES ${KIBORELEASE_LUA_SCRIPTS})
+set(KIBORELEASE_LUA_DEPENDS "")
+foreach(script IN LISTS KIBORELEASE_LUA_SCRIPTS)
+    list(APPEND KIBORELEASE_LUA_DEPENDS "${KIBORELEASE_LUA_DIR}/${script}")
+endforeach()
 add_custom_command(
     OUTPUT "${KIBORELEASE_LUA_HEADER}"
     COMMAND ${CMAKE_COMMAND}
-            -DSOURCE_DIR=${KIBORELEASE_LUA_DIR}
-            -DOUTPUT=${KIBORELEASE_LUA_HEADER}
+            "-DSOURCE_DIR=${KIBORELEASE_LUA_DIR}"
+            "-DSCRIPT_NAMES=${KIBORELEASE_LUA_SCRIPT_NAMES}"
+            "-DOUTPUT=${KIBORELEASE_LUA_HEADER}"
             -P "${CMAKE_CURRENT_LIST_DIR}/EmbedPluginLua.cmake"
-    DEPENDS ${KIBORELEASE_LUA_DIR}/export.lua
-            ${KIBORELEASE_LUA_DIR}/pet_init.lua
-            ${KIBORELEASE_LUA_DIR}/pet_batch.lua
-            ${KIBORELEASE_LUA_DIR}/pet_finish.lua
-            ${KIBORELEASE_LUA_DIR}/release_scan.lua
-            ${KIBORELEASE_LUA_DIR}/release_do.lua
-            ${KIBORELEASE_LUA_DIR}/release_check.lua
+    DEPENDS ${KIBORELEASE_LUA_DEPENDS}
             "${CMAKE_CURRENT_LIST_DIR}/EmbedPluginLua.cmake"
             "${CMAKE_CURRENT_LIST_DIR}/EmbedBytes.cmake"
     COMMENT "Embedding the Lua scripts of KiboRelease"

@@ -5,8 +5,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <map>
-#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -118,21 +118,24 @@ std::map<int, const Pet*> FastestMounts(const std::vector<Pet>& pets) {
 // The first pets are the seeds of the lines of the evolution, and the whole
 // line of a seed is kept.  The lines are the ones of the wiki of the game,
 // and the forms of a line are one after the other.
-const std::set<int>& StarterForms() {
-    static const std::set<int> kForms = {
-        500020, 500021, 500022,   // the little snow wolf
-        500244, 500245, 500246,   // the fire ox
-        500258, 500259, 500260,   // the sprout fox
-        500261, 500262, 500263,   // the beaver
-        500072,                   // the wolf, which has no line of its own
-        500356,                   // the wolf that came down, which has none either
-    };
-    return kForms;
-}
+//
+// The list is a constant of the program and not a thing that is made the
+// first time it is asked for, for the program is made without the guard of
+// the threads and a thing that is made then is made twice at once.
+constexpr std::array<int, 14> kStarterForms = {
+    500020, 500021, 500022,   // the little snow wolf
+    500244, 500245, 500246,   // the fire ox
+    500258, 500259, 500260,   // the sprout fox
+    500261, 500262, 500263,   // the beaver
+    500072,                   // the wolf, which has no line of its own
+    500356,                   // the wolf that came down, which has none either
+};
 
 // Whether the pet is of a line of the first pets of the game.
 bool IsStarter(const Pet& pet) {
-    return StarterForms().count(pet.petId) > 0;
+    for (const auto form : kStarterForms)
+        if (form == pet.petId) return true;
+    return false;
 }
 
 }  // namespace
@@ -226,6 +229,7 @@ void Config::from_json(const std::string& text) {
     readBool("exemptByKeyword", exemptByKeyword);
     readList("exemptKeywords", exemptKeywords);
     readBool("protectStarters", protectStarters);
+    readNumber("minGradeRank", minGradeRank);
     readBool("protectSSDim", protectSSDim);
     readBool("protectDoubleS", protectDoubleS);
     readNumber("minNonInnateGoldGenes", minNonInnateGoldGenes);
@@ -270,6 +274,10 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     // The game itself says that the pet cannot be given away, and the game
     // is the one who knows.
     if (pet.canNotRelease) reasons.push_back({"release.reason.game_says_no", {}});
+    // Something about the pet could not be read.  A pet that may be in use
+    // or may be of a rare kind is not given away, for the game is the one
+    // that lets a rare kind go and nothing brings it back.
+    if (pet.uncertain) reasons.push_back({"release.reason.uncertain", {}});
     // The forms the player has said to keep.  The number of the form is
     // the one that tells, for the name of a pet of the game is written with
     // the mark of its quality before it, and the same form is the same
@@ -333,6 +341,12 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
                                 {std::to_string(config.matchedTalentLaborTopN), label}});
         else if (config.protectMatchedLv3Talent)
             reasons.push_back({"release.reason.talent", {label}});
+        else
+            // The protection of the talent is off: the pet is not free of
+            // the talent, it is still a good fodder, and it goes to the
+            // fodder and not to the pets that are free to go away.
+            optional.push_back({"release.reason.talent_unprotected",
+                                {std::to_string(config.matchedTalentLaborTopN), label}});
     }
     if (pet.mountSpeed > 0) {
         if (pet.speed >= config.minMountSpeedCoeff)
@@ -349,7 +363,6 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     }
 
     // The third level: the pet may be given away, but it is of some use.
-    if (gold.size() == 1) reasons.push_back({"release.reason.one_gold", {}});
     for (const auto level : pet.comprehensionLevels)
         if (level == 7) { reasons.push_back({"release.reason.one_s", {}}); break; }
     for (const auto& text : optional) reasons.emplace_back(text);
@@ -358,6 +371,12 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
         return verdict;
     }
 
+    // The fourth level: the pet is of no use and may be given away.
+    //
+    // A pet with a single gold word is of no use, for the words that are
+    // worth keeping come in more than one, and one is not worth keeping.
+    // The note of it is kept, for the player is to see why the pet is here.
+    if (gold.size() == 1) reasons.push_back({"release.reason.one_gold", {}});
     verdict.tier = Tier::SafeRelease;
     return verdict;
 }
@@ -392,9 +411,11 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                 if (left.grade != right.grade) return left.grade > right.grade;
                 return left.lv > right.lv;
             };
+            // The best one of the species is the one that is kept, so the
+            // one that is better than the one that is kept takes its place.
             std::size_t best = group.second.front();
             for (const auto index : group.second)
-                if (better(pets[best], pets[index])) best = index;
+                if (better(pets[index], pets[best])) best = index;
             verdicts[best].tier = Tier::HardProtect;
             verdicts[best].reasons.push_back({"release.reason.last_of_species", {}});
         }

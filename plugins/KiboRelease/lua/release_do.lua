@@ -27,6 +27,8 @@ local GROUP = 10
 -- the state of the one before it is of no use, and the number of the pets
 -- that were sent before it would keep the new ones from being sent.
 local function fresh()
+  -- 状态里只有数字和文字，没有游戏里的东西：状态是留在游戏的已加载的
+  -- 包里的，插件走了它还在，而游戏里的东西已经没有了。
   local s = {
     done = false, code = 0, count = 0, asked = 0, sent = 0,
     answers = {}, failures = {}, done_texts = {}, group = GROUP, waiting = false
@@ -50,15 +52,12 @@ end
 -- The way of the game that gives a pet away.  It is found once and kept,
 -- for the check of the answer needs it too.
 local function manager()
-  local s = state()
-  if s.manager ~= nil then return s.manager end
   local okWorld, world = pcall(function()
     return CS.Lens.Gameplay.Modules.Azur.AzurWorld
   end)
   if not okWorld or world == nil then return nil end
   local okMgr, found = pcall(function() return world.petMgr end)
   if not okMgr or found == nil then return nil end
-  s.manager = found
   return found
 end
 
@@ -79,21 +78,45 @@ package.loaded[SEND] = function()
   for index = s.sent + 1, math.min(s.sent + s.group, #s.ids) do
     group[#group + 1] = s.ids[index]
   end
+  -- The state of this request, for the answer of the server may come
+  -- late.  A late answer belongs to the request that asked for it, and
+  -- not to the one that is running now.
+  local mine = s
   local ok, err = pcall(function()
     mgr:ReqRemovePet(group, function(errorCode, rspData)
       local t = package.loaded[KEY]
       if type(t) ~= "table" then return end
+      if t ~= mine then return end
       local code = tonumber(errorCode) or 0
       t.answers[#t.answers + 1] = code
+      if code == 10557 then
+        -- The server takes fewer pets at a time than was asked.  Not one of
+        -- them is given away, so the number that was sent is not moved on,
+        -- and the group is made smaller and the same pets are asked for
+        -- again.
+        -- The group that was asked for is the one that is halved, for
+        -- the limit of the group may be bigger than the group that was
+        -- really sent.
+        local smaller = math.floor(#group / 2)
+        if smaller < 1 then smaller = 1 end
+        if smaller < #group then
+          t.group = smaller
+        else
+          -- The group is one pet already and the server still will not
+          -- have it, so this pet is left alone.
+          t.sent = t.sent + #group
+          t.failures = t.failures or {}
+          t.failures[#t.failures + 1] = code
+        end
+        t.waiting = false
+        t.lastAnswer = os.time()
+        say({ "release_do: the group is too big", tostring(code), "sent", tostring(t.sent),
+              "of", tostring(t.asked) })
+        return
+      end
       if code ~= 0 then
         t.failures = t.failures or {}
         t.failures[#t.failures + 1] = code
-        -- The server takes fewer pets at a time than was asked, so the group
-        -- is made smaller for the next time.
-        if code == 10557 and t.group > 1 then
-          t.group = math.floor(t.group / 2)
-          if t.group < 1 then t.group = 1 end
-        end
       else
         t.count = t.count + #group
         -- The ids of the pets that are gone, as they are written, for the

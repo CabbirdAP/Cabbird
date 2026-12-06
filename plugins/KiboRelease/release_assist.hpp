@@ -117,6 +117,10 @@ struct Pet final {
     bool isSpecial{};
     // The game itself says that the pet cannot be given away.
     bool canNotRelease{};
+    // Whether something about the pet could not be read.  A pet of which
+    // something is not known may be in use or may be of a rare kind, and
+    // such a pet is never given away.
+    bool uncertain{};
     int special{};
     int mountSpeed{};
     int speed{};
@@ -124,7 +128,9 @@ struct Pet final {
     std::string boxName;
     int ranchBlockId{};
     int workBuildId{};
-    int showBuildGuid{};
+    // The id of the building a pet is shown on is sixty-four bits, for
+    // it is the id of a building of the game.
+    std::uint64_t showBuildGuid{};
     bool inHomeHub{};
     // The level of every comprehension of the pet.
     std::vector<int> comprehensionLevels;
