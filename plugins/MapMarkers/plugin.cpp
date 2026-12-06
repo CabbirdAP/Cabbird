@@ -220,6 +220,16 @@ bool ReadBool(const Runtime& runtime, Object* object, const char* name, bool& ou
     return true;
 }
 
+bool ReadInt64(const Runtime& runtime, Object* object, const char* name, std::int64_t& out) {
+    if (!object) return false;
+    auto* field = runtime.FindField(runtime.Functions().il2cpp_object_get_class(object), name);
+    if (!field) return false;
+    if (runtime.TypeName(runtime.Functions().il2cpp_field_get_type(field)) != "System.Int64") return false;
+    if (runtime.Functions().il2cpp_field_get_flags(field) & 0x10u) return false;
+    runtime.Functions().il2cpp_field_get_value(object, field, &out);
+    return true;
+}
+
 bool ReadVector(const Runtime& runtime, Object* object, const char* name, Vector3& out) {
     if (!object) return false;
     auto* field = runtime.FindField(runtime.Functions().il2cpp_object_get_class(object), name);
@@ -1671,9 +1681,8 @@ bool ServerPosition(const Runtime& runtime, Object* map, std::int32_t id, Vector
     auto* hasField = runtime.FindField(dataClass, "hasBornPositionSet");
     auto* positionField = runtime.FindField(dataClass, "bornPosition");
     if (!hasField || !positionField) return false;
-    std::uint8_t has{};
-    api.il2cpp_field_get_value(data, hasField, &has);
-    if (!has) return false;
+    bool has{};
+    if (!ReadBool(runtime, data, "hasBornPositionSet", has) || !has) return false;
     const auto* getPosition = runtime.FindMethodBySignature(dataClass, "get_bornPosition", {});
     if (!getPosition) return false;
     return StructValue(runtime, getPosition, data, out);
@@ -1927,8 +1936,8 @@ bool EggServerPosition(const Runtime& runtime, Context& c, Object* map, std::int
         Note(c, "the data of the object " + std::to_string(id) + " does not hold a place");
         return false;
     }
-    std::uint8_t has{};
-    api.il2cpp_field_get_value(data, has_field, &has);
+    bool has{};
+    ReadBool(runtime, data, "hasBornPositionSet", has);
     if (!has) {
         Note(c, "the data of the object " + std::to_string(id) + " does not know where it is");
         return false;
@@ -1952,17 +1961,8 @@ bool ServerState(const Runtime& runtime, Object* map, std::int32_t id,
     void* arguments[]{&id};
     Object* data{};
     if (!Invoke(runtime, method, map, arguments, data) || !data) return false;
-    auto* dataClass = api.il2cpp_object_get_class(data);
-    auto* completeField = runtime.FindField(dataClass, "complete");
-    auto* activeField = runtime.FindField(dataClass, "active");
-    if (!completeField || !activeField) return false;
-    std::uint8_t isComplete{};
-    std::uint8_t isActive{};
-    api.il2cpp_field_get_value(data, completeField, &isComplete);
-    api.il2cpp_field_get_value(data, activeField, &isActive);
-    complete = isComplete != 0;
-    active = isActive != 0;
-    return true;
+    // The flags of the object, read as the booleans they are.
+    return ReadBool(runtime, data, "complete", complete) && ReadBool(runtime, data, "active", active);
 }
 
 // Whether the object was taken.
@@ -2313,16 +2313,18 @@ std::string RewardText(const Runtime& runtime, Object* message) {
         void* arguments[]{&at};
         Object* item{};
         if (!Invoke(runtime, itemMethod, list, arguments, item) || !item) continue;
-        auto* itemClass = api.il2cpp_object_get_class(item);
-        std::uint32_t number = 0;
-        std::uint32_t kind = 0;
-        std::uint32_t amount = 0;
-        auto* numberField = runtime.FindField(itemClass, "itemId");
-        auto* kindField = runtime.FindField(itemClass, "itemType");
-        auto* amountField = runtime.FindField(itemClass, "itemNum");
-        if (numberField) api.il2cpp_field_get_value(item, numberField, &number);
-        if (kindField) api.il2cpp_field_get_value(item, kindField, &kind);
-        if (amountField) api.il2cpp_field_get_value(item, amountField, &amount);
+        // The numbers of a thing are properties of the protocol object, and
+        // every one of them is a number without a sign. The getter is asked
+        // for by the kind it answers with, so nothing else is read.
+        const auto read = [&](const char* getter) -> std::uint32_t {
+            const auto* method = Member(runtime, item, getter, {}, "System.UInt32");
+            std::uint32_t value{};
+            if (method) Value(runtime, method, item, nullptr, value);
+            return value;
+        };
+        const auto number = read("get_itemid");
+        const auto kind = read("get_itemtype");
+        const auto amount = read("get_itemnum");
         if (!text.empty()) text += ", ";
         text += "thing " + std::to_string(number) + " of the kind " + std::to_string(kind) +
             " times " + std::to_string(amount);
@@ -2438,15 +2440,12 @@ std::string ServerStateText(const Runtime& runtime, Object* map, std::int32_t id
     if (!Invoke(runtime, getData, map, arguments, data) || !data) return "the server knows nothing of it";
     const auto& api = runtime.Functions();
     auto* dataClass = api.il2cpp_object_get_class(data);
-    std::uint8_t active = 0;
-    std::uint8_t complete = 0;
+    bool active = false;
+    bool complete = false;
     std::int64_t lastTime = 0;
-    auto* activeField = runtime.FindField(dataClass, "active");
-    auto* completeField = runtime.FindField(dataClass, "complete");
-    auto* timeField = runtime.FindField(dataClass, "lastInteractTime");
-    if (activeField) api.il2cpp_field_get_value(data, activeField, &active);
-    if (completeField) api.il2cpp_field_get_value(data, completeField, &complete);
-    if (timeField) api.il2cpp_field_get_value(data, timeField, &lastTime);
+    ReadBool(runtime, data, "active", active);
+    ReadBool(runtime, data, "complete", complete);
+    ReadInt64(runtime, data, "lastInteractTime", lastTime);
     std::string state;
     auto* stateField = runtime.FindField(dataClass, "stateData");
     if (stateField) {
@@ -4514,10 +4513,8 @@ bool EggCandidatePosition(const Runtime& runtime, std::int32_t id, std::int32_t&
     if (!Invoke(runtime, getData, nullptr, arguments, row) || !row) return false;
     const auto& api = runtime.Functions();
     auto* rowClass = api.il2cpp_object_get_class(row);
-    auto* offsetField = runtime.FindField(rowClass, "rowOffset");
     std::int32_t offset{};
-    if (offsetField) api.il2cpp_field_get_value(row, offsetField, &offset);
-    if (!offset) return false;
+    if (!ReadInt(runtime, row, "rowOffset", offset) || !offset) return false;
     const auto* getGroup = runtime.FindMethodBySignature(rowClass, "get_groupId", {});
     const auto* getScene = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row), "get_sceneId", {});
     const auto* getPosition = runtime.FindMethodBySignature(api.il2cpp_object_get_class(row), "get_position", {});
@@ -4587,15 +4584,12 @@ bool EggDynamicData(const Runtime& runtime, Object* map, std::int32_t id, Vector
     void* arguments[]{&id};
     Object* data{};
     if (!Invoke(runtime, method, map, arguments, data) || !data) return false;
-    auto* dataClass = api.il2cpp_object_get_class(data);
-    auto* placeField = runtime.FindField(dataClass, "pos");
-    auto* refreshField = runtime.FindField(dataClass, "dynamicRefreshPosId");
-    auto* cityField = runtime.FindField(dataClass, "mapId");
-    if (!placeField || !refreshField) return false;
-    api.il2cpp_field_get_value(data, placeField, &place);
-    api.il2cpp_field_get_value(data, refreshField, &refresh);
-    if (cityField) api.il2cpp_field_get_value(data, cityField, &city);
-    return true;
+    // The data is a value type of the table of the map, boxed by the game.
+    // Its fields are read through the checked readers, so a field that is
+    // not the kind of value the plugin expects is not read at all.
+    return ReadVector(runtime, data, "pos", place) &&
+        ReadInt(runtime, data, "dynamicRefreshPosId", refresh) &&
+        ReadInt(runtime, data, "mapId", city);
 }
 
 template <class Fn>
