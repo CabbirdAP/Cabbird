@@ -716,13 +716,13 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexc
             return Success();
         }
         // The data of the homestead is not always there.  The pets that are
-        // at work in it are then not seen.  The game is the one that refuses
-        // them, for the game knows, so the pets are not held back for it.
-        // It is written down, for it is a thing that is worth knowing.
+        // at work in it are then not seen, and the scan marks every pet as
+        // uncertain, so none of them is given away.  It is written down as
+        // well, for it is a thing that is worth knowing.
         if (FieldOf(result, "home_read") == "false" && c.core && c.core->log) {
             const std::string detail =
-                "KiboRelease: the data of the homestead could not be read, and the pets "
-                "that are at work in it are not seen";
+                "KiboRelease: the data of the homestead could not be read, and no pet is "
+                "given away until it is";
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
         }
         c.releaseTables = tables;
@@ -765,6 +765,26 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexc
                 const std::string line = "KiboRelease: the reason " + entry.first + " holds " +
                     std::to_string(entry.second) + " pets";
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
+            }
+            // What could not be read, and how many pets are held back for
+            // it.  A player who sees that every pet is protected finds the
+            // field that was not read here.
+            std::map<std::string, std::size_t> byField;
+            std::size_t unread = 0;
+            for (const auto& pet : c.releasePets) {
+                if (!pet.uncertain) continue;
+                ++unread;
+                for (const auto& field : pet.uncertainReasons) ++byField[field];
+            }
+            if (unread != 0) {
+                const std::string line = "KiboRelease: " + std::to_string(unread) +
+                    " pets are held back because something about them could not be read";
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(line));
+                for (const auto& entry : byField) {
+                    const std::string why = "KiboRelease: the field " + entry.first +
+                        " was not read on " + std::to_string(entry.second) + " pets";
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(why));
+                }
             }
         }
         return Success();
