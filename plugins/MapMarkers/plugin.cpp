@@ -5626,47 +5626,95 @@ bool TransferToOtherMap(const Runtime& runtime, Context& c, const Marker& marker
     return yes;
 }
 
+// The pages of the game that have a button of confirmation.
+//
+// The dump names every class that declares OnClick_Confirm with no
+// argument, and every one of them is a page of the game except the module
+// of the common tip, which is not a page and is not among the pages the
+// manager of the game lists. The dump does not say which page the game
+// shows before it sends the request of a transfer to the server. The big
+// map hands the words of that question to a common tip, so the common tip
+// is the first one here, but that is a reading of the names and not a thing
+// seen in the game.
+//
+// The list holds every page with the button on purpose: the plugin answered
+// the first page with the button before, and a page that is left out here is
+// a question the transfer stops at. Which page it really is has to be seen
+// in the game before the list is made shorter. The log says the page that was
+// answered.
+constexpr const char* kConfirmPages[][2] = {
+    {"Lens.Gameplay.UI", "PageCommonTip"},
+    {"Lens.Gameplay.UI", "PageCommonTipCost"},
+    {"Lens.Gameplay.UI", "PagePreUnlockConfirm"},
+    {"Lens.Gameplay.UI", "PageHomeCollectionTypeSelect"},
+    {"Lens.Gameplay.UI", "PageHeroTalentAutoFill"},
+    {"Lens.Gameplay.UI", "PageMultiTeamHubNestCoopSortFilter"},
+    {"Lens.Gameplay.UI", "PageDieDieLePauseTip"},
+    {"Lens.Gameplay.UI", "PageRandomChestReward"},
+    {"Lens.Gameplay.UI.PetDuelArena", "pagePetDuelExit"},
+    {"Azur.Gameplay.UI", "PageNestTeamSetting"},
+};
+
+// Whether a page is one of the pages that have a button of confirmation.
+//
+// A page that is derived from one of them has the button too.
+bool IsConfirmPage(const Runtime& runtime, Class* pageClass) {
+    if (!pageClass) return false;
+    for (const auto& candidate : kConfirmPages) {
+        auto* klass = runtime.FindClassAnyImage(candidate[0], candidate[1]);
+        if (klass && runtime.Functions().il2cpp_class_is_assignable_from(klass, pageClass)) return true;
+    }
+    return false;
+}
+
 // The question of the game is answered.
 //
 // The game asks the player before it sends the request to the server. The
 // question is a page of the game, and its button of confirmation is pressed
-// here.
+// here. Only a page of the list above is asked, so a question of another
+// kind is not answered for the player.
 bool AnswerTheQuestion(const Runtime& runtime, Context& c) {
     auto* managerClass = runtime.FindClassAnyImage("Azur.Gameplay.UI", "UIManager");
     if (!managerClass) return false;
     const auto* getAll = runtime.FindMethod(managerClass, "GetAllPages", 1);
     if (!getAll) return false;
     const auto& api = runtime.Functions();
-    // The game keeps its pages in two groups.
+    // The game keeps its pages in groups.
     for (std::int32_t group = 0; group < 2; ++group) {
         auto value = group;
         void* arguments[]{&value};
         Object* list{};
         if (!Invoke(runtime, getAll, nullptr, arguments, list) || !list) continue;
-        auto* listClass = api.il2cpp_object_get_class(list);
-        // The pages of the group.
+        // The list is read through its two fields, as the game itself keeps
+        // it. Both are asked for the kind they are: the count is a number,
+        // and the items are an array of the pages of the game. The elements
+        // are taken through the reader that checks the length of the array.
         std::int32_t size{};
         Object* items{};
+        auto* listClass = api.il2cpp_object_get_class(list);
         if (auto* field = runtime.FindField(listClass, "_size")) {
-            api.il2cpp_field_get_value(list, field, &size);
+            if (runtime.TypeName(api.il2cpp_field_get_type(field)) == "System.Int32")
+                api.il2cpp_field_get_value(list, field, &size);
         }
         if (auto* field = runtime.FindField(listClass, "_items")) {
-            api.il2cpp_field_get_value(list, field, &items);
+            const auto type = runtime.TypeName(api.il2cpp_field_get_type(field));
+            if (type.size() > 2 && type.compare(type.size() - 2, 2, "[]") == 0 &&
+                type.compare(0, type.size() - 2, "Azur.Gameplay.UI.Page") == 0)
+                api.il2cpp_field_get_value(list, field, &items);
         }
         if (!items || size <= 0) continue;
-        const auto* base = reinterpret_cast<const std::uint8_t*>(items) +
-                           api.il2cpp_array_object_header_size();
         for (std::int32_t index = 0; index < size; ++index) {
             Object* page{};
-            std::memcpy(&page, base + static_cast<std::size_t>(index) * sizeof(void*), sizeof(page));
-            if (!page) continue;
+            if (!runtime.ArrayReferenceAt(items, static_cast<std::uint32_t>(index), &page) || !page) continue;
             auto* pageClass = api.il2cpp_object_get_class(page);
+            if (!IsConfirmPage(runtime, pageClass)) continue;
             const auto* confirm = runtime.FindMethod(pageClass, "OnClick_Confirm", 0);
             if (!confirm) continue;
             Object* result{};
             if (!Invoke(runtime, confirm, page, nullptr, result)) continue;
             if (c.core && c.core->log) {
-                const std::string detail = "MapMarkers: the question of the game was answered";
+                const auto name = runtime.TypeName(api.il2cpp_class_get_type(pageClass));
+                const std::string detail = "MapMarkers: the question of the game was answered on the page " + name;
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
             }
             return true;
