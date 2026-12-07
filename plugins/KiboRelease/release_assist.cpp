@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace homeinventory::release {
+namespace cabbird::plugins::kibo_release {
 namespace {
 
 // The work of the home, by the first four digits of the talent.
@@ -215,10 +215,15 @@ void Config::from_json(const std::string& text) {
         for (const auto& item : *found)
             if (item.is_number_integer()) out.push_back(item.get<int>());
     };
-    const auto readNumber = [&document](const char* key, int& out) {
+    const auto readNumber = [&document](const char* key, int& out, int minimum, int maximum) {
         const auto found = document.find(key);
         if (found == document.end() || !found->is_number_integer()) return;
-        out = found->get<int>();
+        if (found->is_number_unsigned())
+            out = static_cast<int>(std::clamp(found->get<std::uint64_t>(),
+                static_cast<std::uint64_t>(minimum), static_cast<std::uint64_t>(maximum)));
+        else
+            out = static_cast<int>(std::clamp(found->get<std::int64_t>(),
+                static_cast<std::int64_t>(minimum), static_cast<std::int64_t>(maximum)));
     };
     const auto readBool = [&document](const char* key, bool& out) {
         const auto found = document.find(key);
@@ -229,14 +234,14 @@ void Config::from_json(const std::string& text) {
     readBool("exemptByKeyword", exemptByKeyword);
     readList("exemptKeywords", exemptKeywords);
     readBool("protectStarters", protectStarters);
-    readNumber("minGradeRank", minGradeRank);
+    readNumber("minGradeRank", minGradeRank, 1, 9);
     readBool("protectSSDim", protectSSDim);
     readBool("protectDoubleS", protectDoubleS);
-    readNumber("minNonInnateGoldGenes", minNonInnateGoldGenes);
-    readNumber("laborTopN", laborTopN);
+    readNumber("minNonInnateGoldGenes", minNonInnateGoldGenes, 1, 50);
+    readNumber("laborTopN", laborTopN, 1, 50);
     readBool("protectMatchedLv3Talent", protectMatchedLv3Talent);
-    readNumber("matchedTalentLaborTopN", matchedTalentLaborTopN);
-    readNumber("minMountSpeedCoeff", minMountSpeedCoeff);
+    readNumber("matchedTalentLaborTopN", matchedTalentLaborTopN, 1, 50);
+    readNumber("minMountSpeedCoeff", minMountSpeedCoeff, 100, 20000);
     readBool("protectFastestPerMount", protectFastestPerMount);
     readBool("keepOnePerSpecies", keepOnePerSpecies);
     readNumbers("whitelistSpeciesIds", whitelistSpeciesIds);
@@ -423,4 +428,4 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
     return verdicts;
 }
 
-}  // namespace homeinventory::release
+}  // namespace cabbird::plugins::kibo_release

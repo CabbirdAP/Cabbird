@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 
-namespace homeinventory::release {
+namespace cabbird::plugins::kibo_release {
 namespace {
 
 using Json = nlohmann::json;
@@ -67,9 +67,10 @@ void ReadNameMap(const Json& value, std::vector<std::pair<int, std::string>>& ou
 }  // namespace
 
 bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
-               std::string& error) {
+               std::string& playerUid, std::string& error) {
     pets.clear();
     tables = Tables{};
+    playerUid.clear();
     error.clear();
     Json document;
     try {
@@ -80,6 +81,17 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
     }
     if (!document.is_object()) {
         error = "the scan is not an object";
+        return false;
+    }
+    const auto uid = document.find("player_uid");
+    if (uid == document.end() || !uid->is_string()) {
+        error = "the scan has no account identity";
+        return false;
+    }
+    playerUid = uid->get<std::string>();
+    if (playerUid.empty() || playerUid.size() > 20 || playerUid == "0" ||
+        !std::all_of(playerUid.begin(), playerUid.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        error = "the scan account identity is invalid";
         return false;
     }
     const auto list = document.find("pets");
@@ -168,4 +180,4 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
 
 std::size_t ScanCount(const std::vector<Pet>& pets) { return pets.size(); }
 
-}  // namespace homeinventory::release
+}  // namespace cabbird::plugins::kibo_release

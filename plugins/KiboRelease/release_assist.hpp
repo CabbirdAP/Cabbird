@@ -23,7 +23,7 @@
 #include <string_view>
 #include <vector>
 
-namespace homeinventory::release {
+namespace cabbird::plugins::kibo_release {
 
 // What the rules say of a pet.
 enum class Tier {
@@ -197,4 +197,4 @@ extern const std::size_t kStarterCount;
 std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                               const std::vector<Pet>& pets);
 
-}  // namespace homeinventory::release
+}  // namespace cabbird::plugins::kibo_release

@@ -6,7 +6,7 @@
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "entry": "plugin.dll",
-  "description": "Gives the pets of the warehouse that are safe away, through the way of the game itself, and writes the bag, the homestead and the pets of the player down as JSON.",
+  "description": "Releases warehouse pets using safety rules and exports inventory and home data as JSON.",
   "api": {
     "major": 1,
     "minMinor": 0,
@@ -46,10 +46,14 @@
     },
     {
       "id": "cabbird.unity.il2cpp",
-      "minVersion": 1
+      "minVersion": 2
     },
     {
       "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.game-lifecycle",
       "minVersion": 1
     }
   ],

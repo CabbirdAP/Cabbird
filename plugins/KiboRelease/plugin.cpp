@@ -1,27 +1,15 @@
-// plugin.cpp -- the export of the pets and the goods of the player.
-//
-// The game keeps its own stores in its Lua: the bag of the player, the house
-// of the farm, the store of the pets and the tables that name them.  The
-// scripts of the export read those stores and write the data down as JSON,
-// and they are run in the Lua of the game through its own manager.
-//
-// The work of the plugin is small: it runs the scripts, one step per frame,
-// and it writes down what they give back.  The scripts are the ones of the
-// AzurLua mod "home.inventory", unchanged.
-//
-// DOMAIN: every call of the game runs inside the game's own thread, through
-// the runtime callback of the host.  The window is another thread, and the
-// two do not touch the same things: the game domain publishes a picture of
-// the warehouse and the window tells it what it wants.  Nothing is held
-// under a lock, for a picture is never changed once it is published.
+// Native warehouse scanning, release rules and inventory export.
+// Game publishes immutable snapshots; Render sends typed requests. All file
+// writes run on Worker, and no plugin source is evaluated in the game VM.
 
 #include "cabbird/plugin_support/automation.hpp"
+#include "cabbird/plugin_support/inventory_native.hpp"
+#include "cabbird/plugin_support/inventory_release.hpp"
 #include "cabbird/sdk/cabbird_sdk.h"
 #include "cabbird/sdk/cpp.hpp"
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/config_save_queue.hpp"
-
-#include "KiboReleaseLuaScripts.hpp"
+#include "cabbird/sdk/services/game_lifecycle.h"
 
 #include "release_assist.hpp"
 #include "release_scan.hpp"
@@ -47,14 +35,15 @@
 namespace {
 namespace sdk = cabbird::sdk;
 using namespace cabbird::plugins;
-using namespace cabbird::plugins::automation;
+namespace inventory = cabbird::plugins::inventory;
+using NativeRuntime = cabbird::plugins::native::Runtime;
+using cabbird::plugins::automation::WindowFrame;
 using sdk::Host;
 using sdk::StringView;
 using sdk::Succeeded;
 
 constexpr auto kId = "cabbird.kibo-release";
 constexpr auto kName = "Kibo Release";
-constexpr auto kLuaManager = "Lens.Framework.Managers.LuaManager";
 
 // The document of the settings of the plugin.
 constexpr auto kConfig = "settings";
@@ -184,6 +173,7 @@ struct ReleaseRow final {
 struct ReleaseView final {
     // Grows every time the picture is made again.
     std::uint64_t generation{};
+    std::uint64_t rulesVersion{};
     // Every pet of the warehouse, and not only the ones that are shown.
     std::vector<ReleaseRow> rows;
     // How many pets of the warehouse there are in every tier.
@@ -203,7 +193,7 @@ struct ReleaseView final {
 // game thread.  It says what it wants and the game thread does it.
 struct WindowAsk final {
     // The rules of the release assistant as the player left them.
-    ::homeinventory::release::Config rules;
+    ::cabbird::plugins::kibo_release::Config rules;
     // Grows every time the rules change.
     std::uint64_t rulesVersion{};
     // The settings of the export.
@@ -219,6 +209,8 @@ struct WindowAsk final {
 // them.  The window does not write the log itself, for the log of the host
 // takes a lock and the window must not take one.
 struct ReleaseRequest final {
+    std::uint64_t viewGeneration{};
+    std::uint64_t rulesVersion{};
     std::vector<std::uint64_t> guids;
     // The names of the pets, in the same order.
     std::vector<std::string> names;
@@ -239,21 +231,25 @@ struct Context final {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
     cabbird::sdk::Localizer text;
     const CabbirdCoreServiceV1* core{};
-    const CabbirdIl2CppServiceV1* il2cpp{};
+    const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdConfigServiceV1* config{};
     const CabbirdPluginStateServiceV1* state{};
     // The worker of the host, for the files of the export are written there
     // and not in the game callback.
     const CabbirdSchedulerServiceV1* scheduler{};
+    const CabbirdGameLifecycleServiceV1* lifecycle{};
+    CabbirdGenerationHandleV1 cleanup{};
     CabbirdGenerationHandleV1 window{};
-    Metadata methods;
+    cabbird::plugins::native::Cache runtimeMetadata;
+    inventory::Export exportData, scanData;
+    inventory::Release nativeRelease;
+    std::uint32_t releaseOwner{};
+    bool scanActive{};
     cabbird::sdk::ConfigSaveQueue saves;
     std::wstring stateDirectory{};
-    // The method that runs a piece of the Lua of the game.
-    const cabbird::plugins::automation::Method* luaDoString{};
     // The step of the export that runs now.
-    int step{};
+    int step{4};
     // The time the last export ended, for the timer of the refresh.
     // When the last attempt at the export was made, and not when it
     // succeeded, for the game is not ready at the beginning and the write
@@ -285,7 +281,6 @@ struct Context final {
     // The words of the window that do not change.  They are made once, for
     // the making of a word is an allocation and the window must not
     // allocate.
-    std::string labelTitle;
     std::string labelScanPets;
     std::string labelExport;
     std::string labelSearch;
@@ -317,12 +312,12 @@ struct Context final {
     // window is another thread.  The two do not touch the same things: the
     // game domain publishes a picture of the warehouse and the window tells
     // it what it wants.
-    ::homeinventory::release::Config releaseConfig;
+    ::cabbird::plugins::kibo_release::Config releaseConfig;
     // The tables of the last scan, for the rules may be told again without
     // reading the warehouse once more.
-    ::homeinventory::release::Tables releaseTables;
-    std::vector<::homeinventory::release::Pet> releasePets;
-    std::vector<::homeinventory::release::Verdict> releaseVerdicts;
+    ::cabbird::plugins::kibo_release::Tables releaseTables;
+    std::vector<::cabbird::plugins::kibo_release::Pet> releasePets;
+    std::vector<::cabbird::plugins::kibo_release::Verdict> releaseVerdicts;
     // The rows of the list, as the game domain has them.  They are built
     // when the scan is done and when the rules change, and not on every
     // frame.
@@ -355,15 +350,14 @@ struct Context final {
     // The names of the pets that are chosen, as they are shown to the
     // player.  They are made when the button is armed.
     std::string releaseChosenNamesText;
+    std::string releaseValueWarning;
     // idle, scanning, ready, sending or failed.
     std::string releaseStage{"idle"};
     std::string releaseStatus{};
     // The pets that are given away now, and the answer of the server.
     std::vector<std::uint64_t> releasePending;
     ULONGLONG releaseDeadline{};
-    // When the answer of the server is asked for the next time.  The script
-    // of the check is a piece of the Lua of the game and it is not free, so
-    // it is asked for now and then and not on every frame.
+    // Poll the managed reply inbox at a bounded rate.
     ULONGLONG releaseCheckAt{};
     std::atomic_bool releaseScanRequested{false};
     // When the scan of the warehouse is to be tried again, and until when
@@ -376,7 +370,7 @@ struct Context final {
     // them and it is the only one that writes them.
     //
     // The rules as the player left them.
-    ::homeinventory::release::Config releaseRules;
+    ::cabbird::plugins::kibo_release::Config releaseRules;
     // The version of the rules of the window.  It grows every time the
     // player changes one, and the game domain works the rows out again when
     // it is not the version it has.
@@ -434,48 +428,6 @@ void PublishAsk(Context& c) {
 
 inline CabbirdStatusV1 Success() { return {CABBIRD_STATUS_V1_OK, 0, {nullptr, 0}}; }
 
-// Runs a piece of the Lua of the game and reads the string it gives back.
-//
-// The scripts of the export give their result in the first element of the
-// array the Lua manager returns.
-std::string RunLua(const Runtime& r, const cabbird::plugins::automation::Method* doString,
-                   std::string_view source) {
-    if (!doString) return {};
-    auto& api = r.Functions();
-    Root script(r, api.il2cpp_string_new(source.data()));
-    if (!script.get()) return {};
-    void* arguments[]{script.get()};
-    cabbird::plugins::automation::Object* raw{};
-    if (!r.Invoke(doString, nullptr, arguments, &raw) || raw == nullptr) return {};
-    Root response(r, raw);
-    if (!response.get()) return {};
-    if (api.il2cpp_array_length(response.get()) == 0) return {};
-    // The first element of the array is the string of the result.  It is read
-    // through the array itself, for the layout of the elements is not a
-    // public contract.
-    Metadata methods;
-    const auto* getValue = methods.Member(r, response.get(), "GetValue", "System.Object",
-                                          {"System.Int32"});
-    std::int32_t index = 0;
-    void* indexArguments[]{&index};
-    Root value(r, methods.Invoke(r, getValue, response.get(), indexArguments));
-    if (!value.get()) return {};
-    // The result of the script is a string, and it is read as one.  A result
-    // of another kind is not read at all, for the reading of it as a string
-    // would be the reading of something that is not there.
-    if (!api.il2cpp_object_get_class || !api.il2cpp_class_get_type) return {};
-    if (r.TypeName(api.il2cpp_class_get_type(api.il2cpp_object_get_class(value.get()))) !=
-        "System.String")
-        return {};
-    // The text is read by the host, for the host knows the pairs of the
-    // letters that are outside the basic plane.  The text of the export is
-    // a whole warehouse of pets, and it is bigger than the small limit the
-    // host reads by itself.
-    const auto text = r.ReadString(value.get(), 8u * 1024u * 1024u);
-    if (!text || text->empty()) return {};
-    return *text;
-}
-
 // The reason the server gives for a refusal, in the words of the player.
 std::string ReleaseErrorText(const sdk::Localizer& text, int code) {
     switch (code) {
@@ -483,6 +435,8 @@ std::string ReleaseErrorText(const sdk::Localizer& text, int code) {
             // The server did not answer at all, for the answer of the
             // server that says nothing is not a refusal.
             return text.Text("release.status.no_answer", "the server did not answer");
+        case -3:
+            return text.Text("release.error.account_changed", "Account changed; read the warehouse again");
         case 10811:
             return text.Text("release.error.not_exist", "the pet is not there");
         case 10846:
@@ -528,22 +482,6 @@ std::string FieldOf(const std::string& json, const char* key) {
     }
     const auto end = json.find_first_of(",}\n", index);
     return json.substr(index, end == std::string::npos ? std::string::npos : end - index);
-}
-
-// The words of a code a script of the export gives back.
-//
-// A script says what it could not read by a code in English, for a script
-// has no words of the player.  The code is put into the words of the player
-// here, before it is written to the log.
-std::string ScriptErrorText(const sdk::Localizer& text, const std::string& code) {
-    if (code == "no-store")
-        return text.Text("export.script.no_store", "the store of the pets is not there");
-    if (code == "no-list")
-        return text.Text("export.script.no_list", "the list of the pets could not be read");
-    if (code == "no-context")
-        return text.Text("export.script.no_context",
-            "the list of the pets was asked for before the step that opens it ran");
-    return code;
 }
 
 // Makes the directory of a path, and the directories above it.
@@ -694,405 +632,130 @@ bool WriteExport(Context& c, const std::string& uid, const char* name, const std
     }
     return true;
 }
-// Whether the game has not told the plugin yet what it has, for the game
-// is still loading and the metadata of it is not all there.
-bool MetadataMissing(const std::string& why) {
-    return why.find("type unavailable") != std::string::npos ||
-           why.find("method shape unavailable") != std::string::npos;
-}
-
-
-// The scan of the release assistant.
-//
-// The pets of the warehouse are read in the game domain, and the rules are
-// worked out there, for the list is shown in the window and the window is
-// another thread.
-CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
+// Each Game callback copies at most sixty pets. Only native snapshots and
+// runtime-owned metadata survive between callbacks.
+CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(user);
     try {
-        const Runtime runtime(*api);
-        auto* manager = c.methods.Find(runtime, kLuaManager);
-        // The Lua of the game has to have started, for the world is not
-        // there before it has.
-        const auto* started = c.methods.Resolve(runtime, manager, "IsLuaStarted", "System.Boolean",
-                                                {}, true);
-        if (!c.methods.Unbox<bool>(runtime, c.methods.Invoke(runtime, started), "System.Boolean")) {
-            SayRelease(c, "failed", c.text.Text("release.status.no_lua",
-                "the Lua of the game is not there"));
-            return Success();
+        NativeRuntime runtime(*api, &c.runtimeMetadata);
+        inventory::Data data(runtime);
+        if (!c.scanActive) {
+            c.scanData.Begin(runtime, data, true);
+            c.scanActive = true;
         }
-        const auto* doString = c.methods.Resolve(runtime, manager, "DoString", "System.Object[]",
-                                                 {"System.String"}, true);
-        if (!doString) {
-            SayRelease(c, "failed", c.text.Text("release.status.no_lua",
-                "the Lua of the game is not there"));
-            return Success();
-        }
-        const auto script = std::string(cabbird::plugins::kibo_release::scripts::krelease_scan);
-        const auto result = RunLua(runtime, doString, script);
-        if (result.empty()) {
-            SayRelease(c, "failed", c.text.Text("release.status.scan_empty",
-                "the scan gave nothing back"));
-            return Success();
-        }
-        // A script that could not read the warehouse says so by a code and
-        // not by the data, and the code is written to the log.
-        if (result.find('{') == std::string::npos) {
-            SayRelease(c, "failed", c.text.Text("release.status.scan_failed",
-                "the warehouse could not be read"));
-            if (c.core && c.core->log) {
-                const std::string detail =
-                    "KiboRelease: the warehouse could not be read: " + ScriptErrorText(c.text, result);
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            return Success();
-        }
-        std::vector<::homeinventory::release::Pet> pets;
-        ::homeinventory::release::Tables tables;
-        std::string error;
-        if (!::homeinventory::release::ParseScan(result, pets, tables, error)) {
-            SayRelease(c, "failed", c.text.Text("release.status.scan_failed",
-                "the warehouse could not be read"));
-            // The reason is written down, for a scan that could not be read
-            // is of no use to the player without it.
-            if (c.core && c.core->log) {
-                const std::string detail =
-                    "KiboRelease: the warehouse could not be read: " + error;
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            return Success();
-        }
-        // The data of the homestead is not always there.  The pets that are
-        // at work in it are then not seen, and the scan marks every pet as
-        // uncertain, so none of them is given away.  It is written down as
-        // well, for it is a thing that is worth knowing.
-        if (FieldOf(result, "home_read") == "false" && c.core && c.core->log) {
-            const std::string detail =
-                "KiboRelease: the data of the homestead could not be read, and no pet is "
-                "given away until it is";
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
-        c.releaseTables = tables;
-        const auto verdicts = ::homeinventory::release::JudgeAll(c.releaseConfig, tables, pets);
+        if (!c.scanData.Batch(runtime, data)) return Success();
+        const auto document = c.scanData.Finish(runtime, data, true);
+        std::vector<::cabbird::plugins::kibo_release::Pet> pets;
+        ::cabbird::plugins::kibo_release::Tables tables;
+        std::string uid, error;
+        if (!::cabbird::plugins::kibo_release::ParseScan(document.dump(), pets, tables, uid, error))
+            throw std::runtime_error(error);
+        c.releaseOwner = c.scanData.owner;
+        c.scanData.Clear(); c.scanActive = false;
+        c.releaseScanRetry = c.releaseScanDeadline = 0;
+        c.releaseTables = std::move(tables);
         c.releasePets = std::move(pets);
-        c.releaseVerdicts = verdicts;
-        c.releaseStage = "ready";
-        {
-            const auto count = std::to_string(c.releasePets.size());
-            const std::array<std::string_view, 1> values{count};
-            c.releaseStatus = c.text.Format("release.status.warehouse",
-                "the warehouse holds {0} pets", values);
-        }
+        c.releaseVerdicts = ::cabbird::plugins::kibo_release::JudgeAll(c.releaseConfig, c.releaseTables, c.releasePets);
+        std::map<std::string, std::size_t> unknown;
+        for (const auto& pet : c.releasePets) for (const auto& field : pet.uncertainReasons) ++unknown[field];
+        for (const auto& [field, count] : unknown) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            StringView("KiboRelease: cannot confirm " + field + " for " + std::to_string(count) + " pets"));
         BuildReleaseRows(c);
-        PublishReleaseView(c);
-        if (c.core && c.core->log) {
-            std::size_t counts[4]{};
-            for (const auto& verdict : verdicts) {
-                switch (verdict.tier) {
-                    case ::homeinventory::release::Tier::HardProtect: ++counts[0]; break;
-                    case ::homeinventory::release::Tier::ValueProtect: ++counts[1]; break;
-                    case ::homeinventory::release::Tier::FodderOptional: ++counts[2]; break;
-                    case ::homeinventory::release::Tier::SafeRelease: ++counts[3]; break;
-                }
-            }
-            const std::string detail = "KiboRelease: the release assistant read " +
-                std::to_string(c.releasePets.size()) + " pets: " + std::to_string(counts[0]) +
-                " hard, " + std::to_string(counts[1]) + " value, " + std::to_string(counts[2]) +
-                " fodder, " + std::to_string(counts[3]) + " safe";
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-            // The reasons of the first level, and how many there are of each.
-            // They are the ones that tell a rule that is too wide from a rule
-            // that is right.
-            std::map<std::string, std::size_t> byReason;
-            for (const auto& verdict : verdicts) {
-                if (verdict.tier != ::homeinventory::release::Tier::HardProtect) continue;
-                for (const auto& reason : verdict.reasons) ++byReason[reason.key];
-            }
-            for (const auto& entry : byReason) {
-                const std::string line = "KiboRelease: the reason " + entry.first + " holds " +
-                    std::to_string(entry.second) + " pets";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
-            }
-            // What could not be read, and how many pets are held back for
-            // it.  A player who sees that every pet is protected finds the
-            // field that was not read here.
-            std::map<std::string, std::size_t> byField;
-            std::size_t unread = 0;
-            for (const auto& pet : c.releasePets) {
-                if (!pet.uncertain) continue;
-                ++unread;
-                for (const auto& field : pet.uncertainReasons) ++byField[field];
-            }
-            if (unread != 0) {
-                const std::string line = "KiboRelease: " + std::to_string(unread) +
-                    " pets are held back because something about them could not be read";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(line));
-                for (const auto& entry : byField) {
-                    const std::string why = "KiboRelease: the field " + entry.first +
-                        " was not read on " + std::to_string(entry.second) + " pets";
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(why));
-                }
-            }
-        }
+        const auto count = std::to_string(c.releasePets.size());
+        const std::array<std::string_view, 1> values{count};
+        SayRelease(c, "ready", c.text.Format("release.status.warehouse", "the warehouse holds {0} pets", values));
         return Success();
     } catch (const std::exception& e) {
+        c.scanData.Clear(); c.scanActive = false;
         const std::string why = e.what();
-        // The metadata of the game is not all there while the game is
-        // loading, and the scan waits for it instead of failing.
-        if (MetadataMissing(why)) {
-            if (c.releaseScanDeadline == 0) c.releaseScanDeadline = GetTickCount64() + 30000;
+        if (why.find("unavailable") != std::string::npos) {
+            if (!c.releaseScanDeadline) c.releaseScanDeadline = GetTickCount64() + 30000;
             c.releaseScanRetry = GetTickCount64() + 1000;
             SayRelease(c, "scanning", c.text.Text("release.status.waiting_game",
-                "the game is still loading, the warehouse is read again in a moment"));
-            return Success();
-        }
-        SayRelease(c, "failed", c.text.Text("release.status.unexpected", "unexpected failure"));
-        if (c.core && c.core->log) {
-            const std::string detail =
-                std::string("KiboRelease: the scan of the warehouse failed: ") + why;
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
-        return Success();
+                "The game data is unavailable; retrying shortly"));
+        } else SayRelease(c, "failed", c.text.Text("release.status.scan_failed", "the warehouse could not be read"));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            StringView("KiboRelease: native scan failed: " + why));
     } catch (...) {
+        c.scanData.Clear(); c.scanActive = false;
         SayRelease(c, "failed", c.text.Text("release.status.unexpected", "unexpected failure"));
-        return Success();
     }
+    return Success();
 }
 
-// Gives the pets that were chosen away.
-//
-// The message of the game is sent in the Lua of the game, and the answer of
-// the server is read with the script of the check, the same way the answer of
-// a catch is read.
-CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
+bool LiveRulesAllow(Context& c, NativeRuntime& runtime, cabbird::plugins::native::Object* pet) {
+    using cabbird::plugins::native::Require;
+    cabbird::plugins::kibo_release::Pet current;
+    current.petId = runtime.Read<std::int32_t>(pet, "configId", "System.Int32");
+    const auto box = runtime.Read<std::uint32_t>(pet, "boxId", "System.UInt32") / 100;
+    if (box) {
+        inventory::Data data(runtime);
+        for (const auto* method : {"getPetBoxCustomName", "getPetBoxDisplayName", "getPetBoxName"}) {
+            current.boxName = data.Text(data.Optional(data.petStore, method, {data.x.Box(box)}));
+            if (!current.boxName.empty()) break;
+        }
+        Require(!current.boxName.empty(), "Pet box name is unavailable");
+    }
+    return cabbird::plugins::kibo_release::JudgeAll(c.releaseConfig, c.releaseTables, {current})[0].tier !=
+        cabbird::plugins::kibo_release::Tier::HardProtect;
+}
+
+CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(user);
     try {
-        const Runtime runtime(*api);
-        auto* manager = c.methods.Find(runtime, kLuaManager);
-        // The Lua of the game has to have started, for the world is not
-        // there before it has.
-        const auto* started = c.methods.Resolve(runtime, manager, "IsLuaStarted", "System.Boolean",
-                                                {}, true);
-        if (!c.methods.Unbox<bool>(runtime, c.methods.Invoke(runtime, started), "System.Boolean")) {
-            SayRelease(c, "failed", c.text.Text("release.status.no_lua",
-                "the Lua of the game is not there"));
-            return Success();
-        }
-        const auto* doString = c.methods.Resolve(runtime, manager, "DoString", "System.Object[]",
-                                                 {"System.String"}, true);
-        if (!doString) {
-            SayRelease(c, "failed", c.text.Text("release.status.no_lua",
-                "the Lua of the game is not there"));
-            return Success();
-        }
-        const auto pending = c.releasePending;
-        {
-            const auto count = std::to_string(pending.size());
-            const std::array<std::string_view, 1> values{count};
-            SayRelease(c, "sending", c.text.Format("release.status.sending",
-                "the game is asked to give {0} pets away", values));
-        }
-        // The ids of the pets are given to the script as they are, for they
-        // are sixty-four bits and they must not go through a float.
-        std::string ids;
-        for (const auto guid : pending) {
-            if (!ids.empty()) ids += ",";
-            ids += std::to_string(guid);
-        }
-        std::string script = std::string(cabbird::plugins::kibo_release::scripts::krelease_do);
-        const auto at = script.find("SCRIPT_IDS");
-        if (at != std::string::npos) script.replace(at, 10, ids);
-        const auto result = RunLua(runtime, doString, script);
-        if (c.core && c.core->log) {
-            const std::string detail = "KiboRelease: the release of the pets: " + result;
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-        }
-        if (result.empty() || result.rfind("asked", 0) != 0) {
-            SayRelease(c, "failed", c.text.Text("release.status.not_taken",
-                "the game did not take the request"));
-            return Success();
-        }
-        // The budget of the script of the release: twelve seconds and five
-        // for every group of ten pets.  The script has a budget of its own
-        // and it is the one that says when the request is over, for the
-        // plugin that waits less than it would say that the server did not
-        // answer while the server is answering.
-        const auto groups = pending.size() / 10;
-        const auto seconds = 12 + groups * 5 + 10;
-        c.releaseDeadline = GetTickCount64() + static_cast<ULONGLONG>(seconds) * 1000;
-        // The answer is asked for at once, and then now and then.
+        NativeRuntime runtime(*api, &c.runtimeMetadata);
+        c.nativeRelease.Begin(runtime, c.releaseOwner, c.releasePending, GetTickCount64(),
+            [&c](auto& r, auto* pet) { return LiveRulesAllow(c, r, pet); });
+        const auto count = std::to_string(c.releasePending.size());
+        const std::array<std::string_view, 1> values{count};
+        SayRelease(c, "sending", c.text.Format("release.status.sending", "the game is asked to give {0} pets away", values));
+        c.releaseDeadline = GetTickCount64() + 22000 + c.releasePending.size() * 12000;
         c.releaseCheckAt = 0;
-        return Success();
     } catch (const std::exception& e) {
-        SayRelease(c, "failed", c.text.Text("release.status.unexpected", "unexpected failure"));
-        if (c.core && c.core->log) {
-            const std::string detail =
-                std::string("KiboRelease: the release of the pets failed: ") + e.what();
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
-        return Success();
+        SayRelease(c, "failed", c.text.Text("release.status.not_taken", "the game did not take the request"));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            StringView(std::string("KiboRelease: native release refused: ") + e.what()));
     } catch (...) {
         SayRelease(c, "failed", c.text.Text("release.status.unexpected", "unexpected failure"));
-        return Success();
     }
+    return Success();
 }
 
-
-CabbirdStatusV1 ReleaseCheckStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
+CabbirdStatusV1 ReleaseCheckStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(user);
     try {
-        const Runtime runtime(*api);
-        auto* manager = c.methods.Find(runtime, kLuaManager);
-        // The Lua of the game has to have started, for the world is not
-        // there before it has.
-        const auto* started = c.methods.Resolve(runtime, manager, "IsLuaStarted", "System.Boolean",
-                                                {}, true);
-        if (!c.methods.Unbox<bool>(runtime, c.methods.Invoke(runtime, started), "System.Boolean")) {
-            return Success();
-        }
-        const auto* doString = c.methods.Resolve(runtime, manager, "DoString", "System.Object[]",
-                                                 {"System.String"}, true);
-        if (!doString) return Success();
-        const auto result = RunLua(runtime, doString,
-                                   cabbird::plugins::kibo_release::scripts::krelease_check);
-        if (result.empty()) {
-            if (c.core && c.core->log) {
-                const std::string detail =
-                    "KiboRelease: the release of the pets: the answer of the check is nothing";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            return Success();
-        }
-        // The answer is "done|code|count|asked".
-        std::vector<std::string> parts;
-        std::size_t at = 0;
-        while (true) {
-            const auto bar = result.find('|', at);
-            if (bar == std::string::npos) { parts.push_back(result.substr(at)); break; }
-            parts.push_back(result.substr(at, bar - at));
-            at = bar + 1;
-        }
-        if (parts.size() < 3) {
-            if (c.core && c.core->log) {
-                const std::string detail =
-                    "KiboRelease: the release of the pets: the answer has too few parts: " + result;
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            return Success();
-        }
-
-        if (c.core && c.core->log) {
-            const auto answer = std::atoi(parts.size() > 1 ? parts[1].c_str() : "0");
-            if (answer != 0) {
-                const std::string detail =
-                    "KiboRelease: the release of the pets: the server refused: " + result;
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-        }
-        const auto done = parts[0] == "true";
-        if (!done) {
-            if (GetTickCount64() >= c.releaseDeadline) {
-                SayRelease(c, "failed", c.text.Text("release.status.no_answer",
-                    "the server did not answer"));
-                if (c.core && c.core->log) {
-                    const std::string detail =
-                        "KiboRelease: the release of the pets: the server did not answer: " + result;
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-                }
-            }
-            return Success();
-        }
-        const auto code = std::atoi(parts[1].c_str());
-        const auto count = std::atoi(parts[2].c_str());
-
-        // The pets that are gone are named in the last part of the answer, for
-        // the server may have taken some of them and refused the others.
-        std::vector<std::uint64_t> gone;
-        if (parts.size() > 5 && !parts[5].empty()) {
-            const std::string text = parts[5];
-            std::size_t from = 0;
-            while (from < text.size()) {
-                const auto comma = text.find(',', from);
-                const auto piece = text.substr(from, comma == std::string::npos ? comma : comma - from);
-                if (!piece.empty()) {
-                    try {
-                        gone.push_back(std::stoull(piece));
-                    } catch (...) {
-                    }
-                }
-                if (comma == std::string::npos) break;
-                from = comma + 1;
-            }
-        }
-
-        // The pets that are gone are taken off the list.
-        if (!gone.empty()) {
-            std::vector<::homeinventory::release::Pet> pets;
-            for (const auto& pet : c.releasePets) {
-                if (std::find(gone.begin(), gone.end(), pet.guid) != gone.end()) continue;
-                pets.push_back(pet);
-            }
-            c.releasePets = std::move(pets);
-            // The rules are worked out again with the pets that are left, for
-            // a pet that is gone may have been the one that was kept of its
-            // species, and the next one of that species takes its place.
-            if (!c.releasePets.empty() && !c.releaseTables.geneRarity.empty()) {
-                const auto verdicts = ::homeinventory::release::JudgeAll(
-                    c.releaseConfig, c.releaseTables, c.releasePets);
-                if (verdicts.size() == c.releasePets.size()) c.releaseVerdicts = verdicts;
-            }
-            BuildReleaseRows(c);
-            // The picture of the warehouse is published anew, for the window
-            // must not show the pets that are gone.
-            PublishReleaseView(c);
-        }
-        if (code != 0) {
-            // Some of the pets were refused.
+        NativeRuntime runtime(*api, &c.runtimeMetadata);
+        c.nativeRelease.Tick(runtime, GetTickCount64(),
+            [&c](auto& r, auto* pet) { return LiveRulesAllow(c, r, pet); });
+        if (!c.nativeRelease.Done()) return Success();
+        const auto& gone = c.nativeRelease.Confirmed();
+        std::erase_if(c.releasePets, [&](const auto& pet) {
+            return std::find(gone.begin(), gone.end(), pet.guid) != gone.end();
+        });
+        c.releaseVerdicts = ::cabbird::plugins::kibo_release::JudgeAll(c.releaseConfig, c.releaseTables, c.releasePets);
+        BuildReleaseRows(c);
+        const auto code = c.nativeRelease.Code();
+        const auto count = std::to_string(gone.size());
+        if (code) {
             const auto reason = ReleaseErrorText(c.text, code);
-            if (!gone.empty()) {
-                const auto given = std::to_string(gone.size());
-                const std::array<std::string_view, 2> values{given, reason};
-                SayRelease(c, "ready", c.text.Format("release.status.gave_some",
-                    "the server gave {0} pets away and refused the rest: {1}", values));
-            } else {
-                SayRelease(c, "failed", reason);
-            }
-            if (c.core && c.core->log) {
-                std::string detail = "KiboRelease: the release of the pets: the server refused: ";
-                detail += reason;
-                detail += " | ";
-                detail += parts.size() > 4 ? parts[4] : "";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
+            const std::array<std::string_view, 2> values{count, reason};
+            SayRelease(c, "failed", c.text.Format("release.status.gave_some",
+                "the server gave {0} pets away and refused the rest: {1}", values));
         } else {
-            const auto countText = std::to_string(count);
-            const std::array<std::string_view, 1> values{countText};
-            SayRelease(c, "ready", c.text.Format("release.status.gave_all",
-                "the server gave {0} pets away", values));
+            const std::array<std::string_view, 1> values{count};
+            SayRelease(c, "ready", c.text.Format("release.status.gave_all", "the server gave {0} pets away", values));
         }
         c.releasePending.clear();
-        if (c.core && c.core->log) {
-            const std::string detail = "KiboRelease: the release of the pets: " + c.releaseStatus;
-            c.core->log(c.core->user,
-                        code == 0 ? CABBIRD_CORE_LOG_LEVEL_V1_INFO : CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                        StringView(detail));
-        }
-        return Success();
     } catch (const std::exception& e) {
-        if (c.core && c.core->log) {
-            const std::string detail =
-                std::string("KiboRelease: the release of the pets: the check failed: ") + e.what();
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
-        return Success();
+        if (GetTickCount64() >= c.releaseDeadline)
+            SayRelease(c, "failed", c.text.Text("release.status.no_answer", "the server did not answer"));
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            StringView(std::string("KiboRelease: native release check failed: ") + e.what()));
     } catch (...) {
-        if (c.core && c.core->log) {
-            const std::string detail =
-                "KiboRelease: the release of the pets: the check failed in an unknown way";
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
-        return Success();
+        if (GetTickCount64() >= c.releaseDeadline)
+            SayRelease(c, "failed", c.text.Text("release.status.no_answer", "the server did not answer"));
     }
+    return Success();
 }
 
 // The text of a reason of the rules.
@@ -1122,7 +785,7 @@ std::string ReasonText(const sdk::Localizer& text, const std::string& key,
         const std::array<std::string_view, 2> values{arguments.size() > 0 ? arguments[0] : "",
                                                     arguments.size() > 1 ? arguments[1] : ""};
         return text.Format("release.reason.talent_unprotected",
-            "a talent of the third level that fits its work (not in the best {0}, the protection is off): {1}",
+            "a talent of the third level that fits its work (in the best {0}, the protection is off): {1}",
             values);
     }
     if (key == "release.reason.fed")
@@ -1188,15 +851,15 @@ std::string ReasonText(const sdk::Localizer& text, const std::string& key,
 }
 
 // The text of the tier of a pet.
-std::string TierText(const sdk::Localizer& text, ::homeinventory::release::Tier tier) {
+std::string TierText(const sdk::Localizer& text, ::cabbird::plugins::kibo_release::Tier tier) {
     switch (tier) {
-        case ::homeinventory::release::Tier::HardProtect:
+        case ::cabbird::plugins::kibo_release::Tier::HardProtect:
             return text.Text("release.tier.hard_protect", "hard protect");
-        case ::homeinventory::release::Tier::ValueProtect:
+        case ::cabbird::plugins::kibo_release::Tier::ValueProtect:
             return text.Text("release.tier.value_protect", "value protect");
-        case ::homeinventory::release::Tier::FodderOptional:
+        case ::cabbird::plugins::kibo_release::Tier::FodderOptional:
             return text.Text("release.tier.fodder_optional", "fodder");
-        case ::homeinventory::release::Tier::SafeRelease:
+        case ::cabbird::plugins::kibo_release::Tier::SafeRelease:
             return text.Text("release.tier.safe_release", "safe to give away");
     }
     return text.Text("release.tier.safe_release", "safe to give away");
@@ -1210,12 +873,12 @@ std::string TierText(const sdk::Localizer& text, ::homeinventory::release::Tier 
 void BuildReleaseRows(Context& c) {
     std::vector<ReleaseRow> rows;
     std::uint32_t counts[4]{};
-    const auto tierOf = [](::homeinventory::release::Tier tier) {
+    const auto tierOf = [](::cabbird::plugins::kibo_release::Tier tier) {
         switch (tier) {
-            case ::homeinventory::release::Tier::HardProtect: return 0;
-            case ::homeinventory::release::Tier::ValueProtect: return 1;
-            case ::homeinventory::release::Tier::FodderOptional: return 2;
-            case ::homeinventory::release::Tier::SafeRelease: return 3;
+            case ::cabbird::plugins::kibo_release::Tier::HardProtect: return 0;
+            case ::cabbird::plugins::kibo_release::Tier::ValueProtect: return 1;
+            case ::cabbird::plugins::kibo_release::Tier::FodderOptional: return 2;
+            case ::cabbird::plugins::kibo_release::Tier::SafeRelease: return 3;
         }
         return 3;
     };
@@ -1227,7 +890,7 @@ void BuildReleaseRows(Context& c) {
         row.name = c.releasePets[index].name;
         row.tier = tier;
         row.hardProtected =
-            c.releaseVerdicts[index].tier == ::homeinventory::release::Tier::HardProtect;
+            c.releaseVerdicts[index].tier == ::cabbird::plugins::kibo_release::Tier::HardProtect;
         row.tierText = TierText(c.text, c.releaseVerdicts[index].tier);
         std::string reasons;
         for (const auto& reason : c.releaseVerdicts[index].reasons) {
@@ -1252,6 +915,7 @@ void BuildReleaseRows(Context& c) {
 void PublishReleaseView(Context& c) {
     auto view = std::make_shared<ReleaseView>();
     view->generation = ++c.releaseGeneration;
+    view->rulesVersion = c.releaseRulesVersion;
     view->rows = c.releaseRows;
     for (int index = 0; index < 4; ++index) view->tierCounts[index] = c.releaseTierCounts[index];
     view->stage = c.releaseStage;
@@ -1334,7 +998,6 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         findVisible();
     }
 
-    ui->text(ui->user, StringView(c.labelTitle));
     if (ui->button_enabled && ui->button_enabled(ui->user,
             StringView(c.labelScanPets),
             0.0f, 0.0f, stage != "scanning" && stage != "sending")) {
@@ -1347,6 +1010,12 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
     // The rules are told to the game domain, for the pets of the warehouse
     // are worked out there, and the game domain publishes the rows again.
     const auto rulesChanged = [&c]() {
+        c.releaseArmed = false;
+        c.releaseChosen.clear();
+        c.releaseChosenGuids.clear();
+        c.releaseChosenNames.clear();
+        c.releaseChosenNamesText.clear();
+        c.releaseValueWarning.clear();
         ++c.releaseRulesWindowVersion;
         PublishAsk(c);
     };
@@ -1423,7 +1092,8 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
             if (row.hardProtected) ++blocked;
             else ++marked;
         }
-        const auto canRelease = marked != 0 && stage != "sending" && stage != "scanning";
+        const auto canRelease = marked != 0 && stage == "ready" &&
+            view->rulesVersion == c.releaseRulesWindowVersion;
         // The word of the button is made once and is kept, for the making
         // of a word is an allocation and the window must not allocate.  It
         // is made again when the button changes its meaning, for the word
@@ -1466,6 +1136,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                     // that writes the log down.
                     c.releaseChosenGuids.clear();
                     c.releaseChosenNames.clear();
+                    std::size_t valuable = 0;
                     for (const auto index : c.releaseVisible) {
                         const auto& row = view->rows[index];
                         if (c.releaseChosen.count(row.guid) == 0) continue;
@@ -1474,8 +1145,16 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                         if (row.hardProtected) continue;
                         c.releaseChosenGuids.push_back(row.guid);
                         c.releaseChosenNames.push_back(row.name);
+                        if (row.tier == 1) ++valuable;
                     }
                     c.releaseArmed = true;
+                    c.releaseValueWarning.clear();
+                    if (valuable) {
+                        const auto count = std::to_string(valuable);
+                        const std::array<std::string_view, 1> values{count};
+                        c.releaseValueWarning = c.text.Format("release.warning.valuable",
+                            "Includes {0} pets recommended for keeping", values);
+                    }
                     c.releaseChosenNamesText.clear();
                     for (const auto& name : c.releaseChosenNames) {
                         if (!c.releaseChosenNamesText.empty()) c.releaseChosenNamesText += ", ";
@@ -1486,6 +1165,8 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                     c.releaseArmed = false;
                     if (!c.releaseChosenGuids.empty()) {
                         auto request = std::make_shared<ReleaseRequest>();
+                        request->viewGeneration = view->generation;
+                        request->rulesVersion = view->rulesVersion;
                         request->guids = c.releaseChosenGuids;
                         request->names = c.releaseChosenNames;
                         c.releaseRequest.store(std::move(request), std::memory_order_release);
@@ -1495,6 +1176,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         }
         if (c.releaseArmed) {
             ui->text(ui->user, StringView(c.labelWarning));
+            if (!c.releaseValueWarning.empty()) ui->text(ui->user, StringView(c.releaseValueWarning));
             // The names of the pets are made once, when the button is armed,
             // and are kept, for the window must not make a string of them
             // every frame.  They are wrapped, for there may be many of them.
@@ -1545,18 +1227,14 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         // The button that chooses every pet of the list that is shown, and
         // the one that takes the choice away again.
         //
-        // It chooses the pets that may be given away.  A pet of the hard
-        // tier is in use, or the player has put something into it, or
-        // something about it could not be read, and it is not chosen.  A
-        // pet of the other tiers is chosen, for the player asked for a
-        // way to choose many at once, and the tiers are what the list
-        // shows for the player to take away a pet before the second press.
+        // The all-tiers view offers only safe pets for bulk selection. Other
+        // tiers require an explicit filter or individual choices.
         if (ui->button) {
             std::size_t offered = 0;
             std::size_t picked = 0;
             for (const auto index : c.releaseVisible) {
                 const auto& row = view->rows[index];
-                if (row.hardProtected) continue;
+                if (row.hardProtected || (c.releaseTierFilter < 0 && row.tier != 3)) continue;
                 ++offered;
                 if (c.releaseChosen.count(row.guid) != 0) ++picked;
             }
@@ -1570,7 +1248,9 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                 const std::array<std::string_view, 1> countView{count};
                 c.selectAllLabel = every
                     ? c.text.Format("release.clear_all", "Clear the choice ({0})", countView)
-                    : c.text.Format("release.select_all", "Choose every one ({0})", countView);
+                    : c.releaseTierFilter < 0
+                        ? c.text.Format("release.select_safe", "Choose safe pets ({0})", countView)
+                        : c.text.Format("release.select_all", "Choose every one ({0})", countView);
             }
             const auto& label = c.selectAllLabel;
             if (offered != 0) {
@@ -1584,7 +1264,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                         }
                         // The button chooses every pet that may be given
                         // away.  A pet of the hard tier is not one of them.
-                        if (row.hardProtected) continue;
+                        if (row.hardProtected || (c.releaseTierFilter < 0 && row.tier != 3)) continue;
                         c.releaseChosen.insert(row.guid);
                     }
                     // The choice is not the one that was armed, for it is a
@@ -1653,176 +1333,68 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
     if (child) ui->end_child(ui->user);
 }
 
-// The one step of the export that runs now.
-CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
+// The native export keeps the existing JSON format and Worker write queue.
+CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(user);
     try {
         c.lastAttempt = GetTickCount64();
-        const Runtime runtime(*api);
-        // The manager of the Lua of the game, and the check that the Lua has
-        // started at all.
-        auto* manager = c.methods.Find(runtime, kLuaManager);
-        const auto* started = c.methods.Resolve(runtime, manager, "IsLuaStarted", "System.Boolean",
-                                                {}, true);
-        if (!c.methods.Unbox<bool>(runtime, c.methods.Invoke(runtime, started), "System.Boolean")) {
-            // The Lua of the game has not started yet: the world is not there.
-            return Success();
-        }
-        if (!c.luaDoString) {
-            const auto* doString = c.methods.Resolve(runtime, manager, "DoString", "System.Object[]",
-                                                     {"System.String"}, true);
-            c.luaDoString = doString;
-        }
-        if (!c.luaDoString) return Success();
-
-        const char* script = nullptr;
-        std::string stepName;
-        switch (c.step) {
-            case 0:
-                script = cabbird::plugins::kibo_release::scripts::kexport;
-                stepName = "goods";
-                break;
-            case 1:
-                script = cabbird::plugins::kibo_release::scripts::kpet_init;
-                stepName = "pets";
-                break;
-            case 2:
-                script = cabbird::plugins::kibo_release::scripts::kpet_batch;
-                stepName = "pets";
-                break;
-            default:
-                script = cabbird::plugins::kibo_release::scripts::kpet_finish;
-                stepName = "pets";
-                break;
-        }
-        {
-            c.report.stage = "exporting";
-            c.report.step = stepName;
-        }
-        if (c.core && c.core->log) {
-            const std::string detail = "KiboRelease: the export runs the step of " + stepName;
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-        }
-        const auto result = RunLua(runtime, c.luaDoString, script);
-        if (result.empty()) {
-            c.report.stage = "failed";
-            c.report.error = c.text.Text("export.error.nothing",
-                "the script of the export gave nothing back");
-            c.step = 4;
-            return Success();
-        }
+        NativeRuntime runtime(*api, &c.runtimeMetadata);
+        inventory::Data data(runtime);
+        c.report.stage = "exporting";
+        c.report.step = c.step == 0 ? "goods" : "pets";
         if (c.step == 0) {
-            // The goods of the player: the bag, the seeds and the buildings.
-            const auto uid = FieldOf(result, "player_uid");
-            const auto goods = FieldOf(result, "item_count");
-            {
-                c.report.uid = uid;
-                c.report.goods = goods;
-            }
-            if (result != c.lastGoods) {
-                if (!WriteExport(c, uid, "inventory.json", result)) {
-                    c.report.stage = "failed";
-                    c.report.error = c.text.Text("export.error.goods_not_written",
-                    "the goods could not be written down");
-                    c.step = 4;
-                    return Success();
-                }
-                c.step = 5; // Wait for the actual write before reading pets.
-                return Success();
-            }
-            c.step = 1;
+            const auto document = inventory::Inventory(runtime, data).dump(2) + "\n";
+            c.report.uid = FieldOf(document, "player_uid");
+            c.report.goods = FieldOf(document, "item_count");
+            if (document == c.lastGoods) c.step = 1;
+            else if (WriteExport(c, c.report.uid, "inventory.json", document)) c.step = 5;
+            else throw std::runtime_error("Inventory export could not be queued");
             return Success();
         }
-        if (c.step == 1) {
-            if (result != "ready") {
-                c.report.stage = "failed";
-                c.report.error = c.text.Text("export.error.pets_not_read",
-                    "the pets could not be read");
-                if (c.core && c.core->log) {
-                    const std::string detail =
-                        "KiboRelease: the export failed: the pets could not be read: " +
-                        ScriptErrorText(c.text, result);
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                                StringView(detail));
-                }
-                c.step = 4;
-                return Success();
-            }
-            c.step = 2;
-            return Success();
-        }
+        if (c.step == 1) { c.exportData.Begin(runtime, data); c.step = 2; return Success(); }
         if (c.step == 2) {
-            // The pets are read in batches, for there are many of them.
-            if (result != "done" && result != "more") {
-                c.report.stage = "failed";
-                c.report.error = c.text.Text("export.error.pets_not_read",
-                    "the pets could not be read");
-                if (c.core && c.core->log) {
-                    const std::string detail =
-                        "KiboRelease: the export failed: the pets could not be read: " +
-                        ScriptErrorText(c.text, result);
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                                StringView(detail));
-                }
-                c.step = 4;
-                return Success();
-            }
-            if (result == "done") c.step = 3;
+            if (c.exportData.Batch(runtime, data)) c.step = 3;
             return Success();
         }
-        // The pets of the player, and the state of the farm.
-        const auto uid = FieldOf(result, "player_uid");
-        {
-            c.report.uid = uid;
-            c.report.pets = FieldOf(result, "total_pets");
-            c.report.species = FieldOf(result, "unique_species");
-        }
-        if (result != c.lastPets) {
-            if (!WriteExport(c, uid, "pets.json", result)) {
-                c.report.stage = "failed";
-                c.report.error = c.text.Text("export.error.pets_not_written",
-                "the pets could not be written down");
-                c.step = 4;
-                return Success();
-            }
-            c.step = 5; // Completion, not enqueueing, marks the export done.
-            return Success();
-        }
-        {
-            c.report.stage = "done";
-            c.report.error.clear();
-        }
-        if (c.core && c.core->log) {
-            std::string detail = "KiboRelease: the data of the player was written down";
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-        }
-        c.step = 4;
-        return Success();
+        const auto document = c.exportData.Finish(runtime, data).dump(2) + "\n";
+        c.exportData.Clear();
+        c.report.uid = FieldOf(document, "player_uid");
+        c.report.pets = FieldOf(document, "total_pets");
+        c.report.species = FieldOf(document, "unique_species");
+        if (document == c.lastPets) { c.report.stage = "done"; c.report.error.clear(); c.step = 4; }
+        else if (WriteExport(c, c.report.uid, "pets.json", document)) c.step = 5;
+        else throw std::runtime_error("Pet export could not be queued");
     } catch (const std::exception& e) {
         c.report.stage = "failed";
         c.report.error = c.text.Text("export.error.unexpected", "unexpected failure");
-        c.step = 4;
-        if (c.core && c.core->log) {
-            const std::string detail = std::string("KiboRelease: the export failed: ") + e.what();
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
+        c.step = 4; c.exportData.Clear();
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            StringView(std::string("KiboRelease: native export failed: ") + e.what()));
     } catch (...) {
-        {
-            c.report.stage = "failed";
-            c.report.error = c.text.Text("release.status.unexpected", "unexpected failure");
-            c.step = 4;
-        }
-        if (c.core && c.core->log) {
-            const std::string detail = "KiboRelease: the export failed unexpectedly";
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
+        c.report.stage = "failed";
+        c.report.error = c.text.Text("export.error.unexpected", "unexpected failure");
+        c.step = 4; c.exportData.Clear();
     }
     return Success();
 }
 
-}  // namespace
+CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    try {
+        auto& c = *static_cast<Context*>(raw);
+        NativeRuntime runtime(*api, &c.runtimeMetadata);
+        c.nativeRelease.Reset(runtime);
+        c.exportData.Clear(); c.scanData.Clear(); c.scanActive = false;
+        return Success();
+    } catch (...) { return {CABBIRD_STATUS_V1_FAILED, 0, {}}; }
+}
 
-namespace {
+CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
+    try {
+        auto& c = *static_cast<Context*>(raw);
+        c.running.store(false, std::memory_order_release);
+        return c.il2cpp->with_runtime_v2(c.il2cpp->user, CleanupRuntime, &c);
+    } catch (...) { return {CABBIRD_STATUS_V1_FAILED, 0, {}}; }
+}
 
 CabbirdStatusV1 Load(const CabbirdHostApiV1* host, void** output) noexcept {
     if (!host || !output) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {nullptr, 0}};
@@ -1830,17 +1402,19 @@ CabbirdStatusV1 Load(const CabbirdHostApiV1* host, void** output) noexcept {
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Host(host).Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID).get();
-        c->il2cpp = Host(host).Query<CabbirdIl2CppServiceV1>(CABBIRD_IL2CPP_SERVICE_V1_ID).get();
+        c->il2cpp = Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V1_ID, 2).get();
         c->windows = Host(host).Query<CabbirdWindowServiceV1>(CABBIRD_WINDOW_SERVICE_V1_ID).get();
         c->config = Host(host).Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
         c->state = Host(host).Query<CabbirdPluginStateServiceV1>(CABBIRD_PLUGIN_STATE_SERVICE_V1_ID).get();
         c->scheduler = Host(host).Query<CabbirdSchedulerServiceV1>(
             CABBIRD_SCHEDULER_SERVICE_V1_ID, CABBIRD_SCHEDULER_SERVICE_V1_VERSION).get();
-        if (!c->core || !c->core->log || !c->il2cpp || !c->il2cpp->with_runtime ||
+        c->lifecycle = Host(host).Query<CabbirdGameLifecycleServiceV1>(CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
+        if (!c->core || !c->core->log || !c->il2cpp || !c->il2cpp->with_runtime_v2 ||
             !c->windows || !c->windows->register_window ||
             !c->windows->release_window || !c->windows->begin || !c->windows->end || !c->config ||
             !c->config->register_schema || !c->config->read || !c->config->write_atomic ||
-            !c->scheduler || !c->scheduler->schedule) {
+            !c->scheduler || !c->scheduler->schedule || !c->lifecycle ||
+            !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup) {
             return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {nullptr, 0}};
         }
         c->saves.Bind(host, c->config, kConfig, 1);
@@ -1900,6 +1474,8 @@ CabbirdStatusV1 Load(const CabbirdHostApiV1* host, void** output) noexcept {
                 }
             }
         }
+        const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
+        if (!Succeeded(cleanup)) return cleanup;
         *output = c.release();
         return Success();
     } catch (...) {
@@ -1920,13 +1496,9 @@ CabbirdStatusV1 Start(void* raw) noexcept {
         spec.minimum_width = 280;
         spec.minimum_height = 160;
         spec.default_open = 0;
-        const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
-        if (!Succeeded(status)) return status;
-        c.running.store(true, std::memory_order_release);
         // The words of the window that do not change are made here, for the
         // making of a word is an allocation and the window must not
         // allocate.
-        c.labelTitle = c.text.Text("release.title", "Release assistant");
         c.labelScanPets = c.text.Text("action.scan_pets", "Read the pets of the warehouse");
         c.labelExport = c.text.Text("action.export", "Export the data");
         c.labelSearch = c.text.Text("release.search", "Search the name");
@@ -1961,6 +1533,13 @@ CabbirdStatusV1 Start(void* raw) noexcept {
         // The picture of the warehouse is published at once, for the window
         // has to show the panel before the warehouse is read.
         PublishReleaseView(c);
+        if (!c.cleanup.id) {
+            const auto cleanup = c.lifecycle->register_stop_cleanup(c.lifecycle->user, Cleanup, &c, &c.cleanup);
+            if (!Succeeded(cleanup)) return cleanup;
+        }
+        const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
+        if (!Succeeded(status)) return status;
+        c.running.store(true, std::memory_order_release);
         // The data is written down when the player asks for it, and not
         // when the plugin is loaded, for the game is not ready then and the
         // write would fail.
@@ -1974,21 +1553,22 @@ CabbirdStatusV1 Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.running.store(false, std::memory_order_release);
-        // Production host freezes/cancels sources and drains ordinary leases before
-        // entering Lifecycle Stop. No Game producer or Worker writer remains here.
-        // Flush directly: scheduling new work is no longer available during Stop.
-        while (!c.exportPending_.empty()) ExportWriteTask(&c, {});
-        if (c.exportActive_ && !c.exportActive_->succeeded) {
-            c.exportActive_->succeeded = WriteExportFile(c, *c.exportActive_);
-            c.exportActive_->completed = true;
-            if (!c.exportActive_->succeeded)
-                return {CABBIRD_STATUS_V1_FAILED, 0, {nullptr, 0}};
+        // Exports are optional snapshots. Cancel an unfinished snapshot instead of
+        // doing unbounded file I/O on Lifecycle after Worker callbacks drain.
+        bool unfinished{};
+        {
+            std::scoped_lock lock(c.exportLock_);
+            unfinished = c.exportActive_ && !c.exportActive_->completed;
+            c.exportPending_.clear();
+            c.exportActive_.reset();
         }
-        CollectExportResult(c);
+        if (unfinished && c.core && c.core->log)
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                StringView("KiboRelease: unfinished export cancelled during stop"));
         // The state of the export and of the release is put back to the
         // beginning, for the plugin may be started again and the steps of
         // the export must not go on from where they were.
-        c.step = 0;
+        c.step = 4;
         c.requested.store(false, std::memory_order_release);
         c.releaseStage = "idle";
         c.releaseStatus.clear();
@@ -1998,8 +1578,16 @@ CabbirdStatusV1 Stop(void* raw, std::uint32_t) noexcept {
         c.releaseScanRetry = 0;
         c.releaseScanDeadline = 0;
         c.releaseScanRequested.store(false, std::memory_order_release);
-        c.luaDoString = nullptr;
-        c.methods = Metadata{};
+        c.releaseRequest.store(nullptr, std::memory_order_release);
+        c.releaseOwner = 0;
+        c.exportData.Clear(); c.scanData.Clear(); c.scanActive = false;
+        c.runtimeMetadata = {};
+        if (const auto ask = c.windowAsk.load(std::memory_order_acquire)) {
+            c.settings.autoRefresh = ask->autoRefresh;
+            c.settings.refreshSeconds = ask->refreshSeconds;
+            c.settings.release = ask->rules.to_json();
+            c.saves.Queue(c.settings.to_json());
+        }
         if (!c.saves.Flush() && c.core && c.core->log) {
             const std::string detail = "KiboRelease: the settings could not be saved";
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
@@ -2008,7 +1596,12 @@ CabbirdStatusV1 Stop(void* raw, std::uint32_t) noexcept {
             const auto released = c.windows->release_window(c.windows->user, c.window);
             if (Succeeded(released) || released.code == CABBIRD_STATUS_V1_NOT_FOUND) c.window = {};
         }
-        return Success();
+        if (c.cleanup.id) {
+            const auto status = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.cleanup = {};
+        }
+        return c.nativeRelease.ReleaseHandles(c.il2cpp) ? Success()
+            : CabbirdStatusV1{CABBIRD_STATUS_V1_FAILED, 0, {}};
     } catch (...) {
         return {CABBIRD_STATUS_V1_FAILED, 0, {nullptr, 0}};
     }
@@ -2040,7 +1633,7 @@ void Update(void* raw, double) noexcept {
             c.exportReport.store(std::make_shared<const Report>(c.report));
         }
         if (!c.running.load(std::memory_order_acquire)) return;
-        if (!c.il2cpp || !c.il2cpp->with_runtime || c.step == 5) return;
+        if (!c.il2cpp || !c.il2cpp->with_runtime_v2 || c.step == 5) return;
         // The export runs one step per frame, for the pets are read in
         // batches and the game must not be held still while they are read.
         if (c.step == 4) {
@@ -2062,7 +1655,7 @@ void Update(void* raw, double) noexcept {
         } else {
             c.requested.store(false, std::memory_order_release);
         }
-        c.il2cpp->with_runtime(c.il2cpp->user, ExportStep, &c);
+        c.il2cpp->with_runtime_v2(c.il2cpp->user, ExportStep, &c);
     } catch (...) {}
 }
 
@@ -2094,14 +1687,9 @@ void UpdateRelease(void* raw) noexcept {
                 c.releaseConfig = ask->rules;
                 c.settings.release = c.releaseConfig.to_json();
                 changed = true;
-                if (!c.releasePets.empty() && !c.releaseTables.geneRarity.empty()) {
-                    const auto verdicts = ::homeinventory::release::JudgeAll(
-                        c.releaseConfig, c.releaseTables, c.releasePets);
-                    if (verdicts.size() == c.releasePets.size()) {
-                        c.releaseVerdicts = verdicts;
-                        BuildReleaseRows(c);
-                    }
-                }
+                c.releaseVerdicts = ::cabbird::plugins::kibo_release::JudgeAll(
+                    c.releaseConfig, c.releaseTables, c.releasePets);
+                BuildReleaseRows(c);
                 PublishReleaseView(c);
             }
             if (changed && !c.saves.Queue(c.settings.to_json()) && c.core && c.core->log) {
@@ -2109,30 +1697,54 @@ void UpdateRelease(void* raw) noexcept {
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
             }
         }
-        if (!c.il2cpp || !c.il2cpp->with_runtime) return;
+        if (!c.il2cpp || !c.il2cpp->with_runtime_v2) return;
         // The scan waits for the metadata of the game when the game is
         // still loading, and it gives up when the game has not come in
         // half a minute.
         if (c.releaseScanRetry != 0 && GetTickCount64() >= c.releaseScanRetry) {
             c.releaseScanRetry = 0;
             if (GetTickCount64() < c.releaseScanDeadline) {
-                c.il2cpp->with_runtime(c.il2cpp->user, ReleaseScanStep, &c);
+                c.il2cpp->with_runtime_v2(c.il2cpp->user, ReleaseScanStep, &c);
                 return;
             } else {
-                SayRelease(c, "failed", c.text.Text("release.status.no_lua",
-                    "the Lua of the game is not there"));
+                SayRelease(c, "failed", c.text.Text("release.status.scan_failed", "the warehouse could not be read"));
             }
         }
+        if (c.scanActive) {
+            c.il2cpp->with_runtime_v2(c.il2cpp->user, ReleaseScanStep, &c);
+            return;
+        }
         if (c.releaseScanRequested.exchange(false)) {
+            if (c.releaseStage == "sending") return;
             c.releaseScanRetry = 0;
             c.releaseScanDeadline = 0;
             SayRelease(c, "scanning", c.text.Text("release.status.scanning",
                 "the warehouse is being read"));
-            c.il2cpp->with_runtime(c.il2cpp->user, ReleaseScanStep, &c);
+            c.il2cpp->with_runtime_v2(c.il2cpp->user, ReleaseScanStep, &c);
             return;
         }
         // The player asked for the pets to be given away.
         if (auto request = c.releaseRequest.exchange(nullptr)) {
+            if (c.releaseStage == "sending") return;
+            const auto ask = c.windowAsk.load(std::memory_order_acquire);
+            if (c.releaseStage != "ready" || request->viewGeneration != c.releaseGeneration ||
+                request->rulesVersion != c.releaseRulesVersion || !ask ||
+                request->rulesVersion != ask->rulesVersion) {
+                SayRelease(c, c.releaseStage.c_str(), c.text.Text("release.status.selection_changed",
+                    "The warehouse or rules changed; select and confirm again"));
+                return;
+            }
+            std::vector<std::uint64_t> eligible;
+            for (const auto guid : request->guids) {
+                for (std::size_t i = 0; i < c.releasePets.size(); ++i) {
+                    if (c.releasePets[i].guid == guid &&
+                        c.releaseVerdicts[i].tier != ::cabbird::plugins::kibo_release::Tier::HardProtect) {
+                        eligible.push_back(guid);
+                        break;
+                    }
+                }
+            }
+            if (eligible.empty()) return;
             // The log is written here and not in the window, for the log of
             // the host takes a lock and the window must not take one.
             if (c.core && c.core->log) {
@@ -2147,17 +1759,20 @@ void UpdateRelease(void* raw) noexcept {
                     " pets are asked to be given away";
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(count));
             }
-            c.releasePending = std::move(request->guids);
-            c.il2cpp->with_runtime(c.il2cpp->user, ReleaseDoStep, &c);
+            c.releasePending = std::move(eligible);
+            c.il2cpp->with_runtime_v2(c.il2cpp->user, ReleaseDoStep, &c);
             return;
         }
-        // The answer of the server is asked for now and then, for the script
-        // of the check is a piece of the Lua of the game and it is not free.
+        // Poll the managed reply inbox without retaining a borrowed runtime.
         if (c.releaseStage == "sending") {
             const auto now = GetTickCount64();
+            if (now >= c.releaseDeadline) {
+                SayRelease(c, "failed", c.text.Text("release.status.no_answer", "the server did not answer"));
+                return;
+            }
             if (now >= c.releaseCheckAt) {
                 c.releaseCheckAt = now + 200;
-                c.il2cpp->with_runtime(c.il2cpp->user, ReleaseCheckStep, &c);
+                c.il2cpp->with_runtime_v2(c.il2cpp->user, ReleaseCheckStep, &c);
             }
         }
     } catch (...) {}
@@ -2166,7 +1781,8 @@ void UpdateRelease(void* raw) noexcept {
 void Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (!ui || ui->struct_size < sizeof(*ui) || !ui->button || !ui->text || !c.window.id) return;
+        if (!c.running.load(std::memory_order_acquire) || !ui || ui->struct_size < sizeof(*ui) ||
+            !ui->button || !ui->text || !c.window.id) return;
         const WindowFrame window(c.windows, c.window);
         if (!window) return;
         // The word of the export is made when the report changes, for the
