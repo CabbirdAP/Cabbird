@@ -19,6 +19,7 @@
 | Story Tools | `cabbird.story-tools` | 剧情跳过、自动播放与播放速度 |
 | Free Flight | `cabbird.free-flight` | 镜头方向自由移动、升降与悬停 |
 | God Mode | `cabbird.god-mode` | 当前受控英雄的游戏原生无敌效果 |
+| 后台静音（Background Mute） | `cabbird.background-mute` | 游戏窗口不在前台时静音游戏音频，回到前台或停用插件时恢复 |
 | 必定暴击（Always Crit） | `cabbird.always-crit` | 调整受控玩家伤害的暴击随机值 |
 | 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
 | Collectibles | `cabbird.collectibles` | 扫描当前大地图，逐个传送并交互收集 |
@@ -237,6 +238,16 @@ GPU 频率、温度和功耗沿用 NVIDIA NVML，其他显卡的这些项目显�
 没有独立窗口或第二个启用开关；开关状态保存在宿主的 `plugin-enablement.json`。
 角色或场景尚未就绪时自动等待；角色切换后重新绑定。
 停用时只移除本插件添加的效果，保留游戏已经拥有的同类效果。
+
+## 后台静音（Background Mute）
+
+在插件管理器中启用后生效，默认关闭。游戏窗口不在前台（例如切换到桌面或其他窗口）时，
+把本进程的音频会话静音；回到游戏窗口前台或停用插件时恢复。
+
+只改 Windows 音频会话的静音状态，不修改游戏内音量设置，也不影响存档。
+没有独立窗口或第二个开关；开关状态保存在宿主的 `plugin-enablement.json`。
+游戏尚未产生音频会话时保持待命，会话出现后按前台状态处理。
+启动时会清除上次会话遗留的静音状态，避免游戏下次启动无声。
 
 ## 必定暴击（Always Crit）
 
