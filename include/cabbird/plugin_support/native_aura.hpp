@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <optional>
@@ -65,6 +66,7 @@ public:
             value.blockedPetId <= INT32_MAX && value.blockedConfigId <= INT32_MAX && value.rarePetRarity <= INT32_MAX,
             "Native aura configuration is unavailable");
         compatibility_ = value;
+        rareByConfig_.clear();
     }
     bool Owned() const noexcept { return !pendingReturns_.empty() || !locks_.empty(); }
     Result Pass(const CabbirdIl2CppApiV2& api,const Options& options) {
@@ -154,6 +156,8 @@ private:
         const auto maximum=FloatProperty(r,property,Get<std::int32_t>(r,property,"hpCount","System.Int32")>1?"totalMaxHp":"maxHp");
         return std::ceil(maximum*kKeepPercent/10000.0f);
     }
+    // HP compared with the kept HP: a total lock holds the HP of all bars, not the current bar.
+    static float Left(const Health& health,bool total) { return total?health.total:health.hp; }
     float Lock(Runtime& r,Object* data,const Identity& identity) {
         auto* property=HpProperty(r,data);
         const bool total=MultiBar(r,data);
@@ -170,13 +174,18 @@ private:
         }
         return KeptHp(r,data);
     }
+    // Every lock is removed even when one target fails; the first failure is reported.
     void Unlock(Runtime& r) {
+        std::exception_ptr first;
         for (auto it=locks_.begin();it!=locks_.end();it=locks_.erase(it)) {
-            auto* data=Data(r,Lookup(r,it->first.id));
-            if (!data || Identify(r,data)!=it->first) continue;
-            auto* property=HpProperty(r,data);
-            r.Invoke(r.Method(ClassOf(r,property),"RemoveLockHpData","System.Void",{"System.Int32"}),property,{&it->second.id});
+            try {
+                auto* data=Data(r,Lookup(r,it->first.id));
+                if (!data || Identify(r,data)!=it->first) continue;
+                auto* property=HpProperty(r,data);
+                r.Invoke(r.Method(ClassOf(r,property),"RemoveLockHpData","System.Void",{"System.Int32"}),property,{&it->second.id});
+            } catch (...) { if (!first) first=std::current_exception(); }
         }
+        if (first) std::rethrow_exception(first);
     }
     static Object* Row(Runtime& r,const char* table,const char* row,std::int32_t id) {
         bool errors{};
@@ -262,7 +271,7 @@ private:
                 // Already held at the kept HP: leave the slot to targets that still need hits.
                 if (options.keepHp) {
                     const auto lock=locks_.find(identity);
-                    if (lock!=locks_.end() && lock->second.total==MultiBar(r,data) && health.hp<=KeptHp(r,data)) continue;
+                    if (lock!=locks_.end() && lock->second.total==MultiBar(r,data) && Left(health,lock->second.total)<=KeptHp(r,data)) continue;
                 }
                 candidates.push_back({identity,squared});
             } catch (const std::exception& error) { FirstError(result,error.what()); }
@@ -282,6 +291,7 @@ private:
                 if (Identify(r,self)!=selfIdentity || !Alive(r,self,selfIdentity.id)) break;
                 ++selected;recent_[target.identity]=now;
                 const float floor=options.keepHp?Lock(r,data,target.identity):0;
+                const bool total=options.keepHp&&locks_.at(target.identity).total;
                 const auto base=Hit(r,me,self,current,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,0);
                 ++result.hits;
                 const double estimated=base>0?std::ceil((static_cast<double>(health.hp)+1)/base*1.5)+1:options.maxHits;
@@ -289,7 +299,7 @@ private:
                 for (std::uint32_t hit=2;hit<=wanted;++hit) {
                     auto* next = Lookup(r,target.identity.id);
                     auto* nextData = Data(r,next);
-                    if (!Fresh(r,nextData,target.identity,options) || Hp(r,nextData).hp<=floor ||
+                    if (!Fresh(r,nextData,target.identity,options) || Left(Hp(r,nextData),total)<=floor ||
                         Identify(r,self)!=selfIdentity || !Alive(r,self,selfIdentity.id)) break;
                     Hit(r,me,self,next,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,hit);
                     ++result.hits;

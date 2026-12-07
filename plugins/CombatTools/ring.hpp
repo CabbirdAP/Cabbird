@@ -4,6 +4,7 @@
 // every enemy fighter wins the match, and the game's own HP lock keeps our fighters standing.
 #include "cabbird/plugin_support/native_aura.hpp"
 
+#include <exception>
 #include <map>
 #include <utility>
 
@@ -76,14 +77,19 @@ private:
                 "System.Int32", {"System.Int32", "System.Int32", "System.Boolean"}), property, {&lower, &upper, &total}));
         }
     }
+    // Every guard is removed even when one pet fails; the first failure is reported.
     void Release(native::Runtime& r) {
+        std::exception_ptr first;
         for (auto it = guards_.begin(); it != guards_.end(); it = guards_.erase(it)) {
-            auto* data = Data(r, it->first.first);
-            if (!data || Uuid(r, data) != it->first.second) continue;
-            auto lock = it->second;
-            r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.AliveProperty", "RemoveLockHpData", "System.Void",
-                {"System.Int32"}), HpProperty(r, data), {&lock});
+            try {
+                auto* data = Data(r, it->first.first);
+                if (!data || Uuid(r, data) != it->first.second) continue;
+                auto lock = it->second;
+                r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.AliveProperty", "RemoveLockHpData", "System.Void",
+                    {"System.Int32"}), HpProperty(r, data), {&lock});
+            } catch (...) { if (!first) first = std::current_exception(); }
         }
+        if (first) std::rethrow_exception(first);
     }
     native::Cache cache_;
     std::map<Key, std::int32_t> guards_;

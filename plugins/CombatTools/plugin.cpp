@@ -411,8 +411,9 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
         if ((settings.ringKill || settings.ringGuard) && now >= c.nextRing) {
             c.nextRing = now + std::chrono::milliseconds(static_cast<int>(settings.ringInterval * 1000));
             Run(c, "kibo ring", [&]{
+                // A package profile error stops the knockdown only; guarding needs no aura data.
+                c.ring.Pass(*api, settings.ringKill != 0 && c.auraProfileError.empty(), settings.ringGuard != 0, settings.ringHits, c.nativeAura);
                 Require(!settings.ringKill || c.auraProfileError.empty(), c.auraProfileError);
-                c.ring.Pass(*api, settings.ringKill != 0, settings.ringGuard != 0, settings.ringHits, c.nativeAura);
             });
         }
         if (!settings.ringGuard && c.ring.Owned()) Run(c, "ring restore", [&]{ c.ring.Release(*api); });
@@ -431,8 +432,13 @@ CabbirdStatusV1 CABBIRD_CALL Restore(void* raw, const CabbirdIl2CppApiV2* api) n
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         Runtime r(*api, *c.core, *c.metadata, c.cache);
         RestoreStealth(c, r); RestorePassives(c, r); r.Drop(c.sprintOwner); r.Drop(c.controlledOwner); c.controlledData.store(0);
-        c.nativeAura.Stop(*api);c.auraActive = false;
-        c.ring.Release(*api);
+        // The aura locks and the ring guards are released independently; the first failure is reported.
+        std::exception_ptr first;
+        const auto attempt = [&](auto&& release) { try { release(); } catch (...) { if (!first) first = std::current_exception(); } };
+        attempt([&]{ c.nativeAura.Stop(*api); });
+        c.auraActive = false;
+        attempt([&]{ c.ring.Release(*api); });
+        if (first) std::rethrow_exception(first);
         return Ok();
     } catch (const std::exception& e) { Report(c, "restore", e.what()); return Status(CABBIRD_STATUS_V1_FAILED); }
     catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
