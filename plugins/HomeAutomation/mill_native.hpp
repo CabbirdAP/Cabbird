@@ -158,6 +158,8 @@ inline Queue Progress(Runtime& r, Object* build, double now) {
 class State {
 public:
     void Reset() { failed_.clear(); pending_.reset(); byCrop_.clear(); }
+    // Crops whose order the mill refused in this run.
+    [[nodiscard]] bool Refused() const noexcept { return !failed_.empty(); }
 
     std::vector<Building> Mills(Runtime& r, const Layout& layout) {
         std::vector<Building> result;

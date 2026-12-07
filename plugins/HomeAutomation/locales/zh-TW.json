@@ -75,6 +75,7 @@
     "mill.log.done_list": "完成：沒有可加工的作物了",
     "mill.log.done_queue": "完成：所有目標都已做完",
     "mill.log.short": "已停止：剩餘目標的作物不夠",
+    "mill.log.short_refused": "已停止：剩餘目標作物不夠或被石磨拒單",
     "mill.log.stopped": "已停止",
     "mill.type.300": "木材",
     "mill.type.301": "石材",

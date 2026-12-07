@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <span>
@@ -133,6 +134,12 @@ public:
 
     // Render domain.
     void Draw(const CabbirdUiServiceV1* ui) {
+        // The mill page needs more of the UI table than the feature page checks.
+        if (!ui->begin_tab_bar || !ui->end_tab_bar || !ui->begin_tab_item || !ui->end_tab_item || !ui->begin_table ||
+            !ui->table_next_row || !ui->table_next_column || !ui->end_table || !ui->begin_child || !ui->end_child ||
+            !ui->button || !ui->button_enabled || !ui->checkbox || !ui->filter_match || !ui->input_text || !ui->input_uint32 ||
+            !ui->same_line || !ui->separator || !ui->set_next_item_width || !ui->slider_float || !ui->text || !ui->text_wrapped)
+            return;
         ui_ = ui;
         Exchange();
         const auto before = settings_;
@@ -281,7 +288,9 @@ private:
             return;
         }
         // Nothing to order until the mill finishes: sleep until then (output is collected in one go).
-        if (const int sleep = std::min(result.sleepSeconds, kLongestSleep); sleep > 0)
+        // A watching list run keeps its interval instead, so newly harvested crops are ordered soon.
+        const bool watching = result.outcome == Outcome::Idle && run_.mode == 1 && run_.keepWatching;
+        if (const int sleep = std::min(result.sleepSeconds, kLongestSleep); sleep > 0 && !watching)
             nextTick_ = std::max(nextTick_, Clock::now() + std::chrono::seconds(sleep) + 500ms);
         if (result.outcome != Outcome::Idle) return;
         int left = 0, done = 0;
@@ -294,8 +303,9 @@ private:
             if (!run_.keepWatching) Halt(T("mill.log.done_list", "Finished: nothing left to process"));
             return;
         }
-        Halt(local_.remaining.empty() ? T("mill.log.done_queue", "Finished: every target is done")
-                                      : T("mill.log.short", "Stopped: not enough crops for the remaining targets"));
+        if (local_.remaining.empty()) Halt(T("mill.log.done_queue", "Finished: every target is done"));
+        else if (native_.Refused()) Halt(T("mill.log.short_refused", "Stopped: the remaining targets lack crops or were refused by the mill"));
+        else Halt(T("mill.log.short", "Stopped: not enough crops for the remaining targets"));
     }
     void Execute(Runtime& r, const Command& command) {
         switch (command.kind) {
@@ -323,7 +333,11 @@ private:
             const auto now = Clock::now();
             try {
                 native::Require(p.layoutError_.empty(), p.layoutError_);
-                for (const auto& command : p.work_) p.Execute(runtime, command);
+                // One by one: a failed refresh must not drop a stop queued behind it.
+                std::exception_ptr failed;
+                for (const auto& command : p.work_)
+                    try { p.Execute(runtime, command); } catch (...) { if (!failed) failed = std::current_exception(); }
+                if (failed) std::rethrow_exception(failed);
                 if (p.running_ && now >= p.nextTick_) {
                     p.nextTick_ = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(p.run_.interval));
                     p.Tick(runtime);
