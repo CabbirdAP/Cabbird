@@ -1,7 +1,8 @@
 #pragma once
 // Release of this run's ordinary captures and quick production of star knot cards, through the
 // game's own requests. Release follows HomeInventory's native release (PetManager.ReqRemovePet with
-// a managed reply inbox) and only looks at kibo that entered the storage after the run started.
+// a managed reply inbox) and only looks at kibo that entered the storage after the run started,
+// never more of them than the run caught.
 // A kibo is kept when the game protects it (locked, bound, on duty, marked), when it is special
 // (shiny, color variant, astral) or a rare species, when a comprehension was fed fruit, or when any
 // comprehension reaches S. Cards are made with the quick production of L_ProductStore.
@@ -9,6 +10,7 @@
 #include "cabbird/plugin_support/xlua_values.hpp"
 #include "cabbird/sdk/localization.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -36,13 +38,14 @@ public:
     using Note = std::function<void(std::string)>;
     void Bind(const cabbird::sdk::Localizer& text) noexcept { text_ = &text; }
     // A new run: the kibo already in storage are never released.
-    void Restart() noexcept { base_.reset(); seen_.clear(); kept_.clear(); tries_.clear(); group_ = kGroup; }
+    void Restart() noexcept { base_.reset(); seen_.clear(); kept_.clear(); tries_.clear(); counted_ = 0; group_ = kGroup; }
     [[nodiscard]] bool Busy() const noexcept { return inbox_.Active() || pending_; }
     [[nodiscard]] bool Muting(Clock::time_point now) const noexcept { return inbox_.Active() || now < mute_until_; }
     [[nodiscard]] std::uint64_t Released() const noexcept { return released_; }
     void Stop(Runtime& r) noexcept { inbox_.Reset(r); flight_.clear(); pending_ = false; }
 
-    void Release(Runtime& r, Clock::time_point now, const std::function<bool(int)>& rare, const Note& note) {
+    // `caught`: captures confirmed in this run.
+    void Release(Runtime& r, Clock::time_point now, std::uint64_t caught, const std::function<bool(int)>& rare, const Note& note) {
         if (inbox_.Active()) {
             if (const auto reply = inbox_.Poll(r)) Settle(r, reply->code, now, note);
             else if (now >= sent_ + kReplyTimeout) {
@@ -56,20 +59,34 @@ public:
         auto* manager = r.Invoke(r.Method(kWorld, "get_petMgr", "Azur.Gameplay.PlayerModule.PetManager", {}, true));
         cabbird::plugins::native::Require(manager != nullptr, "The kibo manager is unavailable");
         auto* store = Call(r, manager, "get_m_PetStore", "Lens.Gameplay.UI.PetStore");
-        auto* pets = Call(r, store, "GetOwnPetDic", "System.Collections.Generic.Dictionary<System.UInt64,Lens.Gameplay.UI.PetData>");
+        const auto stored = r.Items(Call(r, store, "GetOwnPetDic",
+            "System.Collections.Generic.Dictionary<System.UInt64,Lens.Gameplay.UI.PetData>"));
         const auto owner = Owner(r);
         if (!base_ || owner != owner_) {
-            base_.emplace(); owner_ = owner;
-            for (auto* pet : r.Items(pets)) if (pet) base_->insert(Guid(r, pet));
+            // A base taken before the storage synced would count every kibo synced later as caught.
+            if (!owner || stored.empty()) return;
+            base_.emplace(); owner_ = owner; seen_.clear(); counted_ = caught;
+            for (auto* pet : stored) if (pet) base_->insert(Guid(r, pet));
+            return;
+        }
+        // Never more new kibo than this run caught: the rest arrived by a late storage sync (or from
+        // outside the run), so every new kibo joins the base and nothing is released this pass.
+        for (auto* pet : stored) if (pet) if (const auto guid = Guid(r, pet); !base_->contains(guid)) seen_.try_emplace(guid, now);
+        const auto settled = static_cast<std::uint64_t>(std::ranges::count_if(seen_, [&](const auto& item) { return now - item.second >= kSettle; }));
+        if (settled > caught - counted_) {
+            note(F("release.resync", "{0} kibo were not caught in this run; all new kibo are kept and none were released",
+                   {std::to_string(settled - (caught - counted_))}));
+            for (auto* pet : stored) if (pet) base_->insert(Guid(r, pet));
+            seen_.clear(); counted_ = caught;
             return;
         }
         std::vector<std::uint64_t> group;
         pending_ = false;
-        for (auto* pet : r.Items(pets)) {
+        for (auto* pet : stored) {
             if (!pet) continue;
             const auto guid = Guid(r, pet);
             if (base_->contains(guid) || kept_.contains(guid) || tries_[guid] >= kTries) continue;
-            const auto first = seen_.try_emplace(guid, now).first->second;
+            const auto first = seen_.at(guid);
             if (now - first < kSettle || group.size() >= group_) { pending_ = true; continue; }
             const auto reason = KeepReason(r, store, pet, rare);
             if (!reason) { group.push_back(guid); names_[guid] = Name(r, pet); continue; }
@@ -170,7 +187,9 @@ private:
         if (r.Read<std::int32_t>(pet, "special", "Protocal.Cs.PetSpecialType") > 0 || r.Read<std::uint32_t>(pet, "color", "System.UInt32") > 0 ||
             flag("GetIsFlash") || flag("GetIsColor") || flag("GetIsSpecial"))
             return T("release.reason.special", "special individual");
-        if (rare(r.Read<std::int32_t>(pet, "configId", "System.Int32"))) return T("release.reason.rare", "rare species");
+        const auto species = r.Read<std::int32_t>(pet, "configId", "System.Int32");
+        if (species <= 0) return std::string{};
+        if (rare(species)) return T("release.reason.rare", "rare species");
         std::size_t count{};
         std::uint32_t best{};
         for (auto* item : r.Items(r.Ref(pet, "comprehension", "System.Collections.Generic.List<Protocal.Cs.Comprehension>"))) {
@@ -214,7 +233,7 @@ private:
     std::set<std::uint64_t> kept_;
     std::vector<std::uint64_t> flight_;
     std::size_t group_{kGroup};
-    std::uint64_t released_{};
+    std::uint64_t released_{}, counted_{};  // counted_: captures before the base or the last resync
     bool pending_{}, warned_{};
     Clock::time_point sent_{}, next_release_{}, mute_until_{}, next_craft_{};
     std::uint32_t product_card_{};

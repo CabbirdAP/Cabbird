@@ -1276,9 +1276,10 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         if (c.running) {
             try {
                 c.toasts.Set(r, c.s.muteToasts != 0);
-                c.rewards.Set(r, c.engine.RewardMuting(now));
                 DamageNumbers(c, r, c.s.hideDamageText != 0);
                 CaptureTick(c, m, r, world, now);
+                // After the tick: a release request sent in it may be answered before the next one.
+                c.rewards.Set(r, c.engine.RewardMuting(now));
             }
             catch (const std::exception& error) { RuntimeFailure(c, error.what(), now); }
         }

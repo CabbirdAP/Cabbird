@@ -340,7 +340,7 @@ private:
         if(!s.releaseCaught&&!(s.autoCraft&&QuickCraft(s)))return;
         const auto note=[&](std::string line){Note(std::move(line));};
         try{
-            if(s.releaseCaught)upkeep_.Release(r,now,[&](int pet){return Rare(r,pet);},note);
+            if(s.releaseCaught)upkeep_.Release(r,now,run_caught_,[&](int pet){return Rare(r,pet);},note);
             if(s.autoCraft&&QuickCraft(s)){
                 const auto card=s.craftItem?s.craftItem:PickBall(r,s,nullptr,true);
                 upkeep_.Craft(r,card,CardCount(r,card),s.craftThreshold,now,note);

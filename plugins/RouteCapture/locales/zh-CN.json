@@ -276,6 +276,7 @@
     "log.upkeep_failed": "放生或制卡出错：{0}",
     "release.timeout": "放生请求没有回应，稍后重试",
     "release.kept": "保留 {0}：{1}",
+    "release.resync": "有 {0} 只奇波不是本次捕捉的，新入库的奇波已全部保留，这一轮不放生",
     "release.reason.unread": "资质未读到",
     "release.reason.protected": "游戏保护（锁定、绑定、在岗或不可放生）",
     "release.reason.special": "特殊个体",
