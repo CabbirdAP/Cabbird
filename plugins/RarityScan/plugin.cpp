@@ -45,6 +45,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -56,7 +57,13 @@
 
 namespace {
 using namespace cabbird::sdk;
-using Runtime = il2cpp::Context;
+class Runtime final : public il2cpp::Context {
+public:
+    explicit Runtime(const CabbirdIl2CppApiV2& api) : il2cpp::Context(api.v1), extended_(api) {}
+    const CabbirdIl2CppApiV2& Extended() const noexcept { return extended_; }
+private:
+    const CabbirdIl2CppApiV2& extended_;
+};
 using Object = CabbirdIl2CppObjectV1;
 using Class = CabbirdIl2CppClassV1;
 using Method = CabbirdMethodInfoV1;
@@ -92,6 +99,19 @@ struct RecordLayout {
     // Whether the layout is usable.
     bool valid{};
 };
+
+const void* RecordStorage(const Runtime& runtime, const Method* method, Object* boxed,
+                          const RecordLayout& layout) {
+    if (!layout.valid || !method || !boxed) return nullptr;
+    const auto& api = runtime.Extended();
+    auto* actual = api.v1.il2cpp_object_get_class(boxed);
+    const auto* declared = api.v1.il2cpp_method_get_return_type(method);
+    std::uint32_t alignment{};
+    if (!actual || !declared || !api.il2cpp_class_is_valuetype(actual) ||
+        api.il2cpp_class_from_type(declared) != actual ||
+        api.il2cpp_class_value_size(actual, &alignment) < static_cast<std::int32_t>(layout.size)) return nullptr;
+    return api.v1.il2cpp_object_unbox(boxed);
+}
 
 // Reads the layout of the create record out of the profile and checks that
 // the fields fit inside the record and do not overlap.
@@ -338,8 +358,14 @@ inline bool Invoke(const Runtime& runtime, const Method* method, Object* object,
 
 template <class T>
 bool Value(const Runtime& runtime, const Method* method, Object* object, void** args, T& value) {
+    static_assert(!std::is_pointer_v<T> && std::is_trivially_copyable_v<T>);
     Object* result{};
     if (!Invoke(runtime, method, object, args, result) || !result) return false;
+    const auto& api = runtime.Extended();
+    auto* cls = api.v1.il2cpp_object_get_class(result);
+    std::uint32_t alignment{};
+    if (!cls || !api.il2cpp_class_is_valuetype(cls) ||
+        api.il2cpp_class_value_size(cls, &alignment) != sizeof(T)) return false;
     const auto* storage = runtime.Functions().il2cpp_object_unbox(result);
     if (!storage) return false;
     std::memcpy(&value, storage, sizeof(value));
@@ -1618,6 +1644,19 @@ struct GroupAppearance {
     std::int32_t colorful{};
 };
 
+bool ReadGroupAppearance(const Runtime& runtime, const Method* method, std::int32_t group,
+                         GroupAppearance& appearance) {
+    if (!method) return false;
+    const auto& api = runtime.Extended();
+    auto* outputClass = api.il2cpp_class_from_type(api.v1.il2cpp_method_get_param(method, 1));
+    std::uint32_t alignment{};
+    if (!outputClass || !api.il2cpp_class_is_valuetype(outputClass) ||
+        api.il2cpp_class_value_size(outputClass, &alignment) != sizeof(appearance)) return false;
+    void* args[]{&group, &appearance};
+    bool found{};
+    return Value(runtime, method, nullptr, args, found) && found;
+}
+
 // The automatic sweep: the plugin walks the map on its own, because the
 // server only sends an area's objects once and the map is too big to cover by
 // hand.
@@ -1933,7 +1972,8 @@ struct Context {
     const CabbirdSchedulerServiceV1* scheduler{};
     std::mutex cacheLock_;
     std::string cachePending_;
-    std::atomic_bool cacheWriteScheduled_{false};
+    bool cacheWriteScheduled_{}; // guarded by cacheLock_
+    std::mutex cacheIoLock_;
     ConfigSaveQueue saves;
     // The layout of the game's create monster record, and why it could not be
     // read when it could not be read.
@@ -1994,10 +2034,6 @@ struct Context {
     // is put on the pet itself, for the server checks the distance to the
     // place the catch names.
     std::atomic_bool catchTravelPending_{false};
-    // Set while the player is on the way onto the pet for a try. The try that
-    // follows asks for the pet where the player arrives and is not sent after
-    // the pet again.
-    std::atomic_bool catchArriving_{false};
     std::atomic<std::array<double, 3>> catchPosition_{{0.0, 0.0, 0.0}};
     std::atomic_llong catchDeadline_{0};
     // The catch has been asked for, and the game is asked about it until it
@@ -2039,7 +2075,7 @@ struct Context {
     CabbirdGenerationHandleV1 window{};
     // The key that starts a scan. It is bound by the host, so it stays bound
     // while the window is closed and the player is in the game.
-    CabbirdGenerationHandleV1 scanHotkey{};
+    std::atomic<CabbirdGenerationHandleV1> scanHotkey{};
     // The window is waiting for the player to press the key that starts a
     // scan. The keys that were down when the capture began are remembered, so
     // the key that was held down to click the button is not taken for it.
@@ -2692,7 +2728,7 @@ enum class Walk { Progress, Retry, Fatal };
 //
 // The store lives in the UI store registry (StoreManager's type dictionary),
 // and StoreManager is a singleton, so both are reachable by name.
-template <class Fn>
+template <class Key = std::int32_t, class Fn>
 bool ForEachIntDictionary(const Runtime& runtime, Object* dictionary, Fn&& visit);
 
 Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapService, Object* server,
@@ -2779,6 +2815,7 @@ bool ReadIntWeights(const Runtime& runtime, Object* dictionary, Fn&& visit) {
         if (!StructValue(runtime, moveNext, root.get(), more) || !more) break;
         Object* pair{};
         if (!StructInvoke(runtime, current, root.get(), pair) || !pair) break;
+        Root pairRoot(runtime, pair);
         // The pair is a value of the framework: its two numbers are read by
         // its own getters, so no layout of the value is written here.
         const auto* getKey = Member(runtime, pair, "get_Key", {}, "System.Int32");
@@ -2793,7 +2830,7 @@ bool ReadIntWeights(const Runtime& runtime, Object* dictionary, Fn&& visit) {
 }
 
 // Walk a dictionary of int keys and object values.
-template <class Fn>
+template <class Key, class Fn>
 bool ForEachIntDictionary(const Runtime& runtime, Object* dictionary, Fn&& visit) {
     if (!dictionary) return false;
     const auto* enumerator = Member(runtime, dictionary, "GetEnumerator", {});
@@ -2809,10 +2846,12 @@ bool ForEachIntDictionary(const Runtime& runtime, Object* dictionary, Fn&& visit
         if (!StructValue(runtime, moveNext, root.get(), more) || !more) break;
         Object* pair{};
         if (!StructInvoke(runtime, current, root.get(), pair) || !pair) break;
-        const auto* getKey = Member(runtime, pair, "get_Key", {}, "System.Int32");
+        Root pairRoot(runtime, pair);
+        constexpr auto keyType = std::is_same_v<Key, std::uint32_t> ? "System.UInt32" : "System.Int32";
+        const auto* getKey = Member(runtime, pair, "get_Key", {}, keyType);
         const auto* getValue = Member(runtime, pair, "get_Value", {});
         if (!getKey || !getValue) break;
-        std::int32_t key{};
+        Key key{};
         Object* value{};
         if (!StructValue(runtime, getKey, pair, key) || !StructInvoke(runtime, getValue, pair, value)) break;
         if (!visit(key, value)) break;
@@ -2997,7 +3036,7 @@ Walk ReadSpecialPetList(const Runtime& runtime, Context& c) {
     for (std::int32_t index = 0; index < count; ++index) {
         Object* monster{};
         void* indexArgs[]{&index};
-        if (!Value(runtime, item, listRoot.get(), indexArgs, monster) || !monster) continue;
+        if (!Invoke(runtime, item, listRoot.get(), indexArgs, monster) || !monster) continue;
         auto* monsterClass = const_cast<Class*>(api.il2cpp_object_get_class(monster));
         std::uint32_t objectId{}, specialType{}, petId{}, mapId{}, groupId{}, memberIndex{};
         const auto read = [&](const char* name, std::uint32_t& out) {
@@ -3089,8 +3128,8 @@ Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
             "System.Collections.Generic.Dictionary<System.UInt32,System.Collections.Generic.Dictionary<System.UInt32,"
             "Lens.Gameplay.UI.MapPointItem>>", marks);
         if (marks) {
-            ForEachIntDictionary(runtime, marks, [&](std::int32_t mapId, Object*) -> bool {
-                candidates.push_back(mapId);
+            ForEachIntDictionary<std::uint32_t>(runtime, marks, [&](std::uint32_t mapId, Object*) -> bool {
+                if (mapId <= INT32_MAX) candidates.push_back(static_cast<std::int32_t>(mapId));
                 return true;
             });
         }
@@ -3129,7 +3168,7 @@ Walk ReadSpecialPetNodes(const Runtime& runtime, Context& c) {
             for (std::int32_t index = 0; index < specialCount; ++index) {
                 Object* node{};
                 void* indexArgs[]{&index};
-                if (!Value(runtime, item, specialRoot.get(), indexArgs, node) || !node) continue;
+                if (!Invoke(runtime, item, specialRoot.get(), indexArgs, node) || !node) continue;
                 auto* nodeClass = const_cast<Class*>(api.il2cpp_object_get_class(node));
 
                 const auto readInt = [&](const char* name) -> std::int32_t {
@@ -3256,7 +3295,7 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
         for (std::int32_t index = 0; index < count; ++index) {
             Object* node{};
             void* indexArgs[]{&index};
-            if (!Value(runtime, listItem, listRoot.get(), indexArgs, node) || !node) continue;
+            if (!Invoke(runtime, listItem, listRoot.get(), indexArgs, node) || !node) continue;
             auto* nodeClass = const_cast<Class*>(api.il2cpp_object_get_class(node));
             MapNode entry;
             auto* nameField = runtime.FindField(nodeClass, "name");
@@ -3319,19 +3358,11 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
     // The map decides a group's icon by asking the game for the group's own
     // appearance record. The same call says which group holds a rare pet, and
     // it works for the whole map, not only for the loaded area.
-    auto* appearanceClass = runtime.FindClassAnyImage("Lens.Gameplay.Modules.BigWorld",
-        "EnemyGroupCustomAppearanceData");
-    const auto* getAppearance = appearanceClass
-        ? runtime.FindMethodBySignature(appearanceClass, "GetGroupCustomAppearanceData",
-            {"System.Int32", "Lens.Gameplay.Modules.BigWorld.EnemyGroupCustomAppearanceData&"})
-        : nullptr;
+    const auto* getAppearance = c.methods_[static_cast<std::size_t>(Call::GroupAppearance)];
     if (getAppearance) {
         for (auto& entry : c.nodes_) {
             GroupAppearance appearance{};
-            auto id = entry.first;
-            void* appearanceArgs[]{&id, &appearance};
-            bool found{};
-            if (!Value(runtime, getAppearance, nullptr, appearanceArgs, found) || !found) continue;
+            if (!ReadGroupAppearance(runtime, getAppearance, entry.first, appearance)) continue;
             entry.second.hasAppearance = true;
             entry.second.specialType = appearance.specialType;
             entry.second.specialIndex = appearance.specialIndex;
@@ -3529,6 +3560,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             ++c.wholeMapNoServer_;
             continue;
         }
+        Root serverDataRoot(runtime, serverData);
         ++c.wholeMapWithServer_;
         // The server marks a group complete once it is resolved: the pets were
         // caught, or the encounter is over. Such a group is not on the map any
@@ -3659,6 +3691,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                             if (!StructValue(runtime, moveNext, enumeratorRoot.get(), more) || !more) break;
                             Object* entry{};
                             if (!StructInvoke(runtime, current, enumeratorRoot.get(), entry) || !entry) break;
+                            Root entryRoot(runtime, entry);
                             // The entry is a pair of a key and a value. The
                             // field's place is counted from the head of an
                             // object, and the box of a value has no head, so
@@ -3688,14 +3721,13 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         // table of the groups of the world. That row says which monsters are
         // in the group and what the group looks like, so the game is asked
         // about the type and not about the object.
-        std::int32_t rollAppearance[4]{};
+        GroupAppearance rollAppearance{};
         std::int32_t rollRarity = 0;
         if (rollType > 0) {
-            const bool rollAsked = Value(runtime, c.methods_[static_cast<std::size_t>(Call::GroupAppearance)],
-                nullptr, nullptr, rollAppearance);
-            if (rollAsked) {
+            if (ReadGroupAppearance(runtime, c.methods_[static_cast<std::size_t>(Call::GroupAppearance)],
+                    rollType, rollAppearance)) {
                 ++c.wholeMapRollAsked_;
-                rollRarity = rollAppearance[1];
+                rollRarity = rollAppearance.specialType;
             }
             if (c.groupEnemies_.count(rollType)) ++c.wholeMapRollTypes_;
             else ++c.wholeMapRollTypesUnknown_;
@@ -3997,6 +4029,7 @@ bool ForEachLongDictionary(const Runtime& runtime, Object* dictionary, Fn&& visi
         if (!StructValue(runtime, moveNext, root.get(), more) || !more) break;
         Object* pair{};
         if (!StructInvoke(runtime, current, root.get(), pair) || !pair) break;
+        Root pairRoot(runtime, pair);
         const auto* getKey = Member(runtime, pair, "get_Key", {}, "System.Int64");
         const auto* getValue = Member(runtime, pair, "get_Value", {});
         if (!getKey || !getValue) break;
@@ -4076,6 +4109,7 @@ Walk ScanLivePets(const Runtime& runtime, Context& c) {
         if (!StructValue(runtime, moveNext, walkerRoot.get(), hasNext) || !hasNext) break;
         Object* group{};
         if (!StructInvoke(runtime, current, walkerRoot.get(), group) || !group) continue;
+        Root groupRoot(runtime, group);
         auto* groupClass = api.il2cpp_object_get_class(group);
         // The id of the group, which is the id the server knows it by. It is
         // the same id the map of the objects of the world uses.
@@ -4119,6 +4153,7 @@ Walk ScanLivePets(const Runtime& runtime, Context& c) {
             // The item of the list is the enemy itself.
             Object* unit{};
             if (!Invoke(runtime, item, unitsRoot.get(), indexArgs, unit) || !unit) continue;
+            Root unitRoot(runtime, unit);
             auto* unitClass = api.il2cpp_object_get_class(unit);
             // The enemy itself holds the rarity, the place it stands and the
             // id of its kind. The game puts all three into one record.
@@ -4145,14 +4180,15 @@ Walk ScanLivePets(const Runtime& runtime, Context& c) {
             Object* boxed{};
             // The profile layout is validated while the plugin loads; an
             // unavailable or invalid layout must not be read with guessed bytes.
-            const bool read = c.record.valid && getData && Invoke(runtime, getData, unit, nullptr, boxed) && boxed;
+            const bool returned = c.record.valid && getData && Invoke(runtime, getData, unit, nullptr, boxed) && boxed;
+            const auto* storage = returned ? RecordStorage(runtime, getData, boxed, c.record) : nullptr;
+            const bool read = storage != nullptr;
             if (read) {
                 // The record is a value, so its data sits behind the box. Its
                 // fields are counted from the first one: the id of the kind,
                 // the place, the rarity it was created with, the colour of that
                 // rarity and the id of the star colour. The offsets are the
                 // plugin profile's, not this file's.
-                const auto* storage = api.il2cpp_object_unbox(boxed);
                 if (storage) {
                     const auto* base = static_cast<const char*>(storage);
                     std::memcpy(&configId, base + c.record.configId, sizeof(configId));
@@ -4476,17 +4512,13 @@ Walk ScanGroupRarePets(const Runtime& runtime, Context& c, Object* local) {
             if (!groupId) continue;
             // The rare appearance of the group. The game answers from its
             // tables, so this also works for a group that is not in the world.
-            std::int32_t appearance[4]{};   // specialIndex, specialType, color, colorful
-            auto group = groupId;
-            void* appearanceArgs[]{&group, appearance};
-            std::int32_t found{};
-            const bool asked = Value(runtime, c.methods_[static_cast<std::size_t>(Call::GroupAppearance)],
-                nullptr, appearanceArgs, found);
+            GroupAppearance appearance{};
+            const bool found = ReadGroupAppearance(runtime,
+                c.methods_[static_cast<std::size_t>(Call::GroupAppearance)], groupId, appearance);
             if (c.core && c.core->log && index < 4) {
                 const std::string detail = "RarityScan: the object " + std::to_string(objectId) +
                     " is in the group " + std::to_string(groupId) +
-                    (asked ? ", the answer is " : ", it could not be asked ") +
-                    std::to_string(found) + ", the rare type " + std::to_string(appearance[1]);
+                    ", found=" + std::to_string(found) + ", the rare type " + std::to_string(appearance.specialType);
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
             }
             // The rarity of the kind of pet of the group. The game keeps the
@@ -4512,7 +4544,7 @@ Walk ScanGroupRarePets(const Runtime& runtime, Context& c, Object* local) {
             }
             // The rarity of the individual, which only the server knows, and
             // only for what is near the player.
-            const auto rarity = (asked && found) ? appearance[1] : 0;
+            const auto rarity = found ? appearance.specialType : 0;
             // A pet of a rare kind is kept even when the individual is an
             // ordinary one, for the name of it is what the search needs.
             if (rarity <= 0 && speciesRarity <= 0) continue;
@@ -4542,8 +4574,8 @@ Walk ScanGroupRarePets(const Runtime& runtime, Context& c, Object* local) {
             target.objectId = objectId;
             target.groupId = groupId;
             target.specialType = rarity;
-            target.specialValue = appearance[2];
-            target.colorfulId = appearance[3];
+            target.specialValue = appearance.color;
+            target.colorfulId = appearance.colorful;
             // The name of the rarity is the name of the individual when the
             // server has told about it, and the name of the kind otherwise.
             target.rarity = RarityLabel(c.text, rarity);
@@ -5030,6 +5062,11 @@ const char* RawClassName(const CabbirdIl2CppApiV1* api, Object* object) noexcept
 // The name of the class of an object.
 std::string ClassName(const Runtime& runtime, Object* object) {
     const char* name = RawClassName(&runtime.Functions(), object);
+    struct OwnedName final {
+        const CabbirdIl2CppApiV1& api;
+        const char* value;
+        ~OwnedName() { if (value) api.il2cpp_free(const_cast<char*>(value)); }
+    } owned{runtime.Functions(), name};
     return name ? std::string(name) : std::string();
 }
 
@@ -5487,7 +5524,7 @@ std::map<std::int32_t, std::string> BuildAreaNames(const Runtime& runtime, Conte
             auto* rowClass = api.il2cpp_object_get_class(row);
             const auto* sceneGetter = runtime.FindMethodBySignature(rowClass, "get_sceneId", {});
             std::int32_t sceneId{};
-            if (!sceneGetter || !Value(runtime, sceneGetter, row, nullptr, sceneId) || !sceneId) return true;
+            if (!sceneGetter || !StructValue(runtime, sceneGetter, row, sceneId) || !sceneId) return true;
             // The name of the area, and the name of the city it belongs to.
             std::string name;
             const auto* nameGetter = runtime.FindMethodBySignature(rowClass, "get_name", {});
@@ -6102,12 +6139,13 @@ Walk ScanStep(const Runtime& runtime, Context& c) {
         std::int32_t objectId = id;
         void* serverArgs[]{&objectId};
         ++c.serverAsked_;
-        if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::ServerData)], server, serverArgs, serverData) && serverData) {
+        if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::ServerData)], map, serverArgs, serverData) && serverData) {
             ++c.serverHit_;
             const auto& api = runtime.Functions();
             Object* sync{};
             api.il2cpp_field_get_value(serverData, c.syncField_, &sync);
             if (sync) {
+                Root syncRoot(runtime, sync);
                 auto* syncClass = api.il2cpp_object_get_class(sync);
                 const auto* specialTypeMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialType", {});
                 std::int32_t specialType{};
@@ -6581,7 +6619,7 @@ void Publish(Context& c) {
             if (row.petId) {
                 const std::string place = std::to_string(row.worldId) + ":" +
                     std::to_string(objectId) + ":" + std::to_string(row.petId) + ":" +
-                    std::to_string(index);
+                    std::to_string(row.memberIndex);
                 const auto until = c.emptyUntil_.find(place);
                 if (row.specialType == 0) {
                     // Only the catch itself hides an ordinary pet, and only for
@@ -7398,7 +7436,6 @@ bool GuardedStep(void* raw) noexcept {
 void TryCatchAgain(Context& c) {
     c.catchPollUntil_.store(0);
     c.catchAsked_.store(false);
-    c.catchArriving_.store(false);
     c.catchEarliest_.store(GetTickCount64() + kCatchRetryMs);
     c.catchDeadline_.store(GetTickCount64() + kCatchAnswerMs);
 }
@@ -7492,7 +7529,6 @@ CabbirdStatusV1 CABBIRD_CALL CatchWork(void* user, const CabbirdIl2CppApiV2* api
             c.catchEarliest_.store(GetTickCount64() + kCatchTravelMs);
             return Ok();
         }
-        c.catchArriving_.store(false);
         std::uint32_t tried{};
         if (!CountTry(c, tried)) { c.catchDeadline_.store(0); return Ok(); }
         const auto ball = rarityscan::petcatch::CurrentBall(runtime);
@@ -7644,9 +7680,10 @@ CabbirdStatusV1 CABBIRD_CALL CatchPollWork(void* user, const CabbirdIl2CppApiV2*
     return Ok();
 }
 
-CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* user, const CabbirdIl2CppApiV1* api) noexcept {
+CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* user, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(user);
-    if (!ApiUsable(api)) {
+    if (!api || api->struct_size < sizeof(*api) || api->api_version != 2 || !ApiUsable(&api->v1) ||
+        !api->il2cpp_class_is_valuetype || !api->il2cpp_class_value_size || !api->il2cpp_class_from_type) {
         c.detail_ = "the IL2CPP API of the game is incomplete";
         c.phase_ = Phase::Unavailable;
         c.publishRequested.store(true);
@@ -7743,7 +7780,6 @@ std::wstring RuntimeRoot(Context& c) {
 // is true.
 void LoadMapData(Context& c) {
     if (c.mapDataLoaded_) return;
-    c.mapDataLoaded_ = true;
     const auto say = [&](const std::string& text) {
         if (c.core && c.core->log) {
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(text));
@@ -7828,6 +7864,7 @@ void LoadMapData(Context& c) {
                         !std::isfinite(entry.position[2])) continue;
                 entry.night = night;
                 entry.boss = boss;
+                entry.memberIndex = static_cast<std::int32_t>(members.size());
                 members.push_back(entry);
             }
             if (members.empty()) continue;
@@ -7836,6 +7873,7 @@ void LoadMapData(Context& c) {
             c.mapDataGroups_ += 1;
             ++groups;
         }
+        c.mapDataLoaded_ = !file.bad() && groups > 0;
     } catch (...) {}
     if (c.core && c.core->log) {
         const std::string detail = "RarityScan: the map of the plugin holds " +
@@ -7964,7 +8002,7 @@ void LoadKnown(Context& c) {
                     const auto& value = list[number];
                     if (!value.is_object()) continue;
                     GroupMember member;
-                    member.memberIndex = value.value("memberIndex", -1);
+                    member.memberIndex = value.value("memberIndex", static_cast<std::int32_t>(number));
                     member.configId = value.value("configId", 0);
                     member.night = value.value("night", false);
                     member.boss = value.value("boss", false);
@@ -8000,13 +8038,20 @@ void LoadKnown(Context& c) {
                 if (packaged != c.groupMembers_.end()) {
                     // Keep authoritative map placement and schedule metadata,
                     // while restoring the cached per-member appearance/state.
-                    for (std::size_t index = 0;
-                         index < packaged->second.size() && index < members.size(); ++index) {
-                        if (cacheIsToday) {
-                            packaged->second[index].rarity = members[index].rarity;
-                            packaged->second[index].colorfulId = members[index].colorfulId;
-                            packaged->second[index].caught = members[index].caught;
-                        }
+                    for (std::size_t index = 0; index < members.size(); ++index) {
+                        const auto& cached = members[index];
+                        auto found = std::find_if(packaged->second.begin(), packaged->second.end(),
+                            [&](const GroupMember& member) {
+                                return cached.memberIndex >= 0 && member.memberIndex == cached.memberIndex;
+                            });
+                        if (found == packaged->second.end() && cached.memberIndex < 0 && index < packaged->second.size())
+                            found = packaged->second.begin() + index;
+                        if (found == packaged->second.end()) continue;
+                        if (cached.memberIndex >= 0) found->memberIndex = cached.memberIndex;
+                        if (!cacheIsToday) continue;
+                        found->rarity = cached.rarity;
+                        found->colorfulId = cached.colorfulId;
+                        found->caught = cached.caught;
                     }
                     continue;
                 }
@@ -8270,27 +8315,35 @@ std::string BuildCache(Context& c) {
 // the host, for the game domain must not do file I/O.
 void CABBIRD_CALL WriteCacheTask(void* raw, CabbirdGenerationHandleV1) noexcept {
     auto& c = *static_cast<Context*>(raw);
-    struct Done final {
-        std::atomic_bool& flag;
-        ~Done() { flag.store(false, std::memory_order_release); }
-    } done{c.cacheWriteScheduled_};
     try {
-        std::string document;
-        {
-            std::scoped_lock lock(c.cacheLock_);
-            document = std::move(c.cachePending_);
-            c.cachePending_.clear();
+        std::scoped_lock ioLock(c.cacheIoLock_);
+        for (;;) {
+            std::string document;
+            {
+                std::scoped_lock lock(c.cacheLock_);
+                if (c.cachePending_.empty()) { c.cacheWriteScheduled_ = false; return; }
+                document = std::exchange(c.cachePending_, {});
+            }
+            auto status = Status(CABBIRD_STATUS_V1_FAILED);
+            try {
+                if (c.storage && c.storage->write_atomic)
+                    status = c.storage->write_atomic(c.storage->user, StringView("rarity-scan-cache.json"),
+                        {reinterpret_cast<const std::uint8_t*>(document.data()), document.size()});
+            } catch (...) {}
+            if (Succeeded(status)) continue;
+            {
+                std::scoped_lock lock(c.cacheLock_);
+                if (c.cachePending_.empty()) c.cachePending_ = std::move(document);
+                c.cacheWriteScheduled_ = false;
+            }
+            if (c.core && c.core->log) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                StringView("RarityScan: the record of the map was not written"));
+            return;
         }
-        if (document.empty() || !c.storage || !c.storage->write_atomic) return;
-        const auto status = c.storage->write_atomic(c.storage->user,
-            StringView("rarity-scan-cache.json"),
-            {reinterpret_cast<const std::uint8_t*>(document.data()), document.size()});
-        if (!Succeeded(status) && c.core && c.core->log) {
-            const std::string detail = "RarityScan: the record of the map was not written: " +
-                std::to_string(status.code);
-            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-        }
-    } catch (...) {}
+    } catch (...) {
+        std::scoped_lock lock(c.cacheLock_);
+        c.cacheWriteScheduled_ = false;
+    }
 }
 
 // The record of the map is written, in the worker domain.
@@ -8305,11 +8358,15 @@ void SaveKnown(Context& c) {
     {
         std::scoped_lock lock(c.cacheLock_);
         c.cachePending_ = document;
+        if (c.cacheWriteScheduled_) return;
+        c.cacheWriteScheduled_ = true;
     }
-    if (c.cacheWriteScheduled_.exchange(true, std::memory_order_acq_rel)) return;
     CabbirdGenerationHandleV1 task{};
     const auto scheduled = c.scheduler->schedule(c.scheduler->user, 0, WriteCacheTask, &c, &task);
-    if (!Succeeded(scheduled)) c.cacheWriteScheduled_.store(false, std::memory_order_release);
+    if (!Succeeded(scheduled)) {
+        std::scoped_lock lock(c.cacheLock_);
+        c.cacheWriteScheduled_ = false;
+    }
 }
 
 
@@ -8343,9 +8400,9 @@ void FilterPopup(Context& c, const char* id, std::string_view title,
             }
         }
     }
-    if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("filter.all", "All")), 0, 0, true))
+    if (c.ui->button_enabled(c.ui->user, StringView(c.words.Text("filter.all", "All")), 0, 0, true))
         chosen.clear();
-    if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("filter.close", "Close")), 0, 0, true))
+    if (c.ui->button_enabled(c.ui->user, StringView(c.words.Text("filter.close", "Close")), 0, 0, true))
         c.ui->close_current_popup(c.ui->user);
     c.ui->end_popup(c.ui->user);
 }
@@ -8402,7 +8459,8 @@ void CABBIRD_CALL OnScanHotkey(void* raw, CabbirdGenerationHandleV1 handle,
                                const CabbirdInputSnapshotV1*) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
-        if (handle.id == 0 || handle.id != c.scanHotkey.id) return;
+        const auto bound = c.scanHotkey.load(std::memory_order_acquire);
+        if (handle.id == 0 || handle.id != bound.id || handle.generation != bound.generation) return;
         // A scan that is running is not started again: the button is greyed
         // out while it runs, and the key behaves the same way.
         const auto model = c.model.load();
@@ -8433,14 +8491,15 @@ CabbirdStatusV1 BindScanHotkey(Context& c, std::uint32_t vk) {
         const auto status = c.input->register_hotkey(c.input->user, &spec, OnScanHotkey, &c, &next);
         if (!Succeeded(status)) return status;
     }
-    if (c.scanHotkey.id != 0) {
-        const auto status = c.input->release_hotkey(c.input->user, c.scanHotkey);
+    const auto previous = c.scanHotkey.load(std::memory_order_acquire);
+    if (previous.id != 0) {
+        const auto status = c.input->release_hotkey(c.input->user, previous);
         if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) {
             if (next.id != 0) static_cast<void>(c.input->release_hotkey(c.input->user, next));
             return status;
         }
     }
-    c.scanHotkey = next;
+    c.scanHotkey.store(next, std::memory_order_release);
     return Ok();
 }
 
@@ -8976,6 +9035,9 @@ CabbirdStatusV1 CABBIRD_CALL StopCaptureRuntime(void* raw, const CabbirdIl2CppAp
         c.catchDeadline_.store(0);
         c.catchPollUntil_.store(0);
         c.catchTravelPending_.store(false);
+        c.catchLiveUuid_ = 0;
+        c.catchEntityId_.store(0);
+        c.catchAsked_.store(false);
         return Ok();
     } catch (const std::exception& error) {
         if (c.core && c.core->log) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
@@ -9173,11 +9235,12 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         auto stopStatus = Ok();
-        if (c.catchSession_.Owned()) return Status(CABBIRD_STATUS_V1_FAILED);
+        if (c.catchSession_.Owned()) stopStatus = Status(CABBIRD_STATUS_V1_FAILED);
         if (c.catchCleanup.id) {
             const auto cleanup = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.catchCleanup);
-            if (!Succeeded(cleanup) && cleanup.code != CABBIRD_STATUS_V1_NOT_FOUND) return cleanup;
-            c.catchCleanup = {};
+            if (!Succeeded(cleanup) && cleanup.code != CABBIRD_STATUS_V1_NOT_FOUND)
+                stopStatus = Status(cleanup.code);
+            else c.catchCleanup = {};
         }
         c.command.store(Command::None);
         c.phase_ = Phase::Stopped;
@@ -9202,9 +9265,11 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.catchDeadline_.store(0);
         c.catchPollUntil_.store(0);
         c.catchEarliest_.store(0);
-        c.catchAsked_.store(true);
+        c.catchAsked_.store(false);
         c.catchTravelPending_.store(false);
-        c.cacheWriteScheduled_.store(false, std::memory_order_release);
+        c.catchRequest_.store(nullptr);
+        c.manualRequest_.store(nullptr);
+        if (!c.catchSession_.Owned()) { c.catchLiveUuid_ = 0; c.catchEntityId_.store(0); }
         // Stop has no borrowed runtime table. Release through the host and
         // retain each failed handle so the quarantined context still owns it.
         try {
@@ -9223,11 +9288,13 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
             stopStatus = Status(CABBIRD_STATUS_V1_FAILED);
         }
         try {
+            std::scoped_lock ioLock(c.cacheIoLock_);
             std::string document;
             {
                 std::scoped_lock lock(c.cacheLock_);
                 document = std::move(c.cachePending_);
                 c.cachePending_.clear();
+                c.cacheWriteScheduled_ = false;
             }
             if (!document.empty() && c.storage && c.storage->write_atomic) {
                 static_cast<void>(c.storage->write_atomic(c.storage->user,
@@ -9243,9 +9310,12 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         // Complete the independent cleanup steps even if a GC release failed;
         // returning that failure keeps the context and its remaining ownership.
         try {
-            if (c.input && c.scanHotkey.id != 0) {
-                static_cast<void>(c.input->release_hotkey(c.input->user, c.scanHotkey));
-                c.scanHotkey = {};
+            const auto hotkey = c.scanHotkey.load(std::memory_order_acquire);
+            if (c.input && hotkey.id != 0) {
+                const auto released = c.input->release_hotkey(c.input->user, hotkey);
+                if (Succeeded(released) || released.code == CABBIRD_STATUS_V1_NOT_FOUND)
+                    c.scanHotkey.store({}, std::memory_order_release);
+                else stopStatus = Status(released.code);
             }
         } catch (...) {
             if (c.core && c.core->log) {
@@ -9289,9 +9359,37 @@ void CABBIRD_CALL Unload(void* raw) noexcept {
     try { delete static_cast<Context*>(raw); } catch (...) {}
 }
 
+bool RefreshCacheDay(Context& c) {
+    const auto today = Today();
+    bool changed{};
+    {
+        std::scoped_lock lock(c.cacheDayMutex_);
+        changed = !c.cacheDay_.empty() && c.cacheDay_ != today;
+        c.cacheDay_ = today;
+    }
+    if (!changed) return false;
+    for (auto& [key, members] : c.groupMembers_) for (auto& member : members) {
+        member.rarity = 0; member.colorfulId = 0; member.caught = false;
+    }
+    for (auto& [key, target] : c.known_) {
+        target.specialType = target.specialValue = target.colorfulId = 0;
+        target.rarity = RarityLabel(c.text, 0);
+        target.completion = c.text.Text("state.unknown", "Unknown");
+    }
+    c.groupRares_.clear(); c.visitedGroups_.clear(); c.takenIds_.clear();
+    c.objectCompletion_.clear(); c.emptyUntil_.clear();
+    c.wholeMapRolled_.clear(); c.wholeMapRolls_.clear(); c.sweepRolled_.clear();
+    c.targets_.clear(); c.nodeTargets_.clear(); c.groupTargets_.clear();
+    c.liveTargets_.clear(); c.aliveTargets_.clear();
+    c.wholeMapIndex_ = 0; c.wholeMapDone_ = false;
+    c.publishRequested.store(true);
+    return true;
+}
+
 void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
+        if (RefreshCacheDay(c)) SaveKnown(c);
         // The settings are an immutable snapshot made by the window in the
         // Render domain. The Game domain only reads that snapshot.
         const auto options = c.options.load(std::memory_order_acquire);
@@ -9443,7 +9541,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             else {
                 CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
                 const auto status = c.player->snapshot(c.player->user, &player);
-                if (!Succeeded(status)) failure = "player snapshot failed";
+                if (!Succeeded(status) || !(player.flags & CABBIRD_UNITY_PLAYER_V1_VALID))
+                    failure = "player snapshot failed";
                 else {
                     CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
                     request.entity_id = player.entity_id;
@@ -9516,7 +9615,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 c.catchEarliest_.store(GetTickCount64() + kCatchTravelMs);
                 c.catchAsked_.store(false);
                 c.catchTries_.store(0);
-                c.catchArriving_.store(false);
                 c.catchTravelPending_.store(true);
                 {
                     std::scoped_lock lock(c.catchLock_);
@@ -9578,17 +9676,20 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         // The sweep is asked for by the window, but it walks the map, so the
         // reading of the game happens in the game's own thread.
         const bool captureBusy = c.catchSession_.Owned() || c.catchDeadline_.load() != 0;
-        if (!captureBusy && c.sweepStartRequested_.exchange(false)) {
+        const bool startSweep = c.sweepStartRequested_.exchange(false);
+        const bool nightSweep = c.sweepNightRequested_.exchange(false);
+        if (!captureBusy && startSweep) {
             c.sweepPoints_.clear();
             // The flag of the walk is of this walk only.
-            const auto night = c.sweepNightRequested_.exchange(false);
+            const auto night = nightSweep;
             c.sweepNight_ = night;
             c.sweepVisits_.clear();
             // The place the player stands is kept, so the player can be put
             // back when the sweep is over.
             if (c.player) {
                 CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
-                if (Succeeded(c.player->snapshot(c.player->user, &snapshot))) {
+                if (Succeeded(c.player->snapshot(c.player->user, &snapshot)) &&
+                    (snapshot.flags & CABBIRD_UNITY_PLAYER_V1_VALID)) {
                     c.sweepOrigin_[0] = snapshot.position[0];
                     c.sweepOrigin_[1] = snapshot.position[1];
                     c.sweepOrigin_[2] = snapshot.position[2];
@@ -9613,10 +9714,12 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
         }
         // The player is put back where the sweep found it.
-        if (!captureBusy && c.sweepGoBack_.exchange(false) && c.sweepHasOrigin_ && c.teleport && c.player &&
+        const bool goBack = c.sweepGoBack_.exchange(false);
+        if (!captureBusy && goBack && c.sweepHasOrigin_ && c.teleport && c.player &&
             UsablePlace(c.sweepOrigin_.data())) {
             CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-            if (Succeeded(c.player->snapshot(c.player->user, &player))) {
+            if (Succeeded(c.player->snapshot(c.player->user, &player)) &&
+                (player.flags & CABBIRD_UNITY_PLAYER_V1_VALID)) {
                 CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
                 request.entity_id = player.entity_id;
                 request.position[0] = c.sweepOrigin_[0];
@@ -9718,7 +9821,9 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 case Sweep::Wait: {
                     // The wait is counted in frames, so it lasts the time the
                     // server needs whatever the scan takes.
-                    if (c.sweepWait_ > 0) { --c.sweepWait_; ++c.sweepWaited_; break; }
+                    ++c.sweepWaited_;
+                    if (c.sweepWait_ > 0) { --c.sweepWait_; break; }
+                    if (c.phase_ != Phase::Ready) break;
                     // The scan of this place tells which of its groups have
                     // answered. A group that has answered has been rolled by
                     // the server, and its rarity is known.
@@ -9801,12 +9906,10 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                         c.sweep_ = Sweep::Scan;
                         break;
                     }
-                    ++c.sweepWaited_;
                     c.sweepWait_ = 1;
                     c.internalScan_ = true;
                     c.sweepStep_ = true;
                     c.command.store(Command::Scan);
-                    c.sweep_ = Sweep::Scan;
                     break;
                 }
                 case Sweep::Scan: {
@@ -9899,7 +10002,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.phase_ == Phase::Scanning;
         const bool catalogDue = Clock::now() - c.lastCatalogRead_ > std::chrono::seconds(1);
         if (working || catalogDue) {
-            if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, RuntimeWork, &c))) Fail(c, "runtime callback failed");
+            if (!Succeeded(c.il2cpp->with_runtime_v2(c.il2cpp->user, RuntimeWork, &c))) Fail(c, "runtime callback failed");
         }
         static_cast<void>(c.options.load());
     } catch (...) {}
