@@ -328,13 +328,30 @@ const Method* Static(const Runtime& runtime, Class* klass, const char* name,
         (runtime.Functions().il2cpp_method_get_flags(method, &implementation) & 0x10u) ? method : nullptr;
 }
 
-template <class T>
-bool ReadField(const Runtime& runtime, Object* object, const char* name, std::string_view type, T& output) {
-    if (!object) return false;
+const Field* CheckedField(const Runtime& runtime, Object* object, const char* name, std::string_view type) {
+    if (!object) return nullptr;
     const auto& api = runtime.Functions();
     auto* field = runtime.FindField(api.il2cpp_object_get_class(object), name);
     if (!field || (api.il2cpp_field_get_flags(field) & 0x10u) ||
-        runtime.TypeName(api.il2cpp_field_get_type(field)) != type) return false;
+        runtime.TypeName(api.il2cpp_field_get_type(field)) != type) return nullptr;
+    return field;
+}
+
+template <class T>
+bool ReadField(const Runtime& runtime, Object* object, const char* name, std::string_view type, T& output) {
+    auto* field = CheckedField(runtime, object, name, type);
+    if (!field) return false;
+    runtime.Functions().il2cpp_field_get_value(object, const_cast<Field*>(field), &output);
+    return true;
+}
+
+// Generic entity fields expose their instantiated type, rather than the declared
+// type. Read the reference by name; its value is checked by class where used.
+inline bool ReadReference(const Runtime& runtime, Object* object, const char* name, Object*& output) {
+    if (!object) return false;
+    const auto& api = runtime.Functions();
+    auto* field = runtime.FindField(api.il2cpp_object_get_class(object), name);
+    if (!field || (api.il2cpp_field_get_flags(field) & 0x10u)) return false;
     api.il2cpp_field_get_value(object, field, &output);
     return true;
 }
@@ -1764,6 +1781,8 @@ struct Context {
     bool captureTravelPending_{};
     bool captureStarted_{};
     bool captureTimedOut_{};
+    unsigned captureAttempts_{};
+    Clock::time_point captureRetryAt_{};
     std::uint64_t captureToken_{};
     std::uint32_t captureBall_{};
     std::string captureStage_;
@@ -1840,6 +1859,8 @@ struct Context {
     // When the codex of the game was read the last time. The count of the
     // catches follows the game, and the game is asked now and then.
     Clock::time_point lastCatalogRead_{};
+    // The owned-pet table changes during play and is refreshed once a second.
+    Clock::time_point lastCaughtRead_{};
     std::uint32_t remoteGroups_{}, remoteRareGroups_{}, storePets_{}, mapIdCount_{}, probeMaps_{};
     // How many rare pets the server has told about, and how often the nodes
     // have been read.
@@ -2206,6 +2227,7 @@ struct Context {
     Json rareDetail_ = Json::array();
     std::uint32_t appearanceNodes_{};
     bool nodesReady_{};
+    bool nodeAppearanceReady_{};
     std::string detail_;
 };
 bool IsVoidPlace(const Context& c, double x, double y, double z) {
@@ -3171,7 +3193,20 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
         });
     }
     for (auto* list : c.nodeLists_) readNodes(list);
+    return true;
+}
 
+void RefreshNodeAppearance(const Runtime& runtime, Context& c) {
+    if (c.nodeAppearanceReady_) return;
+    c.nodeAppearanceReady_ = true;
+    c.appearanceNodes_ = 0;
+    for (auto& entry : c.nodes_) {
+        entry.second.hasAppearance = false;
+        entry.second.specialType = 0;
+        entry.second.specialIndex = 0;
+        entry.second.color = 0;
+        entry.second.colorful = 0;
+    }
     // The map decides a group's icon by asking the game for the group's own
     // appearance record. The same call says which group holds a rare pet, and
     // it works for the whole map, not only for the loaded area.
@@ -3195,9 +3230,7 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
             entry.second.colorful = appearance.colorful;
             ++c.appearanceNodes_;
         }
-    } else {
     }
-    return true;
 }
 
 // The whole-map pet scan.
@@ -3232,7 +3265,13 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                     " -> " + std::to_string(worldId);
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
             }
-            // Another map: the ids that were gathered belong to the old one.
+            // Another map: the ids and node index belong to the old one.
+            c.nodes_.clear();
+            c.nodesReady_ = false;
+            c.nodeLists_.clear();
+            c.nodeAppearanceReady_ = false;
+            c.appearanceSeen_.clear();
+            c.appearanceNodes_ = 0;
             c.wholeMapIds_.clear();
             c.wholeMapIdsSet_.clear();
             c.wholeMapKinds_.clear();
@@ -3282,6 +3321,8 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             BuildNodeIndex(runtime, c, mapMgr, worldId);
     }
 
+    // The static index stays across sweep steps; server appearance is read per scan.
+    RefreshNodeAppearance(runtime, c);
     // The map's own answer: every node whose group carries a rare member.
     // This is the whole-map list the game itself draws on the big map.
     for (const auto& entry : c.nodes_) {
@@ -5339,8 +5380,10 @@ void ReadAliveCreatures(const Runtime& runtime, Context& c) {
                 entity) || !entity) continue;
         Object* data{};
         // The world data of a monster is the one that carries its rarity.
-        if (!ReadField(runtime, entity, "worldData", "Lens.Gameplay.Modules.BigWorld.WorldEntityData", data) || !data)
-            ReadField(runtime, entity, "data", "Lens.Gameplay.Modules.BigWorld.BaseData", data);
+        if (!ReadReference(runtime, entity, "worldData", data) || !data) {
+            data = nullptr;
+            ReadReference(runtime, entity, "data", data);
+        }
         if (!data) { ++noData; continue; }
 
         AliveCreature creature;
@@ -6201,22 +6244,27 @@ void ReadCaughtPets(const Runtime& runtime, Context& c) {
         if (!Value(runtime, method, petStore, args, answer)) return -1;
         return answer ? 1 : 0;
     };
+    // Resolve and validate the fields once per pet class, rather than per pet.
+    const Class* petClass{};
+    const Field *configIdField{}, *featureField{}, *specialField{}, *guidField{};
     ForEachObjectDictionary(runtime, dict, [&](Object*, Object* pet) -> bool {
         if (!pet) return true;
         ++caught;
-        auto* petClass = api.il2cpp_object_get_class(pet);
+        const auto* petClassNow = api.il2cpp_object_get_class(pet);
+        if (petClassNow != petClass) {
+            petClass = petClassNow;
+            configIdField = CheckedField(runtime, pet, "configId", "System.Int32");
+            featureField = CheckedField(runtime, pet, "feature", "System.UInt32");
+            specialField = CheckedField(runtime, pet, "special", "Protocal.Cs.PetSpecialType");
+            guidField = CheckedField(runtime, pet, "guid", "System.UInt64");
+        }
         std::int32_t configId{};
         std::uint32_t feature{}, special{};
         std::uint64_t guid{};
-        const auto readField = [&](const char* name, auto& out) {
-            auto* field = runtime.FindField(petClass, name);
-            if (!field) return;
-            api.il2cpp_field_get_value(pet, field, &out);
-        };
-        readField("configId", configId);
-        readField("feature", feature);
-        readField("special", special);
-        readField("guid", guid);
+        if (configIdField) api.il2cpp_field_get_value(pet, const_cast<Field*>(configIdField), &configId);
+        if (featureField) api.il2cpp_field_get_value(pet, const_cast<Field*>(featureField), &feature);
+        if (specialField) api.il2cpp_field_get_value(pet, const_cast<Field*>(specialField), &special);
+        if (guidField) api.il2cpp_field_get_value(pet, const_cast<Field*>(guidField), &guid);
         if (special || feature) ++rare;
         if (sample.size() < 12) {
             Json row = Json::object();
@@ -6274,10 +6322,15 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
     // looked for once. The pets in them change: the player catches pets
     // while the game runs, and the number of them must follow.
     if (c.petStoreProbed_) {
-        ReadCaughtPets(runtime, c);
+        const auto now = Clock::now();
+        if (now - c.lastCaughtRead_ >= std::chrono::seconds(1)) {
+            c.lastCaughtRead_ = now;
+            ReadCaughtPets(runtime, c);
+        }
         return;
     }
     c.petStoreProbed_ = true;
+    c.lastCaughtRead_ = Clock::now();
     const auto& api = runtime.Functions();
 
     // The store manager keeps the game's stores by type.
@@ -6336,22 +6389,26 @@ void ProbePetStores(const Runtime& runtime, Context& c) {
             const auto* isSpecial = runtime.FindMethodBySignature(petStoreClass, "GetIsSpecial", {"System.UInt64"});
             const auto* isFlash = runtime.FindMethodBySignature(petStoreClass, "GetIsFlash", {"System.UInt64"});
             const auto* isColor = runtime.FindMethodBySignature(petStoreClass, "GetIsColor", {"System.UInt64"});
+            const Class* petClass{};
+            const Field *configIdField{}, *featureField{}, *specialField{}, *guidField{};
             ForEachObjectDictionary(runtime, dict, [&](Object* , Object* pet) -> bool {
                 if (!pet) return true;
                 ++caught;
-                auto* petClass = api.il2cpp_object_get_class(pet);
+                const auto* petClassNow = api.il2cpp_object_get_class(pet);
+                if (petClassNow != petClass) {
+                    petClass = petClassNow;
+                    configIdField = CheckedField(runtime, pet, "configId", "System.Int32");
+                    featureField = CheckedField(runtime, pet, "feature", "System.UInt32");
+                    specialField = CheckedField(runtime, pet, "special", "Protocal.Cs.PetSpecialType");
+                    guidField = CheckedField(runtime, pet, "guid", "System.UInt64");
+                }
                 std::int32_t configId{};
                 std::uint32_t feature{}, special{};
                 std::uint64_t guid{};
-                const auto readField = [&](const char* name, auto& out) {
-                    auto* field = runtime.FindField(petClass, name);
-                    if (!field) return;
-                    api.il2cpp_field_get_value(pet, field, &out);
-                };
-                readField("configId", configId);
-                readField("feature", feature);
-                readField("special", special);
-                readField("guid", guid);
+                if (configIdField) api.il2cpp_field_get_value(pet, const_cast<Field*>(configIdField), &configId);
+                if (featureField) api.il2cpp_field_get_value(pet, const_cast<Field*>(featureField), &feature);
+                if (specialField) api.il2cpp_field_get_value(pet, const_cast<Field*>(specialField), &special);
+                if (guidField) api.il2cpp_field_get_value(pet, const_cast<Field*>(guidField), &guid);
                 // The rarity the pet carries.
                 if (special || feature) ++rare;
                 if (sample.size() < 12) {
@@ -7691,6 +7748,8 @@ void FinishCapture(Context& c, bool success, std::string reason = {}) {
         }
     }
     c.captureActive_ = false;
+    c.captureAttempts_ = 0;
+    c.captureRetryAt_ = {};
     c.captureTravelPending_ = false;
     c.captureStarted_ = false;
     c.captureTimedOut_ = false;
@@ -7829,6 +7888,47 @@ std::string NativeCaptureReason(std::string_view reason) {
     return std::string(code);
 }
 
+// Refresh the live position and use the host's verified teleport before each attempt.
+bool TravelForCapture(const Runtime& runtime, Context& c) {
+    Object* world{};
+    if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::World)], nullptr, nullptr, world) && world &&
+        ReadLiveMembers(runtime, c, world)) {
+        Target current;
+        current.worldId = c.captureCandidate_.worldId;
+        current.objectId = c.captureCandidate_.objectId;
+        current.memberIndex = c.captureCandidate_.memberIndex;
+        current.petId = c.captureCandidate_.petId;
+        current.specialType = c.captureCandidate_.specialType;
+        if (RefreshTargetFromLive(c, current))
+            std::copy(std::begin(current.position), std::end(current.position), c.captureCandidate_.position);
+    }
+    CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
+    if (!Succeeded(c.player->snapshot(c.player->user, &player)) || !player.entity_id ||
+        (player.flags & CABBIRD_UNITY_PLAYER_V1_VALID) == 0) {
+        FinishCapture(c, false, "teleport_failed");
+        return false;
+    }
+    CabbirdUnityPlayerWriteResultV1 previous{sizeof(previous)};
+    c.captureTravelSequence_ = Succeeded(c.teleport->state(c.teleport->user, &previous))
+        ? previous.request_sequence : 0;
+    c.captureTravelEntity_ = player.entity_id;
+    CabbirdUnityPlayerWriteRequestV1 teleport{sizeof(teleport)};
+    teleport.entity_id = player.entity_id;
+    std::copy(std::begin(c.captureCandidate_.position), std::end(c.captureCandidate_.position), teleport.position);
+    const auto status = c.teleport->teleport(c.teleport->user, &teleport);
+    if (!Succeeded(status)) {
+        if (c.core && c.core->log)
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                StringView("RarityScan capture teleport rejected: status=" + std::to_string(status.code)));
+        FinishCapture(c, false, "teleport_failed");
+        return false;
+    }
+    c.captureTravelPending_ = true;
+    c.captureTravelDeadline_ = Clock::now() + std::chrono::seconds(20);
+    PublishCapture(c, CaptureUiState::Traveling);
+    return true;
+}
+
 void TickCapture(const Runtime& runtime, NativeRuntime& native, Context& c) {
     const auto now = Clock::now();
     if (!c.captureActive_) {
@@ -7885,55 +7985,22 @@ void TickCapture(const Runtime& runtime, NativeRuntime& native, Context& c) {
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
         }
         c.captureCandidate_ = *request;
-        Object* world{};
-        if (Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::World)], nullptr, nullptr, world) && world &&
-                ReadLiveMembers(runtime, c, world)) {
-            Target current;
-            current.worldId = request->worldId;
-            current.objectId = request->objectId;
-            current.memberIndex = request->memberIndex;
-            current.petId = request->petId;
-            current.specialType = request->specialType;
-            if (RefreshTargetFromLive(c, current))
-                std::copy(std::begin(current.position), std::end(current.position), c.captureCandidate_.position);
-        }
+        c.captureAttempts_ = 0;
+        c.captureActive_ = true;
+        c.captureRetryAt_ = now;
+    }
+
+    if (c.captureRetryAt_ != Clock::time_point{}) {
+        if (now < c.captureRetryAt_) return;
+        c.captureRetryAt_ = {};
         c.captureStage_.clear();
         if (++c.captureToken_ == 0) ++c.captureToken_;
-        c.captureActive_ = true;
-        c.captureTravelPending_ = true;
         c.captureStarted_ = false;
         c.captureTimedOut_ = false;
         c.captureDeadline_ = {};
         c.captureSettlementDeadline_ = {};
-
-        CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-        const auto playerStatus = c.player->snapshot(c.player->user, &player);
-        if (!Succeeded(playerStatus) || player.entity_id == 0 ||
-            (player.flags & CABBIRD_UNITY_PLAYER_V1_VALID) == 0) {
-            FinishCapture(c, false, "teleport_failed");
-            return;
-        }
-
-        CabbirdUnityPlayerWriteResultV1 previous{sizeof(previous)};
-        c.captureTravelSequence_ = Succeeded(c.teleport->state(c.teleport->user, &previous))
-            ? previous.request_sequence : 0;
-        c.captureTravelEntity_ = player.entity_id;
-        CabbirdUnityPlayerWriteRequestV1 teleport{sizeof(teleport)};
-        teleport.entity_id = player.entity_id;
-        std::copy(c.captureCandidate_.position, c.captureCandidate_.position + 3, teleport.position);
-        const auto travelStatus = c.teleport->teleport(c.teleport->user, &teleport);
-        if (!Succeeded(travelStatus)) {
-            if (c.core && c.core->log) {
-                const std::string detail = "RarityScan capture teleport rejected: object=" +
-                    std::to_string(request->objectId) + " status=" + std::to_string(travelStatus.code) + " " +
-                    std::string(travelStatus.message.data ? travelStatus.message.data : "", travelStatus.message.size);
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            FinishCapture(c, false, "teleport_failed");
-            return;
-        }
-        c.captureTravelDeadline_ = now + std::chrono::seconds(20);
-        PublishCapture(c, CaptureUiState::Traveling);
+        c.captureArrivalReady_ = {};
+        TravelForCapture(runtime, c);
         return;
     }
 
@@ -7988,6 +8055,7 @@ void TickCapture(const Runtime& runtime, NativeRuntime& native, Context& c) {
         request.radius = 25;
         request.ball = c.captureBall_;
         request.waitSeconds = 12;
+        ++c.captureAttempts_;
         c.nativeCapture_.Begin(native, request);
         c.captureStarted_ = true;
         c.captureNextPoll_ = now;
@@ -8007,9 +8075,21 @@ void TickCapture(const Runtime& runtime, NativeRuntime& native, Context& c) {
         if (result.Terminal()) {
             if (c.core && c.core->log && !result.error.empty())
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView("RarityScan capture: " + result.error));
-            c.nativeCapture_.Forget(native, c.captureToken_);
-            FinishCapture(c, result.success && result.stage == NativeCapture::Stage::Complete,
-                NativeCaptureReason(result.error));
+            // A new attempt starts only after settlement/refund has released ownership.
+            const bool released = c.nativeCapture_.Forget(native, c.captureToken_);
+            const bool success = result.success && result.stage == NativeCapture::Stage::Complete;
+            const auto reason = NativeCaptureReason(result.error);
+            if (!success && released && c.captureAttempts_ < 10 &&
+                (reason == "capture_failed" || reason == "target_not_found" || reason == "timeout")) {
+                c.captureStarted_ = false;
+                c.captureTimedOut_ = false;
+                c.captureDeadline_ = {};
+                c.captureSettlementDeadline_ = {};
+                c.captureRetryAt_ = now + std::chrono::seconds(1);
+                PublishCapture(c, CaptureUiState::Running);
+                return;
+            }
+            FinishCapture(c, success, reason);
             return;
         }
         if (result.timedOut) PublishCapture(c, CaptureUiState::Pending, "timeout");
@@ -9937,8 +10017,12 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 c.wholeMapResultKeys_.clear();
                 c.wholeMapSyncClasses_.clear();
             }
-            c.nodes_.clear();
-            c.nodesReady_ = false;
+            // Nodes belong to the whole map and stay valid across sweep steps.
+            if (!sweepStep) {
+                c.nodes_.clear();
+                c.nodesReady_ = false;
+            }
+            c.nodeAppearanceReady_ = false;
             c.appearanceSeen_.clear();
             c.appearanceNodes_ = 0;
             c.rareSeen_.clear();
