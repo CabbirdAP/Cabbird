@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 
 namespace {
 using namespace cabbird::sdk;
@@ -43,8 +44,6 @@ struct Context {
     std::mutex mutex;
     std::condition_variable wake;
     bool stopping{};     // guarded by mutex
-    bool muted_by_us{};  // worker thread only
-    bool muted_before{}; // worker thread only
     std::atomic_bool com_logged{};
     std::atomic_bool session_logged{};
     std::atomic_bool restore_logged{};
@@ -60,49 +59,84 @@ void LogOnce(Context& context, std::atomic_bool& reported, std::string_view mess
 
 bool OwnProcessIsForeground() noexcept {
     const HWND foreground = ::GetForegroundWindow();
-    if (foreground == nullptr) return false;
+    if (foreground == nullptr || ::IsIconic(foreground)) return false;
     DWORD process_id = 0;
     ::GetWindowThreadProcessId(foreground, &process_id);
     return process_id == ::GetCurrentProcessId();
 }
 
-// Sets `mute` on every audio session owned by this process. `previous` receives the
-// session mute state before the first write. Returns false when the default render
-// endpoint or the process session is not available.
-bool SetOwnProcessMute(bool mute, bool* previous) noexcept {
+// Keep each session's volume interface until restoration, including sessions on an
+// endpoint which stopped being the default while the game was in the background.
+struct SavedSession {
+    ComPtr<ISimpleAudioVolume> volume;
+    BOOL muted_before{};
+};
+using SavedSessions = std::unordered_map<std::wstring, SavedSession>;
+
+template <class Visit>
+bool VisitOwnSessions(Visit&& visit) {
     ComPtr<IMMDeviceEnumerator> devices;
     if (FAILED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                   IID_PPV_ARGS(&devices))))
         return false;
-    ComPtr<IMMDevice> device;
-    if (FAILED(devices->GetDefaultAudioEndpoint(eRender, eConsole, &device))) return false;
-    ComPtr<IAudioSessionManager2> manager;
-    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &manager)))
-        return false;
-    ComPtr<IAudioSessionEnumerator> enumerator;
-    if (FAILED(manager->GetSessionEnumerator(&enumerator))) return false;
-    int count = 0;
-    if (FAILED(enumerator->GetCount(&count))) return false;
-
+    ComPtr<IMMDeviceCollection> endpoints;
+    if (FAILED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &endpoints))) return false;
+    UINT endpoint_count = 0;
+    if (FAILED(endpoints->GetCount(&endpoint_count))) return false;
     const DWORD own_process = ::GetCurrentProcessId();
     bool found = false;
-    for (int index = 0; index < count; ++index) {
-        ComPtr<IAudioSessionControl> control;
-        if (FAILED(enumerator->GetSession(index, &control))) continue;
-        ComPtr<IAudioSessionControl2> control2;
-        if (FAILED(control.As(&control2))) continue;
-        DWORD process_id = 0;
-        if (FAILED(control2->GetProcessId(&process_id)) || process_id != own_process) continue;
-        ComPtr<ISimpleAudioVolume> volume;
-        if (FAILED(control.As(&volume))) continue;
-        if (!found && previous != nullptr) {
-            BOOL current = FALSE;
-            if (SUCCEEDED(volume->GetMute(&current))) *previous = current != FALSE;
+    for (UINT endpoint = 0; endpoint < endpoint_count; ++endpoint) {
+        ComPtr<IMMDevice> device;
+        if (FAILED(endpoints->Item(endpoint, &device))) continue;
+        ComPtr<IAudioSessionManager2> manager;
+        if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &manager)))
+            continue;
+        ComPtr<IAudioSessionEnumerator> enumerator;
+        if (FAILED(manager->GetSessionEnumerator(&enumerator))) continue;
+        int count = 0;
+        if (FAILED(enumerator->GetCount(&count))) continue;
+        for (int index = 0; index < count; ++index) {
+            ComPtr<IAudioSessionControl> control;
+            if (FAILED(enumerator->GetSession(index, &control))) continue;
+            ComPtr<IAudioSessionControl2> control2;
+            if (FAILED(control.As(&control2))) continue;
+            DWORD process_id = 0;
+            if (FAILED(control2->GetProcessId(&process_id)) || process_id != own_process) continue;
+            ComPtr<ISimpleAudioVolume> volume;
+            if (FAILED(control.As(&volume))) continue;
+            if (visit(control2.Get(), volume)) found = true;
         }
-        if (FAILED(volume->SetMute(mute ? TRUE : FALSE, nullptr))) continue;
-        found = true;
     }
     return found;
+}
+
+bool MuteSessions(SavedSessions& saved, bool clear_inherited) {
+    return VisitOwnSessions([&](IAudioSessionControl2* control, const ComPtr<ISimpleAudioVolume>& volume) {
+        LPWSTR raw_id = nullptr;
+        if (FAILED(control->GetSessionInstanceIdentifier(&raw_id))) return false;
+        const std::unique_ptr<wchar_t, decltype(&::CoTaskMemFree)> id(raw_id, &::CoTaskMemFree);
+        auto existing = saved.find(id.get());
+        const bool added = existing == saved.end();
+        if (existing == saved.end()) {
+            BOOL before = FALSE;
+            if (!clear_inherited && FAILED(volume->GetMute(&before))) return false;
+            // Allocate before muting so a failed allocation cannot lose restoration state.
+            existing = saved.emplace(id.get(), SavedSession{volume, before}).first;
+        }
+        if (SUCCEEDED(volume->SetMute(TRUE, nullptr))) return true;
+        if (added) saved.erase(existing); // No write means this session is not ours to restore.
+        return false;
+    });
+}
+
+bool RestoreSessions(SavedSessions& saved) noexcept {
+    for (auto it = saved.begin(); it != saved.end();) {
+        if (SUCCEEDED(it->second.volume->SetMute(it->second.muted_before, nullptr)))
+            it = saved.erase(it);
+        else
+            ++it; // Keep failed sessions for the next foreground poll.
+    }
+    return saved.empty();
 }
 
 void WorkerLoop(Context* context) noexcept {
@@ -116,32 +150,34 @@ void WorkerLoop(Context* context) noexcept {
     // clearing that inherited state once gives this session a clean baseline instead of
     // adopting the leftover mute and restoring it forever.
     bool baseline_ready = false;
-    for (;;) {
-        {
-            std::unique_lock lock(context->mutex);
-            if (context->wake.wait_for(lock, kPollInterval, [context] { return context->stopping; })) break;
-        }
-        if (!baseline_ready) {
-            // No session exists until the game starts playing audio; retry quietly.
-            if (!SetOwnProcessMute(false, nullptr)) continue;
-            baseline_ready = true;
-        }
-        if (!OwnProcessIsForeground()) {
-            if (!context->muted_by_us) {
-                bool before = false;
-                if (SetOwnProcessMute(true, &before)) {
-                    context->muted_by_us = true;
-                    context->muted_before = before;
-                } else {
-                    LogOnce(*context, context->session_logged, context->texts.session_missing);
-                }
+    SavedSessions saved;
+    try {
+        for (;;) {
+            {
+                std::unique_lock lock(context->mutex);
+                if (context->wake.wait_for(lock, kPollInterval, [context] { return context->stopping; })) break;
             }
-        } else if (context->muted_by_us) {
-            if (SetOwnProcessMute(context->muted_before, nullptr)) context->muted_by_us = false;
-            else LogOnce(*context, context->restore_logged, context->texts.mute_failed);
+            if (OwnProcessIsForeground()) {
+                if (!RestoreSessions(saved))
+                    LogOnce(*context, context->restore_logged, context->texts.mute_failed);
+                if (!baseline_ready) {
+                    baseline_ready = VisitOwnSessions([](IAudioSessionControl2*, const auto& volume) {
+                        return SUCCEEDED(volume->SetMute(FALSE, nullptr));
+                    });
+                }
+            } else {
+                // Enumerate every poll: a new device or session must also be muted.
+                // A background startup never briefly unmutes inherited session state.
+                if (MuteSessions(saved, !baseline_ready)) baseline_ready = true;
+                else LogOnce(*context, context->session_logged, context->texts.session_missing);
+            }
         }
+    } catch (...) {
+        LogOnce(*context, context->restore_logged, context->texts.mute_failed);
     }
-    if (context->muted_by_us) static_cast<void>(SetOwnProcessMute(context->muted_before, nullptr));
+    if (!RestoreSessions(saved))
+        LogOnce(*context, context->restore_logged, context->texts.mute_failed);
+    saved.clear(); // Release COM objects before the apartment goes away.
     ::CoUninitialize();
 }
 
@@ -170,8 +206,12 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
 }
 
 CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
+    if (raw == nullptr) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& context = *static_cast<Context*>(raw);
     try {
+        if (context.worker.joinable()) return Ok();
+        std::scoped_lock lock(context.mutex);
+        context.stopping = false;
         context.worker = std::thread(WorkerLoop, &context);
         return Ok();
     } catch (...) {
@@ -180,18 +220,24 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
 }
 
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
+    if (raw == nullptr) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     auto& context = *static_cast<Context*>(raw);
-    {
-        std::scoped_lock lock(context.mutex);
-        context.stopping = true;
+    try {
+        {
+            std::scoped_lock lock(context.mutex);
+            context.stopping = true;
+        }
+        context.wake.notify_all();
+        if (context.worker.joinable()) context.worker.join();
+        return Ok();
+    } catch (...) {
+        return {CABBIRD_STATUS_V1_FAILED, 0, {}};
     }
-    context.wake.notify_all();
-    if (context.worker.joinable()) context.worker.join();
-    return Ok();
 }
 
 void CABBIRD_CALL Unload(void* raw) noexcept {
     try {
+        if (raw == nullptr || !Succeeded(Stop(raw, 0))) return;
         delete static_cast<Context*>(raw);
     } catch (...) {
     }
