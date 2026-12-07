@@ -120,7 +120,7 @@ public:
         if (arrived) Arrival(r, s, now);
         if (flights_.empty()) Upkeep(r, s, now);
         if (s.captureLimit > 0 && run_caught_ >= static_cast<std::uint64_t>(s.captureLimit) && flights_.empty() &&
-            (!s.releaseCaught || !upkeep_.Busy()))
+            (!s.releaseCaught || !upkeep_.Busy(now)))
             return "stop|" + F("status.capture_limit", "Captured {0} this run, the limit is {1}; stopped",
                                {std::to_string(run_caught_), std::to_string(s.captureLimit)});
         if (check_storage_) {

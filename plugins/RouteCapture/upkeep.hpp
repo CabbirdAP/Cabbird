@@ -38,14 +38,18 @@ public:
     using Note = std::function<void(std::string)>;
     void Bind(const cabbird::sdk::Localizer& text) noexcept { text_ = &text; }
     // A new run: the kibo already in storage are never released.
-    void Restart() noexcept { base_.reset(); seen_.clear(); kept_.clear(); tries_.clear(); counted_ = 0; group_ = kGroup; }
-    [[nodiscard]] bool Busy() const noexcept { return inbox_.Active() || pending_; }
+    void Restart() noexcept { base_.reset(); seen_.clear(); kept_.clear(); tries_.clear(); counted_ = caught_ = 0; group_ = kGroup; }
+    // Also busy while a capture has not reached the storage yet (at most kUnread after the last one).
+    [[nodiscard]] bool Busy(Clock::time_point now) const noexcept {
+        return inbox_.Active() || pending_ || (base_ && seen_.size() < caught_ - counted_ && now - caught_at_ < kUnread);
+    }
     [[nodiscard]] bool Muting(Clock::time_point now) const noexcept { return inbox_.Active() || now < mute_until_; }
     [[nodiscard]] std::uint64_t Released() const noexcept { return released_; }
     void Stop(Runtime& r) noexcept { inbox_.Reset(r); flight_.clear(); pending_ = false; }
 
     // `caught`: captures confirmed in this run.
     void Release(Runtime& r, Clock::time_point now, std::uint64_t caught, const std::function<bool(int)>& rare, const Note& note) {
+        if (caught != caught_) { caught_ = caught; caught_at_ = now; }
         if (inbox_.Active()) {
             if (const auto reply = inbox_.Poll(r)) Settle(r, reply->code, now, note);
             else if (now >= sent_ + kReplyTimeout) {
@@ -233,9 +237,9 @@ private:
     std::set<std::uint64_t> kept_;
     std::vector<std::uint64_t> flight_;
     std::size_t group_{kGroup};
-    std::uint64_t released_{}, counted_{};  // counted_: captures before the base or the last resync
+    std::uint64_t released_{}, counted_{}, caught_{};  // counted_: captures before the base or the last resync
     bool pending_{}, warned_{};
-    Clock::time_point sent_{}, next_release_{}, mute_until_{}, next_craft_{};
+    Clock::time_point sent_{}, next_release_{}, mute_until_{}, next_craft_{}, caught_at_{};
     std::uint32_t product_card_{};
     std::optional<Product> product_;
 };
