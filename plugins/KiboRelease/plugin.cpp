@@ -231,6 +231,8 @@ struct ExportFile final {
     std::string data;
     // The name of the file, for the log says which one it is about.
     std::string name;
+    bool completed{};
+    bool succeeded{};
 };
 
 struct Context final {
@@ -341,7 +343,8 @@ struct Context final {
     // lock that guards it.  The game domain puts the file there and the
     // worker takes it away.
     std::mutex exportLock_;
-    std::deque<std::unique_ptr<ExportFile>> exportPending_;
+    std::deque<std::shared_ptr<ExportFile>> exportPending_;
+    std::shared_ptr<ExportFile> exportActive_;
     // The pets that are to be given away.
     std::atomic<std::shared_ptr<const ReleaseRequest>> releaseRequest;
     // The pets the window chose, and their names.  The window fills them and
@@ -555,62 +558,75 @@ bool MakeDirectory(const std::wstring& path) {
            ::GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
-// Writes one file of the export, in the worker domain.
-//
-// The file is not written in the game callback: the game domain must not do
-// file I/O, and the host refuses its own state service there for the same
-// reason. The game domain only makes the document and hands it over.
+// Used by Worker tasks and by Lifecycle Stop after the host drains callbacks.
+bool WriteExportFile(Context& c, const ExportFile& job) {
+    const auto write = [&]() {
+        if (!MakeDirectory(job.directory)) return false;
+        const std::wstring temporary = job.path + L".tmp";
+        {
+            std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+            if (!stream) return false;
+            stream.write(job.data.data(), static_cast<std::streamsize>(job.data.size()));
+            stream.flush();
+            if (!stream) return false;
+            stream.close();
+            if (!stream) return false;
+        }
+        if (MoveFileExW(temporary.c_str(), job.path.c_str(), MOVEFILE_REPLACE_EXISTING))
+            return true;
+        DeleteFileW(temporary.c_str());
+        return false;
+    };
+    try { if (write()) return true; } catch (...) {}
+    if (c.core && c.core->log) {
+        const std::string detail = "KiboRelease: the file could not be written: " + job.name;
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+    }
+    return false;
+}
+
 void CABBIRD_CALL ExportWriteTask(void* raw, CabbirdGenerationHandleV1) noexcept {
     auto& c = *static_cast<Context*>(raw);
-    std::unique_ptr<ExportFile> job;
-    {
-        std::scoped_lock lock(c.exportLock_);
-        if (!c.exportPending_.empty()) {
+    try {
+        std::shared_ptr<ExportFile> job;
+        {
+            std::scoped_lock lock(c.exportLock_);
+            if (c.exportPending_.empty()) return;
             job = std::move(c.exportPending_.front());
             c.exportPending_.pop_front();
         }
+        const bool succeeded = WriteExportFile(c, *job);
+        std::scoped_lock lock(c.exportLock_);
+        job->succeeded = succeeded;
+        job->completed = true;
+    } catch (...) {}
+}
 
+// Game alone owns the report and deduplication state. Worker only acknowledges I/O.
+void CollectExportResult(Context& c) {
+    std::shared_ptr<ExportFile> job;
+    {
+        std::scoped_lock lock(c.exportLock_);
+        if (!c.exportActive_ || !c.exportActive_->completed) return;
+        job = std::move(c.exportActive_);
     }
-    if (!job) return;
-    try {
-        if (!MakeDirectory(job->directory)) {
-            if (c.core && c.core->log) {
-                const std::string detail = "KiboRelease: the directory of the files was not made";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            return;
-        }
-        // The file is written under another name and moved over the one it
-        // has, for a file that is written in place is a file that may be
-        // half written when the game is closed.
-        const std::wstring temporary = job->path + L".tmp";
-        {
-            std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-            if (!stream) {
-                if (c.core && c.core->log) {
-                    const std::string detail = "KiboRelease: the file was not written: " + job->name;
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-                }
-                return;
-            }
-            stream.write(job->data.data(), static_cast<std::streamsize>(job->data.size()));
-            stream.flush();
-            if (!stream) {
-                if (c.core && c.core->log) {
-                    const std::string detail = "KiboRelease: the file was not written whole: " + job->name;
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-                }
-                return;
-            }
-        }
-        if (!MoveFileExW(temporary.c_str(), job->path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            if (c.core && c.core->log) {
-                const std::string detail = "KiboRelease: the file was not put in its place: " + job->name;
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
-            }
-            DeleteFileW(temporary.c_str());
-        }
-    } catch (...) {
+    if (!job->succeeded) {
+        c.report.stage = "failed";
+        c.report.error = job->name == "inventory.json"
+            ? c.text.Text("export.error.goods_not_written", "the goods could not be written down")
+            : c.text.Text("export.error.pets_not_written", "the pets could not be written down");
+        c.step = 4;
+        return;
+    }
+    if (job->name == "inventory.json") {
+        c.lastGoods = std::move(job->data);
+        c.step = 1;
+    } else {
+        c.lastPets = std::move(job->data);
+        ++c.report.exports;
+        c.report.stage = "done";
+        c.report.error.clear();
+        c.step = 4;
     }
 }
 
@@ -636,7 +652,7 @@ bool SafeFolderName(const std::string& uid, std::string& out) {
 // they are put in a directory of their own.
 bool WriteExport(Context& c, const std::string& uid, const char* name, const std::string& data) {
     if (c.stateDirectory.empty() || !c.scheduler || !c.scheduler->schedule) return false;
-    auto job = std::make_unique<ExportFile>();
+    auto job = std::make_shared<ExportFile>();
     job->directory = c.stateDirectory;
     std::string folder;
     if (SafeFolderName(uid, folder)) {
@@ -660,7 +676,8 @@ bool WriteExport(Context& c, const std::string& uid, const char* name, const std
         // from here, for the worker may never come to it and the file must
         // not be lost.
         std::scoped_lock lock(c.exportLock_);
-        c.exportPending_.push_back(std::move(job));
+        c.exportPending_.push_back(job);
+        c.exportActive_ = job;
     }
     CabbirdGenerationHandleV1 task{};
     const auto status = c.scheduler->schedule(c.scheduler->user, 0, ExportWriteTask, &c, &task);
@@ -670,7 +687,9 @@ bool WriteExport(Context& c, const std::string& uid, const char* name, const std
         // written later, and then it is an old file that is written
         // over a new one.
         std::scoped_lock lock(c.exportLock_);
-        if (!c.exportPending_.empty()) c.exportPending_.pop_back();
+        const auto found = std::find(c.exportPending_.begin(), c.exportPending_.end(), job);
+        if (found != c.exportPending_.end()) c.exportPending_.erase(found);
+        c.exportActive_.reset();
         return false;
     }
     return true;
@@ -1708,7 +1727,8 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
                     c.step = 4;
                     return Success();
                 }
-                c.lastGoods = result;
+                c.step = 5; // Wait for the actual write before reading pets.
+                return Success();
             }
             c.step = 1;
             return Success();
@@ -1765,8 +1785,8 @@ CabbirdStatusV1 ExportStep(void* user, const CabbirdIl2CppApiV1* api) noexcept {
                 c.step = 4;
                 return Success();
             }
-            c.lastPets = result;
-            ++c.report.exports;
+            c.step = 5; // Completion, not enqueueing, marks the export done.
+            return Success();
         }
         {
             c.report.stage = "done";
@@ -1954,6 +1974,17 @@ CabbirdStatusV1 Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.running.store(false, std::memory_order_release);
+        // Production host freezes/cancels sources and drains ordinary leases before
+        // entering Lifecycle Stop. No Game producer or Worker writer remains here.
+        // Flush directly: scheduling new work is no longer available during Stop.
+        while (!c.exportPending_.empty()) ExportWriteTask(&c, {});
+        if (c.exportActive_ && !c.exportActive_->succeeded) {
+            c.exportActive_->succeeded = WriteExportFile(c, *c.exportActive_);
+            c.exportActive_->completed = true;
+            if (!c.exportActive_->succeeded)
+                return {CABBIRD_STATUS_V1_FAILED, 0, {nullptr, 0}};
+        }
+        CollectExportResult(c);
         // The state of the export and of the release is put back to the
         // beginning, for the plugin may be started again and the steps of
         // the export must not go on from where they were.
@@ -1999,6 +2030,7 @@ void Update(void* raw, double) noexcept {
     UpdateRelease(raw);
     try {
         auto& c = *static_cast<Context*>(raw);
+        CollectExportResult(c);
         // What the export has to say is published for the window, for the
         // window is a thread of its own.  It is published when it changes
         // and not on every frame, for the window reads it and the making of
@@ -2008,7 +2040,7 @@ void Update(void* raw, double) noexcept {
             c.exportReport.store(std::make_shared<const Report>(c.report));
         }
         if (!c.running.load(std::memory_order_acquire)) return;
-        if (!c.il2cpp || !c.il2cpp->with_runtime) return;
+        if (!c.il2cpp || !c.il2cpp->with_runtime || c.step == 5) return;
         // The export runs one step per frame, for the pets are read in
         // batches and the game must not be held still while they are read.
         if (c.step == 4) {
@@ -2084,7 +2116,8 @@ void UpdateRelease(void* raw) noexcept {
         if (c.releaseScanRetry != 0 && GetTickCount64() >= c.releaseScanRetry) {
             c.releaseScanRetry = 0;
             if (GetTickCount64() < c.releaseScanDeadline) {
-                c.releaseScanRequested.store(true, std::memory_order_release);
+                c.il2cpp->with_runtime(c.il2cpp->user, ReleaseScanStep, &c);
+                return;
             } else {
                 SayRelease(c, "failed", c.text.Text("release.status.no_lua",
                     "the Lua of the game is not there"));
