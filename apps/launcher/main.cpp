@@ -1456,6 +1456,19 @@ private:
                 PublishSettingsFailure(saved.message);
                 return;
             }
+            if (reload_language) {
+                // Mirror the chosen launcher language into the injected Core's cabbird.ini, so
+                // picking a language in the launcher and then launching the game makes the
+                // in-game overlay use that same language. Written to the same target as
+                // SaveToggleKeyImpl (RuntimeSettingsRoot), which is the cabbird.ini the injected
+                // overlay reads. Best-effort: a failure here (for example the runtime is not yet
+                // installed into the game directory) must not fail the launcher settings save.
+                const std::wstring language_value = Utf8Wide(cabbird::LanguagePreferenceName(
+                    cabbird::ParseLanguagePreference(updated.language).preference));
+                static_cast<void>(WritePrivateProfileStringW(
+                    L"Platform", L"Language", language_value.c_str(),
+                    (RuntimeSettingsRoot() / CABBIRD_TEXT(L"cabbird.ini")).c_str()));
+            }
             std::scoped_lock lock(state_mutex_);
             updated.update = configuration_.update;
             configuration_ = std::move(updated);
