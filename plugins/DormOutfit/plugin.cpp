@@ -48,18 +48,19 @@ struct HeroRow {
 // Model arrays a world unit row (by rowOffset) loads instead of its own. Strong handles keep the
 // arrays alive until no detour can still be reading this snapshot.
 // The last owner may be a detour on another game thread, outside any with_runtime callback, so the
-// snapshot keeps the free function itself rather than the callback-scoped API table.
+// handles go back through the service's release_handles, which attaches the calling thread itself.
 struct Swap {
-    using Free = decltype(CabbirdIl2CppApiV1::il2cpp_gchandle_free);
-    explicit Swap(Free free) : free(free) {}
+    explicit Swap(const CabbirdIl2CppServiceV2* service) : service(service) {}
     Swap(const Swap&) = delete;
     Swap& operator=(const Swap&) = delete;
-    ~Swap() { for (auto handle : handles) free(handle); }
+    ~Swap() {
+        if (!handles.empty()) static_cast<void>(service->release_handles(service->user, handles.data(), handles.size()));
+    }
     void Add(std::int32_t row, Object* model, CabbirdIl2CppGCHandleV1 handle) {
         handles.push_back(handle);
         models[row] = model;
     }
-    Free free;
+    const CabbirdIl2CppServiceV2* service;
     std::vector<CabbirdIl2CppGCHandleV1> handles;
     std::unordered_map<std::int32_t, Object*> models;
 };
@@ -184,6 +185,7 @@ int Int(native::Runtime& r, Object* object, const char* getter) {
 
 // The hero's dorm look: the pajama of the exclusive dorm item the hero uses, else the default pajama.
 // Outside the home the dorm scene table has no rows; the shipped snapshot covers the default pajama.
+// background may be null when the dorm manager is not set up yet: the default pajama is used then.
 int DormUnit(native::Runtime& r, const std::unordered_map<int, int>& shipped, Object* background,
              std::uint64_t guid, int hero) {
     int unit{};
@@ -196,8 +198,8 @@ int DormUnit(native::Runtime& r, const std::unordered_map<int, int>& shipped, Ob
             byItem[item] = r.Value<std::int32_t>(Call(r, spawners, "get_Item", "System.Int32", {"System.Int32"}, {&item}));
         }
         auto id = guid;
-        const auto item = static_cast<int>(r.Value<std::uint32_t>(
-            Call(r, background, "GetHeroDormSceneItemId", "System.UInt32", {"System.UInt64"}, {&id})));
+        const auto item = background ? static_cast<int>(r.Value<std::uint32_t>(
+            Call(r, background, "GetHeroDormSceneItemId", "System.UInt32", {"System.UInt64"}, {&id}))) : 0;
         const auto found = item ? byItem.find(item) : byItem.end();
         const int spawner = found != byItem.end() ? found->second : Int(r, scene, "get_heroDefaultPajamaSpawnerId");
         unit = Int(r, Row(r, "TDWorldSpawner", spawner), "get_resourceId");
@@ -213,8 +215,9 @@ std::vector<HeroRow> ReadHeroes(native::Runtime& r, const std::unordered_map<int
     native::Require(mine != nullptr, "Player data is not ready");
     auto* store = r.Read<Object*>(mine, "heroData", "Azur.Gameplay.PlayerModule.HeroStore");
     auto* dorm = r.Invoke(r.Method(kWorld, "get_HomeDormMgr", "Gameplay.Modules.HomeDorm.HomeDormManager", {}, true));
-    auto* background = Call(r, Call(r, dorm, "GetHomeDormStore", "Lens.Gameplay.UI.Home.HomeDormStore"),
-        "get_homeDormHeroBackGroundData", "Lens.Gameplay.UI.Home.HomeDormHeroBackGroundData");
+    auto* dormStore = dorm ? Call(r, dorm, "GetHomeDormStore", "Lens.Gameplay.UI.Home.HomeDormStore") : nullptr;
+    auto* background = dormStore ? Call(r, dormStore, "get_homeDormHeroBackGroundData",
+        "Lens.Gameplay.UI.Home.HomeDormHeroBackGroundData") : nullptr;
     auto* heroes = r.Invoke(r.Method(kWorld, "get_heroMgr", "Azur.Gameplay.PlayerModule.HeroManager", {}, true));
     auto* all = Call(r, store, "GetAllHero",
         "System.Collections.Generic.Dictionary<System.UInt64,Azur.Gameplay.PlayerModule.HeroData>");
@@ -258,27 +261,34 @@ bool ReloadFormation(native::Runtime& r) {
     return true;
 }
 
-std::shared_ptr<const Swap> BuildSwap(native::Runtime& r, ModelHook& hook, const UnitMap& wanted) {
+std::shared_ptr<const Swap> BuildSwap(native::Runtime& r, const CabbirdIl2CppServiceV2* service, ModelHook& hook,
+                                      const UnitMap& wanted) {
     if (wanted.empty()) return nullptr;
-    auto swap = std::make_shared<Swap>(r.Api().v1.il2cpp_gchandle_free);
+    auto swap = std::make_shared<Swap>(service);
     for (const auto& [world, dorm] : wanted) {
         auto* worldRow = Row(r, "TDUnit", world);
         auto* dormRow = Row(r, "TDUnit", dorm);
         if (!worldRow || !dormRow) continue;
         hook.Install(r, worldRow);
         auto* model = Call(r, dormRow, "get_model", "System.String[]");
-        if (model)
-            swap->Add(r.Read<std::int32_t>(worldRow, "rowOffset", "System.Int32"), model,
-                r.Api().v1.il2cpp_gchandle_new(model, false));
+        if (!model) continue;
+        const auto handle = r.Api().v1.il2cpp_gchandle_new(model, false);
+        native::Require(handle != nullptr, "GC handle for the dorm model is unavailable");
+        swap->Add(r.Read<std::int32_t>(worldRow, "rowOffset", "System.Int32"), model, handle);
     }
     return swap;
 }
 
+void Log(Context& c, std::uint32_t level, const std::string& line) {
+    c.core->log(c.core->user, level, cabbird::sdk::StringView(line));
+}
 void Fail(Context& c, std::string message) {
-    std::scoped_lock lock(c.mutex);
-    if (message == c.error) return;
-    c.error = std::move(message);
-    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, cabbird::sdk::StringView(c.error));
+    {
+        std::scoped_lock lock(c.mutex);
+        if (message == c.error) return;
+        c.error = message;
+    }
+    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, message);
 }
 
 CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
@@ -294,16 +304,18 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             for (const auto& row : rows)
                 if (std::find(settings.heroes.begin(), settings.heroes.end(), row.hero) != settings.heroes.end())
                     wanted[row.worldUnit] = row.dormUnit;
-            std::scoped_lock lock(c.mutex);
-            if (rows.size() != c.rows.size()) {
-                const auto line = "Dorm outfit: " + std::to_string(rows.size()) + " heroes have a dorm look";
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, cabbird::sdk::StringView(line));
+            const auto count = rows.size();
+            bool changed{};
+            {
+                std::scoped_lock lock(c.mutex);
+                changed = count != c.rows.size();
+                c.rows = std::move(rows);
+                c.error.clear();
             }
-            c.rows = std::move(rows);
-            c.error.clear();
+            if (changed) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "Dorm outfit: " + std::to_string(count) + " heroes have a dorm look");
         }
         if (wanted != c.applied) {
-            c.hook.Publish(BuildSwap(r, c.hook, wanted));
+            c.hook.Publish(BuildSwap(r, c.il2cpp, c.hook, wanted));
             c.applied = std::move(wanted);
             c.reload = true;
         }
@@ -343,37 +355,67 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         const WindowFrame frame(c.windows, c.window);
         if (!frame) return;
         using cabbird::sdk::StringView;
-        std::scoped_lock lock(c.mutex);
-        int enabled = c.settings.enabled;
-        if (ui->checkbox(ui->user, StringView(c.text.Text("enabled", "Wear the dorm look outside the dorm")), &enabled)) {
-            c.settings.enabled = enabled != 0;
-            Save(c);
+        Settings settings;
+        std::vector<HeroRow> rows;
+        std::string error;
+        {
+            std::scoped_lock lock(c.mutex);
+            settings = c.settings;
+            rows = c.rows;
+            error = c.error;
         }
-        if (!c.error.empty()) {
-            const std::string_view arguments[]{c.error};
+        bool changed{};
+        int enabled = settings.enabled;
+        if (ui->checkbox(ui->user, StringView(c.text.Text("enabled", "Wear the dorm look outside the dorm")), &enabled)) {
+            settings.enabled = enabled != 0;
+            changed = true;
+        }
+        if (!error.empty()) {
+            const std::string_view arguments[]{error};
             ui->text(ui->user, StringView(c.text.Format("error", "Error: {0}", arguments)));
         }
-        if (!c.settings.enabled || c.rows.empty()) return;
-        for (const auto& row : c.rows) {
-            auto& heroes = c.settings.heroes;
-            const auto at = std::find(heroes.begin(), heroes.end(), row.hero);
-            int on = at != heroes.end();
-            if (ui->checkbox(ui->user, StringView(row.name + "##hero-" + std::to_string(row.hero)), &on)) {
-                if (on) heroes.push_back(row.hero);
-                else heroes.erase(at);
-                Save(c);
+        if (settings.enabled) {
+            auto& heroes = settings.heroes;
+            for (const auto& row : rows) {
+                const auto at = std::find(heroes.begin(), heroes.end(), row.hero);
+                int on = at != heroes.end();
+                if (ui->checkbox(ui->user, StringView(row.name + "##hero-" + std::to_string(row.hero)), &on)) {
+                    if (on) heroes.push_back(row.hero);
+                    else heroes.erase(at);
+                    changed = true;
+                }
             }
         }
+        if (!changed) return;
+        std::scoped_lock lock(c.mutex);
+        c.settings = std::move(settings);
+        Save(c);
     } catch (...) {}
+}
+
+// Best effort: puts the game's own outfit back on the field; a failure is logged and does not hold the stop.
+CabbirdStatusV1 CABBIRD_CALL RestoreFormation(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    try {
+        native::Require(api != nullptr, "The IL2CPP invocation API is unavailable");
+        native::Runtime r(*api, &c.metadata);
+        if (!ReloadFormation(r)) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "Dorm outfit: the formation reloads with the next outfit change");
+    } catch (const std::exception& e) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("Dorm outfit: formation restore failed: ") + e.what());
+    } catch (...) {}
+    return Ok();
 }
 
 CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.hook.Publish(nullptr);
+        const bool worn = !c.applied.empty();
         c.applied.clear();
         c.reload = false;
-        return c.hook.Release() ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
+        if (!c.hook.Release()) return Status(CABBIRD_STATUS_V1_FAILED);
+        if (worn) static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user, RestoreFormation, &c));
+        return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 
@@ -388,7 +430,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         const auto* hooks = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
-        if (!c->core || !c->core->log || !c->core->plugin_directory || !c->il2cpp || !c->il2cpp->with_runtime_v2 || !c->windows || !c->windows->register_window ||
+        if (!c->core || !c->core->log || !c->core->plugin_directory || !c->il2cpp || !c->il2cpp->with_runtime_v2 || !c->il2cpp->release_handles || !c->windows || !c->windows->register_window ||
             !c->windows->release_window || !c->windows->begin || !c->windows->end || !c->lifecycle ||
             !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup || !hooks || !hooks->create ||
             !hooks->refresh || !hooks->release || !hooks->begin_callback || !hooks->end_callback)
@@ -462,6 +504,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         cabbird::sdk::StringView("cabbird.dorm-outfit"), cabbird::sdk::StringView("Dorm Outfit"),
-        cabbird::sdk::StringView("Sakuya"), cabbird::sdk::StringView("0.1.4"), Load, Start, Stop, Unload, Update, Draw};
+        cabbird::sdk::StringView("Sakuya"), cabbird::sdk::StringView("0.1.5"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
