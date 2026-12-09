@@ -91,6 +91,8 @@ bool TalentMatchesBuild(const TalentEffect& effect, const Build* build, int buil
     }
 }
 
+// The current pet talent catalog has no ranch output talent. The ranch
+// efficiency bonus is a home technology, outside individual Kibo scoring.
 bool TalentApplies(const TalentEffect& effect, Field field, const Build* build, int buildId) {
     switch (effect.buff) {
         case 1013: return field == Field::SeedRecycle;
@@ -158,7 +160,8 @@ double EfficiencyOf(const Snapshot& snapshot, const Pet& pet, int grade, Field f
             // contribution is one ninth of the station's total output.
             extraOutput *= 1.0 + fraction * (elementalAltar ? 1.0 / 9.0 : 1.0);
         } else if (talent->second.buff == 4001) {
-            timeRatio -= talent->second.seconds / 18000.0;        }
+            timeRatio -= talent->second.seconds / 18000.0;
+        }
     }
     if (timeRatio <= 0.0) return 99.0;
     return extraOutput / timeRatio - 1.0;

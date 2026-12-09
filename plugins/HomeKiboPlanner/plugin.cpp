@@ -743,7 +743,8 @@ void HandleStepFailure(Context& c, std::chrono::steady_clock::time_point stamp) 
         reason = c.dispatch_error;
     }
     if (reason.empty() || reason == "lua-api" || DispatchUnavailable(reason) ||
-        reason == "capacity-unavailable" ||
+        reason == "capacity-unavailable" || reason == "lua-off" || reason == "lua-native" ||
+        reason == "no-manager" || reason == "no-callback" || reason == "no-callback-type" ||
         reason == "crop-no-store-class" || reason == "crop-no-method" || reason == "crop" ||
         reason == "crop-invoke") {
         FinishDispatch(c, 3);
@@ -1358,14 +1359,14 @@ void DrawContent(Context& c) {
     }
     const auto mode = std::string(options.lean
         ? c.text.Text("mode.lean", "Schedule: lean")
-        : c.text.Text("mode.full", "Schedule: all stations")) + "###home-schedule-mode";
+        : c.text.Text("mode.full", "Schedule: all stations"));
     const auto production = std::string(options.preferRefund
         ? c.text.Text("mode.refund", "Production: prioritize refunds")
-        : c.text.Text("mode.efficiency", "Production: prioritize efficiency")) + "###home-production-priority";
+        : c.text.Text("mode.efficiency", "Production: prioritize efficiency"));
     if (canAct) {
         auto next = options;
-        if (ui->button(ui->user, StringView(mode), 0.0F, 0.0F)) next.lean = !options.lean;
-        if (ui->button(ui->user, StringView(production), 0.0F, 0.0F))
+        if (ui->button(ui->user, StringView(mode + "###home-schedule-mode"), 0.0F, 0.0F)) next.lean = !options.lean;
+        if (ui->button(ui->user, StringView(production + "###home-production-priority"), 0.0F, 0.0F))
             next.preferRefund = !options.preferRefund;
         if (next.lean && ui->checkbox) {
             ui->checkbox(ui->user, StringView(c.text.Text("mode.mill", "Staff the mill")), &next.mill);
@@ -1657,9 +1658,19 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.dispatch_after_scan = false;
         c.dispatch_reconcile_pending.store(false);
         c.dispatch_state.store(0);
-        c.dispatch_steps.clear();
-        c.dispatch_current = {};
-        c.dispatch_error.clear();
+        {
+            std::lock_guard lock(c.dispatch_mutex);
+            c.dispatch_steps.clear();
+            c.dispatch_current = {};
+            c.dispatch_error.clear();
+        }
+        c.dispatch_verify_attempts = 0;
+        c.dispatch_verified = false;
+        c.dispatch_status_confirmed = false;
+        c.dispatch_status_working = false;
+        c.dispatch_status_released = false;
+        c.dispatch_checked_working = false;
+        c.dispatch_hub_requested = false;
         c.dispatch_next = {};
         c.dispatch_phase = 0;
         c.dispatch_index.store(0);
@@ -1668,8 +1679,14 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.dispatch_reconciled_total.store(0);
         c.clearing.store(false);
         c.clear_remaining.store(-1);
-        c.diagnostics.clear();
-        c.raw.clear();
+        {
+            std::lock_guard lock(c.diagnostic_mutex);
+            c.diagnostics.clear();
+        }
+        {
+            std::lock_guard lock(c.raw_mutex);
+            c.raw.clear();
+        }
         c.failure.store({});
         c.rescan_at = {};
         c.initial_scan_requested = false;

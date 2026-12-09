@@ -43,6 +43,9 @@ cabbird_add_plugin(HomeKiboPlanner
     MANIFEST plugins/HomeKiboPlanner/manifest.json
     PACKAGE_NAME HomeKiboPlanner)
 target_link_libraries(HomeKiboPlanner PRIVATE nlohmann_json::nlohmann_json)
+get_target_property(home_kibo_compile_options HomeKiboPlanner COMPILE_OPTIONS)
+list(REMOVE_ITEM home_kibo_compile_options /EHsc)
+set_property(TARGET HomeKiboPlanner PROPERTY COMPILE_OPTIONS "${home_kibo_compile_options}")
 target_compile_options(HomeKiboPlanner PRIVATE /utf-8 /EHa)
 set_property(TARGET HomeKiboPlanner PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 

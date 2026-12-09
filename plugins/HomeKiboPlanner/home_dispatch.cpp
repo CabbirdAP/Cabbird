@@ -326,10 +326,10 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
             release.petGuid.clear();
         }
     };
-    if (snapshot.limit > 0 && snapshot.stationed >= snapshot.limit) {
-        releaseUnplanned(currentReleases);
-        releaseUnplanned(currentExits);
-    }
+    // Earlier warehouse placements may consume capacity even when the hub
+    // starts below its limit.
+    releaseUnplanned(currentReleases);
+    releaseUnplanned(currentExits);
     auto appendPlacement = [&](DispatchStep& place) {
         const auto firstRelease = steps.size();
         const auto appendReleases = [&](auto& releases) {
