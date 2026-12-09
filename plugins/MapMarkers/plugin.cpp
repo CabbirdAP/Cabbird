@@ -122,6 +122,13 @@ const Kind kKinds[] = {
 // kinds of the dictionary are read from the second one to the last one, and
 // every node is read once.
 constexpr std::int32_t kSievingFirst = 2;
+// How many nodes of the map one Game frame reads before it gives the frame
+// back. The map of the game holds thousands of nodes, and reading all of them
+// in one callback stalls the game.
+constexpr std::int32_t kNodeBudget = 64;
+// How many markers one Game frame asks the world about before it gives the
+// frame back.
+constexpr std::int32_t kMarkerBudget = 32;
 constexpr std::int32_t kSievingLast = 48;
 
 // The kinds the player asked for. They come first, in this order.
@@ -931,6 +938,11 @@ struct Context {
     std::size_t scanMarkerIndex_{};
     std::vector<std::int32_t> scanMapIds_;
     std::set<std::tuple<std::int32_t, std::int32_t, std::int32_t>> scanSeenNodes_;
+    // Where the walk of the nodes of the current map stands.
+    std::int32_t nodeCursorKind_{};
+    std::int32_t nodeCursorIndex_{};
+    // Where the walk of the completion of the markers stands.
+    std::size_t scanCompleteIndex_{};
     CabbirdGenerationHandleV1 window{};
 };
 
@@ -4126,27 +4138,31 @@ void RunPickup(const Runtime& runtime, cabbird::plugins::native::Runtime& native
 // The manager holds the nodes of the map in one dictionary, and the key of a
 // node is the kind of node it is. That is the same division the map itself
 // shows, so the kinds here are the kinds the player sees.
-void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
-    const std::vector<std::int32_t>& mapIds,
+//
+// One call reads at most kNodeBudget nodes and then gives the frame back. The
+// cursor in the context says where the next call goes on: a managed list may
+// not be held across a frame, so the list is asked for again and the cursor
+// walks over it. Returns true when every node of the map was read.
+bool ReadNodes(const Runtime& runtime, Context& c, Object* manager, std::int32_t mapId,
     std::set<std::tuple<std::int32_t, std::int32_t, std::int32_t>>& seenNodes) {
     auto* managerClass = const_cast<Class*>(runtime.Functions().il2cpp_object_get_class(manager));
     const auto* getDic = managerClass
         ? runtime.FindMethodBySignature(managerClass, "GetMapNodeDic", {"System.Int32", "System.Boolean"}) : nullptr;
     if (!getDic) {
         c.detail_ = "the map nodes are unavailable";
-        return;
+        return true;
     }
-    for (const auto mapId : mapIds) {
-        // The list with every node is the one the game gives when it is asked
-        // for the nodes that are not finished yet.  The other list holds only
-        // the nodes the game has loaded, so it is not read.
-        for (const auto showAll : {false}) {
-            auto id = mapId;
-            bool all = showAll;
-            void* args[]{&id, &all};
-            Object* dictionary{};
-            if (!Invoke(runtime, getDic, manager, args, dictionary) || !dictionary) continue;
-            Root dictionaryRoot(runtime, dictionary);
+    std::int32_t budget = kNodeBudget;
+    // The list with every node is the one the game gives when it is asked for
+    // the nodes that are not finished yet. The other list holds only the nodes
+    // the game has loaded, so it is not read.
+    {
+        auto id = mapId;
+        bool all = false;
+        void* args[]{&id, &all};
+        Object* dictionary{};
+        if (!Invoke(runtime, getDic, manager, args, dictionary) || !dictionary) return true;
+        Root dictionaryRoot(runtime, dictionary);
             // The dictionary is keyed by the kind of node. Its indexer is used
             // instead of its enumerator, because a key that is not in the
             // dictionary simply answers with nothing.
@@ -4158,7 +4174,7 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
             const auto* indexer = getItem ? getItem : getItemInt;
             std::snprintf(c.step_, sizeof(c.step_), "indexer:%s", indexer ? (getItem ? "enum" : "int") : "none");
             if (!indexer) {
-                continue;
+                return true;
             }
             // The kind of node every kind of the dictionary holds.
             // The dictionary is keyed by the kind the game files the nodes
@@ -4167,6 +4183,8 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
             // the kind they carry, so that the list of the game is the list
             // here as well.
             for (std::int32_t sieving = kSievingFirst; sieving <= kSievingLast; ++sieving) {
+                // The kinds before the cursor were walked by an earlier frame.
+                if (sieving < c.nodeCursorKind_) continue;
                 std::snprintf(c.step_, sizeof(c.step_), "kind %d", sieving);
                 auto kind = sieving;
                 void* keyArgs[]{&kind};
@@ -4182,8 +4200,16 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                     "Lens.Gameplay.UI.MapNodeBase");
                 if (!item) continue;
                 // Every kind is read, so the markers of the map can be told
-                // apart by their names and their icons.
-                for (std::int32_t index = 0; index < count; ++index) {
+                // apart by their names and their icons. The walk goes on where
+                // the frame before stopped, and it stops when the budget of
+                // this frame is spent.
+                for (std::int32_t index = c.nodeCursorIndex_; index < count; ++index) {
+                    if (budget <= 0) {
+                        c.nodeCursorKind_ = sieving;
+                        c.nodeCursorIndex_ = index;
+                        return false;
+                    }
+                    --budget;
                     std::snprintf(c.step_, sizeof(c.step_), "node %d", sieving);
                     Object* node{};
                     void* indexArgs[]{&index};
@@ -4231,20 +4257,25 @@ void ReadNodes(const Runtime& runtime, Context& c, Object* manager,
                     marker.kind = marker.type;
                     c.markers_.push_back(std::move(marker));
                 }
+                c.nodeCursorIndex_ = 0;
             }
-        }
     }
+    c.nodeCursorKind_ = kSievingFirst;
+    c.nodeCursorIndex_ = 0;
+    return true;
 }
 
 // The same, under the guard that keeps a fault in the game's memory from
-// taking the game down.
-void ReadNodesGuarded(const Runtime& runtime, Context& c, Object* manager,
-    const std::vector<std::int32_t>& mapIds,
+// taking the game down. Says whether every node of the map was read.
+bool ReadNodesGuarded(const Runtime& runtime, Context& c, Object* manager, std::int32_t mapId,
     std::set<std::tuple<std::int32_t, std::int32_t, std::int32_t>>& seenNodes) noexcept {
     __try {
-        ReadNodes(runtime, c, manager, mapIds, seenNodes);
+        return ReadNodes(runtime, c, manager, mapId, seenNodes);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         c.mapNodeReadFailed_ = true;
+        c.nodeCursorKind_ = kSievingFirst;
+        c.nodeCursorIndex_ = 0;
+        return true;
     }
 }
 
@@ -5557,6 +5588,9 @@ Walk Scan(const Runtime& runtime, Context& c) {
         c.scanStage_ = 0;
         c.scanMapIndex_ = 0;
         c.scanMapIds_.clear();
+        c.nodeCursorKind_ = kSievingFirst;
+        c.nodeCursorIndex_ = 0;
+        c.scanCompleteIndex_ = 0;
         return Walk::Retry;
     }
     if (c.scanStage_ == 0) {
@@ -5570,6 +5604,8 @@ Walk Scan(const Runtime& runtime, Context& c) {
         c.nodeHandles_.clear();
         c.kinds_.clear();
         c.scanSeenNodes_.clear();
+        c.nodeCursorKind_ = kSievingFirst;
+        c.nodeCursorIndex_ = 0;
         c.mapNodeReadFailed_ = false;
         c.scanStage_ = 1;
         c.detail_ = "reading map markers";
@@ -5577,10 +5613,14 @@ Walk Scan(const Runtime& runtime, Context& c) {
     }
     if (c.scanStage_ == 1) {
         if (c.scanMapIndex_ < c.scanMapIds_.size()) {
-            const std::int32_t mapId = c.scanMapIds_[c.scanMapIndex_++];
-            const std::vector<std::int32_t> oneMap{mapId};
+            const std::int32_t mapId = c.scanMapIds_[c.scanMapIndex_];
             c.mapNodeReadFailed_ = false;
-            ReadNodesGuarded(runtime, c, manager, oneMap, c.scanSeenNodes_);
+            // One frame reads a bounded number of nodes; the map is left when
+            // its walk says every node was read.
+            if (!ReadNodesGuarded(runtime, c, manager, mapId, c.scanSeenNodes_)) {
+                c.detail_ = "reading map markers";
+                return Walk::Progress;
+            }
             if (c.mapNodeReadFailed_) {
                 char message[192]{};
                 std::snprintf(message, sizeof(message),
@@ -5588,6 +5628,7 @@ Walk Scan(const Runtime& runtime, Context& c) {
                 if (c.core && c.core->log)
                     c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
             }
+            ++c.scanMapIndex_;
             c.detail_ = "reading map markers";
             return Walk::Progress;
         }
@@ -5615,6 +5656,9 @@ Walk Scan(const Runtime& runtime, Context& c) {
         return Walk::Progress;
     }
     if (c.scanStage_ == 5) {
+        // The markers of the game are read under more than one kind, and the
+        // same marker is kept once. This pass is cheap: it walks the list in
+        // memory and asks the game nothing.
         std::set<std::tuple<std::int32_t, std::int32_t, std::int32_t>> seen;
         std::vector<Marker> unique;
         unique.reserve(c.markers_.size());
@@ -5634,21 +5678,32 @@ Walk Scan(const Runtime& runtime, Context& c) {
                 marker.hasProgress = true;
             }
         }
-        if (auto* map = MapService(runtime)) {
-            for (auto& marker : c.markers_) {
-                if (marker.complete) continue;
-                const auto done = [&](std::int32_t id) {
-                    if (!id) return false;
-                    if (ObjectComplete(runtime, map, id)) return true;
-                    bool complete{}, active{};
-                    return ServerState(runtime, map, id, complete, active) && complete;
-                };
-                if (done(marker.id) || (marker.worldMapId != marker.id && done(marker.worldMapId))) {
-                    marker.complete = true;
-                    marker.hasProgress = true;
-                }
+        c.scanCompleteIndex_ = 0;
+        c.scanStage_ = 7;
+        c.detail_ = "asking the world which goals are done";
+        return Walk::Progress;
+    }
+    if (c.scanStage_ == 7) {
+        // The world knows which goals of the map are finished. The game is
+        // asked about every marker, so the walk is given a budget per frame.
+        auto* map = MapService(runtime);
+        std::int32_t budget = kMarkerBudget;
+        for (; c.scanCompleteIndex_ < c.markers_.size() && budget > 0;
+             ++c.scanCompleteIndex_, --budget) {
+            auto& marker = c.markers_[c.scanCompleteIndex_];
+            if (marker.complete || !map) continue;
+            const auto done = [&](std::int32_t id) {
+                if (!id) return false;
+                if (ObjectComplete(runtime, map, id)) return true;
+                bool complete{}, active{};
+                return ServerState(runtime, map, id, complete, active) && complete;
+            };
+            if (done(marker.id) || (marker.worldMapId != marker.id && done(marker.worldMapId))) {
+                marker.complete = true;
+                marker.hasProgress = true;
             }
         }
+        if (c.scanCompleteIndex_ < c.markers_.size()) return Walk::Progress;
         c.scanStage_ = 6;
         c.detail_ = "reading eggs";
         return Walk::Progress;
@@ -5659,6 +5714,7 @@ Walk Scan(const Runtime& runtime, Context& c) {
         c.scanMapIndex_ = 0;
         c.scanMapIds_.clear();
         c.scanSeenNodes_.clear();
+        c.scanCompleteIndex_ = 0;
         c.detail_.clear();
         if (c.core && c.core->log) {
             const std::string detail = "MapMarkers: read " + std::to_string(c.markers_.size()) + " markers";
