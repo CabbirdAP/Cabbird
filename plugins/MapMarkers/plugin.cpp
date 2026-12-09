@@ -971,14 +971,8 @@ enum class ScanStage : std::uint32_t {
     Eggs,
 };
 
-// Gives the scan back to its beginning.
-//
-// A scan that is cut short by a refresh or by the plugin stopping must not
-// leave a cursor behind: the next scan would go on from a place that does not
-// belong to it, and the nodes that were kept would be held for nothing. This
-// runs in the Game domain, because the handles are given back through the
-// il2cpp service of the game.
-void ResetScanState(const Runtime& runtime, Context& c) {
+// Clears the scan cursors without touching Game-domain handles.
+void ResetScanCursors(Context& c) {
     c.scanStage_ = static_cast<std::uint32_t>(ScanStage::Idle);
     c.scanMapIndex_ = 0;
     c.scanMapIds_.clear();
@@ -987,6 +981,16 @@ void ResetScanState(const Runtime& runtime, Context& c) {
     c.nodeCursorIndex_ = 0;
     c.scanCompleteIndex_ = 0;
     c.retryIn_ = 0;
+}
+
+// Gives the scan back to its beginning.
+//
+// A scan that is cut short by a refresh or by the plugin stopping must not
+// leave a cursor behind: the next scan would go on from a place that does not
+// belong to it, and the nodes that were kept would be held for nothing. This
+// runs in the Game domain, where IL2CPP handles can be freed.
+void ResetScanState(const Runtime& runtime, Context& c) {
+    ResetScanCursors(c);
     if (!c.nodeHandles_.empty()) {
         const auto& api = runtime.Functions();
         for (const auto handle : c.nodeHandles_) api.il2cpp_gchandle_free(handle);
@@ -1825,12 +1829,20 @@ std::string ManagedString(const Runtime& runtime, Object* object) {
     out.reserve(static_cast<std::size_t>(size));
     for (std::int32_t index = 0; index < size; ++index) {
         std::uint32_t code = static_cast<std::uint16_t>(chars[index]);
-        if (code >= 0xD800 && code <= 0xDBFF && index + 1 < size) {
-            const auto low = static_cast<std::uint16_t>(chars[index + 1]);
-            if (low >= 0xDC00 && low <= 0xDFFF) {
-                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                ++index;
+        if (code >= 0xD800 && code <= 0xDBFF) {
+            if (index + 1 < size) {
+                const auto low = static_cast<std::uint16_t>(chars[index + 1]);
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                    ++index;
+                } else {
+                    code = 0xFFFD;
+                }
+            } else {
+                code = 0xFFFD;
             }
+        } else if (code >= 0xDC00 && code <= 0xDFFF) {
+            code = 0xFFFD;
         }
         if (code < 0x80) {
             out.push_back(static_cast<char>(code));
@@ -2472,11 +2484,9 @@ std::string InteractOptionsText(const Runtime& runtime, std::int32_t id, std::in
         Object* value{};
         if (Invoke(runtime, getOptions, row, nullptr, value) && value) {
             const auto size = api.il2cpp_string_length(value);
-            const auto* chars = api.il2cpp_string_chars(value);
-            if (chars && size > 0 && size < 200) {
-                text += "the options are ";
-                for (std::int32_t index = 0; index < size; ++index)
-                    text += static_cast<char>(chars[index]);
+            if (size > 0 && size < 200) {
+                const auto options = ManagedString(runtime, value);
+                if (!options.empty()) text += "the options are " + options;
             }
         }
     }
@@ -2651,12 +2661,8 @@ std::string ModelName(const Runtime& runtime, Object* object) {
     Object* text = api.il2cpp_runtime_invoke(getName, model, nullptr, &exception);
     if (!text || exception) return {};
     const auto size = api.il2cpp_string_length(text);
-    const auto* chars = api.il2cpp_string_chars(text);
-    if (!chars || size <= 0 || size > 128) return {};
-    std::string out(static_cast<std::size_t>(size), '\0');
-    for (std::int32_t index = 0; index < size; ++index)
-        out[static_cast<std::size_t>(index)] = static_cast<char>(chars[index]);
-    return out;
+    if (size <= 0 || size > 128) return {};
+    return ManagedString(runtime, text);
 }
 
 // What the game knows about the player right now.
@@ -5913,6 +5919,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         // that the game is given back what was put there when the plugin stops.
         const auto cleanup = c.lifecycle->register_stop_cleanup(c.lifecycle->user, Cleanup, &c, &c.cleanup);
         if (!Succeeded(cleanup)) return cleanup;
+        ResetScanCursors(c);
         c.phase_ = Phase::Binding;
         c.command.store(static_cast<std::int32_t>(Command::Scan));
         return Ok();
@@ -5934,12 +5941,15 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.pickupRunTotal.store(0);
         c.pickupQueue_.clear();
         c.pickupStep_ = PickupStep::Idle;
-        // The reply inbox belongs to the game, so the cleanup of the game is
-        // what gives it back. A refused or skipped cleanup would leave the
-        // managed delegate and dictionary behind, so the handles are given
-        // back here as well. The reset only drops handles that are still
-        // held: a cleanup that already ran leaves nothing to release.
-        c.pickupReply.Release(c.il2cppV2);
+        ResetScanCursors(c);
+        // Cleanup normally resets the inbox in Game domain. Release is the
+        // lifecycle fallback after callbacks have drained; report a failed
+        // release instead of silently retaining managed handles.
+        const bool replyReleased = c.pickupReply.Release(c.il2cppV2);
+        if (!replyReleased && c.core && c.core->log) {
+            const std::string detail = "MapMarkers stop: pickup reply handles could not be released";
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(detail));
+        }
         c.pickupReplyObjectId = 0;
         c.crossMapBusy.store(false);
         c.crossMapRequested.store(false);
@@ -6518,17 +6528,9 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         if (c.command.exchange(static_cast<std::int32_t>(Command::None)) ==
             static_cast<std::int32_t>(Command::Scan)) {
             // A scan that is already running is cut here, not at its next
-            // stage: its cursors and the nodes it kept belong to the scan that
-            // was asked for before, and the scan that starts now must not go
-            // on from them. The handles are given back in the Game domain.
-            c.scanStage_ = static_cast<std::uint32_t>(ScanStage::Idle);
-            c.scanMapIndex_ = 0;
-            c.scanMapIds_.clear();
-            c.scanSeenNodes_.clear();
-            c.nodeCursorKind_ = kSievingFirst;
-            c.nodeCursorIndex_ = 0;
-            c.scanCompleteIndex_ = 0;
-            c.retryIn_ = 0;
+            // stage. The replacement scan starts from clean cursors; the next
+            // Game callback releases node handles before beginning it.
+            ResetScanCursors(c);
             c.phase_ = Phase::Binding;
             c.markers_.clear();
             Publish(c);
