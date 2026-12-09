@@ -4,7 +4,7 @@
   "name": "Map Markers",
   "author": "Cabbird",
   "license": "AGPL-3.0-only",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Shows the markers of the big map, sorted by kind, with a teleport action for each one. It reads the map's own node lists, and it reads the kibo eggs of the world as well, so the eggs can be picked up one after another.",
   "entry": "plugin.dll",
   "api": {
