@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -18,6 +19,7 @@ enum Kind { Item, Egg, Recipe, KindCount };
 class Names {
 public:
     void Load(const std::filesystem::path& file) {
+        for (auto& language : tables_) for (auto& table : language) table.clear();
         std::ifstream input(file, std::ios::binary);
         const auto document = nlohmann::json::parse(input, nullptr, false);
         if (!document.is_object()) return;
@@ -28,8 +30,12 @@ public:
             for (std::size_t kind = 0; kind < kinds.size(); ++kind) {
                 const auto table = found->find(kinds[kind]);
                 if (table == found->end() || !table->is_object()) continue;
-                for (const auto& [id, name] : table->items())
-                    if (name.is_string()) tables_[language][kind][std::stoi(id)] = name.get<std::string>();
+                for (const auto& [id, name] : table->items()) {
+                    int key{};
+                    const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), key);
+                    if (error == std::errc{} && end == id.data() + id.size() && name.is_string())
+                        tables_[language][kind][key] = name.get<std::string>();
+                }
             }
         }
     }

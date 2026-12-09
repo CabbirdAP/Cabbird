@@ -228,11 +228,13 @@ private:
         const auto it = std::find_if(s.cook.begin(), s.cook.end(), [&](const CookJob& job) { return job.recipe == recipe; });
         return it == s.cook.end() ? nullptr : &*it;
     }
-    static CookJob& EditCook(Settings& s, int recipe) {
+    // null when the list is full: the setting would no longer pass the schema.
+    static CookJob* EditCook(Settings& s, int recipe) {
         auto it = std::find_if(s.cook.begin(), s.cook.end(), [&](const CookJob& job) { return job.recipe == recipe; });
-        if (it != s.cook.end()) return *it;
+        if (it != s.cook.end()) return &*it;
+        if (s.cook.size() >= kMaximumEntries) return nullptr;
         s.cook.push_back({recipe, 1, 0, 0, {}});
-        return s.cook.back();
+        return &s.cook.back();
     }
     static std::map<int, int> Overrides(const CookJob& job) {
         std::map<int, int> result;
@@ -315,7 +317,7 @@ private:
     }
 
     void TickHatch(Runtime& r) {
-        const auto [sent, collected] = hatchery_.Tick(r, hatchRun_.eggKinds, hatchRun_.hatchCollect != 0, hatchRun_.confirmWait);
+        const auto [sent, collected] = hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
         local_.hatched += static_cast<std::uint64_t>(sent);
         local_.collected += static_cast<std::uint64_t>(collected);
         if (sent > 0) Note(F("workshop.log.hatch_sent", "Queued {0} eggs", {std::to_string(sent)}));
@@ -333,7 +335,9 @@ private:
             if (left == local_.cookLeft.end()) continue;
             const auto recipe = std::find_if(local_.recipes.begin(), local_.recipes.end(), [&](const CookRecipe& e) { return e.id == job.recipe; });
             if (recipe == local_.recipes.end() || recipe->locked) continue;
-            Order order{job.recipe, job.recipe, CookProduct(r, job.recipe, job.quality), {}, {}};
+            const auto product = CookProduct(r, job.recipe, job.quality);
+            if (!product) continue;
+            Order order{job.recipe, job.recipe, product, {}, {}};
             for (const auto& material : CookMaterials(r, *recipe, job.quality, Overrides(job))) {
                 order.items.push_back(material.item);
                 order.per.push_back(material.per);
@@ -341,9 +345,9 @@ private:
             orders.emplace_back(std::move(order), left->second);
         }
         const auto result = cook_.Tick(r, CookBuildings(r, layout_), orders,
-            [&](int building, int recipe) { return cookSites_[recipe].contains(building); }, true, cookRun_.cookCollect != 0,
-            cookRun_.confirmWait);
-        Account(result, local_.cookLeft, local_.cooked, cooking_, false, local_.pots, cookRun_.cookCollect != 0,
+            [&](int building, int recipe) { return cookSites_[recipe].contains(building); }, true, settingsSeen_.cookCollect != 0,
+            settingsSeen_.confirmWait);
+        Account(result, local_.cookLeft, local_.cooked, cooking_, false, local_.pots, settingsSeen_.cookCollect != 0,
             [&](int key) { return RecipeName(key); }, kCookMessages);
     }
 
@@ -373,11 +377,11 @@ private:
             orders.emplace_back(std::move(order), left);
         }
         const auto result = goods_.Tick(r, GoodsBuildings(r, layout_), orders,
-            [&](int building, int recipe) { return goodsSites_[recipe].contains(building); }, false, goodsRun_.goodsCollect != 0,
-            goodsRun_.confirmWait);
+            [&](int building, int recipe) { return goodsSites_[recipe].contains(building); }, false, settingsSeen_.goodsCollect != 0,
+            settingsSeen_.confirmWait);
         // The rising mode keeps running for the next day's goods.
         Account(result, local_.goodsLeft, local_.crafted, crafting_, goodsRun_.goodsMode == 1, local_.benches,
-            goodsRun_.goodsCollect != 0, [&](int key) { return GoodName(key); }, kGoodsMessages);
+            settingsSeen_.goodsCollect != 0, [&](int key) { return GoodName(key); }, kGoodsMessages);
     }
 
     // Applies one order tick to a cooking or goods run and stops it when it is done or stuck (endless: never).
@@ -407,7 +411,7 @@ private:
     void Execute(Runtime& r, const Command& command) {
         switch (command.kind) {
         case Kind::StartHatch:
-            hatchRun_ = command.settings;
+            hatchRun_ = settingsSeen_ = command.settings;
             hatchery_.Reset();
             hatching_ = true;
             Note(T("workshop.log.hatch_start", "Hatching started"));
@@ -417,7 +421,7 @@ private:
             hatching_ = false;
             break;
         case Kind::StartCook:
-            cookRun_ = command.settings;
+            cookRun_ = settingsSeen_ = command.settings;
             cook_.Reset();
             local_.cookLeft.clear();
             for (const auto& job : cookRun_.cook) if (job.units > 0) local_.cookLeft[job.recipe] = job.units;
@@ -429,7 +433,7 @@ private:
             cooking_ = false;
             break;
         case Kind::StartGoods:
-            goodsRun_ = command.settings;
+            goodsRun_ = settingsSeen_ = command.settings;
             goods_.Reset();
             rising_.clear();
             local_.goodsLeft.clear();
@@ -467,8 +471,8 @@ private:
                     try { p.Execute(runtime, command); } catch (...) { if (!failed) failed = std::current_exception(); }
                 if (failed) std::rethrow_exception(failed);
                 if (p.Running() && now >= p.nextTick_) {
-                    const auto& run = p.hatching_ ? p.hatchRun_ : p.cooking_ ? p.cookRun_ : p.goodsRun_;
-                    p.nextTick_ = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(run.interval));
+                    // Collect toggles, interval and confirm wait follow the latest settings; targets stay as started.
+                    p.nextTick_ = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(p.settingsSeen_.interval));
                     p.Refresh(runtime, p.local_.detail, p.settingsSeen_);
                     if (p.hatching_) p.TickHatch(runtime);
                     if (p.cooking_) p.TickCook(runtime);
@@ -527,10 +531,10 @@ private:
     }
     // Quality 1..5 as buttons, the chosen one highlighted; counts (from a scan) follow each quality.
     bool QualityButtons(const std::string& id, int& quality, const std::array<int, kQualities>* counts) {
-        bool changed{};
+        bool changed{}, first{true};
         for (int q = 1; q <= kQualities; ++q) {
             if (counts && (*counts)[q - 1] < 0) continue;
-            if (q > 1) SameLine();
+            if (!std::exchange(first, false)) SameLine();
             const auto label = (counts ? std::to_string(q) + ":" + std::to_string((*counts)[q - 1]) : std::to_string(q)) +
                                "##" + id + "-" + std::to_string(q);
             if (Selected(label, quality == q) && quality != q) {
@@ -633,7 +637,9 @@ private:
                 int quality = job ? job->quality : 1;
                 if (Column()) {
                     if (running) Text(job && job->custom ? T("workshop.cook.custom", "Custom") : std::to_string(quality));
-                    else if (QualityButtons("cook-quality-" + id, quality, counts)) EditCook(s, recipe.id).quality = quality;
+                    else if (QualityButtons("cook-quality-" + id, quality, counts)) {
+                        if (auto* edit = EditCook(s, recipe.id)) edit->quality = quality;
+                    }
                 }
                 if (Column()) {
                     const auto possible = shown_.cookPossible.find(recipe.id);
@@ -643,7 +649,9 @@ private:
                 if (Column()) {
                     int units = job ? job->units : 0;
                     if (running) Text(std::to_string(units));
-                    else if (Units("##cook-units-" + id, units, kMaximumUnits)) EditCook(s, recipe.id).units = units;
+                    else if (Units("##cook-units-" + id, units, kMaximumUnits)) {
+                        if (auto* edit = EditCook(s, recipe.id)) edit->units = units;
+                    }
                 }
                 if (Column()) {
                     const auto left = shown_.cookLeft.find(recipe.id);
@@ -669,13 +677,16 @@ private:
         const auto* job = FindCook(s, recipe->id);
         int custom = job ? job->custom : 0;
         if (ui_->checkbox(ui_->user, StringView(T("workshop.cook.custom_toggle", "Set a quality per material")), &custom)) {
-            auto& edit = EditCook(s, recipe->id);
-            edit.custom = custom;
-            if (custom && edit.groups.empty())
-                for (const auto& group : recipe->groups) edit.groups.push_back({group.group, edit.quality});
+            auto* edit = EditCook(s, recipe->id);
+            if (!edit) return;
+            edit->custom = custom;
+            if (custom && edit->groups.empty())
+                for (const auto& group : recipe->groups) edit->groups.push_back({group.group, edit->quality});
         }
         if (!custom) return;
-        auto& edit = EditCook(s, recipe->id);
+        auto* found = EditCook(s, recipe->id);
+        if (!found) return;
+        auto& edit = *found;
         for (const auto& group : recipe->groups) {
             auto it = std::find_if(edit.groups.begin(), edit.groups.end(), [&](const GroupQuality& g) { return g.group == group.group; });
             if (it == edit.groups.end()) {

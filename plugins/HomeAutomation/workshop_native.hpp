@@ -308,7 +308,7 @@ private:
 
 class Producer {
 public:
-    void Reset() { pending_.reset(); refused_.clear(); }
+    void Reset() { pending_.reset(); refused_.clear(); collecting_.clear(); }
     [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
     [[nodiscard]] bool RefusedKey(int key) const { return refused_.contains(key); }
 
@@ -333,7 +333,8 @@ public:
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);
-        if (collect) result.collected = Collect(r, module, buildings, now);
+        if (collect) result.collected = Collect(r, module, buildings, now, confirmWait);
+        // A confirmed or refused order returns first: the caller takes it off the targets before the next order.
         if (pending_) {
             int queued = -1;
             for (const auto& building : buildings)
@@ -342,6 +343,8 @@ public:
                 result.confirmedKey = pending_->key;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
+                result.outcome = Outcome::Wait;
+                return result;
             } else if (std::chrono::duration<double>(Clock::now() - pending_->sent).count() < confirmWait) {
                 result.outcome = Outcome::Wait;
                 return result;
@@ -349,9 +352,18 @@ public:
                 result.refusedKey = pending_->key;
                 refused_.insert(pending_->key);
                 pending_.reset();
+                result.outcome = Outcome::Wait;
+                return result;
             }
         }
+        std::vector<int> queued;
         bool room{};
+        for (const auto& building : buildings) {
+            queued.push_back(static_cast<int>(QueueItems(r, building.data).size()));
+            room = room || queued.back() < MaxQueue(r, module, building.id);
+        }
+        // Full: every queue is taken, orders wait. Idle: a queue is free but no order can go now.
+        if (!room) { result.outcome = Outcome::Full; return result; }
         for (const auto& [order, wanted] : orders) {
             if (wanted <= 0 || refused_.contains(order.key) || order.items.empty()) continue;
             int units = wanted;
@@ -361,19 +373,17 @@ public:
             const auto limit = r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
             units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
             if (units <= 0) continue;
-            for (const auto& building : buildings) {
-                const auto queued = static_cast<int>(QueueItems(r, building.data).size());
-                if (queued >= MaxQueue(r, module, building.id)) continue;
-                room = true;
-                if (!allowed(building.id, order.recipe)) continue;
+            for (std::size_t i{}; i < buildings.size(); ++i) {
+                const auto& building = buildings[i];
+                if (queued[i] >= MaxQueue(r, module, building.id) || !allowed(building.id, order.recipe)) continue;
                 const auto before = Have(r, bag, order.items.front());
                 Send(r, module, cook, building.guid, order, units);
-                pending_ = Pending{order.key, units, order.items.front(), before, building.guid, queued, Clock::now()};
+                pending_ = Pending{order.key, units, order.items.front(), before, building.guid, queued[i], Clock::now()};
                 result.outcome = Outcome::Sent;
                 return result;
             }
         }
-        result.outcome = room ? Outcome::Idle : Outcome::Full;
+        result.outcome = Outcome::Idle;
         return result;
     }
 
@@ -398,12 +408,16 @@ private:
                 module, {&guid, &recipe, &count, UIntArray(r, {}), nullptr});
         }
     }
-    // A building is collected once its whole queue is done, never halfway.
-    static int Collect(Runtime& r, Object* module, const std::vector<Building>& buildings, double now) {
+    // A building is collected once its whole queue is done, never halfway. A request is not repeated for the
+    // same building within the confirm wait, so a full bag or a slow reply does not resend it every tick.
+    int Collect(Runtime& r, Object* module, const std::vector<Building>& buildings, double now, double confirmWait) {
         int collected{};
         for (const auto& building : buildings) {
             const auto queue = mill::Progress(r, building.data, now);
             if (queue.left != 0 || queue.done <= 0 || !r.Value<bool>(Call(r, building.data, "CanReward", "System.Boolean"))) continue;
+            if (const auto it = collecting_.find(building.guid);
+                it != collecting_.end() && std::chrono::duration<double>(Clock::now() - it->second).count() < confirmWait) continue;
+            collecting_[building.guid] = Clock::now();
             auto guid = building.guid;
             r.Invoke(r.Method(mill::ProductModule, "ReqProductFinish", "System.Void",
                 {"System.UInt32", "System.Action<System.Int32,Protocal.Cs.SCProductFinish>"}), module, {&guid, nullptr});
@@ -413,6 +427,7 @@ private:
     }
     std::optional<Pending> pending_;
     std::set<int> refused_;
+    std::map<std::uint32_t, Clock::time_point> collecting_;
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -480,6 +495,7 @@ inline std::vector<Material> CookMaterials(Runtime& r, const CookRecipe& recipe,
     for (auto* entry : r.Items(Call(r, module, "GetDefaultGradeMaterials",
              "System.Collections.Generic.List<Lens.Gameplay.UI.Home.ProductMaterialData>",
              {"System.Int32", "System.Int32"}, {&id, &grade}), 64)) {
+        if (!entry) continue;
         int item = r.Read<std::int32_t>(entry, "ItemId", "System.Int32");
         const int per = r.Read<std::int32_t>(entry, "ItemNum", "System.Int32");
         for (const auto& group : recipe.groups) {
@@ -488,6 +504,7 @@ inline std::vector<Material> CookMaterials(Runtime& r, const CookRecipe& recipe,
             const bool member = std::any_of(group.items.begin(), group.items.end(), [&](const auto& pair) { return pair.second == item; });
             if (!member) continue;
             if (const auto swap = group.items.find(chosen->second); swap != group.items.end()) item = swap->second;
+            break;
         }
         result.push_back({item, per, ItemName(r, item), Have(r, bag, item)});
     }
