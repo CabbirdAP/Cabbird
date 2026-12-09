@@ -427,6 +427,11 @@ bool CreateD3D11RenderTarget(EmbeddedState& state) {
     return state.d3d11_render_target.Update(state.d3d11_device, state.source_swap_chain);
 }
 
+bool HasOverlayDrawCommands(const ImDrawData* data) noexcept {
+    return data != nullptr && data->CmdListsCount > 0 &&
+        data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f;
+}
+
 void ReleaseD3D11RenderTarget(EmbeddedState& state) noexcept {
     state.d3d11_render_target.Reset();
 }
@@ -666,7 +671,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
             ImGui::GetCurrentContext() != state->imgui_context ||
             state->d3d11_context == nullptr) return;
         ImDrawData* const data = ImGui::GetDrawData();
-        if (data == nullptr || data->TotalVtxCount == 0) return;
+        if (!HasOverlayDrawCommands(data)) return;
         if (!CreateD3D11RenderTarget(*state) || state->d3d11_render_target.Get() == nullptr) {
             ReleaseD3D11RenderTarget(*state);
             return;
@@ -853,7 +858,7 @@ void RenderEmbedded(IDXGISwapChain* swap_chain, UINT flags) {
         return;
     }
     ImDrawData* const draw_data = ImGui::GetDrawData();
-    if (draw_data != nullptr && draw_data->TotalVtxCount > 0) {
+    if (HasOverlayDrawCommands(draw_data)) {
         if (!CreateD3D11RenderTarget(*state) || state->d3d11_render_target.Get() == nullptr) {
             ReleaseD3D11RenderTarget(*state);
             state->completed_ui_frame = false;
