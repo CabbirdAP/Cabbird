@@ -6,7 +6,6 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
-#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -38,12 +37,11 @@ public:
         int language = -1;
         if (locale.starts_with("zh-TW") || locale.starts_with("zh-HK") || locale.starts_with("zh-Hant")) language = 1;
         else if (locale.starts_with("zh")) language = 0;
-        language_.store(language, std::memory_order_relaxed);
+        language_ = language;
     }
     [[nodiscard]] const std::string* Find(Kind kind, int id) const {
-        const int language = language_.load(std::memory_order_relaxed);
-        if (language < 0) return nullptr;
-        const auto& table = tables_[language][kind];
+        if (language_ < 0) return nullptr;
+        const auto& table = tables_[language_][kind];
         const auto found = table.find(id);
         return found == table.end() ? nullptr : &found->second;
     }
@@ -51,10 +49,10 @@ public:
 private:
     static constexpr std::array<const char*, 2> kLanguages{"zh-CN", "zh-TW"};
     std::array<std::array<std::unordered_map<int, std::string>, KindCount>, kLanguages.size()> tables_;
-    std::atomic<int> language_{-1};
+    int language_{-1};
 };
 
-// Loaded once in Load before any tick runs; read-only afterwards except for the language.
+// Loaded once in Load before any tick runs; read-only afterwards. The UI language is fixed per process.
 inline Names& Shared() {
     static Names names;
     return names;

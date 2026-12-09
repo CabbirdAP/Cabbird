@@ -164,7 +164,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         const WindowFrame frame(c.windows, c.window);
         c.visible.store(static_cast<bool>(frame));
         if (!frame) { c.hotkeys.CancelCapture(); return; }
-        home_names::Shared().SetLocale(c.text.Locale());
         c.hotkeys.DrawTabbed(ui, c.text.Text("tab.features", "Features"), [&] {
             Settings settings;
             Reading reading;

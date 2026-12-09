@@ -515,6 +515,9 @@ private:
     }
     void Check(const std::string& label, int& value) { ui_->checkbox(ui_->user, StringView(label), &value); }
     bool Column() { return ui_->table_next_column(ui_->user) != 0; }
+    static std::string Price(int percent) {
+        return percent > 0 ? "+" + std::to_string(percent) + "%" : percent < 0 ? std::to_string(percent) + "%" : "-";
+    }
     bool Units(const std::string& id, int& value, std::int64_t maximum, float width = -1) {
         auto units = static_cast<std::uint32_t>(value);
         ui_->set_next_item_width(ui_->user, width);
@@ -609,9 +612,10 @@ private:
             ui_->end_child(ui_->user);
             return;
         }
-        if (ui_->begin_table(ui_->user, StringView("workshop-cook-table"), 5, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
+        if (ui_->begin_table(ui_->user, StringView("workshop-cook-table"), 6, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
             ui_->table_next_row(ui_->user);
             if (Column()) Text(T("workshop.col.recipe", "Recipe"));
+            if (Column()) Text(T("workshop.col.price", "Price"));
             if (Column()) Text(T("workshop.col.quality", "Quality"));
             if (Column()) Text(T("workshop.col.possible", "Possible"));
             if (Column()) Text(T("workshop.col.target", "Target"));
@@ -623,6 +627,7 @@ private:
                 ui_->table_next_row(ui_->user);
                 if (Column() && Selected(Label(recipe.id, recipe.name) + "##cook-pick-" + id, detail_ == recipe.id))
                     detail_ = detail_ == recipe.id ? 0 : recipe.id;
+                if (Column()) Text(Price(recipe.price));
                 const auto scan = shown_.cookScan.find(recipe.id);
                 const auto* counts = scan == shown_.cookScan.end() ? nullptr : &scan->second;
                 int quality = job ? job->quality : 1;
@@ -729,7 +734,7 @@ private:
                 ui_->table_next_row(ui_->user);
                 const auto id = std::to_string(good.id);
                 if (Column()) Text(Label(good.out, good.name));
-                if (Column()) Text(good.price > 0 ? "+" + std::to_string(good.price) + "%" : good.price < 0 ? std::to_string(good.price) + "%" : "-");
+                if (Column()) Text(Price(good.price));
                 int possible = good.materials.empty() ? 0 : INT32_MAX;
                 std::string materials;
                 for (const auto& material : good.materials) {

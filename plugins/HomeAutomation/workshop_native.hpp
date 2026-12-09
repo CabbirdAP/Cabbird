@@ -62,7 +62,7 @@ struct CookGroup {
     std::map<int, int> items;  // quality -> item
 };
 struct CookRecipe {
-    int id{};
+    int id{}, price{};  // price: today's sell price change, percent
     bool locked{};
     std::string name;
     std::vector<CookGroup> groups;  // materials whose quality decides the dish
@@ -439,6 +439,7 @@ inline std::vector<CookRecipe> CookRecipes(Runtime& r, const Layout& layout, std
         sites[recipe.id].insert(pot.id);
         if (!seen.insert(recipe.id).second) continue;
         recipe.locked = r.Read<bool>(config, "IsLock", "System.Boolean");
+        recipe.price = r.Read<std::int32_t>(config, "PriceChangePercent", "System.Int32");
         const auto* name = home_names::Shared().Find(home_names::Recipe, recipe.id);
         recipe.name = name ? *name : Text(r, r.Read<Object*>(config, "ItemName", "System.String"));
         auto* row = Row(r, "TDProductsMultiQuality", recipe.id);
