@@ -12,6 +12,7 @@
 namespace home_kibo {
 
 struct Snapshot;
+inline constexpr std::size_t kIndependentWithdrawal = static_cast<std::size_t>(-1);
 
 // One station request: which Kibo, which labor, which building.
 struct DispatchStep {
@@ -210,8 +211,8 @@ local function esc(v)
   s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", "\\r"):gsub("\n", "\\n"):gsub("\t", "\\t")
   return '"' .. s .. '"'
 end
-local cs = L_HomeStore and L_HomeStore.getCsHomeStore and L_HomeStore:getCsHomeStore() or nil
-if cs == nil then
+local okStore, cs = pcall(function() return L_HomeStore:getCsHomeStore() end)
+if not okStore or cs == nil then
   return '{"ok":false,"error":"no-store"}'
 end
 local okB, b = pcall(function() return cs:GetBuildData(build) end)
@@ -292,14 +293,11 @@ end
 -- getCurPetStationedNum includes ranch producers on some client builds. The
 -- hub list is the authoritative capacity domain for PetStationInHomeHub.
 local counted, stationed = pcall(function()
-  local list = L_HomeStore:GetHomeHubStationedPetGuidList()
+  local list = store:GetHomeHubStationedPetGuidList()
   if list == nil then return nil end
   return tonumber(list.Count)
 end)
-if not counted or stationed == nil or stationed < 0 then
-  counted, stationed = pcall(function() return tonumber(L_HomeStore:getCurPetStationedNum()) end)
-end
-if not counted or stationed == nil or stationed < 0 then
+if not counted or stationed == nil or stationed < 0 or {LIMIT} <= 0 then
   return '{"ok":false,"error":"capacity-unavailable"}'
 end
 if st == 0 and stationed >= {LIMIT} then return '{"ok":false,"error":"capacity-full"}' end
@@ -308,11 +306,8 @@ local CB = CS and CS.Azur and CS.Azur.Gameplay and CS.Azur.Gameplay.Core
 if type(CB) ~= "table" then
   return '{"ok":false,"error":"no-callback-type"}'
 end
+local state = { called = false, code = -1, message = "" }
 local okCb, cb = pcall(function()
-  local responses = _G.__cabbird_homehub_responses or {}
-  _G.__cabbird_homehub_responses = responses
-  local state = { called = false, code = -1, message = "" }
-  responses[petText] = state
   return CB(function(c, m)
     state.called = true
     state.code = tonumber(c) or -1
@@ -325,13 +320,12 @@ end
 local okCall, err = pcall(function()
   store:ReqPetStationHomeHub(petArg, cb)
 end)
-local response = _G.__cabbird_homehub_responses and _G.__cabbird_homehub_responses[petText]
 return '{"ok":' .. tostring(okCall) ..
   ',"sent":' .. tostring(okCall) ..
   ',"status":' .. tostring(st == nil and "null" or st) ..
-  ',"callbackCalled":' .. tostring(response and response.called or false) ..
-  ',"callbackCode":' .. tostring(response and response.code or -1) ..
-  ',"callbackMessage":' .. esc(response and response.message or "") ..
+  ',"callbackCalled":' .. tostring(state.called or false) ..
+  ',"callbackCode":' .. tostring(state.code or -1) ..
+  ',"callbackMessage":' .. esc(state.message or "") ..
   ',"error":' .. esc(okCall and "" or err) .. '}'
 )LUA";
 
@@ -351,11 +345,8 @@ if store == nil then return '{"ok":false,"error":"no-store"}' end
 local CB = CS and CS.Azur and CS.Azur.Gameplay and CS.Azur.Gameplay.Core
            and CS.Azur.Gameplay.Core.Net and CS.Azur.Gameplay.Core.Net.OnNetMsgCallback
 if type(CB) ~= "table" then return '{"ok":false,"error":"no-callback-type"}' end
+local state = { called = false, code = -1, message = "" }
 local okCb, cb = pcall(function()
-  local responses = _G.__cabbird_homehub_responses or {}
-  _G.__cabbird_homehub_responses = responses
-  local state = { called = false, code = -1, message = "" }
-  responses[petText] = state
   return CB(function(c, m)
     state.called = true
     state.code = tonumber(c) or -1
@@ -364,11 +355,10 @@ local okCb, cb = pcall(function()
 end)
 if not okCb or cb == nil then return '{"ok":false,"error":"no-callback"}' end
 local okCall, err = pcall(function() store:ReqPetExitHomeHub(pet, cb) end)
-local response = _G.__cabbird_homehub_responses and _G.__cabbird_homehub_responses[petText]
 return '{"ok":' .. tostring(okCall) ..
-  ',"callbackCalled":' .. tostring(response and response.called or false) ..
-  ',"callbackCode":' .. tostring(response and response.code or -1) ..
-  ',"callbackMessage":' .. esc(response and response.message or "") ..
+  ',"callbackCalled":' .. tostring(state.called or false) ..
+  ',"callbackCode":' .. tostring(state.code or -1) ..
+  ',"callbackMessage":' .. esc(state.message or "") ..
   ',"error":' .. esc(okCall and "" or err) .. '}'
 )LUA";
 
@@ -394,23 +384,16 @@ pcall(function()
     end
   end
 end)
-local response = _G.__cabbird_homehub_responses and _G.__cabbird_homehub_responses[petText]
+local store = nil
+pcall(function() store = L_HomeStore:getCsHomeStore() end)
+if store == nil then return '{"ok":false,"error":"no-store"}' end
 local inHub = false
 pcall(function()
-  local store = L_HomeStore:getCsHomeStore()
-  local members = store:GetHomeHubStationedPetGuidList()
-  for i = 0, members.Count - 1 do
-    if tostring(members[i]) == petText then
-      inHub = true
-      break
-    end
-  end
+  local pet = CS.System.UInt64.Parse(petText)
+  inHub = store:GetHomeHubStationedPetGuidList():Contains(pet)
 end)
 return '{"ok":true,"status":' .. esc(st) .. ',"build":' .. esc(build) ..
-  ',"inHub":' .. tostring(inHub) ..
-  ',"callbackCalled":' .. tostring(response and response.called or false) ..
-  ',"callbackCode":' .. tostring(response and response.code or -1) ..
-  ',"callbackMessage":' .. esc(response and response.message or "") .. '}'
+  ',"inHub":' .. tostring(inHub) .. '}'
 )LUA";
 
 // Game domain only: places one Kibo on a ranch slot through
@@ -551,7 +534,7 @@ local petText = "{PET}"
 local labor = {LABOR}
 local function esc(v)
   local s = tostring(v or "")
-  s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", "\\r"):gsub("\n", "\\n")
+  s = s:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", "\\r"):gsub("\n", "\\n"):gsub("\t", "\\t")
   return '"' .. s .. '"'
 end
 local store = nil

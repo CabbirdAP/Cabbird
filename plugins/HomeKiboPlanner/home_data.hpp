@@ -1,6 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <map>
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -29,16 +30,20 @@ local function buildingOccupancy(b)
     local list = b.stationedPetGuidList
     if list == nil then list = b:GetStationedPetGuidList() end
     for i = 0, list.Count - 1 do add(list[i]) end
+  end)
+  local direct = pcall(function()
     local pet = b.petGuid
     if pet == nil then error("pet-guid") end
     add(pet)
+  end)
+  local production = pcall(function()
     local products = b.products
     if products then
       for i = 0, products.Count - 1 do add(products[i].petGuid) end
     end
   end)
   local shown, display = pcall(function() return b.showPetGuid end)
-  local vacant = stored and (not shown or display == nil or tostring(display) == "0") and
+  local vacant = stored and direct and production and (not shown or display == nil or tostring(display) == "0") and
                  next(assigned) == nil
   return assigned, vacant
 end
@@ -140,21 +145,16 @@ local function build_pet_size(build_id)
   end
   return tostring(v)
 end
-local function pet_size(pet_id)
-  if not talent_tpl then return 0 end
-  local ok_row, row = pcall(function() return talent_tpl:getTplById(pet_id) end)
-  if not ok_row or not row then return 0 end
+local function pet_size(row)
+  if not row then return 0 end
   local v = pget(function() return row.sizeType end)
   if v == nil then v = pget(function() return row.size_type end) end
-  if v == nil then return 0 end
   return num(v)
 end
 -- The ranch drop ids of a species. A Kibo can graze only when this list is
 -- non-empty, and the ids are what decides which items it produces.
-local function pet_farm_products(pet_id)
-  if not talent_tpl then return "" end
-  local ok_row, row = pcall(function() return talent_tpl:getTplById(pet_id) end)
-  if not ok_row or not row then return "" end
+local function pet_farm_products(row)
+  if not row then return "" end
   local v = pget(function() return row.farmProducts end)
   if v == nil then v = pget(function() return row.farm_products end) end
   if v == nil then return "" end
@@ -195,6 +195,9 @@ if ok_list and type(list) == "table" then
       end
       local pet_id = num(pget(function() return p.pet_id end))
       if pet_id == 0 then pet_id = num(pget(function() return p.petId end)) end
+      local home_template = pget(function()
+        return talent_tpl and talent_tpl:getTplById(pet_id)
+      end)
       pets[#pets + 1] = table.concat({
         '{"g":', esc(pget(function() return p.guid end)),
         ',"id":', tostring(pet_id),
@@ -202,9 +205,9 @@ if ok_list and type(list) == "table" then
         ',"lv":', tostring(num(pget(function() return p.lv end))),
         ',"st":', tostring(tonumber(pget(function() return p.work_status end)) or -1),
         ',"l":[', table.concat(labor, ","), ']',
-        ',"sz":', tostring(pet_size(pet_id)),
+        ',"sz":', tostring(pet_size(home_template)),
         ',"b":', esc(pget(function() return p.build_guid end)),
-        ',"fp":', esc(pet_farm_products(pet_id)),
+        ',"fp":', esc(pet_farm_products(home_template)),
         ',"t":[', table.concat(talents, ","), ']}'
       })
     end
@@ -308,44 +311,48 @@ if ok_cs and cs then
   if ok_rd and rdict then
     local ok_re, re = pcall(function() return rdict:GetEnumerator() end)
     if ok_re and re then
-      while re:MoveNext() do
-        local rd = re.Current.Value
-        local harvest = pget(function() return rd.harvestPetGuid end)
-        local products = {}
-        -- The ranch keeps its workers in one entry per slot; the key is the slot
-        -- number a placement request has to name, so empty slots are reported
-        -- too and the caller can see the numbering and where the room is.
-        local slots = {}
-        local slots_known = false
-        local ok_pp, pp = pcall(function() return rd.productPets end)
-        if ok_pp and pp then
-          local ok_pe, pe = pcall(function() return pp:GetEnumerator() end)
-          if ok_pe and pe then
-            slots_known = pcall(function()
-              while pe:MoveNext() do
-                local g = pe.Current.Value.petGuid
-                local index = pe.Current.Key
-                if g == nil then error("ranch-pet") end
-                slots[#slots + 1] = table.concat({
-                  '{"i":', tostring(num(index)),
-                  ',"pet":', esc(g), '}'
-                })
-                if tostring(g) ~= "0" then products[#products + 1] = esc(g) end
-              end
-            end)
-            pcall(function() pe:Dispose() end)
+      ranches_known = pcall(function()
+        local count = tonumber(rdict.Count)
+        for _ = 1, count do
+          if not re:MoveNext() then error("ranch-count") end
+          local rd = re.Current.Value
+          local harvest = pget(function() return rd.harvestPetGuid end)
+          local products = {}
+          -- The ranch keeps its workers in one entry per slot; the key is the slot
+          -- number a placement request has to name, so empty slots are reported
+          -- too and the caller can see the numbering and where the room is.
+          local slots = {}
+          local slots_known = false
+          local ok_pp, pp = pcall(function() return rd.productPets end)
+          if ok_pp and pp then
+            local ok_pe, pe = pcall(function() return pp:GetEnumerator() end)
+            if ok_pe and pe then
+              slots_known = pcall(function()
+                for _ = 1, tonumber(pp.Count) do
+                  if not pe:MoveNext() then error("ranch-slot-count") end
+                  local g = pe.Current.Value.petGuid
+                  local index = pe.Current.Key
+                  if g == nil then error("ranch-pet") end
+                  slots[#slots + 1] = table.concat({
+                    '{"i":', tostring(num(index)),
+                    ',"pet":', esc(g), '}'
+                  })
+                  if tostring(g) ~= "0" then products[#products + 1] = esc(g) end
+                end
+              end)
+              pcall(function() pe:Dispose() end)
+            end
           end
+          ranches[#ranches + 1] = table.concat({
+            '{"block":', tostring(num(re.Current.Key)),
+            ',"harvest":', esc(harvest or ""),
+            ',"products":[', table.concat(products, ","), ']',
+            ',"slotsKnown":', tostring(slots_known),
+            ',"slots":[', table.concat(slots, ","), ']}'
+          })
         end
-        ranches[#ranches + 1] = table.concat({
-          '{"block":', tostring(num(re.Current.Key)),
-          ',"harvest":', esc(harvest or ""),
-          ',"products":[', table.concat(products, ","), ']',
-          ',"slotsKnown":', tostring(slots_known),
-          ',"slots":[', table.concat(slots, ","), ']}'
-        })
-      end
+      end)
       pcall(function() re:Dispose() end)
-      ranches_known = true
     end
   end
 end
@@ -385,11 +392,6 @@ if talent_tpl then
     if ok_row and row then
       local b = pget(function() return row.buffId end)
       if b == nil then b = pget(function() return row.buff_id end) end
-      local v = pget(function() return row.param end)
-      if v == nil then v = pget(function() return row.value end) end
-      if type(v) == "table" then v = v[1] or v[0] end
-      -- buffId arrives as a list too: 2011 speeds the work up, 2013 refunds
-      -- material, 5001 lowers satiety drain, 4001 is the hatch timer.
       if type(b) == "table" then b = b[1] or b[0] end
       if b ~= nil then
         -- The talent's own name identifies what it specialises in (the client
@@ -403,35 +405,12 @@ if talent_tpl then
             if okN and type(name) == "string" and #name > 0 then nm = name; break end
           end
         end
-        -- The effect size is not a column: the client states it in the talent's
-        -- own description text. The authoritative table lives on promilia.wiki;
-        -- the text is read here only so the description can be cross-checked.
-        local desc = ""
-        for _, fn in ipairs({ "getTalentDescription", "getBuffDescription", "getDesc",
-                              "getDescription", "getDes" }) do
-          local okF, f = pcall(function() return talent_tpl[fn] end)
-          if okF and type(f) == "function" then
-            local okD, d = pcall(f, talent_tpl, row)
-            if okD and type(d) == "string" and #d > 0 then desc = d; break end
-          end
-        end
-        local pct = 0
-        local digits = desc:match("([%d%.]+)%%")
-        if digits then pct = tonumber(digits) or 0 end
-        local seconds = 0
-        if num(b) == 4001 then
-          local amount = desc:match("([%d%.]+)秒") -- i18n-data: parse the game's fixed hatch-time value
-          seconds = tonumber(amount) or 0
-        end
-        -- The tier is a column of the talent row (1..3) and is what the effect
-        -- table is keyed by; the description is kept only as a cross-check.
         local lv = pget(function() return row.talentLevel end)
         if type(lv) == "table" then lv = lv[1] or lv[0] end
         lv = tonumber(lv) or 0
         talent_effects[#talent_effects + 1] = table.concat({
           '"', tostring(tid), '":{"b":', tostring(num(b)),
-          ',"p":', tostring(num(v)), ',"n":', esc(nm), ',"lv":', tostring(lv),
-          ',"d":', esc(desc), ',"pct":', tostring(pct), ',"seconds":', tostring(seconds), '}'
+          ',"n":', esc(nm), ',"lv":', tostring(lv), '}'
         })
       end
     end
@@ -441,10 +420,23 @@ end
 local stationed_now, stationed_max, unlocked_num = -1, 0, 0
 local hub_members = {}
 local hub_known = pcall(function()
+  local pet_list = ok_list and type(list) == "table" and list or nil
   local list = cs:GetHomeHubStationedPetGuidList()
   local count = tonumber(list.Count)
-  if count > 0 then
-    for _, pet in pairs(L_PetStore:getPetList()) do
+  -- Some bindings only expose Contains. Accept the indexed path only when
+  -- each value is a lossless, unique decimal GUID.
+  local indexed = pcall(function()
+    local seen = {}
+    for index = 0, count - 1 do
+      local guid = tostring(list[index])
+      if guid == "0" or not guid:match("^%d+$") or seen[guid] then error("hub-guid") end
+      seen[guid] = true
+      hub_members[#hub_members + 1] = esc(guid)
+    end
+  end)
+  if not indexed then
+    hub_members = {}
+    for _, pet in pairs(pet_list or {}) do
       if list:Contains(pet.guid) then
         hub_members[#hub_members + 1] = esc(pet.guid)
       end
@@ -453,9 +445,6 @@ local hub_known = pcall(function()
   if #hub_members ~= count then error("hub-member") end
   stationed_now = count
 end)
-if stationed_now < 0 then
-  pcall(function() stationed_now = tonumber(L_HomeStore:getCurPetStationedNum()) or -1 end)
-end
 pcall(function() unlocked_num = num(L_HomeStore:getUnlockedPetStationedNum()) end)
 stationed_max = unlocked_num
 -- The real cap is not getUnlockedPetStationedNum (it answers 0 here): the level
@@ -521,7 +510,7 @@ struct SlotSpec {
 };
 struct BuildSpec {
     int buildId;
-    std::vector<SlotSpec> slots;
+    std::array<SlotSpec, 3> slots;
 };
 
 struct Labor {
@@ -529,18 +518,9 @@ struct Labor {
     int grade{};
 };
 struct TalentEffect {
+    int id{};
     int buff{};
-    int param{};
-    int level{};
-    // The client names a home talent after the product it speeds up (制革天性,
-    // 纺织先锋, ...). That name is the only product identity the tables expose,
-    // so it is what ties a Kibo to the stations it belongs on.
     std::string name;
-    std::string description;
-    // buffId says what the talent changes (2011 speed, 2013 material refund,
-    // 5001 satiety drain, 4001 hatch timer) and `percent` is its size, read back
-    // from the talent's own description text.
-    int buffId{};
     double percent{};
     double seconds{};
 };
@@ -647,12 +627,10 @@ inline bool SamePastureOutput(const PlanRow& row) {
            !row.currentFarmProducts.empty() && row.currentFarmProducts == row.bestFarmProducts;
 }
 
+inline constexpr double kEfficiencyTolerance = 1e-9;
+
 inline bool IsOptimal(const PlanRow& row) {
-    if (!row.currentGuid.empty() && row.currentGuid == row.bestGuid) return true;
-    if (row.slot == "pasture") return SamePastureOutput(row);
-    if (row.refundPriority && row.currentRefundPercent != row.bestRefundPercent)
-        return !row.currentNames.empty() && row.currentRefundPercent > row.bestRefundPercent;
-    return !row.currentNames.empty() && row.currentEfficiency + 1e-9 >= row.bestEfficiency;
+    return (!row.currentGuid.empty() && row.currentGuid == row.bestGuid) || SamePastureOutput(row);
 }
 
 struct PlanOptions {

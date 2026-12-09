@@ -17,22 +17,39 @@ bool RunLua(const CabbirdIl2CppApiV1& api, const char* source, std::string& outp
             std::string& error) {
     try {
         if (!api.il2cpp_method_get_return_type || !api.il2cpp_method_get_flags ||
-            !api.il2cpp_object_unbox || !api.il2cpp_string_new) {
+            !api.il2cpp_object_unbox || !api.il2cpp_string_new ||
+            !api.il2cpp_object_get_class || !api.il2cpp_class_get_type) {
             error = "lua-api";
             return false;
         }
         il2cpp::Context runtime(api);
-        auto* klass = runtime.FindClassAnyImage("Lens.Framework.Managers", "LuaManager");
-        if (!klass) {
-            error = "lua-class";
-            return false;
+        // One game thread per plugin generation. Cache metadata only; managed
+        // objects and the borrowed API table remain local to this call.
+        static const CabbirdMethodInfoV1* started{};
+        static const CabbirdMethodInfoV1* method{};
+        if (!started || !method) {
+            auto* klass = runtime.FindClassAnyImage("Lens.Framework.Managers", "LuaManager");
+            if (!klass) {
+                error = "lua-class";
+                return false;
+            }
+            started = runtime.FindMethodBySignature(klass, "IsLuaStarted", {});
+            method = runtime.FindMethodBySignature(klass, "DoString", {"System.String"});
+            if (!started || runtime.TypeName(api.il2cpp_method_get_return_type(started)) != "System.Boolean" ||
+                !(api.il2cpp_method_get_flags(started, nullptr) & 0x10) ||
+                !method || runtime.TypeName(api.il2cpp_method_get_return_type(method)) != "System.Object[]" ||
+                !(api.il2cpp_method_get_flags(method, nullptr) & 0x10)) {
+                started = method = nullptr;
+                error = "lua-method";
+                return false;
+            }
         }
-        const auto* started = runtime.FindMethodBySignature(klass, "IsLuaStarted", {});
-        if (!started || runtime.TypeName(api.il2cpp_method_get_return_type(started)) != "System.Boolean" ||
-            !(api.il2cpp_method_get_flags(started, nullptr) & 0x10)) {
-            error = "lua-started";
-            return false;
-        }
+        const auto readString = [&](CabbirdIl2CppObjectV1* object) -> std::optional<std::string> {
+            auto* type = api.il2cpp_object_get_class(object);
+            if (!type || runtime.TypeName(api.il2cpp_class_get_type(type)) != "System.String")
+                return {};
+            return runtime.ReadString(object, 4 * 1024 * 1024);
+        };
         CabbirdIl2CppObjectV1* flag{};
         if (!runtime.Invoke(started, nullptr, nullptr, &flag) || !flag) {
             error = "lua-started";
@@ -41,12 +58,6 @@ bool RunLua(const CabbirdIl2CppApiV1& api, const char* source, std::string& outp
         const auto* value = static_cast<const bool*>(api.il2cpp_object_unbox(flag));
         if (!value || !*value) {
             error = "lua-off";
-            return false;
-        }
-        const auto* method = runtime.FindMethodBySignature(klass, "DoString", {"System.String"});
-        if (!method || runtime.TypeName(api.il2cpp_method_get_return_type(method)) != "System.Object[]" ||
-            !(api.il2cpp_method_get_flags(method, nullptr) & 0x10)) {
-            error = "lua-method";
             return false;
         }
         auto* text = api.il2cpp_string_new(source);
@@ -65,7 +76,7 @@ bool RunLua(const CabbirdIl2CppApiV1& api, const char* source, std::string& outp
                     const auto* getter = runtime.FindMethod(exception_class, "get_Message", 0);
                     CabbirdIl2CppObjectV1* message{};
                     if (getter && runtime.Invoke(getter, exception, nullptr, &message) && message) {
-                        const auto detail = runtime.ReadString(message);
+                        const auto detail = readString(message);
                         if (detail && !detail->empty()) error = "lua: " + *detail;
                     }
                 } catch (...) {
@@ -78,7 +89,7 @@ bool RunLua(const CabbirdIl2CppApiV1& api, const char* source, std::string& outp
             error = "lua-result";
             return false;
         }
-        const auto text_result = runtime.ReadString(item, 4 * 1024 * 1024);
+        const auto text_result = readString(item);
         if (!text_result) {
             error = "lua-string";
             return false;

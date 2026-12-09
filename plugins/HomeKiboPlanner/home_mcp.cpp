@@ -312,13 +312,19 @@ bool KnownTool(std::string_view name) {
 
 std::string HandleRequest(std::string_view body, PlannerControl& control) {
     json request = json::parse(body.begin(), body.end(), nullptr, false);
-    if (request.is_discarded() || !request.is_object())
+    if (request.is_discarded())
         return Dump(Failure(json(nullptr), -32700, "invalid JSON"));
+    if (!request.is_object())
+        return Dump(Failure(json(nullptr), -32600, "invalid request"));
 
-    const bool has_id = request.contains("id") && !request["id"].is_null();
+    const bool has_id = request.contains("id");
     const json id = has_id ? request["id"] : json(nullptr);
-    if (!request.contains("method") || !request["method"].is_string())
-        return has_id ? Dump(Failure(id, -32600, "invalid request")) : std::string{};
+    if (!request.contains("jsonrpc") || request["jsonrpc"] != "2.0" ||
+        (has_id && !id.is_string() && !id.is_number_integer()) ||
+        !request.contains("method") || !request["method"].is_string())
+        return Dump(Failure(json(nullptr), -32600, "invalid request"));
+    if (request.contains("params") && !request["params"].is_object())
+        return has_id ? Dump(Failure(id, -32602, "params must be an object")) : std::string{};
     const std::string method = request["method"].get<std::string>();
     // Notifications (initialized, cancelled) have no response in JSON-RPC.
     if (!has_id) return {};
@@ -347,9 +353,17 @@ std::string HandleRequest(std::string_view body, PlannerControl& control) {
             return Dump(Failure(id, -32602, "tools/call requires a tool name"));
         const std::string name = params["name"].get<std::string>();
         if (!KnownTool(name)) return Dump(Failure(id, -32602, "unknown tool: " + name));
-        const json arguments = params.contains("arguments") && params["arguments"].is_object()
-            ? params["arguments"]
-            : json::object();
+        const json arguments = params.value("arguments", json::object());
+        if (!arguments.is_object())
+            return Dump(Failure(id, -32602, "arguments must be an object"));
+        if (arguments.contains("limit") &&
+            (!arguments["limit"].is_number_integer() || arguments["limit"] < 1 ||
+             arguments["limit"] > kMaximumRowLimit))
+            return Dump(Failure(id, -32602, "limit must be between 1 and 200"));
+        if (arguments.contains("status") &&
+            (!arguments["status"].is_number_integer() || arguments["status"] < 0 ||
+             arguments["status"] > 32))
+            return Dump(Failure(id, -32602, "status must be between 0 and 32"));
         return Dump(Envelope(id, CallTool(name, arguments, control)));
     }
     return Dump(Failure(id, -32601, "method not found"));

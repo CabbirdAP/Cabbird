@@ -40,6 +40,27 @@ std::string FarmProductKey(const Pet& pet) {
     return key;
 }
 
+bool ValidGuid(std::string_view guid) {
+    std::uint64_t value{};
+    if (guid.empty()) return false;
+    const auto end = guid.data() + guid.size();
+    const auto parsed = std::from_chars(guid.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end && value != 0;
+}
+
+bool ReadReply(const std::string& output, std::string& error, const char* fallback) {
+    const auto reply = nlohmann::json::parse(output, nullptr, false);
+    if (reply.is_object()) {
+        if (const auto ok = reply.find("ok"); ok != reply.end() && *ok == true) return true;
+        if (const auto reason = reply.find("error"); reason != reply.end() && reason->is_string()) {
+            error = reason->get<std::string>();
+            return false;
+        }
+    }
+    error = fallback;
+    return false;
+}
+
 }  // namespace
 
 std::optional<std::vector<DispatchStep>> BuildClearSteps(const Snapshot& snapshot) {
@@ -111,6 +132,7 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
         step.slot = withdrawal.slot;
         step.releaseCurrentOnly = true;
         step.leaveVacant = true;
+        step.placementIndex = kIndependentWithdrawal;
         steps.push_back(std::move(step));
     }
     std::vector<DispatchStep> ranchReleases;
@@ -178,8 +200,7 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
     // GUIDs are removed from `available` while this list is being built.
     for (const auto* rowPointer : orderedRows) {
         const auto& row = *rowPointer;
-        if (row.labor <= 0 || row.bestGuid.empty() || row.currentGuid == row.bestGuid ||
-            SamePastureOutput(row)) continue;
+        if (row.labor <= 0 || row.bestGuid.empty() || IsOptimal(row)) continue;
         const bool ranch = row.slot == "ranch-manager" || row.slot == "pasture";
         const bool gather = row.slot == "collect" && HasGatherPlacement(row.buildId);
         const bool crop = row.slot == "plant" || row.slot == "water" || row.slot == "harvest";
@@ -297,6 +318,18 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
         return std::any_of(currentReleases.begin(), currentReleases.end(),
                            [&](const DispatchStep& release) { return release.petGuid == exit.petGuid; });
     });
+    const auto releaseUnplanned = [&](auto& releases) {
+        for (auto& release : releases) {
+            if (release.petGuid.empty() || plannedHomeWorkers.contains(release.petGuid)) continue;
+            release.placementIndex = kIndependentWithdrawal;
+            steps.push_back(std::move(release));
+            release.petGuid.clear();
+        }
+    };
+    if (snapshot.limit > 0 && snapshot.stationed >= snapshot.limit) {
+        releaseUnplanned(currentReleases);
+        releaseUnplanned(currentExits);
+    }
     auto appendPlacement = [&](DispatchStep& place) {
         const auto firstRelease = steps.size();
         const auto appendReleases = [&](auto& releases) {
@@ -322,7 +355,7 @@ std::vector<DispatchStep> BuildDispatchSteps(const Snapshot& snapshot) {
 
 bool Dispatch(const CabbirdIl2CppApiV1& api, const DispatchStep& step,
               std::string& output, std::string& error) {
-    if (step.petGuid.empty() || step.buildGuidValue == 0) {
+    if (!ValidGuid(step.petGuid) || step.buildGuidValue == 0) {
         error = "step";
         return false;
     }
@@ -334,23 +367,22 @@ bool Dispatch(const CabbirdIl2CppApiV1& api, const DispatchStep& step,
     // type 2. build_guid is the building id, source_build is 0, and out_hub is
     // the page bool. ReqPetStation
     // itself has no rejection path: it fills CSPetStationed and sends 0x1984.
-    // The server (LurukaPS src/handlers/production-workers.js) reads build_type as
-    // PSWST_HOME_REST=1 / PSWST_HOME_WORK=2 and refuses with "invalid argument"
-    // only when the Kibo's home size is not in the station's petSize.
+    // The existing facility route is also used for the elemental altar and
+    // feeding point. HasGatherPlacement identifies the resource stations.
     const std::string call = step.gather
         ? "petMgr:ReqPetStation(petArg, 2, build, 0, false, cb)"
         : "petMgr:ReqPetStation(petArg, 1, build, 0, false, cb)";
     auto script = Expand(kDispatchLua, "{PET}", step.petGuid);
     script = Expand(script, "{BUILD}", Number(step.buildGuidValue));
     script = Expand(script, "{CALL}", call);
-    return RunScript(api, script.c_str(), output, error);
+    return RunScript(api, script.c_str(), output, error) && ReadReply(output, error, "dispatch");
 }
 
 bool Verify(const CabbirdIl2CppApiV1& api, unsigned build, const std::string& petGuid, bool& found,
             bool& vacant, std::string& output, std::string& error) {
     found = vacant = false;
     output.clear();
-    if (build == 0 || petGuid.empty()) {
+    if (build == 0 || !ValidGuid(petGuid)) {
         error = "step";
         return false;
     }
@@ -358,8 +390,7 @@ bool Verify(const CabbirdIl2CppApiV1& api, unsigned build, const std::string& pe
     script += Expand(kVerifyLua, "{BUILD}", Number(build));
     script = Expand(script, "{PET}", petGuid);
     if (!RunScript(api, script.c_str(), output, error)) return false;
-    // The script reports a missing store or building explicitly; both are
-    // "cannot confirm", not "not assigned".
+    if (!ReadReply(output, error, "verify")) return false;
     found = output.find("\"found\":true") != std::string::npos;
     vacant = output.find("\"vacant\":true") != std::string::npos;
     return true;
@@ -367,45 +398,45 @@ bool Verify(const CabbirdIl2CppApiV1& api, unsigned build, const std::string& pe
 
 bool HomeHub(const CabbirdIl2CppApiV1& api, const DispatchStep& step, std::string& output,
              std::string& error) {
-    if (step.petGuid.empty()) {
+    if (!ValidGuid(step.petGuid)) {
         error = "step";
         return false;
     }
     auto script = Expand(kHomeHubLua, "{PET}", step.petGuid);
     script = Expand(script, "{LIMIT}", std::to_string(step.homeLimit));
-    return RunScript(api, script.c_str(), output, error);
+    return RunScript(api, script.c_str(), output, error) && ReadReply(output, error, "hub");
 }
 
 bool HomeExit(const CabbirdIl2CppApiV1& api, const std::string& petGuid,
               std::string& output, std::string& error) {
-    if (petGuid.empty()) {
+    if (!ValidGuid(petGuid)) {
         error = "step";
         return false;
     }
     const auto script = Expand(kHomeExitLua, "{PET}", petGuid);
-    return RunScript(api, script.c_str(), output, error);
+    return RunScript(api, script.c_str(), output, error) && ReadReply(output, error, "hub-exit");
 }
 
 bool PetStatus(const CabbirdIl2CppApiV1& api, const std::string& petGuid, std::string& output,
                std::string& error) {
-    if (petGuid.empty()) {
+    if (!ValidGuid(petGuid)) {
         error = "step";
         return false;
     }
     auto script = Expand(kPetStatusLua, "{PET}", petGuid);
-    return RunScript(api, script.c_str(), output, error);
+    return RunScript(api, script.c_str(), output, error) && ReadReply(output, error, "hub-status");
 }
 
 bool RanchPlace(const CabbirdIl2CppApiV1& api, unsigned block, int slot, const std::string& petGuid,
                 std::string& output, std::string& error) {
-    if (block == 0 || slot < 0 || petGuid.empty()) {
+    if (block == 0 || slot < 0 || !ValidGuid(petGuid)) {
         error = "step";
         return false;
     }
     auto script = Expand(kRanchPlaceLua, "{BLOCK}", Number(block));
     script = Expand(script, "{SLOT}", std::to_string(slot));
     script = Expand(script, "{PET}", petGuid);
-    return RunScript(api, script.c_str(), output, error);
+    return RunScript(api, script.c_str(), output, error) && ReadReply(output, error, "ranch");
 }
 
 bool RanchVerify(const CabbirdIl2CppApiV1& api, unsigned block, int slot,
@@ -413,17 +444,14 @@ bool RanchVerify(const CabbirdIl2CppApiV1& api, unsigned block, int slot,
                  std::string& error) {
     found = vacant = false;
     output.clear();
-    if (block == 0 || slot < 0 || petGuid.empty()) {
+    if (block == 0 || slot < 0 || !ValidGuid(petGuid)) {
         error = "step";
         return false;
     }
     auto script = Expand(kRanchVerifyLua, "{BLOCK}", Number(block));
     script = Expand(script, "{SLOT}", std::to_string(slot));
     if (!RunScript(api, script.c_str(), output, error)) return false;
-    if (output.find("\"ok\":true") == std::string::npos) {
-        error = "ranch-read";
-        return false;
-    }
+    if (!ReadReply(output, error, "ranch-read")) return false;
     // The script writes the slot list itself, so the exact entry it produces is
     // the receipt: the Kibo must sit on the slot this step targeted.
     const std::string want = slot == 0 ? "\"manager\":\"" + petGuid + "\""
@@ -455,11 +483,7 @@ bool CropPlace(const CabbirdIl2CppApiV1& api, const DispatchStep& step, std::str
     script = Expand(script, "{PET}", step.petGuid);
     script = Expand(script, "{LABOR}", std::to_string(labor));
     if (!RunScript(api, script.c_str(), output, error)) return false;
-    if (output.find("\"ok\":false") != std::string::npos) {
-        error = "crop-call";
-        return false;
-    }
-    return true;
+    return ReadReply(output, error, "crop-call");
 }
 
 bool CropVerify(const CabbirdIl2CppApiV1& api, unsigned build, std::string_view slot,
@@ -467,7 +491,7 @@ bool CropVerify(const CabbirdIl2CppApiV1& api, unsigned build, std::string_view 
                 std::string& error) {
     found = vacant = false;
     output.clear();
-    if (build == 0 || slot.empty() || petGuid.empty()) {
+    if (build == 0 || slot.empty() || !ValidGuid(petGuid)) {
         error = "step";
         return false;
     }
@@ -476,11 +500,7 @@ bool CropVerify(const CabbirdIl2CppApiV1& api, unsigned build, std::string_view 
     script = Expand(script, "{SLOT}", std::string(slot));
     script = Expand(script, "{PET}", petGuid);
     if (!RunScript(api, script.c_str(), output, error)) return false;
-    if (output.find("\"ok\":true") == std::string::npos) {
-        const auto result = nlohmann::json::parse(output, nullptr, false);
-        error = result.is_object() ? result.value("error", "crop-read") : "crop-read";
-        return false;
-    }
+    if (!ReadReply(output, error, "crop-read")) return false;
     found = output.find("\"found\":true") != std::string::npos;
     vacant = output.find("\"vacant\":true") != std::string::npos;
     return true;

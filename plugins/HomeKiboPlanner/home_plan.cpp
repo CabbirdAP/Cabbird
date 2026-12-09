@@ -11,47 +11,44 @@ namespace {
 // Slot layout of the homestead buildings. Labor ids are the game's own
 // (1 fire, 2 craft, 3 logging, 4 element, 5 farming, 6 watering, 7 mining,
 // 9 tending, 11 forging). Names come from the game template, never from here.
-const std::vector<BuildSpec>& BuildSpecs() {
-    static const std::vector<BuildSpec> specs = {
-        {10000, {{"station", 2, Field::Time}}},
-        {20041, {{"station", 1, Field::Time}}},
-        {20051, {{"station", 11, Field::Time}}},
-        {20071, {{"station", 2, Field::Time}}},
-        {20081, {{"station", 2, Field::Time}}},
-        {20091, {{"station", 4, Field::Time}}},
-        {20101, {{"station", 2, Field::Time}}},
-        {20141, {{"station", 2, Field::Time}}},
+constexpr BuildSpec kBuildSpecs[] = {
+        {10000, {{{"station", 2, Field::Time}}}},
+        {20041, {{{"station", 1, Field::Time}}}},
+        {20051, {{{"station", 11, Field::Time}}}},
+        {20071, {{{"station", 2, Field::Time}}}},
+        {20081, {{{"station", 2, Field::Time}}}},
+        {20091, {{{"station", 4, Field::Time}}}},
+        {20101, {{{"station", 2, Field::Time}}}},
+        {20141, {{{"station", 2, Field::Time}}}},
         {20171,
-         {{"plant", 5, Field::SeedRecycle}, {"water", 6, Field::Water}, {"harvest", 5, Field::SeedHarvest}}},
+         {{{"plant", 5, Field::SeedRecycle}, {"water", 6, Field::Water}, {"harvest", 5, Field::SeedHarvest}}}},
         // Hatch work uses EggTimeReduct and the fixed seconds from 促进孵化.
-        {30231, {{"hatch", 9, Field::Hatch}}},
-        {20201, {{"station", 1, Field::Time}}},
-        {20211, {{"station", 2, Field::Time}}},
-        {20221, {{"station", 2, Field::Time}}},
-        {20231, {{"station", 2, Field::Time}}},
-        {20241, {{"station", 11, Field::Time}}},
-        {20251, {{"station", 2, Field::Time}}},
-        {20271, {{"station", 1, Field::Time}}},
-        {90011, {{"station", 4, Field::Time}}},
-        {100011, {{"station", 1, Field::Time}}},
-        {110011, {{"station", 4, Field::Time}}},
-        {130011, {{"collect", 3, Field::Gather}}},
-        {130021, {{"collect", 7, Field::Gather}}},
-        {130031, {{"collect", 7, Field::Gather}}},
-        {130041, {{"collect", 4, Field::Gather}}},
-        {130051, {{"collect", 9, Field::Gather}}},
-        {130111, {{"collect", 7, Field::Gather}}},
-        {130121, {{"collect", 7, Field::Gather}}},
-        {130131, {{"collect", 7, Field::Gather}}},
-    };
-    return specs;
-}
+        {30231, {{{"hatch", 9, Field::Hatch}}}},
+        {20201, {{{"station", 1, Field::Time}}}},
+        {20211, {{{"station", 2, Field::Time}}}},
+        {20221, {{{"station", 2, Field::Time}}}},
+        {20231, {{{"station", 2, Field::Time}}}},
+        {20241, {{{"station", 11, Field::Time}}}},
+        {20251, {{{"station", 2, Field::Time}}}},
+        {20271, {{{"station", 1, Field::Time}}}},
+        {90011, {{{"station", 4, Field::Time}}}},
+        {100011, {{{"station", 1, Field::Time}}}},
+        {110011, {{{"station", 4, Field::Time}}}},
+        {130011, {{{"collect", 3, Field::Gather}}}},
+        {130021, {{{"collect", 7, Field::Gather}}}},
+        {130031, {{{"collect", 7, Field::Gather}}}},
+        {130041, {{{"collect", 4, Field::Gather}}}},
+        {130051, {{{"collect", 9, Field::Gather}}}},
+        {130111, {{{"collect", 7, Field::Gather}}}},
+        {130121, {{{"collect", 7, Field::Gather}}}},
+        {130131, {{{"collect", 7, Field::Gather}}}},
+};
 
 const BuildSpec* FindSpec(int buildId) {
-    const auto& specs = BuildSpecs();
-    const auto it = std::find_if(specs.begin(), specs.end(),
+    const auto& specs = kBuildSpecs;
+    const auto it = std::find_if(std::begin(specs), std::end(specs),
                                  [buildId](const BuildSpec& spec) { return spec.buildId == buildId; });
-    return it == specs.end() ? nullptr : &*it;
+    return it == std::end(specs) ? nullptr : &*it;
 }
 
 int GradeOf(const Pet& pet, int labor) {
@@ -74,49 +71,27 @@ int FieldValue(const ScoreRow& row, Field field) {
     return 0;
 }
 
-std::string TalentProduct(std::string_view name) {
-    for (const std::string_view suffix : {"\u5929\u6027", "\u5148\u950b", "\u80fd\u624b", "\u76f4\u89c9"}) {
-        if (name.size() > suffix.size() && name.substr(name.size() - suffix.size()) == suffix)
-            return std::string(name.substr(0, name.size() - suffix.size()));
-    }
-    return {};
-}
-
+// Talent family IDs and tier values come from the game talent catalog.
 bool TalentMatchesBuild(const TalentEffect& effect, const Build* build, int buildId) {
     if (!build) return false;
-    const auto product = TalentProduct(effect.name);
-    if (product.empty()) return false;
-    if (effect.buff == 2001 || effect.buff == 2004) {
-        if (product == "\u72e9\u730e") return buildId == 130051;
-        if (product == "\u91c7\u4f10" || product == "\u4f10\u6728") return buildId == 130011;
-        if (product == "\u91c7\u77ff")
+    const int family = effect.id / 100;
+    switch (family) {
+        case 200101: case 200102: return buildId == 130011;
+        case 200301: case 200302:
             return buildId == 130021 || buildId == 130031 || buildId == 130111 ||
                    buildId == 130121 || buildId == 130131;
-        if (product.find("\u5143\u7d20") != std::string::npos) return buildId == 130041;
-        return false;
+        case 200401: case 200402: return buildId == 130051;
+        case 300301: case 300302: return build->productType == 5 || buildId == 20041 || buildId == 20201;
+        case 300401: case 300402: return build->productType == 10 || buildId == 20071 || buildId == 20211;
+        case 300501: case 300502: return buildId == 20091;
+        case 300601: case 300602: return buildId == 20141;
+        case 300701: case 300702: return build->productType == 11 || buildId == 20081 || buildId == 20221;
+        case 800801: return buildId == 20241;
+        default: return family >= 200501 && family <= 200509 && buildId == 130041;
     }
-    if (effect.buff != 2011 && effect.buff != 2013) return false;
-    const std::string_view name(build->name);
-    if (product == "\u78e8\u5236") return name.find("\u78e8\u574a") != std::string_view::npos;
-    if (product == "\u7194\u70bc")
-        return name.find("\u7194\u7089") != std::string_view::npos ||
-               name.find("\u7194\u70bc\u94fa") != std::string_view::npos;
-    if (product == "\u5236\u9769") return name.find("\u5236\u9769") != std::string_view::npos;
-    if (product == "\u7eba\u7ec7")
-        return name.find("\u7eba\u7ec7") != std::string_view::npos ||
-               name.find("\u7eba\u8f66") != std::string_view::npos;
-    if (product == "\u63d0\u70bc" || product == "\u5143\u7d20")
-        return name.find("\u5143\u7d20\u77f3\u7089") != std::string_view::npos;
-    if (product == "\u953b\u9020") return name.find("\u953b\u9020\u94fa") != std::string_view::npos;
-    return false;
 }
 
 bool TalentApplies(const TalentEffect& effect, Field field, const Build* build, int buildId) {
-    // This is a runtime talent name used as game data for identifying the ranch-wide effect.
-    if (field == Field::Pasture &&
-        (effect.name.find("\u7267\u573a\u4ea7\u51fa\u6548\u7387") != std::string::npos ||
-         effect.description.find("\u7267\u573a\u4ea7\u51fa\u6548\u7387") != std::string::npos))
-        return true;
     switch (effect.buff) {
         case 1013: return field == Field::SeedRecycle;
         case 1023: return field == Field::Water;
@@ -144,8 +119,7 @@ double RefundPercent(const Snapshot& snapshot, const Pet& pet, Field field, cons
 }
 
 // A live efficiency row is a reduction in cycle time, so the corresponding
-// throughput is its reciprocal. Facility talents are applied only when their
-// runtime talent name matches that facility.
+// throughput is its reciprocal. Facility talents are matched by catalog IDs.
 double EfficiencyOf(const Snapshot& snapshot, const Pet& pet, int grade, Field field,
                     const Build* build = nullptr, int buildId = 0) {
     if (grade <= 0 || snapshot.scores.empty()) return 0.0;
@@ -178,21 +152,13 @@ double EfficiencyOf(const Snapshot& snapshot, const Pet& pet, int grade, Field f
             talent->second.buff == 4002) {
             timeRatio *= 1.0 - fraction;
         } else if (talent->second.buff == 2004) {
-            const bool elementalAltar =
-                buildId == 130041 &&
-                TalentProduct(talent->second.name).find("\u5143\u7d20") != std::string::npos;
+            const bool elementalAltar = buildId == 130041;
             // The altar produces all nine elemental particles. A named
             // elemental doubling talent affects only that element, so its
             // contribution is one ninth of the station's total output.
             extraOutput *= 1.0 + fraction * (elementalAltar ? 1.0 / 9.0 : 1.0);
         } else if (talent->second.buff == 4001) {
-            timeRatio -= talent->second.seconds / 18000.0;
-        } else if (field == Field::Pasture &&
-                   (talent->second.name.find("\u7267\u573a\u4ea7\u51fa\u6548\u7387") != std::string::npos ||
-                    talent->second.description.find("\u7267\u573a\u4ea7\u51fa\u6548\u7387") != std::string::npos)) {
-            const double grazingSlots = static_cast<double>(std::max(snapshot.pastureLimit, 1));
-            extraOutput *= 1.0 + grazingSlots * talent->second.percent / 100.0;
-        }
+            timeRatio -= talent->second.seconds / 18000.0;        }
     }
     if (timeRatio <= 0.0) return 99.0;
     return extraOutput / timeRatio - 1.0;
@@ -268,7 +234,7 @@ std::string ApplicableSpecialty(const Snapshot& snapshot, const Pet& pet, Field 
         const auto talent = snapshot.talents.find(id);
         if (talent == snapshot.talents.end() ||
             !TalentApplies(talent->second, field, build, buildId)) continue;
-        return TalentProduct(talent->second.name);
+        return talent->second.name;
     }
     return {};
 }
@@ -496,28 +462,16 @@ Snapshot Parse(const std::string& text) {
                 }
                 if (id <= 0 || !value.is_object()) continue;
                 TalentEffect effect;
+                effect.id = id;
                 effect.buff = value.value("b", 0);
-                effect.param = value.value("p", 0);
-                effect.level = value.value("lv", 0);
                 effect.name = value.value("n", std::string{});
-                effect.description = value.value("d", std::string{});
-                effect.buffId = value.value("b", 0);
-                effect.percent = value.value("pct", 0.0);
-                effect.seconds = value.value("seconds", 0.0);
-                if (effect.buffId == 4001 && effect.seconds <= 0.0) {
-                    const auto unit = effect.description.find("\u79d2"); // i18n-data: parse older scan records
-                    if (unit != std::string::npos) {
-                        auto begin = unit;
-                        while (begin > 0 && ((effect.description[begin - 1] >= '0' &&
-                                              effect.description[begin - 1] <= '9') ||
-                                             effect.description[begin - 1] == '.')) --begin;
-                        if (begin < unit) {
-                            try {
-                                effect.seconds = std::stod(effect.description.substr(begin, unit - begin));
-                            } catch (...) {
-                            }
-                        }
-                    }
+                const int level = value.value("lv", 0);
+                if (level >= 1 && level <= 3) {
+                    constexpr double standard[] = {3, 5, 10};
+                    constexpr double refunds[] = {1, 1.5, 2};
+                    constexpr double hatchSeconds[] = {900, 1350, 1800};
+                    effect.percent = effect.buff == 2013 ? refunds[level - 1] : standard[level - 1];
+                    if (effect.buff == 4001) effect.seconds = hatchSeconds[level - 1];
                 }
                 snapshot.talents.emplace(id, effect);
             }
@@ -647,6 +601,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
             const auto* spec = FindSpec(build.buildId);
             if (!spec) continue;
             for (const auto& slot : spec->slots) {
+                if (!slot.key) break;
                 const auto* current = CurrentPetOf(snapshot, build, slot);
                 const std::string_view key(slot.key);
                 const bool keep = !options.lean || HasGatherPlacement(build.buildId) ||
@@ -663,25 +618,30 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
         }
         ++snapshot.matchedBuilds;
     }
+    int freePastureSlots = snapshot.pastureLimit;
     for (const auto& ranch : snapshot.ranches) {
         const Pet* manager = nullptr;
         if (!ranch.harvest.empty() && ranch.harvest != "0")
             manager = FindPet(snapshot, ranch.harvest);
         addSlot(nullptr, &ranch, ranchManagerSlot, manager);
-        const int grazingSlotCount = snapshot.pastureLimit > 0
-                                     ? snapshot.pastureLimit
-                                     : static_cast<int>(ranch.slots.size());
-        const bool slotMapComplete = ranch.slotsKnown || ranch.products.empty();
-        if (slotMapComplete) {
-            for (int index = 1; index <= grazingSlotCount; ++index) {
-                const auto occupant = std::find_if(ranch.slots.begin(), ranch.slots.end(),
-                    [index](const RanchSlot& slot) { return slot.index == index; });
-                const Pet* current = occupant == ranch.slots.end() || occupant->pet == "0"
-                    ? nullptr : FindPet(snapshot, occupant->pet);
-                addSlot(nullptr, &ranch, pastureSlot, current, index);
-            }
+        if (!ranch.slotsKnown) freePastureSlots = 0;
+        for (const auto& slot : ranch.slots) {
+            if (slot.pet.empty() || slot.pet == "0") continue;
+            --freePastureSlots;
+            if (const auto* current = FindPet(snapshot, slot.pet))
+                addSlot(nullptr, &ranch, pastureSlot, current, slot.index);
         }
         ++snapshot.matchedBuilds;
+    }
+    for (const auto& ranch : snapshot.ranches) {
+        if (!ranch.slotsKnown) continue;
+        for (int index = 1; freePastureSlots > 0 && index <= snapshot.pastureLimit; ++index) {
+            const auto occupant = std::find_if(ranch.slots.begin(), ranch.slots.end(),
+                [index](const RanchSlot& slot) { return slot.index == index; });
+            if (occupant != ranch.slots.end() && occupant->pet != "0") continue;
+            addSlot(nullptr, &ranch, pastureSlot, nullptr, index);
+            --freePastureSlots;
+        }
     }
     // Every recognized job competes in one assignment. Dummy columns represent
     // leaving a slot unused, so the objective is the sum of effective efficiency.
@@ -689,8 +649,14 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
     if (!slots.empty()) {
         std::vector<std::vector<double>> weight(
             slots.size(), std::vector<double>(snapshot.pets.size() + slots.size(), 0.0));
-        for (std::size_t row = 0; row < slots.size(); ++row)
-            std::copy(value[row].begin(), value[row].end(), weight[row].begin());
+        // Preserve the current assignment on ties while keeping the combined
+        // bias below the efficiency comparison tolerance.
+        const double stayBias = kEfficiencyTolerance / (slots.size() + 1);
+        for (std::size_t row = 0; row < slots.size(); ++row) {
+            for (std::size_t pet = 0; pet < snapshot.pets.size(); ++pet)
+                weight[row][pet] = value[row][pet] +
+                    (slots[row].current == &snapshot.pets[pet] && value[row][pet] > 0.0 ? stayBias : 0.0);
+        }
         const auto match = [&] {
             auto result = BestMatching(weight);
             for (std::size_t row = 0; row < result.size(); ++row) {
@@ -720,7 +686,7 @@ void Plan(Snapshot& snapshot, PlanOptions options) {
             for (std::size_t row = 0; row < slots.size(); ++row) {
                 for (std::size_t pet = 0; pet < snapshot.pets.size(); ++pet) {
                     weight[row][pet] = efficiencyOnly[row] || reserved[pet]
-                        ? kImpossible : value[row][pet] + refunds[row][pet] * refundWeight;
+                        ? kImpossible : weight[row][pet] + refunds[row][pet] * refundWeight;
                 }
             }
             const auto refundMatching = match();

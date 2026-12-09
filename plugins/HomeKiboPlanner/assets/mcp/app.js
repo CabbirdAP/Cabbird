@@ -2,6 +2,7 @@
 // server, so this page reads it locally and puts it into the header the MCP
 // client must send. Nothing here is persisted.
 const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
+if (token) history.replaceState(null, "", location.pathname + location.search);
 const base = location.origin + location.pathname.replace(/\/$/, "");
 const endpoint = base + "/api/mcp";
 
@@ -32,8 +33,12 @@ copyButton.addEventListener("click", async () => {
     area.value = text;
     document.body.appendChild(area);
     area.select();
-    document.execCommand("copy");
+    const copied = document.execCommand("copy");
     area.remove();
+    if (!copied) {
+      copyButton.textContent = "Copy failed";
+      return;
+    }
   }
   copyButton.textContent = "Copied";
   setTimeout(() => { copyButton.textContent = "Copy configuration"; }, 1500);

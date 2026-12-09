@@ -91,6 +91,8 @@ struct Context {
         bool append;
     };
     std::mutex diagnostic_mutex;
+    std::mutex diagnostic_io;
+    std::string mcp_url;
     std::vector<Diagnostic> diagnostics;
 };
 
@@ -236,6 +238,7 @@ void CABBIRD_CALL ParseTask(void* user, CabbirdGenerationHandleV1) noexcept {
 void WriteDiagnostic(Context& c, const char* name, std::string_view text) {
     if (c.directory.empty()) return;
     try {
+        std::lock_guard io(c.diagnostic_io);
         std::filesystem::create_directories(c.directory);
         std::ofstream file(std::filesystem::path(c.directory) / name, std::ios::binary | std::ios::trunc);
         file.write(text.data(), static_cast<std::streamsize>(text.size()));
@@ -246,6 +249,7 @@ void WriteDiagnostic(Context& c, const char* name, std::string_view text) {
 void CABBIRD_CALL FlushDiagnostics(void* user, CabbirdGenerationHandleV1) noexcept {
     auto& c = *static_cast<Context*>(user);
     try {
+        std::lock_guard io(c.diagnostic_io);
         std::vector<Context::Diagnostic> entries;
         {
             std::lock_guard lock(c.diagnostic_mutex);
@@ -369,9 +373,11 @@ CabbirdStatusV1 CABBIRD_CALL HubTask(void* user, const CabbirdIl2CppApiV1* api) 
     std::string text;
     std::string error;
     if (!home_kibo::HomeHub(*api, step, text, error)) {
-        std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = error.empty() ? "hub" : error;
-        QueueDiagnostic(c, "hub-error.txt", c.dispatch_error);
+        {
+            std::lock_guard lock(c.dispatch_mutex);
+            c.dispatch_error = error.empty() ? "hub" : error;
+        }
+        QueueDiagnostic(c, "hub-error.txt", text.empty() ? error : text);
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
     QueueDiagnostic(c, "hub.json", text);
@@ -379,17 +385,6 @@ CabbirdStatusV1 CABBIRD_CALL HubTask(void* user, const CabbirdIl2CppApiV1* api) 
                      ",\"phase\":\"hub-request\",\"pet\":\"" + step.petGuid +
                      "\",\"initialStatus\":" + std::to_string(step.petStatus) +
                      ",\"result\":" + text + "}");
-    if (text.find("\"ok\":false") != std::string::npos) {
-        std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = "hub";
-        for (const auto* reason : {"pet-status", "capacity-unavailable", "capacity-full", "no-store"}) {
-            if (text.find(std::string("\"error\":\"") + reason + "\"") == std::string::npos) continue;
-            c.dispatch_error = reason;
-            break;
-        }
-        QueueDiagnostic(c, "hub-error.txt", text);
-        return Status(CABBIRD_STATUS_V1_FAILED);
-    }
     return cabbird::sdk::Ok();
 }
 
@@ -403,10 +398,11 @@ CabbirdStatusV1 CABBIRD_CALL ExitHubTask(void* user, const CabbirdIl2CppApiV1* a
     }
     std::string text;
     std::string error;
-    if (!home_kibo::HomeExit(*api, step.petGuid, text, error) ||
-        text.find("\"ok\":false") != std::string::npos) {
-        std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = error.empty() ? "hub-exit" : error;
+    if (!home_kibo::HomeExit(*api, step.petGuid, text, error)) {
+        {
+            std::lock_guard lock(c.dispatch_mutex);
+            c.dispatch_error = error.empty() ? "hub-exit" : error;
+        }
         QueueDiagnostic(c, "hub-exit-error.txt", text);
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
@@ -469,9 +465,11 @@ CabbirdStatusV1 CABBIRD_CALL RanchTask(void* user, const CabbirdIl2CppApiV1* api
     std::string error;
     if (!home_kibo::RanchPlace(*api, static_cast<unsigned>(step.ranchBlock), step.ranchSlot,
                                step.petGuid, text, error)) {
-        std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = error.empty() ? "ranch" : error;
-        QueueDiagnostic(c, "ranch-error.txt", c.dispatch_error);
+        {
+            std::lock_guard lock(c.dispatch_mutex);
+            c.dispatch_error = error.empty() ? "ranch" : error;
+        }
+        QueueDiagnostic(c, "ranch-error.txt", text.empty() ? error : text);
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
     QueueDiagnostic(c, "ranch.json", text);
@@ -479,12 +477,6 @@ CabbirdStatusV1 CABBIRD_CALL RanchTask(void* user, const CabbirdIl2CppApiV1* api
                      ",\"phase\":\"ranch\",\"block\":" + std::to_string(step.ranchBlock) +
                      ",\"slot\":" + std::to_string(step.ranchSlot) + ",\"pet\":\"" + step.petGuid +
                      "\",\"result\":" + text + "}");
-    if (text.find("\"ok\":false") != std::string::npos) {
-        std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = text;
-        QueueDiagnostic(c, "ranch-error.txt", text);
-        return Status(CABBIRD_STATUS_V1_FAILED);
-    }
     return cabbird::sdk::Ok();
 }
 
@@ -505,15 +497,16 @@ CabbirdStatusV1 CABBIRD_CALL RanchReleaseTask(void* user,
                                 step.sourceRanchSlot, step.petGuid, found, vacant, text, error) ||
         (!found && !vacant)) {
         std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = "vacancy";
+        c.dispatch_error = error.empty() ? "vacancy" : error;
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
     if (vacant) return cabbird::sdk::Ok();
     if (!home_kibo::RanchPlace(*api, static_cast<unsigned>(step.sourceRanchBlock),
-                               step.sourceRanchSlot, step.petGuid, text, error) ||
-        text.find("\"ok\":false") != std::string::npos) {
-        std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = error.empty() ? "ranch-release" : error;
+                               step.sourceRanchSlot, step.petGuid, text, error)) {
+        {
+            std::lock_guard lock(c.dispatch_mutex);
+            c.dispatch_error = error.empty() ? "ranch-release" : error;
+        }
         QueueDiagnostic(c, "ranch-release-error.txt", text);
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
@@ -548,7 +541,7 @@ CabbirdStatusV1 CABBIRD_CALL CropTask(void* user, const CabbirdIl2CppApiV1* api)
             c.dispatch_error = error.empty() ? "crop" : error;
         }
         QueueDiagnostic(c, "crop.json", text);
-        QueueDiagnostic(c, "crop-error.txt", c.dispatch_error);
+        QueueDiagnostic(c, "crop-error.txt", error.empty() ? "crop" : error);
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
     QueueDiagnostic(c, "crop.json", text);
@@ -573,9 +566,11 @@ CabbirdStatusV1 CABBIRD_CALL DispatchTask(void* user, const CabbirdIl2CppApiV1* 
     std::string text;
     std::string error;
     if (!home_kibo::Dispatch(*api, step, text, error)) {
-        std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = error.empty() ? "lua-invoke" : error;
-        QueueDiagnostic(c, "dispatch-error.txt", c.dispatch_error);
+        {
+            std::lock_guard lock(c.dispatch_mutex);
+            c.dispatch_error = error.empty() ? "lua-invoke" : error;
+        }
+        QueueDiagnostic(c, "dispatch-error.txt", text.empty() ? error : text);
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
     {
@@ -587,14 +582,6 @@ CabbirdStatusV1 CABBIRD_CALL DispatchTask(void* user, const CabbirdIl2CppApiV1* 
                          ",\"phase\":\"dispatch\",\"slot\":\"" + step.slot + "\",\"pet\":\"" +
                          step.petGuid + "\",\"build\":\"" + step.buildGuid + "\",\"result\":" +
                          text + "}");
-    }
-    // The script refuses by itself when the manager or the callback is missing;
-    // that is a real failure, not a pending request.
-    if (text.find("\"ok\":false") != std::string::npos) {
-        std::lock_guard lock(c.dispatch_mutex);
-        c.dispatch_error = text;
-        QueueDiagnostic(c, "dispatch-error.txt", text);
-        return Status(CABBIRD_STATUS_V1_FAILED);
     }
     return cabbird::sdk::Ok();
 }
@@ -629,7 +616,7 @@ bool ReadTarget(Context& c, const CabbirdIl2CppApiV1& api,
     if (step.ranchReleaseOnly) {
         if (!read || (preflight && !vacant && !expectedStillThere)) {
             std::lock_guard lock(c.dispatch_mutex);
-            c.dispatch_error = preflight ? "vacancy" : (error.empty() ? "verify" : error);
+            c.dispatch_error = !read && !error.empty() ? error : (preflight ? "vacancy" : "verify");
             return false;
         }
         if (!preflight) c.dispatch_verified = vacant;
@@ -745,13 +732,17 @@ void AdvanceDispatch(Context& c, std::chrono::steady_clock::time_point stamp, bo
     c.dispatch_next = stamp + std::chrono::milliseconds(250);
 }
 
+bool DispatchUnavailable(std::string_view reason) {
+    return reason == "no-store" || reason == "no-build";
+}
+
 void HandleStepFailure(Context& c, std::chrono::steady_clock::time_point stamp) {
     std::string reason;
     {
         std::lock_guard lock(c.dispatch_mutex);
         reason = c.dispatch_error;
     }
-    if (reason.empty() || reason == "lua-api" || reason == "no-store" ||
+    if (reason.empty() || reason == "lua-api" || DispatchUnavailable(reason) ||
         reason == "capacity-unavailable" ||
         reason == "crop-no-store-class" || reason == "crop-no-method" || reason == "crop" ||
         reason == "crop-invoke") {
@@ -770,6 +761,8 @@ void HandleStepFailure(Context& c, std::chrono::steady_clock::time_point stamp) 
 }
 
 void UpdatePlanner(Context& c) {
+    std::unique_lock optionsLock(c.options_mutex);
+    if (c.phase.load() == kParsing) return;
     const auto action = c.action.load();
     if (action == Action::Refresh) {
         c.dispatch_state.store(0);
@@ -810,6 +803,7 @@ void UpdatePlanner(Context& c) {
             c.requested.store(true);
         }
     }
+    optionsLock.unlock();
     // Serial dispatch: one request, then a read-back before the next one. The
     // game's placement path is one-station-at-a-time and a burst would race the
     // server snapshot.
@@ -838,7 +832,7 @@ void UpdatePlanner(Context& c) {
             c.dispatch_verified = false;
             c.dispatch_checked_working = false;
             c.dispatch_hub_requested = false;
-            if (!c.clearing.load() && !step.leaveVacant &&
+            if (!c.clearing.load() && step.placementIndex != home_kibo::kIndependentWithdrawal &&
                 (step.ranchReleaseOnly || step.releaseCurrentOnly || step.exitHubOnly)) {
                 if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, PlacementPreflightTask, &c))) {
                     FinishDispatch(c, 3);
@@ -954,7 +948,11 @@ void UpdatePlanner(Context& c) {
             if (c.dispatch_current.releaseCurrentOnly) {
                 const bool read = Succeeded(c.il2cpp->with_runtime(
                     c.il2cpp->user, VerifyTask, &c));
-                if (read && c.dispatch_status_released && c.dispatch_verified) {
+                if (!read) {
+                    HandleStepFailure(c, stamp);
+                    return;
+                }
+                if (c.dispatch_status_released && c.dispatch_verified) {
                     AppendLog(c, "{\"step\":" + std::to_string(c.dispatch_index.load()) +
                                      ",\"phase\":\"release-confirmed\",\"pet\":\"" +
                                      c.dispatch_current.petGuid + "\"}");
@@ -962,8 +960,7 @@ void UpdatePlanner(Context& c) {
                 } else if (++c.dispatch_verify_attempts >= 8) {
                     {
                         std::lock_guard lock(c.dispatch_mutex);
-                        c.dispatch_error = !read ? "release-verify"
-                            : c.dispatch_status_released ? "release-not-vacant"
+                        c.dispatch_error = c.dispatch_status_released ? "release-not-vacant"
                                                         : "release-not-withdrawn";
                     }
                     AppendLog(c, "{\"step\":" + std::to_string(c.dispatch_index.load()) +
@@ -1021,10 +1018,17 @@ void UpdatePlanner(Context& c) {
                 if (exhausted || (!step.releaseCurrentOnly && c.dispatch_status_working &&
                                   (step.hubOnly || !c.dispatch_checked_working))) {
                     c.dispatch_checked_working = c.dispatch_status_working;
-                    if (Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, VerifyTask, &c)) &&
-                        c.dispatch_verified) {
-                        AdvanceDispatch(c, stamp, true);
-                        return;
+                    if (Succeeded(c.il2cpp->with_runtime(c.il2cpp->user, VerifyTask, &c))) {
+                        if (c.dispatch_verified) {
+                            AdvanceDispatch(c, stamp, true);
+                            return;
+                        }
+                    } else {
+                        std::lock_guard lock(c.dispatch_mutex);
+                        if (DispatchUnavailable(c.dispatch_error)) {
+                            FinishDispatch(c, 3);
+                            return;
+                        }
                     }
                 }
                 if (exhausted) {
@@ -1169,11 +1173,11 @@ std::string DispatchReason(Context& c, const std::string& raw) {
         return std::string(c.text.Text("dispatch.no-manager", "the pet manager is unavailable"));
     if (raw == "no-callback-type" || raw == "no-callback")
         return std::string(c.text.Text("dispatch.no-callback", "a game callback could not be created"));
-    if (raw == "verify")
+    if (raw == "verify" || raw == "no-build" || raw.ends_with("-timeout"))
         return std::string(c.text.Text("dispatch.verify", "the game did not confirm the placement"));
-    if (raw == "hub")
+    if (raw == "hub" || raw == "hub-exit" || raw == "hub-status")
         return std::string(c.text.Text("dispatch.hub", "the Kibo could not be stationed in the home hub"));
-    if (raw == "ranch")
+    if (raw == "ranch" || raw == "ranch-release" || raw == "no-ranch")
         return std::string(c.text.Text("dispatch.ranch", "the Kibo could not be placed on the ranch"));
     if (raw == "crop")
         return std::string(c.text.Text("dispatch.crop", "the Kibo could not be assigned to the planting hut"));
@@ -1181,7 +1185,7 @@ std::string DispatchReason(Context& c, const std::string& raw) {
         raw == "crop-unsafe-sender")
         return std::string(c.text.Text("dispatch.crop-unavailable",
                                        "the planting-hut request is not available in this game build"));
-    if (raw == "pet-not-stored")
+    if (raw == "pet-not-stored" || raw == "pet-status")
         return std::string(c.text.Text("dispatch.pet-not-stored", "the recommended Kibo has left the warehouse"));
     if (raw == "capacity-full")
         return std::string(c.text.Text("dispatch.capacity-full", "the home placement limit has been reached"));
@@ -1200,8 +1204,7 @@ std::string DispatchReason(Context& c, const std::string& raw) {
                                        "the current slot could not be checked after withdrawal"));
     if (raw == "lua-api" || raw == "lua-off" || raw == "lua-invoke" || raw == "lua-native")
         return std::string(c.text.Text("dispatch.lua", "the game Lua environment is unavailable"));
-    if (raw.empty()) return std::string(c.text.Text("dispatch.unknown", "the game rejected the request"));
-    return raw;
+    return std::string(c.text.Text("dispatch.unknown", "the game rejected the request"));
 }
 
 // --- MCP ------------------------------------------------------------------
@@ -1215,6 +1218,8 @@ std::string_view ViewOf(CabbirdStringViewV1 value) {
 
 CabbirdStatusV1 Reply(CabbirdWebResponseV1* response, std::uint32_t status, std::string_view body) {
     if (response == nullptr) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
+    if (!body.empty() && response->body.data == nullptr)
+        return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     if (body.size() > response->body.size) return Status(CABBIRD_STATUS_V1_BUFFER_TOO_SMALL);
     if (!body.empty()) std::memcpy(response->body.data, body.data(), body.size());
     response->http_status = status;
@@ -1326,28 +1331,23 @@ void RegisterMcp(Context& c) {
         return;
     c.web_app = application;
 
-    // Publish the current generation's client config in private plugin state.
-    // The loopback session token is revoked when the application unregisters.
-    if (c.directory.empty() || c.web->application_url == nullptr) return;
-    std::size_t size = 0;
+    if (!c.web->application_url) return;
+    std::size_t size{};
     if (!Succeeded(c.web->application_url(c.web->user, application, nullptr, &size)) || size < 2)
         return;
     std::string url(size, '\0');
-    if (!Succeeded(c.web->application_url(c.web->user, application, url.data(), &size))) return;
+    if (!Succeeded(c.web->application_url(c.web->user, application, url.data(), &size)) ||
+        size < 2 || size > url.size()) return;
     url.resize(size - 1);
-    const auto token = url.find("/#token=");
-    if (token == std::string::npos) return;
-    const nlohmann::json server = {
-        {"type", "http"},
-        {"url", url.substr(0, token) + "/api/mcp"},
-        {"headers", {{"X-Cabbird-Token", url.substr(token + sizeof("/#token=") - 1)}}},
-    };
-    const nlohmann::json config = {{"mcpServers", {{"cabbird-home-kibo-planner", server}}}};
-    WriteDiagnostic(c, "mcp.json", config.dump(2));
+    c.mcp_url = std::move(url);
 }
 
 void DrawContent(Context& c) {
     const auto* ui = c.ui;
+    if (ui->developer_mode_enabled && ui->developer_mode_enabled(ui->user) &&
+        ui->text_link && !c.mcp_url.empty())
+        ui->text_link(ui->user, StringView(c.text.Text("mcp.connect", "Open MCP connection page")),
+                      StringView(c.mcp_url));
     const auto refresh = c.text.Text("action.refresh", "Scan Kibo and refresh recommendations");
     const int phase = c.phase.load();
     const bool canAct = CanRequestAction(c);
@@ -1356,12 +1356,12 @@ void DrawContent(Context& c) {
         std::lock_guard lock(c.options_mutex);
         options = c.options;
     }
-    const auto mode = options.lean
+    const auto mode = std::string(options.lean
         ? c.text.Text("mode.lean", "Schedule: lean")
-        : c.text.Text("mode.full", "Schedule: all stations");
-    const auto production = options.preferRefund
+        : c.text.Text("mode.full", "Schedule: all stations")) + "###home-schedule-mode";
+    const auto production = std::string(options.preferRefund
         ? c.text.Text("mode.refund", "Production: prioritize refunds")
-        : c.text.Text("mode.efficiency", "Production: prioritize efficiency");
+        : c.text.Text("mode.efficiency", "Production: prioritize efficiency")) + "###home-production-priority";
     if (canAct) {
         auto next = options;
         if (ui->button(ui->user, StringView(mode), 0.0F, 0.0F)) next.lean = !options.lean;
@@ -1463,7 +1463,7 @@ void DrawContent(Context& c) {
                     std::lock_guard lock(c.dispatch_mutex);
                     reason = c.dispatch_error;
                 }
-                ui->text(ui->user,
+                ui->text_wrapped(ui->user,
                          StringView(Format(c.text, "status.dispatch-failed", "Placement stopped: {0}",
                                            {DispatchReason(c, reason)})));
             }
@@ -1474,7 +1474,7 @@ void DrawContent(Context& c) {
             std::lock_guard lock(c.dispatch_mutex);
             total = c.dispatch_steps.size();
         }
-        const auto current = Number(static_cast<double>(c.dispatch_index.load() + 1), 0);
+        const auto current = Number(static_cast<double>(std::min(c.dispatch_index.load() + 1, total)), 0);
         const auto count = Number(static_cast<double>(total), 0);
         const auto progress = clearing
             ? Format(c.text, "status.clear-progress", "Withdrawing {0}/{1}", {current, count})
@@ -1572,9 +1572,18 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         schema["properties"]["preferRefund"] = ToggleSchema();
         const auto bound = c->config.Bind(host, "home-kibo-planner-settings", schema);
         if (!Succeeded(bound)) return bound;
-        if (const auto saved = c->config.Read()) {
-            c->options = {saved->value("lean", 0), saved->value("mill", 0), saved->value("hatch", 0),
-                          saved->value("preferRefund", 0)};
+        try {
+            if (const auto saved = c->config.Read()) {
+                const auto flag = [&](const char* key) {
+                    const auto value = saved->find(key);
+                    return value != saved->end() && value->is_number_integer() && *value == 1;
+                };
+                c->options = {flag("lean"), flag("mill"), flag("hatch"), flag("preferRefund")};
+            }
+        } catch (...) {
+            if (c->core && c->core->log)
+                c->core->log(c->core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                             StringView("Home Kibo Planner settings could not be restored"));
         }
         // Diagnostics files go to the plugin state directory. Writing under the
         // package directory makes the host reload the plugin, which closed the
@@ -1614,6 +1623,14 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.default_open = 1;
         const auto registered = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(registered)) return registered;
+        // Earlier builds generated this file with a session token.
+        if (!c.directory.empty()) {
+            std::error_code error;
+            std::filesystem::remove(std::filesystem::path(c.directory) / "mcp.json", error);
+            if (error && c.core && c.core->log)
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                            StringView("Could not remove the legacy Home Kibo Planner MCP configuration"));
+        }
         RegisterMcp(c);
         return registered;
     } catch (...) {
@@ -1634,6 +1651,31 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
             static_cast<void>(c.web->unregister_application(c.web->user, c.web_app));
             c.web_app = {};
         }
+        c.mcp_url.clear();
+        c.action.store(Action::None);
+        c.requested.store(false);
+        c.dispatch_after_scan = false;
+        c.dispatch_reconcile_pending.store(false);
+        c.dispatch_state.store(0);
+        c.dispatch_steps.clear();
+        c.dispatch_current = {};
+        c.dispatch_error.clear();
+        c.dispatch_next = {};
+        c.dispatch_phase = 0;
+        c.dispatch_index.store(0);
+        c.dispatch_ok.store(0);
+        c.dispatch_skipped.store(0);
+        c.dispatch_reconciled_total.store(0);
+        c.clearing.store(false);
+        c.clear_remaining.store(-1);
+        c.diagnostics.clear();
+        c.raw.clear();
+        c.failure.store({});
+        c.rescan_at = {};
+        c.initial_scan_requested = false;
+        c.next_auto_scan = std::chrono::steady_clock::now();
+        c.phase.store(kIdle);
+        c.snapshot.store({});
         const auto saved = c.config.Stop() ? cabbird::sdk::Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         if (!c.window.id) return saved;
         const auto released = c.windows->release_window(c.windows->user, c.window);
