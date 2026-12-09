@@ -37,6 +37,8 @@ class Engine final {
     // checked for live targets before teleporting there.
     static constexpr double kLoadedReach = 45;
     static constexpr std::size_t kRowLimit = 80;
+    // How old a finished scan may be for the route precheck to trust it instead of teleporting.
+    static constexpr auto kRowsFresh = std::chrono::seconds(5);
     struct Row : Creature { int dex{-1}; double distance{}; bool rare{}; };
     struct Point { Vec3 position{}; std::string name; int pet{}, id{}; bool live{}; };
     struct Flight {
@@ -78,7 +80,7 @@ public:
             const bool drained = transactions_.Stop(r);
             if (drained) flights_.clear();
             else std::erase_if(flights_,[&](const Flight& flight){return flight.verifying||!transactions_.Has(flight.token);});
-            ResetScan(r); rows_.clear(); live_points_.clear(); points_.clear(); target_.reset(); point_target_.reset(); kill_.reset(); kill_queue_.clear();
+            ResetScan(r); rows_.clear(); rows_started_ = {}; live_points_.clear(); points_.clear(); target_.reset(); point_target_.reset(); kill_.reset(); kill_queue_.clear();
             visited_.clear(); visited_points_.clear(); attempts_.clear(); dex_.clear(); round_.reset(); round_started_ = {};
             teleport_log_ = Json::array(); wait_pending_ = wait_reached_ = false; world_ = world; next_scan_ = {};
         }
@@ -111,12 +113,12 @@ public:
         if (!Stop(r, settings)) return false;
         Resume(); history_ = Json::array(); logs_ = Json::array(); teleport_log_ = Json::array();
         attempts_total_ = caught_total_ = failed_total_ = kill_total_ = teleport_total_ = 0; last_error_.clear(); kill_names_.clear();
-        dex_.clear(); empty_stops_.clear(); rows_.clear(); return true;
+        dex_.clear(); empty_stops_.clear(); rows_.clear(); rows_started_ = {}; return true;
     }
     [[nodiscard]] bool RewardMuting(Clock::time_point now) const noexcept { return upkeep_.Muting(now); }
     // Log lines added since the last call, for the host log.
     std::vector<std::string> TakeNotes() { return std::exchange(notes_, {}); }
-    void Refresh(Runtime& r) { ResetScan(r); rows_.clear(); next_scan_ = {}; next_cards_ = {}; dex_.clear(); }
+    void Refresh(Runtime& r) { ResetScan(r); rows_.clear(); rows_started_ = {}; next_scan_ = {}; next_cards_ = {}; dex_.clear(); }
     void Enabled() noexcept { check_storage_ = true; run_caught_ = 0; upkeep_.Restart(); }
     void TaskFinished(std::chrono::duration<double> elapsed) {
         const auto duration = std::chrono::duration_cast<Clock::duration>(elapsed);
@@ -326,9 +328,10 @@ private:
         if(row.hostile&&KillListed(row,s))return true;
         return mode_!=6&&row.petId>0&&CaptureListed(row,s);
     }
-    // rows_ was scanned here and reaches past `reach`, so it shows every kibo within it.
-    bool RowsCover(double reach)const{
-        return Squared(rows_origin_,origin_)<=kArrive*kArrive&&(rows_.size()<kRowLimit||rows_.back().distance>=reach);
+    // rows_ is a finished scan from here, at most kRowsFresh old, and reaches past `reach`, so it shows every kibo within it.
+    bool RowsCover(double reach,Clock::time_point now)const{
+        return !scan_&&rows_started_!=Clock::time_point{}&&now-rows_started_<=kRowsFresh&&
+               Squared(rows_origin_,origin_)<=kArrive*kArrive&&(rows_.size()<kRowLimit||rows_.back().distance>=reach);
     }
     std::string NearbyNames(double radius)const{
         std::string out;unsigned count{};
@@ -691,7 +694,7 @@ private:
                     Note(F("log.spot_retry","Stop {0}/{1} is {2} m away; teleporting again ({3})",{number,total,away,std::to_string(round.tries)}));
                 }else{
                     const double reach=std::sqrt(Squared(origin_,stop))+radius;
-                    if(reach<=kLoadedReach&&RowsCover(reach)&&std::none_of(rows_.begin(),rows_.end(),[&](const Row& row){
+                    if(reach<=kLoadedReach&&RowsCover(reach,now)&&std::none_of(rows_.begin(),rows_.end(),[&](const Row& row){
                             return Squared(row.position,stop)<=radius*radius&&SpotTarget(row,s);})){
                         Note(F("log.spot_precheck","Stop {0} has no live target; not teleporting",{number}));
                         return NextStop(round);

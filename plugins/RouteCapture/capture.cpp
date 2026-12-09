@@ -412,7 +412,7 @@ struct Context {
     Clock::time_point pending_since{}, goto_deadline{};
     bool goto_pending{}, arrived{}, kill_switch{}, hold_lost{};
     // The screen mode taken before switching to the small capture window; restored when capture ends.
-    struct Screen { bool saved{}; std::int32_t width{}, height{}, mode{}; } screen;
+    struct Screen { bool saved{}; std::int32_t width{}, height{}, mode{}; Clock::time_point retry{}; } screen;
     Clock::time_point round_wait_until{};  // a finished round waits here for the respawn
     azur::Vec3 goto_target{};
     int slow_ticks{};
@@ -815,22 +815,30 @@ void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r) {
 }
 
 // smallWindow: windowed 800 x 600 while capturing is on; the width, height and mode taken before go back after it.
-void SyncScreen(Context& c, const azur::Managed& m, bool small) {
-    if (small == c.screen.saved) return;
-    constexpr auto kInt = "System.Int32", kMode = "UnityEngine.FullScreenMode";
-    auto* screen = m.RequireClass("UnityEngine", "Screen");
-    const auto* set = m.RequireMethod(screen, "SetResolution", {kInt, kInt, kMode}, "System.Void", true);
-    if (small) {
-        c.screen.width = m.Call<std::int32_t>(m.RequireMethod(screen, "get_width", {}, kInt, true), kInt);
-        c.screen.height = m.Call<std::int32_t>(m.RequireMethod(screen, "get_height", {}, kInt, true), kInt);
-        c.screen.mode = m.Call<std::int32_t>(m.RequireMethod(screen, "get_fullScreenMode", {}, kMode, true), kMode);
-        c.screen.saved = true;
-        std::int32_t width = kSmallWidth, height = kSmallHeight, mode = kWindowedMode;
-        m.Call(set, nullptr, {&width, &height, &mode});
-        return;
+// The window size is a side setting: a failure is logged and retried on its own, it does not hold up capturing.
+void SyncScreen(Context& c, const azur::Managed& m, bool small, Clock::time_point now) {
+    if (small == c.screen.saved || now < c.screen.retry) return;
+    try {
+        constexpr auto kInt = "System.Int32", kMode = "UnityEngine.FullScreenMode";
+        auto* screen = m.RequireClass("UnityEngine", "Screen");
+        const auto* set = m.RequireMethod(screen, "SetResolution", {kInt, kInt, kMode}, "System.Void", true);
+        if (small) {
+            const auto width = m.Call<std::int32_t>(m.RequireMethod(screen, "get_width", {}, kInt, true), kInt);
+            const auto height = m.Call<std::int32_t>(m.RequireMethod(screen, "get_height", {}, kInt, true), kInt);
+            const auto mode = m.Call<std::int32_t>(m.RequireMethod(screen, "get_fullScreenMode", {}, kMode, true), kMode);
+            azur::Require(width > 0 && height > 0, "The window size is unavailable");
+            std::int32_t smallWidth = kSmallWidth, smallHeight = kSmallHeight, smallMode = kWindowedMode;
+            m.Call(set, nullptr, {&smallWidth, &smallHeight, &smallMode});
+            c.screen.width = width; c.screen.height = height; c.screen.mode = mode;
+            c.screen.saved = true;
+            return;
+        }
+        m.Call(set, nullptr, {&c.screen.width, &c.screen.height, &c.screen.mode});
+        c.screen.saved = false;
+    } catch (const std::exception& error) {
+        c.screen.retry = now + 5s;
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what());
     }
-    c.screen.saved = false;
-    m.Call(set, nullptr, {&c.screen.width, &c.screen.height, &c.screen.mode});
 }
 
 void Goto(Context& c, const azur::Managed& m, azur::Vec3 target, Clock::time_point now) {
@@ -853,6 +861,8 @@ void PollArrival(Context& c, const azur::Managed& m, Clock::time_point now) {
         if (std::sqrt(dx * dx + dz * dz) <= kArriveRadius && std::fabs(dy) <= 80.0) {
             c.goto_pending = false;
             c.arrived = true;
+            c.local.position = p;
+            c.local.has_position = true;
             c.local.status = c.w.Text("status.arrived", "Arrived at the target point");
             return;
         }
@@ -1062,7 +1072,8 @@ void CaptureTick(Context& c, const azur::Managed& m, native::Runtime& r, std::in
         c.mining_returning = false;
         c.engine.Resume();
     }
-    PollArrival(c, m, now);
+    // Held in the air until landing: arrival only counts on the ground.
+    if (!c.ground.Active()) PollArrival(c, m, now);
     if (!c.running) return;
     if (c.goto_pending || c.ground.Active()) {
         c.local.phase = "travel";
@@ -1231,8 +1242,7 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             try { c.ground.Tick(m, c.mover, c.hold); }
             catch (const std::exception& error) { RuntimeFailure(c, error.what(), now); }
         }
-        try { SyncScreen(c, m, c.enabled.load() && c.s.smallWindow); }
-        catch (const std::exception& error) { RuntimeFailure(c, error.what(), now); }
+        SyncScreen(c, m, c.enabled.load() && c.s.smallWindow, now);
         c.local.world_ready = c.mover.WorldReady(m);
         if (!c.local.world_ready) {
             if (c.running) StopCapture(c, m, r);
@@ -1399,7 +1409,8 @@ CabbirdStatusV1 CABBIRD_CALL CleanupWork(void* raw, const CabbirdIl2CppApiV2* ap
         const azur::Runtime runtime(api->v1);
         const azur::Managed m(runtime);
         StopCapture(c, m, r);
-        try { SyncScreen(c, m, false); } catch (...) {}
+        c.screen.retry = {};
+        SyncScreen(c, m, false, Clock::now());
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
