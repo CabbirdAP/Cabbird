@@ -28,6 +28,8 @@
 3. 用 `git diff assets/dorm-looks.json` 确认新增了新角色的 id；已有角色的单位 id 变化时，在游戏里确认一下宿舍形象
 4. 提高 `manifest.json` 与 `plugin.cpp` 里的版本号，重新构建：`cmake --build --preset windows-relwithdebinfo --target DormOutfit`，统一打包助手会同步 `assets/`
 
+插件每次加载都重新读取 `assets/dorm-looks.json`，已安装的插件也可以不重新构建：关闭插件或游戏，用新生成的文件覆盖 `Cabbird\plugins\DormOutfitssets\dorm-looks.json`，再重新打开
+
 普通构建不执行生成器；`tools/` 不进入插件包
 
 ## 校验
