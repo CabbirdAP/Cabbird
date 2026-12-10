@@ -5,6 +5,8 @@
 
 #include <chrono>
 #include <cmath>
+#include <exception>
+#include <optional>
 
 namespace firstperson {
 using cabbird::plugins::native::Object;
@@ -102,6 +104,7 @@ public:
             return;
         }
         auto* root = reinterpret_cast<Object*>(static_cast<std::uintptr_t>(resolved.transform));
+        if (!Alive(r, root)) { Restore(r); return; }
         if (bound_data_ != player.entity_id || bound_generation_ != player.generation || Target(r, root_handle_) != root) {
             RestoreRenderers(r);
             ResetAvatar(r);
@@ -121,7 +124,7 @@ public:
     std::int32_t CameraFadeLayer() const noexcept { return camera_fade_layer_; }
     bool OwnsRenderAgent(Runtime& r, const CabbirdUnityPlayerServiceV1* service, Object* agent) const {
         const auto player = cabbird::plugins::ReadPlayer(service);
-        return !writing_fade_ && root_handle_ && model_handle_ && Target(r, model_handle_) == agent &&
+        return effects_active_ && !writing_fade_ && root_handle_ && model_handle_ && Target(r, model_handle_) == agent &&
             cabbird::plugins::PlayerValid(player) && player.entity_id == bound_data_ && player.generation == bound_generation_;
     }
     void RememberModelFade(float requested) noexcept {
@@ -189,6 +192,7 @@ public:
             KeepModelVisible(r);
         }
         if (settings.hide_model) HideRenderers(r, root);
+        effects_active_ = true;
         return ApplyResult::Applied;
     }
 
@@ -207,28 +211,37 @@ public:
     }
 
     struct ModelVisibility { float camera, combined; };
-    ModelVisibility ReadModelVisibility(Runtime& r) {
+    std::optional<ModelVisibility> ReadModelVisibility(Runtime& r) {
         auto* agent = Target(r, model_handle_);
-        Require(agent != nullptr, "Controlled render agent unavailable");
-        return {ReadModelFade(r, agent), r.Value<float>(r.Invoke(combined_fade_, agent))};
+        if (!agent) return std::nullopt;
+        return ModelVisibility{ReadModelFade(r, agent), r.Value<float>(r.Invoke(combined_fade_, agent))};
     }
 
     void Restore(Runtime& r) {
         if (!ready_) return;
-        RestoreEffects(r);
-        ResetAvatar(r);
+        std::exception_ptr failure;
+        RestoreStep(failure, [&] { RestoreEffects(r); });
+        ReleaseAvatarBindings(r);
         Release(r, root_handle_);
         bound_data_ = bound_generation_ = 0;
+        if (failure) std::rethrow_exception(failure);
     }
 
     void RestoreEffects(Runtime& r) {
-        RestoreCamera(r, true);
-        RestoreRenderers(r);
-        RestoreModelFade(r);
+        effects_active_ = false;
+        std::exception_ptr failure;
+        RestoreStep(failure, [&] { RestoreCamera(r, true); });
+        RestoreStep(failure, [&] { RestoreRenderers(r); });
+        RestoreStep(failure, [&] { RestoreModelFade(r); });
+        if (failure) std::rethrow_exception(failure);
     }
 
 private:
     struct Renderer { Handle handle{}; Override<bool> hidden; };
+    template<class Restore> static void RestoreStep(std::exception_ptr& failure, Restore&& restore) noexcept {
+        try { restore(); }
+        catch (...) { if (!failure) failure = std::current_exception(); }
+    }
     static bool Finite(Vector3 value) {
         return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
     }
@@ -276,34 +289,52 @@ private:
         return forward;
     }
     void RestoreCamera(Runtime& r, bool release) {
-        auto* camera = Target(r, camera_handle_);
-        auto* transform = Target(r, transform_handle_);
-        if (position_override_.applied) {
-            if (Alive(r, transform)) position_override_.Restore(ReadVector(r, transform),
-                [&](Vector3 value) { r.Invoke(set_position_, transform, {&value}); });
-            else position_override_ = {};
-        }
-        if (fov_override_.applied || near_override_.applied) {
-            if (Alive(r, camera)) {
-                if (fov_override_.applied) fov_override_.Restore(ReadFloat(r, fov_, camera),
-                    [&](float value) { r.Invoke(set_fov_, camera, {&value}); });
-                if (near_override_.applied) near_override_.Restore(ReadFloat(r, near_, camera),
-                    [&](float value) { r.Invoke(set_near_, camera, {&value}); });
-            } else { fov_override_ = {}; near_override_ = {}; }
-        }
-        if (release) { Release(r, transform_handle_); Release(r, camera_handle_); }
+        std::exception_ptr failure;
+        RestoreStep(failure, [&] {
+            if (position_override_.applied) {
+                auto* transform = Target(r, transform_handle_);
+                if (Alive(r, transform)) position_override_.Restore(ReadVector(r, transform),
+                    [&](Vector3 value) { r.Invoke(set_position_, transform, {&value}); });
+                else position_override_ = {};
+            }
+            if (release && !position_override_.applied) Release(r, transform_handle_);
+        });
+        RestoreStep(failure, [&] {
+            if (fov_override_.applied || near_override_.applied) {
+                auto* camera = Target(r, camera_handle_);
+                if (Alive(r, camera)) {
+                    RestoreStep(failure, [&] {
+                        if (fov_override_.applied) fov_override_.Restore(ReadFloat(r, fov_, camera),
+                            [&](float value) { r.Invoke(set_fov_, camera, {&value}); });
+                    });
+                    RestoreStep(failure, [&] {
+                        if (near_override_.applied) near_override_.Restore(ReadFloat(r, near_, camera),
+                            [&](float value) { r.Invoke(set_near_, camera, {&value}); });
+                    });
+                } else { fov_override_ = {}; near_override_ = {}; }
+            }
+            if (release && !fov_override_.applied && !near_override_.applied) Release(r, camera_handle_);
+        });
+        if (failure) std::rethrow_exception(failure);
     }
     void RestoreRenderer(Runtime& r, Renderer& renderer) {
         auto* object = Target(r, renderer.handle);
-        if (renderer.hidden.applied && Alive(r, object))
-            renderer.hidden.Restore(r.Value<bool>(r.Invoke(hidden_, object)),
+        if (renderer.hidden.applied) {
+            if (Alive(r, object)) renderer.hidden.Restore(r.Value<bool>(r.Invoke(hidden_, object)),
                 [&](bool value) { r.Invoke(set_hidden_, object, {&value}); });
+            else renderer.hidden = {};
+        }
         Release(r, renderer.handle);
     }
     void RestoreRenderers(Runtime& r) {
-        for (auto& renderer : hidden_renderers_) RestoreRenderer(r, renderer);
-        hidden_renderers_.clear();
+        std::exception_ptr failure;
+        for (auto& renderer : hidden_renderers_)
+            RestoreStep(failure, [&] { RestoreRenderer(r, renderer); });
+        // Failed objects keep their original value and GC owner for the next
+        // cleanup attempt; completed objects must not accumulate in quarantine.
+        std::erase_if(hidden_renderers_, [](const auto& renderer) { return !renderer.handle; });
         next_refresh_ = {};
+        if (failure) std::rethrow_exception(failure);
     }
     float ReadModelFade(Runtime& r, Object* agent) {
         auto layer = camera_fade_layer_;
@@ -322,10 +353,11 @@ private:
         if (agent && fade_override_.applied) {
             fade_override_.Restore(ReadModelFade(r, agent), [&](float value) { WriteModelFade(r, agent, value); });
         }
+        fade_override_ = {};
     }
     void KeepModelVisible(Runtime& r) {
         auto* agent = Target(r, model_handle_);
-        Require(agent != nullptr, "Controlled render agent unavailable");
+        if (!agent) return;
         const auto current = ReadModelFade(r, agent);
         Require(std::isfinite(current), "Camera fade value is invalid");
         fade_override_.Apply(current, 1.f, [&](float value) {
@@ -362,8 +394,13 @@ private:
     }
 
     void ResetAvatar(Runtime& r) {
-        RestoreModelFade(r);
-        Release(r, model_handle_);
+        std::exception_ptr failure;
+        RestoreStep(failure, [&] { RestoreModelFade(r); });
+        ReleaseAvatarBindings(r);
+        if (failure) std::rethrow_exception(failure);
+    }
+    void ReleaseAvatarBindings(Runtime& r) {
+        if (!fade_override_.applied) Release(r, model_handle_);
         Release(r, left_eye_handle_);
         Release(r, right_eye_handle_);
         Release(r, head_handle_);
@@ -434,13 +471,13 @@ private:
         Object *head{}, *model{};
         for (auto* avatar : avatars) {
             if (!Alive(r, avatar)) continue;
-            if (settings.auto_position) {
+            if (settings.auto_position && !head) {
                 auto* agent = r.Invoke(bone_agent_, avatar);
                 auto* candidate = agent ? r.Invoke(head_root_, agent) : nullptr;
                 if (Alive(r, candidate)) head = candidate;
             }
-            if (!settings.hide_model) model = r.Invoke(render_agent_, avatar);
-            if (head || model) break;
+            if (!settings.hide_model && !model) model = r.Invoke(render_agent_, avatar);
+            if ((!settings.auto_position || head) && (settings.hide_model || model)) break;
         }
         if (Target(r, model_handle_) != model) {
             RestoreModelFade(r);
@@ -477,7 +514,7 @@ private:
     Override<float> fade_override_;
     std::int32_t camera_fade_layer_{};
     int avatar_options_{-1};
-    bool writing_fade_{};
+    bool writing_fade_{}, effects_active_{};
     const Method *bone_agent_{}, *head_root_{};
     Handle head_handle_{}, left_eye_handle_{}, right_eye_handle_{};
     std::uint64_t head_revision_{};

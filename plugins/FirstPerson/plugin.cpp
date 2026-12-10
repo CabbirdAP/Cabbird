@@ -72,6 +72,7 @@ struct Context {
     firstperson::CameraRuntime camera;
     Clock::time_point next_hook_attempt{}, next_fade_attempt{}, idle_since{};
     std::uint64_t applied_frames{}, observed_frames{}; // Game domain only.
+    std::uint32_t idle_frames{};
     std::atomic_uint64_t camera_callbacks{}, game_callbacks{}, identity_mismatches{};
     std::atomic_uint32_t runtime_status{};
     std::atomic<firstperson::ApplyResult> last_apply{firstperson::ApplyResult::NoCamera};
@@ -103,9 +104,10 @@ struct CameraWork { Context& context; Object* brain; };
 CabbirdStatusV1 CABBIRD_CALL ApplyAfterCameraState(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& work = *static_cast<CameraWork*>(raw);
     auto& c = work.context;
+    std::optional<Runtime> runtime;
     try {
         c.game_callbacks.fetch_add(1, std::memory_order_relaxed);
-        Runtime r(*api, &c.cache);
+        auto& r = runtime.emplace(*api, &c.cache);
         auto* camera = c.camera.OutputCamera(r, work.brain);
         const auto result = c.camera.Apply(r, c.game_settings, c.player, camera);
         c.last_apply.store(result);
@@ -126,20 +128,24 @@ CabbirdStatusV1 CABBIRD_CALL ApplyAfterCameraState(void* raw, const CabbirdIl2Cp
                 const auto message = c.text.Text("log.applied", "First Person: main camera override applied after native camera state submission");
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
             }
-            if (c.applied_frames >= 5 && !c.game_settings.hide_model && !c.visibility_state_logged.exchange(true) && c.core && c.core->log) {
-                const auto state = c.camera.ReadModelVisibility(r);
-                const auto camera_opacity = std::to_string(state.camera), combined = std::to_string(state.combined);
-                const auto message = Format(c.text, "log.visibility_state",
-                    "First Person: controlled render opacity: camera={0}, combined={1}", {camera_opacity, combined});
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+            if (c.applied_frames >= 5 && !c.game_settings.hide_model && !c.visibility_state_logged.load() && c.core && c.core->log) {
+                if (const auto state = c.camera.ReadModelVisibility(r)) {
+                    const auto camera_opacity = std::to_string(state->camera), combined = std::to_string(state->combined);
+                    const auto message = Format(c.text, "log.visibility_state",
+                        "First Person: controlled render opacity: camera={0}, combined={1}", {camera_opacity, combined});
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+                    c.visibility_state_logged.store(true);
+                }
             }
         }
         return Ok();
     } catch (const std::exception& error) {
+        if (runtime) { try { c.camera.Restore(*runtime); } catch (...) {} }
         c.issue.store(Issue::Runtime);
         LogDetail(c, c.runtime_logged, error.what());
         return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
     } catch (...) {
+        if (runtime) { try { c.camera.Restore(*runtime); } catch (...) {} }
         c.issue.store(Issue::Runtime);
         LogOnce(c, c.runtime_logged, "log.runtime", "First Person: camera update or restoration failed");
         return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
@@ -234,6 +240,7 @@ CabbirdStatusV1 ReleaseHook(Context& c) {
     }
     active.store(nullptr, std::memory_order_release);
     c.next_hook_attempt = c.next_fade_attempt = c.idle_since = {};
+    c.idle_frames = 0;
     c.visibility_unavailable.store(false);
     return Ok();
 }
@@ -316,8 +323,9 @@ void InstallVisibilityHook(Context& c, Runtime& r) {
 
 CabbirdStatusV1 CABBIRD_CALL Frame(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
+    std::optional<Runtime> runtime;
     try {
-        Runtime r(*api, &c.cache);
+        auto& r = runtime.emplace(*api, &c.cache);
         if (!c.enabled.load()) { c.camera.Restore(r); c.issue.store(Issue::None); return Ok(); }
         c.camera.Prepare(r);
         c.camera.BeginFrame(r, c.player, c.transforms, c.game_settings);
@@ -335,6 +343,14 @@ CabbirdStatusV1 CABBIRD_CALL Frame(void* raw, const CabbirdIl2CppApiV2* api) noe
         if (!PlayerValid(ReadPlayer(c.player)) || c.applied_frames != c.observed_frames || c.idle_since == Clock::time_point{}) {
             c.observed_frames = c.applied_frames;
             c.idle_since = now;
+            c.idle_frames = 0;
+        } else if (c.applied_frames != 0) {
+            if (c.idle_frames < 2) ++c.idle_frames;
+            if (c.idle_frames == 2) {
+                c.camera.RestoreEffects(r);
+                ++c.idle_frames;
+            }
+            c.issue.store(Issue::None);
         } else if (now - c.idle_since >= std::chrono::seconds(3)) {
             c.issue.store(Issue::NoCameraUpdate);
             c.camera.RestoreEffects(r);
@@ -352,10 +368,12 @@ CabbirdStatusV1 CABBIRD_CALL Frame(void* raw, const CabbirdIl2CppApiV2* api) noe
         }
         return Ok();
     } catch (const std::exception& error) {
+        if (runtime) { try { c.camera.Restore(*runtime); } catch (...) {} }
         c.issue.store(Issue::Bindings);
         LogDetail(c, c.runtime_logged, error.what());
         return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
     } catch (...) {
+        if (runtime) { try { c.camera.Restore(*runtime); } catch (...) {} }
         c.issue.store(Issue::Bindings);
         LogOnce(c, c.runtime_logged, "log.bindings", "First Person: required runtime camera methods are unavailable");
         return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
@@ -376,9 +394,10 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.running.store(false);
+        const bool holds_released = c.hotkeys.ReleaseHolds();
         c.enabled.store(false);
-        if (!c.hotkeys.ReleaseHolds()) return Status(CABBIRD_STATUS_V1_FAILED);
-        return c.il2cpp->with_runtime_v2(c.il2cpp->user, Restore, &c);
+        const auto status = c.il2cpp->with_runtime_v2(c.il2cpp->user, Restore, &c);
+        return holds_released ? status : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 void CABBIRD_CALL Update(void* raw, double) noexcept {
@@ -482,6 +501,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             std::atomic_bool logged{};
             LogOnce(*c, logged, "log.settings", "First Person: invalid saved settings; using defaults");
         }
+        c->enabled.store(c->settings.enabled != 0);
         auto* context = c.get();
         status = c->hotkeys.Bind(host, c->text, {{"enabled", "settings.enabled", "First-person view",
             [context] { std::scoped_lock lock(context->settings_mutex); return context->settings.enabled != 0; },
@@ -541,7 +561,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor) || descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("cabbird.first-person"), StringView("First Person"), StringView("Cabbird"), StringView("1.1.5"),
+        StringView("cabbird.first-person"), StringView("First Person"), StringView("Cabbird"), StringView("1.0.0"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

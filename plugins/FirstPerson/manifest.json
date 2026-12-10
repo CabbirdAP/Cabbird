@@ -5,7 +5,7 @@
   "description": "First-person camera with automatic eye positioning for each character, manual eye height, forward offset and field of view, optional model hiding, and automatic restoration when disabled.",
   "author": "Cabbird",
   "license": "AGPL-3.0-only",
-  "version": "1.1.5",
+  "version": "1.0.0",
   "entry": "plugin.dll",
   "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
   "games": ["ap"],
