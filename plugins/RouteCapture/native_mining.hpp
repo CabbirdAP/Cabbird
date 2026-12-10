@@ -188,8 +188,9 @@ private:
         return row && Get<std::int32_t>(r, row, "id", "System.Int32") == id ? row : nullptr;
     }
     bool Wanted(Runtime& r, std::int32_t spawner) {
-        const auto [found, added] = ores_.try_emplace(spawner, -1);
-        if (added) found->second = OreOf(r, spawner);
+        auto found = ores_.find(spawner);
+        // Kept only once the game has answered: a failed read is no answer.
+        if (found == ores_.end()) found = ores_.emplace(spawner, OreOf(r, spawner)).first;
         return found->second >= 0 && (wanted_ >> found->second & 1u);
     }
     // Index into kOres (kOtherOre when not listed there), -1 when the spawner is not a pickaxe deposit.

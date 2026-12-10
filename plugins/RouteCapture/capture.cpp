@@ -153,7 +153,7 @@ Json Schema() {
         {"scanGapSeconds", NumberSchema(0.2, 10)}, {"scanBatch", IntegerSchema(1, 32)},
         {"captureLimit", IntegerSchema(0, 9999)}, {"releaseCaught", ToggleSchema()},
         {"craftQuick", ToggleSchema()}, {"craftItem", IntegerSchema(0, 99999999)},
-        {"dualMap", ToggleSchema()}, {"mineMap", IntegerSchema(0, 101)},
+        {"dualMap", ToggleSchema()}, {"mineMap", {{"type", "integer"}, {"enum", {0, kRotation[0], kRotation[1]}}}},
         {"mineOres", IntegerSchema(0, route_capture::kAllOres)}, {"minePause", IntegerSchema(0, 10)},
         {"mapTrip", IntegerSchema(10, 120)},
         {"mineSettle", IntegerSchema(1, 30)}, {"mineTimeout", IntegerSchema(30, 300)}, {"mineArrive", ToggleSchema()},
@@ -902,6 +902,14 @@ void DamageNumbers(Context& c, native::Runtime& r, bool hide) {
     c.damage_shown.reset();
 }
 
+// Mining ends here without going back; what it had counted so far goes with it.
+void ResetMining(Context& c) noexcept {
+    c.mining.Cancel();
+    c.mining_active = c.mining_target = c.mining_returning = c.mining_manual = c.mining_scan = c.mine_rest = false;
+    c.mined = c.unmined = 0;
+    c.bag_before.reset();
+}
+
 void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r) {
     c.stop_pending = true;
     c.running = false;
@@ -915,8 +923,7 @@ void StopCapture(Context& c, const azur::Managed& m, native::Runtime& r) {
         c.task_active = c.task_retry = c.task_waiting = false;
     }
     attempt([&] { azur::Require(c.engine.Stop(r, c.s), "Capture settlement or refund is still pending"); });
-    c.mining.Cancel();
-    c.mining_active = c.mining_target = c.mining_returning = c.mining_manual = c.mining_scan = false;
+    ResetMining(c);
     attempt([&] { azur::Require(c.toasts.Stop(), "Native toast restoration failed"); });
     attempt([&] { azur::Require(c.rewards.Stop(), "Native reward window restoration failed"); });
     attempt([&] { DamageNumbers(c, r, false); });
@@ -1289,14 +1296,14 @@ void StartJourney(Context& c, const azur::Managed& m, native::Runtime& r, std::i
     Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": going to map " + std::to_string(map));
 }
 
-void AskForMap(Context& c, const azur::Managed& m, Clock::time_point now) {
+void AskForMap(Context& c, native::Runtime& r, Clock::time_point now) {
     ++c.journey.tries;
     c.journey.asked = now;
-    try { route_capture::RequestMap(m, c.journey.target); }
+    try { route_capture::RequestMap(r, c.journey.target); }
     catch (const std::exception& error) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what()); }
 }
 
-void JourneyTick(Context& c, const azur::Managed& m, native::Runtime& r, std::int32_t world, Clock::time_point now) {
+void JourneyTick(Context& c, native::Runtime& r, std::int32_t world, Clock::time_point now) {
     auto& journey = c.journey;
     c.local.phase = "travel";
     c.local.status = c.w.Format("status.travel_map", "Going to {0}", {MapName(c, journey.target)});
@@ -1304,7 +1311,7 @@ void JourneyTick(Context& c, const azur::Managed& m, native::Runtime& r, std::in
         // Everything the engine holds on this map is settled before leaving it.
         if (c.ground.Active() || !c.engine.Stop(r, c.s)) return;
         journey.requested = true;
-        AskForMap(c, m, now);
+        AskForMap(c, r, now);
         return;
     }
     bool ready{};
@@ -1313,7 +1320,7 @@ void JourneyTick(Context& c, const azur::Managed& m, native::Runtime& r, std::in
     if (!ready || world == journey.target) journey.leaving = true;
     // Still on the old map and nothing loads: the game turned the request down (in battle, for example).
     if (!journey.leaving && journey.tries < kTransferTries && now - journey.asked >= kTransferRetry) {
-        AskForMap(c, m, now);
+        AskForMap(c, r, now);
         return;
     }
     ready = ready && world == journey.target;
@@ -1341,7 +1348,7 @@ void JourneyTick(Context& c, const azur::Managed& m, native::Runtime& r, std::in
 // Between rounds: waits for the next one, mines meanwhile and changes maps. False when a round can run.
 bool WaitTick(Context& c, const azur::Managed& m, native::Runtime& r, std::int32_t world, Clock::time_point now) {
     if (c.journey.target) {
-        JourneyTick(c, m, r, world, now);
+        JourneyTick(c, r, world, now);
         return true;
     }
     if (!c.plan.home && c.s.dualMap && SpotLike(Mode(c)) && Transferable(world) && StopCount(c.s, world) == 0)
@@ -1637,6 +1644,8 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         const azur::Runtime runtime(api->v1);
         const azur::Managed m(runtime);
         const auto now = Clock::now();
+        // Before any stop: a map change still under way would keep the plan of the rounds.
+        if (!c.enabled.load() || c.cancel_task.load()) c.journey = {};
         if (c.stop_pending) StopCapture(c, m, r);
         const auto recording = c.record_requests.exchange(0);
         const bool cancelled = c.cancel_task.exchange(false);
@@ -1645,7 +1654,6 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         }
         if ((mode_changed && (c.running || c.task_active)) || cancelled) StopCapture(c, m, r);
         if (mode_changed) { c.round_wait_until = {}; c.plan = {}; c.journey = {}; c.engine.Resume(); }
-        if (!c.enabled.load()) c.journey = {};
         if (c.journey.target && now >= c.journey.deadline) {
             const auto map = MapName(c, c.journey.target);
             const bool mining = c.journey.mining;
@@ -1713,8 +1721,7 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
                 c.round_wait_until = {};
                 if (!c.journey.target) c.plan.home = 0;
                 c.goto_pending = c.goto_again = c.arrived = c.kill_switch = false;
-                c.mining.Cancel();
-                c.mining_active = c.mining_target = c.mining_returning = c.mining_manual = c.mining_scan = false;
+                ResetMining(c);
                 if (c.task_active) { c.automation.Cancel(); FinishTaskClock(c); c.task_active = c.task_waiting = c.task_retry = false; }
                 if (c.ground.Bound()) c.ground.Cancel(m, c.hold);
                 if (c.running) c.next_tick = now + 3s;
@@ -1896,6 +1903,7 @@ CabbirdStatusV1 CABBIRD_CALL CleanupWork(void* raw, const CabbirdIl2CppApiV2* ap
         native::Runtime r(*api, &c.native_cache);
         const azur::Runtime runtime(api->v1);
         const azur::Managed m(runtime);
+        c.journey = {};
         StopCapture(c, m, r);
         c.screen.retry = {};
         SyncScreen(c, m, false, Clock::now());

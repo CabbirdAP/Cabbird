@@ -1,26 +1,25 @@
 #pragma once
-#include "azur/managed.hpp"
+#include "cabbird/plugin_support/native_runtime.hpp"
 #include <cstdint>
 #include <string>
 
 // The game's own transfer to another map (the same request MapMarkers makes for a marker of another map).
 namespace route_capture {
 // Asks the server once; the map loads afterwards. Throws when the request could not be made.
-inline void RequestMap(const azur::Managed& m, std::int32_t city) {
-    const auto& runtime = m.Context();
-    auto* world = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
-    const auto* center = world ? runtime.FindMethod(world, "get_proxyCenter", 0) : nullptr;
-    auto* proxy = center ? m.Call(center) : nullptr;
-    azur::Require(proxy != nullptr, "The map transfer is unavailable");
-    auto* births = runtime.FindClassAnyImage("Azur.Gameplay.Table", "TDWorldBorthposTable");
-    const auto* query = births ? runtime.FindMethod(births, "QueryCityBirthPos", 2) : nullptr;
-    const auto* request = runtime.FindMethod(m.Api().il2cpp_object_get_class(proxy), "RequestTransfer", 8);
-    azur::Require(query != nullptr && request != nullptr, "The map transfer is unavailable");
+inline void RequestMap(cabbird::plugins::native::Runtime& r, std::int32_t city) {
+    constexpr auto kProxy = "Azur.Gameplay.World.Proxy.ProxyManager";
+    constexpr auto kInt = "System.Int32", kBool = "System.Boolean";
+    const auto* center = r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_proxyCenter", kProxy, {}, true);
+    const auto* query = r.Method("Azur.Gameplay.Table.TDWorldBorthposTable", "QueryCityBirthPos", kBool, {kInt, "System.Int32&"}, true);
+    const auto* request = r.Method(kProxy, "RequestTransfer", "System.Void",
+        {kInt, kInt, "Azur.Gameplay.World.Proxy.ETranslateLoadingType", kBool, kBool, kInt, kInt, "Azur.Gameplay.Core.Net.OnNetMsgCallback"});
+    auto* proxy = r.Invoke(center);
+    cabbird::plugins::native::Require(proxy != nullptr, "The map transfer is unavailable");
     std::int32_t point{};
-    m.Call(query, nullptr, {&city, &point});
-    azur::Require(point != 0, "Map " + std::to_string(city) + " has no arrival point");
+    const bool found = r.Value<bool>(r.Invoke(query, nullptr, {&city, &point}));
+    cabbird::plugins::native::Require(found && point != 0, "Map " + std::to_string(city) + " has no arrival point");
     std::int32_t loading{}, zero{};
     bool no{};
-    m.Call(request, proxy, {&city, &point, &loading, &no, &no, &zero, &zero, nullptr});
+    r.Invoke(request, proxy, {&city, &point, &loading, &no, &no, &zero, &zero, nullptr});
 }
 }

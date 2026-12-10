@@ -55,6 +55,7 @@ class Engine final {
         Clock::time_point settle_until{}, next_submit{}, finish_at{}, landed{}, retry_at{};
         bool release_done{}, craft_done{}, activity{}, reached{};
         int tries{}, kills{};                  // teleports to the current stop; kills this round
+        int settle{};                          // seconds the current stop is given to load
         std::map<std::string, int> killed;     // kills this round by kibo name
     };
 public:
@@ -114,7 +115,7 @@ public:
         if (!Stop(r, settings)) return false;
         Resume(); history_ = Json::array(); logs_ = Json::array(); mine_logs_ = Json::array(); teleport_log_ = Json::array();
         attempts_total_ = caught_total_ = failed_total_ = kill_total_ = teleport_total_ = 0; last_error_.clear(); kill_names_.clear();
-        dex_.clear(); empty_stops_.clear(); rows_.clear(); rows_started_ = {}; return true;
+        dex_.clear(); empty_stops_.clear(); rows_.clear(); rows_started_ = {}; fresh_ = false; fresh_until_ = {}; return true;
     }
     [[nodiscard]] bool RewardMuting(Clock::time_point now) const noexcept { return upkeep_.Muting(now); }
     // Log lines added since the last call, for the host log.
@@ -124,7 +125,7 @@ public:
     // For the error log: what it means and the message of the code, if any.
     std::vector<std::pair<std::string, std::string>> TakeProblems() { return std::exchange(problems_, {}); }
     void Refresh(Runtime& r) { ResetScan(r); rows_.clear(); rows_started_ = {}; next_scan_ = {}; next_cards_ = {}; dex_.clear(); }
-    void Enabled() noexcept { check_storage_ = true; run_caught_ = 0; upkeep_.Restart(); }
+    void Enabled() noexcept { check_storage_ = true; run_caught_ = 0; fresh_ = false; fresh_until_ = {}; upkeep_.Restart(); }
     // On another map now: the first stop there has to be reached, and an empty look at it does not count.
     void MapChanged(int seconds) noexcept { fresh_ = true; fresh_limit_ = seconds; fresh_until_ = {}; }
     void TaskFinished(std::chrono::duration<double> elapsed) {
@@ -724,7 +725,8 @@ private:
             // Kibo load after landing: only a scan begun after the landing time may kill or capture them.
             const auto land=std::chrono::duration<float>(std::clamp(s.spotLandSeconds,0.f,15.f));
             round.phase=Round::Settle;round.landed=now+std::chrono::duration_cast<Clock::duration>(land);
-            round.settle_until=std::max(now+std::chrono::seconds(fresh?std::max(s.spotSettleSeconds,kFreshSettle):s.spotSettleSeconds),round.landed+std::chrono::seconds(1));
+            round.settle=fresh?std::max(s.spotSettleSeconds,kFreshSettle):s.spotSettleSeconds;
+            round.settle_until=std::max(now+std::chrono::seconds(round.settle),round.landed+std::chrono::seconds(1));
             round.activity=false;next_scan_={};
         }
         if(scan_)return "busy|"+T("lua.message_084","Scanning nearby kibo");
@@ -762,7 +764,7 @@ private:
             }
         }
         if(now<round.settle_until||!landed)return "busy|"+F("lua.message_092","Loading stop {0} ({1}s)",{number,std::to_string(std::max<std::int64_t>(0,std::chrono::duration_cast<std::chrono::seconds>(round.settle_until-now).count()))});
-        if(!round.activity)Note(F("log.spot_empty","Stop {0} had no listed kibo after {1} s; skipped",{number,std::to_string(s.spotSettleSeconds)}));
+        if(!round.activity)Note(F("log.spot_empty","Stop {0} had no listed kibo after {1} s; skipped",{number,std::to_string(round.settle)}));
         if(round.activity)empty_stops_[key]=0;else if(!fresh_)++empty_stops_[key];
         return NextStop(round);
     }
