@@ -26,6 +26,8 @@ public:
             "Exploration movement services are unavailable");
     }
     bool Running() const noexcept { return running_; }
+    // The host skips Tick while the scene is unreadable: freeze the timers so the target is not timed out meanwhile
+    void Suspend() noexcept { if (running_) Pause(GetTickCount64()); }
     bool Busy() const noexcept { return running_ || hold_.id || attackPending_; }
     bool Owned() const noexcept {
         return hold_.id || errorSet_.value || !ownedErrors_.empty() || reply_.Active() || aura_.Owned() || !quitOptions_.empty() || !exitPages_.empty();
@@ -232,7 +234,9 @@ private:
         for (const auto ref : units_) if (auto* unit = Unit(a, ref); unit && a.Boolean(a.Get(unit, "isRunning"))) a.Call(manager, "TryStopPlayable", {unit});
     }
     void Finish(Access& a, bool success, ULONGLONG now, std::string_view reason = {}) {
-        if (success) { ++done_; error_.clear(); } else { ++skipped_; error_ = reason; Leave(a); }
+        // Quit first: if that throws, the retry finishes this target again instead of from a half-updated state
+        if (!success) Leave(a);
+        if (success) { ++done_; error_.clear(); } else { ++skipped_; error_ = reason; }
         finished_ = true; reply_.Reset(a.r); attackPending_ = false;
         state_ = State::Cool; waitAt_ = now + static_cast<ULONGLONG>(options_.delay * 1000);
     }

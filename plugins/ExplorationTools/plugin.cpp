@@ -272,7 +272,8 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
             // A kibo transformation or a short load leaves the player or map unreadable for a moment: the run
             // pauses itself and goes on once the scene is back, and still stops if the world changed meanwhile.
             const bool holdRun = c.explorer.Running() && !stop;
-            if (!holdRun && (c.explorer.Running() || c.explorer.Owned())) c.explorer.Stop(access, true);
+            if (holdRun) c.explorer.Suspend();
+            else if (c.explorer.Running() || c.explorer.Owned()) c.explorer.Stop(access, true);
             // A long teleport can leave the map briefly unprepared (or the player briefly unreadable):
             // pause automatic collection and resume when the scene is back instead of silently ending the run.
             if (c.farm.Running() && !stop) Require(c.farm.Suspend(access), "Collection could not be paused while the scene was unavailable");
