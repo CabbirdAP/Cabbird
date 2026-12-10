@@ -1237,6 +1237,11 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
                 RuntimeFailure(c, error.what(), now);
                 return Ok();
             }
+            if (c.next_bind != Clock::time_point{}) {
+                c.next_bind = {};
+                c.local.error.clear();
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "RouteCapture: movement metadata binding recovered");
+            }
         }
         if (c.ground.Active()) {
             try { c.ground.Tick(m, c.mover, c.hold); }
