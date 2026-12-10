@@ -61,6 +61,25 @@ void DrawWork(Context& c, const Json& snap) {
     const auto picked = [&](int pick) { return std::find(s.workPicks.begin(), s.workPicks.end(), pick) != s.workPicks.end(); };
     constexpr std::size_t kShown = 6, kAway = 3;  // the best of each job on this map and on others
     if (running) Wrapped(c, c.w.Text("work.stop_first", "Stop capturing before changing the ticks"));
+    // One click for every job: the best kibo here, in place of the ticks so far.
+    bool automatic{};
+    if (Button(c, c.w.Text("work.auto", "One-click setup: the best kibo of every job") + "##work-auto", !running && c.shown.world_ready)) {
+        s.workPicks = route_capture::BestPicks(c.work, maps, s.skipBoss != 0, world, s.workMinScore, kMaximumSpots, kMaximumWorkPicks);
+        automatic = true;
+        c.work_without.clear();
+        for (const auto& row : c.work) {
+            if (std::find(c.work_without.begin(), c.work_without.end(), row.job) != c.work_without.end() ||
+                std::any_of(s.workPicks.begin(), s.workPicks.end(), [&](int pick) { return pick / route_capture::kWorkPickStep == row.job; }))
+                continue;
+            c.work_without.push_back(row.job);
+        }
+    }
+    Wrapped(c, c.w.Text("work.auto_hint", "Replaces the ticks: the T0 of each job, or its T1 where it has no T0"));
+    if (!c.work_without.empty()) {
+        std::string names;
+        for (const auto without : c.work_without) names += (names.empty() ? "" : ", ") + JobName(c.text, without);
+        Wrapped(c, c.w.Format("work.auto_without", "No good kibo here for: {0}", {names}));
+    }
     // One job at a time, with the number of ticked kibo of each.
     std::vector<int> jobs;
     for (const auto& row : c.work)
@@ -150,7 +169,10 @@ void DrawWork(Context& c, const Json& snap) {
     if (scroll) c.ui->end_child(c.ui->user);
     if (s.skipBoss) Wrapped(c, c.w.Text("work.skip_boss", "\"Never capture bosses\" is on in the settings, so boss points are left out"));
     Wrapped(c, c.w.Text("work.big", "Large and huge kibo cannot be posted to every building: first-level workshops take small and medium ones"));
-    if (picks != s.workPicks) PlanWork(c);
+    if (picks != s.workPicks) {
+        PlanWork(c);
+        if (!automatic) c.work_without.clear();  // ticked by hand since
+    }
     std::string stops;
     for (const auto map : maps)
         stops += (stops.empty() ? "" : ", ") + MapName(c, map) + " " + std::to_string(StopCount(s, map));

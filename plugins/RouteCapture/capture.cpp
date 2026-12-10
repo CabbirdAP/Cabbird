@@ -408,6 +408,7 @@ struct Context {
     // Render-owned.
     int work_all{};
     int work_job{};  // the job shown in the work kibo tab
+    std::vector<int> work_without{};  // the jobs the one-click choice found nothing for
     Settings settings;
     View shown;
     bool enabled_ui{};

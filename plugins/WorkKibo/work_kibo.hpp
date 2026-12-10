@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -64,5 +65,33 @@ inline std::vector<WorkKibo> LoadWorkKibo(const azur::KiboCatalog& catalog) {
         return a.high != b.high ? a.high > b.high : a.low > b.low;
     });
     return rows;
+}
+
+// The one-click choice: of every job its T0 kibo of these maps, or its T1 kibo when it has no T0 there, leaving
+// out those that cannot reach the score. The T0 come first, for a kibo whose points no longer fit the route is
+// left out. `rows` are as loaded: by job, the best first.
+inline std::vector<int> BestPicks(const std::vector<WorkKibo>& rows, const std::vector<std::int32_t>& maps, bool without_bosses,
+                                  int world, int minimum, std::size_t maximum_stops, std::size_t maximum_picks) {
+    const auto stops = [&](const WorkKibo& row) {
+        std::size_t count{};
+        for (const auto map : maps) count += static_cast<std::size_t>(row.Points(map, without_bosses));
+        return count;
+    };
+    std::map<int, int> best;  // by job
+    for (const auto& row : rows)
+        if (row.Tier() < 2 && row.High(world) >= minimum && stops(row)) best.emplace(row.job, row.Tier());
+    std::vector<int> picks;
+    std::set<int> species;  // already on the route: a kibo of two jobs has its points once
+    std::size_t total{};
+    for (int tier{}; tier < 2; ++tier)
+        for (const auto& row : rows) {
+            if (row.Tier() != tier || row.High(world) < minimum || !stops(row) || best[row.job] != tier) continue;
+            const auto more = species.contains(row.species) ? 0 : stops(row);
+            if (total + more > maximum_stops || picks.size() >= maximum_picks) continue;
+            total += more;
+            species.insert(row.species);
+            picks.push_back(row.Pick());
+        }
+    return picks;
 }
 }
