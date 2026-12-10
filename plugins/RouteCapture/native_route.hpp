@@ -92,7 +92,7 @@ public:
             if (drained) flights_.clear();
             else std::erase_if(flights_,[&](const Flight& flight){return flight.verifying||!transactions_.Has(flight.token);});
             ResetScan(r); rows_.clear(); rows_started_ = {}; live_points_.clear(); points_.clear(); target_.reset(); point_target_.reset(); kill_.reset(); kill_queue_.clear();
-            visited_.clear(); visited_points_.clear(); attempts_.clear(); dex_.clear(); round_.reset(); round_started_ = {};
+            visited_.clear(); visited_points_.clear(); attempts_.clear();chases_.clear(); dex_.clear(); round_.reset(); round_started_ = {};
             teleport_log_ = Json::array(); wait_pending_ = wait_reached_ = false; world_ = world; next_scan_ = {};
             linger_until_ = {}; daily_stop_ = false;
         }
@@ -118,7 +118,7 @@ public:
         return drained && !aura_.Owned();
     }
     void Resume() {
-        visited_.clear(); visited_points_.clear(); attempts_.clear(); round_.reset(); round_started_ = {};
+        visited_.clear(); visited_points_.clear(); attempts_.clear();chases_.clear(); round_.reset(); round_started_ = {};
         wait_pending_ = wait_reached_ = false; target_.reset(); point_target_.reset(); kill_.reset(); kill_queue_.clear();
         next_capture_ = next_teleport_ = {}; next_scan_ = {}; linger_until_ = {}; daily_stop_ = false;
     }
@@ -501,7 +501,8 @@ private:
         (compatibility_.blockedConfigId&&row.configId==static_cast<int>(compatibility_.blockedConfigId));}
     static bool DexEligible(const Row& row,const Settings& s){return row.specialType||row.dex>=0||(s.allowUnknown&&row.petId>0&&row.catchable);}
     static bool RecordOnly(const Row& row,const Settings& s){return row.specialType&&(s.skipSpecial||(s.skipSpecialTypes&&row.specialType<=5&&
-        (!s.specialMask||(s.specialMask&(1U<<(row.specialType-1))))));}
+        // BossKibo's mask holds the types it does not capture: 0 captures them all.
+        ((!route_capture::kBossKibo&&!s.specialMask)||(s.specialMask&(1U<<(row.specialType-1))))));}
     std::string Special(int kind)const {
         switch(kind){
         case 1:return T("special.colorful","Color variant");case 2:return T("special.shiny","Shiny");
@@ -851,7 +852,11 @@ private:
             if(std::any_of(flights_.begin(),flights_.end(),[&](const Flight& flight){return flight.row.uuid==row.uuid;}))continue;
             if(now<round.next_submit||flights_.size()>=8||(!s.spotBatch&&!flights_.empty()))continue;
             if constexpr(route_capture::kBossKibo){
-                if(row.distance>radius){round.activity=true;return Travel(row.position,now,s.tpDelay);}
+                if(row.distance>radius){
+                    // A boss or special out of reach: followed for as many teleports as a route stop gets.
+                    if(++chases_[row.uuid]>std::clamp(s.tpRetries,1,100)){visited_.insert(row.uuid);continue;}
+                    round.activity=true;return Travel(row.position,now,s.tpDelay);
+                }
                 if(BossRow(row,s)&&!row.catchable&&s.weakenBoss){
                     kill_=Kill{row,world_,0,true};round.activity=true;
                     return "busy|"+T("lua.message_153","Boss is not catchable; weakening");
@@ -892,7 +897,7 @@ private:
             Note(summary.empty()?F("log.round_kills_none","{0} listed kibo killed this round",{std::to_string(round_->kills)}):
                 F("log.round_kills","{0} listed kibo killed this round: {1}",{std::to_string(round_->kills),summary}));
         }
-        round_.reset();round_started_={};visited_.clear();visited_points_.clear();attempts_.clear();wait_pending_=wait_reached_=false;
+        round_.reset();round_started_={};visited_.clear();visited_points_.clear();attempts_.clear();chases_.clear();wait_pending_=wait_reached_=false;
         if(forced<0)Note(F("log.round_done","Round finished; next round in {0} s",{std::to_string(seconds)}));
         return "wait|"+std::to_string(seconds)+"|"+(forced>=0?
             T("lua.message_137","No listed stops found; retrying in 60 seconds"):
@@ -920,6 +925,7 @@ private:
     std::optional<Round> round_;
     std::vector<Flight> flights_;std::uint64_t next_token_{};
     std::set<std::uint64_t> visited_;std::set<int> visited_points_;std::map<std::uint64_t,int> attempts_;
+    std::map<std::uint64_t,int> chases_;  // BossKibo: teleports after a boss or special that is out of reach
     std::map<std::string,int> empty_stops_,kill_names_;std::set<std::pair<int,std::uint64_t>> recorded_;std::map<int,int> dex_;
     std::map<int,std::vector<std::string>> aliases_;bool aliases_ready_{};
     std::vector<int> localized_species_;std::size_t localized_index_{};

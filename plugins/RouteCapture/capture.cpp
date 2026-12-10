@@ -2147,7 +2147,8 @@ void DrawHeader(Context& c, const Json& snap) {
     } else if (Button(c, c.w.Text("button.start", "Start") + "##run", blocked.empty())) {
         c.enabled_ui = true;
     }
-    if (v.running && !v.status.empty()) {
+    // BossKibo: the status of the last pass stays after the run ends; a stop clears it.
+    if ((v.running || route_capture::kBossKibo) && !v.status.empty()) {
         if (width >= 460) SameLine(c);
         Wrapped(c, v.status);
     }
