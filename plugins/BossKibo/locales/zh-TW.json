@@ -3,7 +3,7 @@
   "locale": "zh-TW",
   "messages": {
     "hotkeys.unavailable": "此快捷鍵無法使用，請改用其他組合",
-    "plugin.description": "首領巡迴：依次傳送到兩張大地圖的每個首領刷新點，捕捉閃光、異色和星彩首領，擊殺其餘首領，按設定的輪數重複",
+    "plugin.description": "首領巡迴：依次傳送到兩張大地圖的每個首領重生點，捕捉閃光、異色和星彩首領，擊殺其餘首領，按設定的輪數重複",
     "window.title": "首領巡迴",
     "points.empty": "目錄裡沒有這張地圖的奇波重生點",
     "status.arrived": "已到達目標點",
@@ -188,7 +188,7 @@
     "automation.crafted": "星結卡製作完成",
     "automation.released": "奇波放生完成",
     "automation.failed": "自動化失敗（錯誤 {0}），60 秒後重試",
-    "mining.failed": "挖礦不可用，請看「記錄」分頁的報錯日誌",
+    "mining.failed": "挖礦不可用，請看「記錄」分頁的錯誤日誌",
     "mode.list": "名單",
     "mode.spot_capture": "定點捕捉",
     "mode.spot_kill": "定點擊殺",
@@ -264,7 +264,7 @@
     "hotkeys.unbound": "未綁定",
     "hotkeys.key-code": "按鍵 {0}",
     "hotkeys.mouse": "滑鼠 {0}",
-    "error.runtime": "捕捉暫不可用，請看「記錄」分頁的報錯日誌",
+    "error.runtime": "捕捉暫不可用，請看「記錄」分頁的錯誤日誌",
     "status.round_finished": "本輪已結束，等待重生",
     "set.hide_damage_text": "捕捉時隱藏傷害數字",
     "set.release_caught": "放生本次捕捉的普通奇波",
@@ -353,8 +353,8 @@
     "map.arrive_hint": "沒到就一直重傳（最久到上面的換圖秒數），到點後多等奇波載入，沒看到奇波也不算空站",
     "tab.mining": "挖礦",
     "group.mine_travel": "換圖",
-    "records.problems": "報錯日誌（{0}）",
-    "records.no_problems": "開遊戲到現在沒有報錯",
+    "records.problems": "錯誤日誌（{0}）",
+    "records.no_problems": "開遊戲到現在沒有錯誤",
     "records.problem_detail": "　　原始訊息（回報用）：{0}",
     "problem.teleport_again": "傳送沒成功，正在自動重試",
     "problem.character": "傳送途中換了角色，捕捉已停止",
@@ -404,8 +404,10 @@
     "boss.linger_seconds": "擊殺首領後原地等待，防止多條血首領被漏打（秒）",
     "boss.stall_seconds": "首領血量多久不下降就放棄（秒）",
     "boss.daily": "同時打地圖上的當日首領（每日隨機刷新的首領、每天一次的首領）",
-    "boss.search": "首領離開刷新點時，在多大範圍內追過去（公尺）",
+    "boss.search": "首領離開重生點時，在多大範圍內追過去（公尺）",
     "boss.live": "本圖在場首領：計畫點 {0} 個（{1} 個還在等刷新），當日首領 {2} 個，目錄外首領 {3} 個",
-    "boss.god": "巡迴時無敵（不受傷害）"
+    "boss.god": "巡迴時無敵（不受傷害）",
+    "map.halo": "夏露露村",
+    "map.number": "地圖 {0}"
   }
 }

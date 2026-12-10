@@ -119,10 +119,10 @@ struct Settings {
     int bossRounds{5};          // passes over every planned boss before stopping
     int bossKill{1};            // kill the bosses that are not special
     int bossStall{20};          // seconds a boss's HP may stay unchanged before its kill or weakening is given up
-    int bossLinger{8};
+    int bossLinger{8};          // seconds to stay at a stop after a boss kill, for the next HP bar of a multi-bar boss
     int bossSearch{80};         // metres from a stop within which a boss that wandered off is followed
-    int bossDaily{1};
-    int bossGod{1};             // the hero takes no damage while patrolling           // also visit the bosses of the day (AffixBoss, once-a-day spawns) the game lists          // seconds to stay at a stop after a boss kill, for the next HP bar of a multi-bar boss
+    int bossDaily{1};           // also visit the bosses of the day (AffixBoss, once-a-day spawns) the game lists
+    int bossGod{1};             // the hero takes no damage while patrolling
     std::vector<int> bossSkip;  // boss species left out of the plan
     // The species of the planned boss points, set at every start. Many of them spawn as ordinary
     // monsters (EEntityType KiBoMonster), so the species is what marks them as the boss of a stop.

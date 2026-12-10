@@ -94,6 +94,7 @@ public:
             ResetScan(r); rows_.clear(); rows_started_ = {}; live_points_.clear(); points_.clear(); target_.reset(); point_target_.reset(); kill_.reset(); kill_queue_.clear();
             visited_.clear(); visited_points_.clear(); attempts_.clear(); dex_.clear(); round_.reset(); round_started_ = {};
             teleport_log_ = Json::array(); wait_pending_ = wait_reached_ = false; world_ = world; next_scan_ = {};
+            linger_until_ = {}; daily_stop_ = false;
         }
         origin_ = origin; mode_ = mode; registry_ = registry;
         transactions_.Tick(r);
@@ -110,6 +111,7 @@ public:
         attempt([&] { aura_.Stop(r.Api()); });
         upkeep_.Stop(r);
         ResetScan(r); target_.reset(); point_target_.reset(); kill_.reset(); kill_queue_.clear();
+        linger_until_ = {}; daily_stop_ = false;
         if (drained) flights_.clear();
         if (!settings.resumeTimer) Resume();
         if (first) std::rethrow_exception(first);
@@ -734,7 +736,11 @@ private:
             const float left=current->hp+current->totalHp;
             if(job.left<0||left<job.left){job.left=left;job.progress=now;}
             ++job.hits;
-            if(now-job.progress>std::chrono::seconds(std::clamp(s.bossStall,5,300))){visited_.insert(job.row.uuid);kill_.reset();return "idle";}
+            if(now-job.progress>std::chrono::seconds(std::clamp(s.bossStall,5,300))){
+                // A weakened special keeps the game's HP lock until it is let go.
+                if(job.weaken)aura_.Stop(r.Api());
+                visited_.insert(job.row.uuid);kill_.reset();return "idle";
+            }
         }else if(++job.hits>(job.weaken?20:50)){visited_.insert(job.row.uuid);kill_.reset();return "idle";}
         if(Squared(origin_,current->position)>std::pow(mode_==5||mode_==6?s.spotKillRadius:s.killRadius,2))return Travel(current->position,now,s.tpDelay);
         // The boss build weakens under the game's HP lock, so a burst cannot kill the special it wants.
@@ -754,7 +760,9 @@ private:
             Round round;const double merge=std::clamp(s.spotRadius*.5,6.0,15.0);
             for(const auto& point:s.spots)if(point.scene==world_){Vec3 p{float(point.x),float(point.y),float(point.z)};
                 if(std::none_of(round.stops.begin(),round.stops.end(),[&](Vec3 prior){return Squared(p,prior)<=merge*merge;}))round.stops.push_back(p);}
-            if(round.stops.empty())return "idle|"+(route_capture::kWorkKibo?T("work.no_points","▲ The ticked work kibo do not appear on this map"):T("lua.message_070","No stops recorded; use Record current position in the Stops tab"));
+            if(round.stops.empty())return "idle|"+(route_capture::kWorkKibo?T("work.no_points","▲ The ticked work kibo do not appear on this map"):
+                route_capture::kBossKibo?T("boss.no_points","▲ No ticked boss on this map; tick them in the Bosses tab"):
+                T("lua.message_070","No stops recorded; use Record current position in the Stops tab"));
 #if defined(AZUR_BOSS_KIBO)
             // The game knows which bosses are up: the beaten ones are left out and the bosses of the day added.
             auto live=boss_live_.Stops(r,world_,round.stops,boss_points_[world_],s.bossDaily!=0,merge);

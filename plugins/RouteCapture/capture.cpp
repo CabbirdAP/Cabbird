@@ -254,6 +254,9 @@ bool Valid(const Settings& s) {
         if (family < 0 || family > 100000) return false;
     for (const auto pick : s.workPicks)
         if (pick < 1 || pick > kMaximumWorkPick) return false;
+    for (const auto* list : {&s.bossSkip, &s.bossSpecies})
+        for (const auto species : *list)
+            if (species < 1) return false;
     for (const auto* list : {&s.targets, &s.killTargets})
         for (const auto& name : *list)
             if (name.empty() || name.size() > kNameBytes) return false;
@@ -314,6 +317,7 @@ struct SettingsEdits {
     std::vector<std::pair<int Settings::*, int>> scalars;
     std::optional<std::vector<Spot>> spots, wait_points;
     std::optional<std::vector<std::string>> targets, kill_targets;
+    std::optional<std::vector<int>> boss_species;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -380,7 +384,7 @@ private:
     bool wanted_{};
 };
 
-enum class Kind { Scan, Reset, Probe, Teleport, ClearSpecial, Release, Craft, ProbeUi, ProbeRelease, Mine, ExportSpecial, LookupDex, ClearSpots, ClearWait, ClearTargets, BossStart };
+enum class Kind { Scan, Reset, Probe, Teleport, ClearSpecial, Release, Craft, ProbeUi, ProbeRelease, Mine, ExportSpecial, LookupDex, ClearSpots, ClearWait, ClearTargets };
 struct Command {
     Kind kind{};
     azur::Vec3 target{};
@@ -521,7 +525,7 @@ struct Context {
         int tries{};
         Clock::time_point started{}, asked{}, deadline{}, stable{};
     } journey;
-    bool work_planned{};  // WorkKibo: the stops of this run are planned
+    bool work_planned{};  // WorkKibo, BossKibo: the stops of this run are planned
     int slow_ticks{};
     // BossKibo: the maps whose boss round is done in the current pass.
     std::set<std::int32_t> boss_done;
@@ -1621,14 +1625,6 @@ void Snapshot(Context& c, const azur::Managed&, native::Runtime& r, std::int32_t
 void Execute(Context& c, const azur::Managed& m, native::Runtime& r, const Command& command, Clock::time_point now) {
     std::string result, error;
     switch (command.kind) {
-    case Kind::BossStart:
-        // A new run: passes count from zero and the first round starts at once.
-        c.local.boss_pass = 0;
-        c.boss_done.clear();
-        c.plan = {};
-        c.round_wait_until = {};
-        c.engine.Resume();
-        break;
     case Kind::Scan:
         c.engine.Refresh(r);
         c.next_points = {};
@@ -1712,6 +1708,8 @@ void Execute(Context& c, const azur::Managed& m, native::Runtime& r, const Comma
 
 #if defined(AZUR_WORK_KIBO)
 bool PlanRun(Context& c, std::int32_t world);  // WorkKibo/work_plan.hpp
+#elif defined(AZUR_BOSS_KIBO)
+bool BossRun(Context& c, std::int32_t world);  // BossKibo/boss_plan.hpp
 #endif
 
 CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
@@ -1851,6 +1849,8 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
         }
 #if defined(AZUR_WORK_KIBO)
         if (c.enabled.load() && !c.running && !c.journey.target && !PlanRun(c, world)) DisableCapture(c);
+#elif defined(AZUR_BOSS_KIBO)
+        if (c.enabled.load() && !c.running && !c.journey.target && !BossRun(c, world)) DisableCapture(c);
 #endif
         const bool want = c.enabled.load();
         if (want && !c.running) {
@@ -2145,10 +2145,6 @@ void DrawHeader(Context& c, const Json& snap) {
     if (c.enabled_ui) {
         if (Button(c, c.w.Text("button.stop", "Stop") + "##run")) c.enabled_ui = false;
     } else if (Button(c, c.w.Text("button.start", "Start") + "##run", blocked.empty())) {
-#if defined(AZUR_BOSS_KIBO)
-        PlanBoss(c);
-        c.outbox.push_back({Kind::BossStart});
-#endif
         c.enabled_ui = true;
     }
     if (v.running && !v.status.empty()) {
@@ -3047,6 +3043,7 @@ void ApplyDesiredEditsLocked(Context& c) {
     apply(c.settings.waitPoints, c.edits.wait_points);
     apply(c.settings.targets, c.edits.targets);
     apply(c.settings.killTargets, c.edits.kill_targets);
+    apply(c.settings.bossSpecies, c.edits.boss_species);
     if (!c.file_message.empty()) c.route_message = std::exchange(c.file_message, {});
 }
 
@@ -3222,6 +3219,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             c->settings.mode = kSpotMode;
             c->settings.purpose = c->settings.killOnFull = c->settings.skipBoss = c->settings.skipSpecial = 0;
             c->settings.skipSpecialTypes = 1;  // the special types not ticked are only recorded
+            // Not in its window: a settings file made by hand or copied from RouteCapture must not turn them on.
+            c->settings.releaseCaught = c->settings.autoRelease = c->settings.idleMine = c->settings.autoEnter = 0;
+            c->settings.captureLimit = 0;
         }
         c->published = c->settings;
         const auto hotkeys = BindFeatureHotkeys(*c, host);

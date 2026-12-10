@@ -4,46 +4,72 @@ bool BossPicked(const Settings& s, int species) {
 }
 
 // The ticked boss points of `map`.
-std::vector<std::size_t> BossSelection(const Context& c, std::int32_t map) {
+std::vector<std::size_t> BossSelection(const Context& c, const Settings& s, std::int32_t map) {
     std::vector<std::size_t> selected;
     const auto& points = c.catalog.Points();
     for (std::size_t index{}; index < points.size(); ++index)
-        if (points[index].scene == map && points[index].kind == azur::kKiboBoss && BossPicked(c.settings, points[index].species))
+        if (points[index].scene == map && points[index].kind == azur::kKiboBoss && BossPicked(s, points[index].species))
             selected.push_back(index);
     return selected;
 }
 
 // The maps of a run: this one, and both large maps with the two-map rotation.
-std::vector<std::int32_t> BossMaps(const Context& c) {
-    std::vector<std::int32_t> maps{c.shown.world};
-    if (c.settings.dualMap && Transferable(c.shown.world))
-        for (const auto map : kRotation) if (map != c.shown.world) maps.push_back(map);
+std::vector<std::int32_t> BossMaps(const Settings& s, std::int32_t world) {
+    std::vector<std::int32_t> maps{world};
+    if (s.dualMap && Transferable(world))
+        for (const auto map : kRotation) if (map != world) maps.push_back(map);
     return maps;
 }
 
-// The stops of a run, planned at every start: each map's bosses in nearest-neighbour order.
-void PlanBoss(Context& c) {
-    auto& s = c.settings;
-    const auto& v = c.shown;
-    s.spots.clear();
-    s.bossSpecies.clear();
-    if (!v.has_position || !v.world_ready) return;
-    for (const auto map : BossMaps(c)) {
-        const auto selected = BossSelection(c, map);
+// The stops of a run, each map's bosses in nearest-neighbour order, and the species of those bosses.
+void BossRoute(const Context& c, const Settings& s, std::int32_t world, azur::Vec3 position,
+               std::vector<Spot>& spots, std::vector<int>& species) {
+    for (const auto map : BossMaps(s, world)) {
+        const auto selected = BossSelection(c, s, map);
         if (selected.empty()) continue;
         for (const auto index : selected) {
-            const auto species = c.catalog.Points()[index].species;
-            if (std::find(s.bossSpecies.begin(), s.bossSpecies.end(), species) == s.bossSpecies.end() &&
-                s.bossSpecies.size() < kMaximumBossSkip)
-                s.bossSpecies.push_back(species);
+            const auto pet = c.catalog.Points()[index].species;
+            if (std::find(species.begin(), species.end(), pet) == species.end() && species.size() < kMaximumBossSkip)
+                species.push_back(pet);
         }
-        const auto start = map == v.world ? v.position : c.catalog.Points()[selected.front()].position;
+        const auto start = map == world ? position : c.catalog.Points()[selected.front()].position;
         for (const auto index : c.catalog.Route(selected, start)) {
-            if (s.spots.size() >= kMaximumSpots) return;
+            if (spots.size() >= kMaximumSpots) return;
             const auto& p = c.catalog.Points()[index].position;
-            s.spots.push_back({map, p.x, p.y, p.z});
+            spots.push_back({map, p.x, p.y, p.z});
         }
     }
+}
+
+// Game: the stops of the run that starts now, by the button or by the hotkey. A new run counts its passes from
+// zero; going on after a loading screen keeps the stops, unless this map has none. False when no boss is ticked.
+bool BossRun(Context& c, std::int32_t world) {
+    const bool fresh = !std::exchange(c.work_planned, true);
+    if (!fresh && StopCount(c.s, world)) return true;
+    std::vector<Spot> spots;
+    std::vector<int> species;
+    BossRoute(c, c.s, world, c.local.position, spots, species);
+    if (spots.empty()) {
+        c.local.error = c.w.Text("boss.no_points", "▲ No ticked boss on this map; tick them in the Bosses tab");
+        return false;
+    }
+    if (fresh) {
+        c.local.boss_pass = 0;
+        c.boss_done.clear();
+        c.plan = {};
+        c.round_wait_until = {};
+        c.engine.Resume();
+    }
+    if (spots == c.s.spots && species == c.s.bossSpecies) return true;
+    c.s.spots = std::move(spots);
+    c.s.bossSpecies = std::move(species);
+    std::scoped_lock guard(c.lock);
+    c.published.spots = c.s.spots;
+    c.published.bossSpecies = c.s.bossSpecies;
+    c.edits.spots = c.published.spots;
+    c.edits.boss_species = c.published.bossSpecies;
+    PersistDesired(c);
+    return true;
 }
 
 // BossKibo: the round of this map ended. A pass is done once every map of the plan is; the last pass stops capturing.
@@ -79,16 +105,16 @@ void Invincible(Context& c, native::Runtime& r, bool on) {
 }
 
 std::string BossBlocked(const Context& c) {
-    for (const auto map : BossMaps(c))
-        if (!BossSelection(c, map).empty()) return {};
+    for (const auto map : BossMaps(c.settings, c.shown.world))
+        if (!BossSelection(c, c.settings, map).empty()) return {};
     return c.w.Text("boss.no_points", "▲ No ticked boss on this map; tick them in the Bosses tab");
 }
 
 void DrawBossSummary(Context& c) {
     const auto& v = c.shown;
     std::string counts;
-    for (const auto map : BossMaps(c)) {
-        const auto count = BossSelection(c, map).size();
+    for (const auto map : BossMaps(c.settings, v.world)) {
+        const auto count = BossSelection(c, c.settings, map).size();
         if (count) counts += (counts.empty() ? "" : ", ") + MapName(c, map) + " " + std::to_string(count);
     }
     if (!counts.empty()) Text(c, c.w.Format("boss.summary", "Bosses: {0}", {counts}));

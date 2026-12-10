@@ -41,7 +41,8 @@ public:
         for (const auto& f : fixed_)
             if (bosses.contains(f.spawner) && !listed(f.position) && Present(r, map, city, f.id) && add(f.position)) ++plan.extra;
         if (!daily) return plan;
-        for (const auto& f : fixed_) if (f.daily && Present(r, map, city, f.id) && add(f.position)) ++plan.daily;
+        // A daily boss that is a catalog point comes with the plan, or was left out of it.
+        for (const auto& f : fixed_) if (f.daily && !listed(f.position) && Present(r, map, city, f.id) && add(f.position)) ++plan.daily;
         auto type = r.Enum(kType, "AffixBoss");
         auto* list = r.Invoke(r.Method(kMap, "GetObjectsIdByTypeFromRebornPos", kIds, {kType}), map, {&type});
         for (auto id : r.Ints(list)) {
