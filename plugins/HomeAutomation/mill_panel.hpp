@@ -62,10 +62,11 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, mode, listMode, listed
 struct Resume {
     int enabled{1};
     int running{0};
+    int mode{0};                        // the run's mode: the settings may change before it is picked up
     std::vector<QueueEntry> remaining;  // manual targets: what the run still had to order
     bool operator==(const Resume&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Resume, enabled, running, remaining)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Resume, enabled, running, mode, remaining)
 
 class Panel final {
     static constexpr std::size_t kFilterCapacity = 64;
@@ -117,6 +118,7 @@ public:
                 resumeSaved_ = loaded;
                 resumeEnabled_.store(loaded.enabled != 0);
                 auto run = settings_;
+                run.mode = loaded.mode;
                 if (run.mode == 0) run.queue = loaded.remaining;
                 // With nothing left to order, a run that collects still has products to pick up.
                 if (loaded.enabled && loaded.running && (run.mode == 1 || !run.queue.empty() || run.autoCollect) && Valid(run))
@@ -204,7 +206,7 @@ private:
     }
     static Json ResumeSchema() {
         const Json entry = ObjectSchema({{"crop", IntegerSchema(1, kMaximumItem)}, {"units", IntegerSchema(1, kMaximumUnits)}});
-        return ObjectSchema({{"enabled", ToggleSchema()}, {"running", ToggleSchema()},
+        return ObjectSchema({{"enabled", ToggleSchema()}, {"running", ToggleSchema()}, {"mode", IntegerSchema(0, 1)},
                              {"remaining", {{"type", "array"}, {"maxItems", kMaximumEntries}, {"items", entry}}}});
     }
     static bool Valid(const Settings& s) {
@@ -313,7 +315,7 @@ private:
     void SaveResume() {
         if (resumeRun_) return;  // the last session's run is not picked up yet: keep it
         const bool enabled = resumeEnabled_.load();
-        Resume state{enabled ? 1 : 0, enabled && running_ ? 1 : 0, {}};
+        Resume state{enabled ? 1 : 0, enabled && running_ ? 1 : 0, enabled && running_ ? run_.mode : 0, {}};
         if (state.running && run_.mode == 0)
             for (const auto& [crop, units] : local_.remaining) {
                 if (units <= 0 || state.remaining.size() >= kMaximumEntries) continue;

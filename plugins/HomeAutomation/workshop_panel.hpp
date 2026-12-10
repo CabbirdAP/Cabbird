@@ -445,7 +445,8 @@ private:
         if (goodsRun_.goodsMode == 1) {
             std::set<int> rising;
             for (const auto& good : local_.goods) if (good.price > 0 && !good.locked) rising.insert(good.id);
-            if (rising != rising_) {
+            // An empty list is a home not loaded yet, not a day without rising goods.
+            if (!local_.goods.empty() && rising != rising_) {
                 rising_ = rising;
                 local_.goodsLeft.clear();
                 goods_.Reset();
@@ -577,11 +578,16 @@ private:
             if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
             Runtime runtime(*api, &p.metadata_);
             const auto now = Clock::now();
+            // Ahead of the layout check: unticking resume is saved even while the layout data is broken.
+            if (!p.resumed_.empty() && !p.resumeEnabled_.load()) {
+                p.resumed_.clear();
+                p.risingResume_.reset();
+            }
             try {
                 native::Require(p.layoutError_.empty(), p.layoutError_);
                 if (!p.resumed_.empty()) {
                     // Ahead of anything the player asked meanwhile, so a start or stop of theirs still wins.
-                    if (p.resumeEnabled_.load()) p.work_.insert(p.work_.begin(), p.resumed_.begin(), p.resumed_.end());
+                    p.work_.insert(p.work_.begin(), p.resumed_.begin(), p.resumed_.end());
                     p.resumed_.clear();
                 }
                 // One by one: a failed refresh must not drop a stop queued behind it.
