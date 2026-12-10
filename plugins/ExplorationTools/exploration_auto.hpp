@@ -110,7 +110,7 @@ private:
     void Resume(ULONGLONG now) noexcept {
         if (!pauseAt_) return;
         const auto elapsed = now - pauseAt_;
-        for (auto* time : {&startedAt_, &holdAt_, &waitAt_, &deadline_, &nextInteract_, &nextScan_, &quietAt_}) if (*time) *time += elapsed;
+        for (auto* time : {&startedAt_, &holdAt_, &waitAt_, &deadline_, &nextInteract_, &nextScan_, &quietAt_, &moveDeadline_}) if (*time) *time += elapsed;
         pauseAt_ = 0;
     }
     static void ClearHandles(native::Runtime& r, std::vector<Handle>& values) {
@@ -365,7 +365,10 @@ private:
             catch (const std::exception& exception) { error_ = exception.what(); }
         }
         // The 獲得 loot page some challenges and chests open: tap it closed so its own callback still runs
-        if (a.Boolean(a.StaticCall(kUi,"IsPageOpeningOrOpened",{a.String("pageReward")}))) {
+        bool loot{};
+        try { loot = a.Boolean(a.StaticCall(kUi,"IsPageOpeningOrOpened",{a.String("pageReward")})); }
+        catch (const std::exception& exception) { error_ = exception.what(); }
+        if (loot) {
             blocked = true;
             if (now >= lootAt_) {
                 lootAt_ = now + 500;
@@ -504,9 +507,12 @@ private:
         Resume(now);
         const Vec3 origin{static_cast<float>(player.position[0]),static_cast<float>(player.position[1]),static_cast<float>(player.position[2])};
         if (hold_.id) {
+            const bool swapped = player.entity_id != entity_ || player.generation != generation_;
             Hold(player);
             CabbirdUnityPlayerMotionRequestV1 hold{sizeof(hold)}; hold.entity_id = entity_; hold.mode = CABBIRD_UNITY_PLAYER_MOTION_V1_HOLD_POSITION;
             Require(cabbird::sdk::Succeeded(motion_->update(motion_->user,hold_,&hold)),"Exploration movement hold was revoked");
+            // A teleport sent for the previous entity is never confirmed for the new one: send it again
+            if (swapped && state_ == State::Moving) { Move(player,destination_); return; }
         }
         if (state_ == State::Moving) {
             if (!Arrived()) return;
@@ -522,10 +528,10 @@ private:
             // A finished puzzle can drop a chest or open new targets nearby: scan again and visit what appeared first
             if (!requestedRevision_) { requestedRevision_ = targets.Revision() + 1; targets.Refresh(); return; }
             if (targets.Scanning() || !targets.Ready() || targets.Scene() != scene_ || targets.Revision() < requestedRevision_) return;
-            requestedRevision_ = 0; rescan_ = false;
-            std::vector<Node> rest(std::make_move_iterator(route_.begin() + index_), std::make_move_iterator(route_.end()));
-            route_.resize(index_); Append(a,targets,origin);
-            route_.insert(route_.end(), std::make_move_iterator(rest.begin()), std::make_move_iterator(rest.end()));
+            requestedRevision_ = 0;
+            const auto tail = route_.size(); Append(a,targets,origin);
+            std::rotate(route_.begin() + index_, route_.begin() + tail, route_.end());
+            rescan_ = false;
         }
         if (state_ == State::Pick) {
             while (index_ >= route_.size()) {
