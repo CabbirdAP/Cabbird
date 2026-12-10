@@ -495,6 +495,7 @@ struct Context {
         int tries{};
         Clock::time_point started{}, asked{}, deadline{}, stable{};
     } journey;
+    bool work_planned{};  // WorkKibo: the stops of this run are planned
     int slow_ticks{};
     std::int32_t points_world{-1};
     int points_skip_boss{-1};
@@ -1274,7 +1275,8 @@ std::string MapName(const Context& c, std::int32_t map) {
     switch (map) {
     case 100: return c.w.Text("map.sprout", "Sprout Valley");
     case 101: return c.w.Text("map.flis", "Flis City");
-    default: return std::to_string(map);
+    case 200: return c.w.Text("map.halo", "Halo Village");
+    default: return c.w.Format("map.number", "Map {0}", {std::to_string(map)});
     }
 }
 
@@ -1658,6 +1660,10 @@ void Execute(Context& c, const azur::Managed& m, native::Runtime& r, const Comma
     if (!error.empty()) c.local.error = error;
 }
 
+#if defined(AZUR_WORK_KIBO)
+bool PlanRun(Context& c, std::int32_t world);  // WorkKibo/work_plan.hpp
+#endif
+
 CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
@@ -1793,6 +1799,9 @@ CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noex
             try { Execute(c, m, r, command, now); }
             catch (const std::exception& error) { RuntimeFailure(c, error.what(), now); }
         }
+#if defined(AZUR_WORK_KIBO)
+        if (c.enabled.load() && !c.running && !c.journey.target && !PlanRun(c, world)) DisableCapture(c);
+#endif
         const bool want = c.enabled.load();
         if (want && !c.running) {
             c.running = true;
@@ -1882,6 +1891,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         c.enabled.store(c.desired_enabled.load());
         c.mode_effective.fill(false);
         static_cast<void>(c.feature_hotkeys.Update());
+        if (!c.enabled.load()) c.work_planned = false;
         UpdateStopKey(c, Clock::now());
         {
             std::scoped_lock guard(c.lock);
@@ -2078,9 +2088,6 @@ void DrawHeader(Context& c, const Json& snap) {
     if (c.enabled_ui) {
         if (Button(c, c.w.Text("button.stop", "Stop") + "##run")) c.enabled_ui = false;
     } else if (Button(c, c.w.Text("button.start", "Start") + "##run", blocked.empty())) {
-#if defined(AZUR_WORK_KIBO)
-        PlanWork(c);
-#endif
         c.enabled_ui = true;
     }
     if (v.running && !v.status.empty()) {
@@ -3139,6 +3146,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if constexpr (route_capture::kWorkKibo) {
             c->settings.mode = kSpotMode;
             c->settings.purpose = c->settings.killOnFull = 0;
+            // Not in its window: a settings file made by hand must not turn them on.
+            c->settings.releaseCaught = c->settings.autoRelease = c->settings.idleMine = c->settings.autoEnter = 0;
         }
         c->published = c->settings;
         const auto hotkeys = BindFeatureHotkeys(*c, host);
@@ -3154,7 +3163,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
 #if defined(AZUR_WORK_KIBO)
         c->work = route_capture::LoadWorkKibo(c->catalog);
 #endif
-        c->title = c->w.Text("window.title", kRoute ? "RouteCapture" : "Capture");
+        c->title = c->w.Text("window.title", kName);
         const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
         if (!Succeeded(cleanup)) return cleanup;
         *output = c.release();

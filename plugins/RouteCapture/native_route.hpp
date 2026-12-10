@@ -702,7 +702,7 @@ private:
             Round round;const double merge=std::clamp(s.spotRadius*.5,6.0,15.0);
             for(const auto& point:s.spots)if(point.scene==world_){Vec3 p{float(point.x),float(point.y),float(point.z)};
                 if(std::none_of(round.stops.begin(),round.stops.end(),[&](Vec3 prior){return Squared(p,prior)<=merge*merge;}))round.stops.push_back(p);}
-            if(round.stops.empty())return "idle|"+T("lua.message_070","No stops recorded; use Record current position in the Stops tab");
+            if(round.stops.empty())return "idle|"+(route_capture::kWorkKibo?T("work.no_points","▲ The ticked work kibo do not appear on this map"):T("lua.message_070","No stops recorded; use Record current position in the Stops tab"));
             if(mode_!=6&&!route_capture::kWorkKibo&&s.targets.empty()&&s.killTargets.empty())return "idle|"+T("lua.message_071","Add kibo to capture or kill in the Targets tab");
             round.source=s.spots;
             round_=std::move(round);

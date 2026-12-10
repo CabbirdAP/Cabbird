@@ -222,6 +222,7 @@ private:
     // The scores of the jobs this kibo was ticked for; nullopt: not ticked, empty: not read yet.
     static std::optional<std::vector<std::pair<int, int>>> Grades(Runtime& r, Object* pet, const std::vector<int>& picks) {
         const auto species = r.Read<std::int32_t>(pet, "configId", "System.Int32");
+        if (species <= 0) return std::vector<std::pair<int, int>>{};
         std::set<int> jobs;
         for (const auto pick : picks) if (pick % kWorkPickStep == species) jobs.insert(pick / kWorkPickStep);
         if (jobs.empty()) return std::nullopt;

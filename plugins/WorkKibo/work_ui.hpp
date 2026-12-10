@@ -143,7 +143,11 @@ void DrawWork(Context& c, const Json& snap) {
             if (!running && on && !ticked && s.workPicks.size() < kMaximumWorkPicks) s.workPicks.push_back(row.Pick());
             else if (!running && !on && ticked) std::erase(s.workPicks, row.Pick());
             std::string places;
-            for (const auto map : kRotation)
+            std::vector<std::int32_t> scenes(kRotation.begin(), kRotation.end());
+            for (const auto* of : {&row.points, &row.bosses})
+                for (const auto& [map, count] : *of)
+                    if (std::find(scenes.begin(), scenes.end(), map) == scenes.end()) scenes.push_back(map);
+            for (const auto map : scenes)
                 if (const auto count = row.Points(map, false))
                     places += (places.empty() ? "" : ", ") + MapName(c, map) + " x" + std::to_string(count);
             if (row.High(world) < s.workMinScore) places += c.w.Text("work.too_low", " (cannot reach the score)");
@@ -221,7 +225,9 @@ void DrawWorkSettings(Context& c) {
     Slider(c, c.w.Text("set.tp_retry_gap", "Wait before teleporting again (s)"), s.tpRetryGap, 0, 15);
     Slider(c, c.w.Text("set.tp_delay", "Wait after teleport (s)"), s.tpDelay, 0, 15);
     Slider(c, c.w.Text("set.tp_load_seconds", "Longest wait for the target area to load (s)"), s.tpLoadSeconds, 2, 30);
+    const int dual_map = s.dualMap;
     Check(c, c.w.Text("set.dual_map", "Two-map rotation (Sprout Valley and Flis City)"), s.dualMap);
+    if (dual_map != s.dualMap && !c.enabled_ui) PlanWork(c);
     if (s.dualMap) {
         SliderInt(c, c.w.Text("set.map_settle", "Wait on the new map (s)"), s.mapSettle, 1, 30);
         SliderInt(c, c.w.Text("set.map_timeout", "Stop when a change of map takes longer than (s)"), s.mapTimeout, 30, 300);
