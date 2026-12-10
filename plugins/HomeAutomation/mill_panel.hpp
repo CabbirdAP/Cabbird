@@ -118,7 +118,9 @@ public:
                 resumeEnabled_.store(loaded.enabled != 0);
                 auto run = settings_;
                 if (run.mode == 0) run.queue = loaded.remaining;
-                if (loaded.enabled && loaded.running && (run.mode == 1 || !run.queue.empty()) && Valid(run)) resumeRun_ = run;
+                // With nothing left to order, a run that collects still has products to pick up.
+                if (loaded.enabled && loaded.running && (run.mode == 1 || !run.queue.empty() || run.autoCollect) && Valid(run))
+                    resumeRun_ = run;
             }
         } catch (...) {
             Log("invalid saved mill run; not picking it up");
@@ -144,7 +146,8 @@ public:
             inbox_.clear();
         }
         const auto now = Clock::now();
-        if (work_.empty() && !(running_ && now >= nextTick_) && !(resumeRun_ && now >= resumeNext_)) return;
+        // A layout error keeps the last session's run for a build that can read the home.
+        if (work_.empty() && !(running_ && now >= nextTick_) && !(resumeRun_ && layoutError_.empty() && now >= resumeNext_)) return;
         static_cast<void>(il2cpp->with_runtime_v2(il2cpp->user, Work, this));
         std::scoped_lock guard(lock_);
         status_ = local_;
@@ -395,6 +398,8 @@ private:
             if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
             Runtime runtime(*api, &p.metadata_);
             const auto now = Clock::now();
+            // Ahead of the commands: a refresh that fails while the game logs in must not keep a run the player let go.
+            if (p.resumeRun_ && !p.resumeEnabled_.load()) p.resumeRun_.reset();
             try {
                 native::Require(p.layoutError_.empty(), p.layoutError_);
                 // One by one: a failed refresh must not drop a stop queued behind it.
@@ -402,7 +407,6 @@ private:
                 for (const auto& command : p.work_)
                     try { p.Execute(runtime, command); } catch (...) { if (!failed) failed = std::current_exception(); }
                 if (failed) std::rethrow_exception(failed);
-                if (p.resumeRun_ && !p.resumeEnabled_.load()) p.resumeRun_.reset();
                 if (p.resumeRun_ && !p.running_ && now >= p.resumeNext_) {
                     // Throws until the game can be read after the login; tried again a little later.
                     p.resumeNext_ = now + 5s;
@@ -528,6 +532,7 @@ private:
         if (ui_->checkbox(ui_->user, StringView(T("mill.option.resume", "Continue a running task after the next login")), &resume)) {
             resumeEnabled_.store(resume != 0);
             Send(Kind::Refresh);  // the game side saves the new choice
+            Exchange();
         }
         if (shown_.noMill) Text(T("mill.status.no_mill", "No stone mill in the home"));
         for (const auto& mill : shown_.mills)
