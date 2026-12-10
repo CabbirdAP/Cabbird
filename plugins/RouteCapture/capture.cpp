@@ -586,7 +586,8 @@ CabbirdStatusV1 BindFeatureHotkeys(Context& c, const CabbirdHostApiV1* host) {
 
 constexpr std::size_t kMaximumProblems = 60;
 
-// What a message of the code means to the player.
+// What a message of the code means to the player. It goes by the words of the message: one that is
+// reworded has to be reworded here too, or it only reads as another problem.
 std::string ProblemText(const Context& c, std::string_view message) {
     const auto has = [&](std::string_view part) { return message.find(part) != std::string_view::npos; };
     if (has("teleport is tried again"))
@@ -2406,12 +2407,22 @@ void DrawRoutePlanner(Context& c) {
                                                           [&](const Spot& spot) { return spot.scene == v.world; }));
         auto& chosen = s.routeAction == 1 ? s.killTargets : s.targets;
         auto& other = s.routeAction == 1 ? s.targets : s.killTargets;
-        // With the two-map rotation they are added: planning the second map keeps the first one's kibo.
+        // With the two-map rotation a listed kibo that appears on this map stays only when it has a stop
+        // on another map; those that do not appear here stay.
         if (s.dualMap) {
-            auto merged = chosen;
-            for (auto& name : names)
-                if (std::find(merged.begin(), merged.end(), name) == merged.end()) merged.push_back(std::move(name));
-            names = std::move(merged);
+            for (const auto& name : chosen) {
+                if (std::find(names.begin(), names.end(), name) != names.end()) continue;
+                bool here = false, elsewhere = false;
+                for (const auto& point : c.catalog.Points()) {
+                    if (point.name_ja != name && point.name_zh != name) continue;
+                    if (point.scene == v.world) here = true;
+                    else elsewhere = elsewhere || std::any_of(spots.begin(), spots.end(), [&](const Spot& spot) {
+                        return spot.scene == point.scene && static_cast<float>(spot.x) == point.position.x &&
+                               static_cast<float>(spot.y) == point.position.y && static_cast<float>(spot.z) == point.position.z;
+                    });
+                }
+                if (!here || elsewhere) names.push_back(name);
+            }
         }
         if (!s.routeTargets) {
             c.route_message = c.w.Format("route.result_unchanged", "Planned {0} stops; the lists are unchanged", {planned});
@@ -2605,7 +2616,7 @@ void DrawSettings(Context& c) {
         Check(c, c.w.Text("set.dual_map", "Two-map rotation (Sprout Valley and Flis City)"), s.dualMap);
         if (s.dualMap) {
             DrawRotation(c);
-            Wrapped(c, c.w.Text("dual.hint", "In the Route tab plan the stops on each map; their kibo are added to the list. Only for the stop modes"));
+            Wrapped(c, c.w.Text("dual.hint", "In the Route tab plan the stops on each map; the kibo of the other map stay on the list. Only for the stop modes"));
             DrawTravel(c, s.mapSettle, s.mapTimeout, s.mapArrive);
         }
         Slider(c, c.w.Text("set.spot_stagger", "Delay between batch throws (s)"), s.spotStagger, 0.1f, 10);
