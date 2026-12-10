@@ -47,6 +47,7 @@
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
 | 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
 | 保留一滴血（Keep One HP） | `laoyb114514.keep-one-hp` | laoyb114514 | 用游戏自带血量锁把敌对怪物压在一滴血，含快捷键、刷新间隔与 BOSS/变体筛选 |
+| 性能调整（Performance Tuning） | `laoyb114514.performance-tuning` | laoyb114514 | 追帧上限、阴影/LOD、日志开销与内存清理四组独立开关，附墙钟卡顿统计与按启动保留的日志 |
 
 ## 作者与移植来源
 
@@ -577,3 +578,31 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 
 > [!WARNING]
 > 被锁住的敌人无法被击杀，击杀类任务、掉落结算与击杀统计不会推进；需要击杀的敌人应先关闭该功能。
+
+## 性能调整（Performance Tuning）
+
+四个标签页对应四组可独立开关的运行时调整，每组在第一次写入前读出引擎原值，关闭开关、停用插件或卸载时写回。
+窗口每 500 ms 复查一次，因为游戏在切换画质、分辨率或场景时会把自己那套值写回去。
+
+**追帧**：通过 `UnityEngine.Time.maximumDeltaTime` 限制单帧最多补多少个固定步进（0.034–0.3333 秒，默认 0.0667 秒，
+按 30 Hz 固定步长即最多 2 次）。它不改变平均帧率，只缩短一次卡顿之后连续补步进造成的尾巴；
+代价是长卡顿时游戏内时间比墙钟慢，战斗节奏会显得迟滞。
+
+**阴影/LOD**：`QualitySettings` 的 `shadowDistance`、`shadowCascades`、`shadowResolution`、`lodBias` 与 `shadows`。
+面板里的“引擎当前”显示每轮读回的生效值：自研管线不接管某一项时该行不会变化，可据此判断这项是否值得保留。
+
+**日志**：`Application.SetStackTraceLogType` 关闭五种 `LogType` 的调用栈采集，`Debug.unityLogger.logEnabled` 可整体静音。
+静音同时去掉日志的格式化、抓栈与落盘，但不会阻止异常继续抛出，也不影响游戏自身的崩溃上报。
+
+**内存**：按间隔或手动执行 `Resources.UnloadUnusedAssets` 与 `GC.Collect`，并可在设定分钟数后提示重启。
+Unity 的 Boehm 收集器不会把堆页还给系统，清理只释放已无引用的资源，频繁执行会带来可见卡顿。
+
+**统计**：每帧用墙钟计时，超过 50 ms 的卡顿帧另外读一次 `Time.deltaTime`，面板把同一帧的墙钟与 Unity 实际推进并排显示，
+差值就是被帧间隔上限吞掉、没有模拟的部分。统计行写入插件状态目录下的 `logs\performance-<启动时间>.log`，
+每次启动一个文件，只保留最近三次，写盘在 Worker 线程完成，停止插件时同步补写最后一行。
+
+保存项：四组开关与各自的数值。设置文件为宿主配置目录中的 `config-performance-tuning-settings.json`；
+所有方法按名称从活体 IL2CPP metadata 解析，不需要兼容 profile。
+
+> [!WARNING]
+> 静音会连同游戏自己的错误提示一起消失；要复现并排查崩溃时，应先关闭该开关。
