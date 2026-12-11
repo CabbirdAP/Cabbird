@@ -90,7 +90,7 @@ struct KnownCollectible {
     std::string_view nameKey;
     std::string_view fallbackName;
 };
-constexpr std::array<KnownCollectible, 25> kKnownCollectibles{{
+constexpr std::array<KnownCollectible, 26> kKnownCollectibles{{
     {10650, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
     {10651, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
     {10652, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
@@ -114,6 +114,7 @@ constexpr std::array<KnownCollectible, 25> kKnownCollectibles{{
     {11595, NamedCategory::BuildingMaterialWood, "name.xinye_tree", "Xinye Tree"},
     {11596, NamedCategory::Food, "name.paipai_tree", "Paipai Tree"},
     {550001, NamedCategory::None, "name.normal_kibo_egg", "Ordinary Enzan Kibo Egg"},
+    {552012, NamedCategory::None, "name.sparkle_sparrow_egg", "Sparkle Sparrow Egg"},
     {552013, NamedCategory::None, "name.softwind_eagle_egg", "Softwind Eagle Egg"},
     {8001700, NamedCategory::StarLaw, "name.starlaw_new_sprout_valley", "Star Law - New Sprout Valley"},
 }};
@@ -277,6 +278,11 @@ struct Context {
 bool IsBerry(Context& c, const Target& target) {
     if (const auto* known = KnownCollectibleFor(target.spawnerId);
         known && known->category == NamedCategory::Berry) return true;
+    if (!target.categoryLabel.empty() &&
+        (target.categoryLabel == c.text.Text("category.berry", "Berries") ||
+         target.categoryLabel == c.text.Text("category.berry_simplified", "Berries") ||
+         target.categoryLabel == c.text.Text("category.berry_traditional", "Berries")))
+        return true;
     const auto name = NameText(c, target);
     return std::any_of(kBerryNames.begin(), kBerryNames.end(), [&](const BerryName& item) {
         return name == c.text.Text(item.key, item.fallback);
