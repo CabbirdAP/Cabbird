@@ -484,6 +484,7 @@ private:
             if (!playing && !check_guide_outside_story) {
                 guard_task_sensitive_ = false;
                 last_guard_logged_ = false;
+                next_guard_ = 0;
                 guard_task_id_ = guard_node_id_ = last_guard_task_ = last_guard_node_ = 0;
             } else {
                 bool story_protected{};
@@ -552,8 +553,10 @@ private:
                         last_guard_task_ = guard_task_id_;
                         last_guard_node_ = guard_node_id_;
                         try {
-                            const auto line = std::string("Story Tools: Safe guard active on sensitive transition task=") +
-                                std::to_string(guard_task_id_) + " node=" + std::to_string(guard_node_id_);
+                            const auto line = (guard_task_id_ == 0 && guard_node_id_ == 0)
+                                ? std::string("Story Tools: Safe guard active on dungeon scene")
+                                : std::string("Story Tools: Safe guard active on sensitive transition task=") +
+                                      std::to_string(guard_task_id_) + " node=" + std::to_string(guard_node_id_);
                             core_->log(core_->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
                         } catch (...) {}
                     }
@@ -562,6 +565,7 @@ private:
         } else {
             guard_task_sensitive_ = false;
             last_guard_logged_ = false;
+            next_guard_ = 0;
             guard_task_id_ = guard_node_id_ = last_guard_task_ = last_guard_node_ = 0;
         }
         guard_blocks_auto_.store(block_auto, std::memory_order_release);
@@ -677,6 +681,7 @@ private:
             self.guard_blocks_auto_ = false; self.guard_blocks_unlock_ = false;
             self.guard_task_sensitive_ = false; self.last_guard_logged_ = false; self.SetGuardKey({});
             self.guard_task_id_ = self.guard_node_id_ = self.last_guard_task_ = self.last_guard_node_ = 0;
+            self.next_guard_ = 0;
             self.bulk_ = false; self.task_pending_ = false; self.wants_skip_ = false;
             self.guide_pending_ = self.guide_manual_ = self.tutorial_manual_ = false;
             cabbird::plugins::native::Runtime native(*api, &self.native_cache_);
