@@ -9,6 +9,7 @@
 #include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/player_motion.h"
 #include "farm.hpp"
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <locale>
@@ -46,12 +47,17 @@ struct Settings {
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, waypoints, oculi, chests, puzzles, books, claim,
     guide, hideDone, availableOnly, rareOnly, area, eggFilter, scene, metrics, collectionGroup, page, delay, filter, gatherName)
-Settings ReadSettings(const Json& saved) {
+std::optional<Settings> ReadSettings(const Json& saved) {
+    if (const auto metrics = saved.find("metrics"); metrics != saved.end()) {
+        if (!metrics->is_number_integer() || metrics->get<std::uint64_t>() > kAllProgressMetrics) return {};
+        return saved.get<Settings>();
+    }
     auto settings = saved.get<Settings>();
-    if (!saved.contains("metrics")) {
-        const auto metric = saved.value("metric", static_cast<unsigned>(ProgressMetric::Puzzles));
-        if (metric >= 1 && metric <= static_cast<unsigned>(ProgressMetric::KiboEggs))
-            settings.metrics = MetricBit(static_cast<ProgressMetric>(metric));
+    if (const auto legacy = saved.find("metric"); legacy != saved.end()) {
+        if (!legacy->is_number_integer()) return {};
+        const auto metric = legacy->get<std::uint64_t>();
+        if (metric == 0 || metric > static_cast<unsigned>(ProgressMetric::KiboEggs)) return {};
+        settings.metrics = MetricBit(static_cast<ProgressMetric>(metric));
     }
     return settings;
 }
@@ -78,7 +84,7 @@ bool Valid(const Settings& s) {
     return Toggle(s.waypoints) && Toggle(s.oculi) && Toggle(s.chests) && Toggle(s.puzzles) && Toggle(s.books) &&
         Toggle(s.claim) && Toggle(s.guide) && Toggle(s.hideDone) && Toggle(s.availableOnly) && Toggle(s.rareOnly) &&
         s.area >= 0 && s.eggFilter >= 0 && s.eggFilter <= 3 && s.gatherName.size() <= 255 && Range(s.delay, 0.35, 6) &&
-        (s.scene == 0 || s.scene == 100 || s.scene == 101 || s.scene == 200) && s.metrics <= kAllProgressMetrics &&
+        (s.scene == 0 || s.scene == 100 || s.scene == 101 || s.scene == 200) &&
         s.collectionGroup >= -1 && s.collectionGroup <= 7 && s.page <= 1000000 && s.filter.size() <= 127;
 }
 struct Metric { const char* id; const char* key; const char* fallback; };
@@ -153,6 +159,17 @@ void Failure(Context& c, std::string_view reason) noexcept {
         const auto line = "ExplorationTools: UNAVAILABLE: " + std::string(reason);
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(line));
     } catch (...) {}
+}
+void RestoreSettings(Context& c) {
+    try {
+        const auto saved = c.config.Read();
+        if (!saved) return;
+        if (auto settings = ReadSettings(*saved); settings && Valid(*settings)) {
+            c.settings = std::move(*settings);
+            return;
+        }
+    } catch (const Json::exception&) {}
+    Failure(c, "Stored exploration settings failed validation");
 }
 void Queue(Context& c, Command command) { c.intent.store(std::make_shared<Intent>(Intent{command})); }
 CabbirdStatusV1 BindHotkeys(Context& c, const CabbirdHostApiV1* host) {
@@ -477,11 +494,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if(c->farm.Configured())c->explorer.Bind(host,c->text,c->farm.AuraCompatibility(),c->farm.TipCodes(),c->farm.StateMessage());
         status = c->config.Bind(host, "exploration-tools-settings", Schema());
         if (!Succeeded(status)) return status;
-        if (const auto saved = c->config.Read()) {
-            const auto settings = ReadSettings(*saved);
-            if (Valid(settings)) c->settings = settings;
-            else Failure(*c, "Stored exploration settings failed validation");
-        }
+        RestoreSettings(*c);
         c->options.store(std::make_shared<const Settings>(c->settings));
         c->effective = c->settings;
         status = BindHotkeys(*c, host);
@@ -702,16 +715,19 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             Json metrics = Json::object();
             if (model && model->report.contains("area_overview") && model->report["area_overview"].is_object())
                 metrics = model->report["area_overview"].value("metrics", Json::object());
+            std::array<std::string, std::size(kMetricLabels)> metricNames;
             for (std::size_t index{}; index < std::size(kMetricLabels); ++index) {
                 const auto metric = static_cast<ProgressMetric>(index + 1);
                 const auto& [key, fallback] = kMetricLabels[index];
                 const auto id = exploration::MetricKey(metric);
                 const auto bit = MetricBit(metric);
-                auto label = c.text.Text(key, fallback);
-                if (metrics.contains(id)) {
-                    const auto count = CountText(metrics[id], "count"), total = CountText(metrics[id], "total");
-                    const std::string_view args[]{label, count, total}; label = c.text.Format("metric.count", "{0}: {1}/{2}", args);
-                }
+                auto& name = metricNames[index];
+                name = c.text.Text(key, fallback);
+                std::string label;
+                if (const auto counts = metrics.find(id); counts != metrics.end()) {
+                    const auto count = CountText(*counts, "count"), total = CountText(*counts, "total");
+                    const std::string_view args[]{name, count, total}; label = c.text.Format("metric.count", "{0}: {1}/{2}", args);
+                } else label = name;
                 label += "##metric-" + std::to_string(index);
                 int selected = c.settings.collectionGroup < 0 && (c.settings.metrics & bit);
                 const bool clicked = ui->button_selected ? ui->button_selected(ui->user, StringView(label), 0, 0, selected, 1) != 0 :
@@ -749,7 +765,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 c.settings.filter = c.filter.data(); c.settings.page = 0;
             }
             const auto nextLabel = c.text.Text("action.next-target", "Teleport to next matching target");
-            const bool targetsReady = model && model->selection == c.settings.Selection() && !model->reportFailed && model->report.contains("details");
+            const auto selection = c.settings.Selection();
+            const bool targetsReady = model && model->selection == selection && !model->reportFailed && model->report.contains("details");
             const bool next = ui->button_enabled ? ui->button_enabled(ui->user, StringView(nextLabel), 0, 0, targetsReady) != 0 :
                 ui->button(ui->user, StringView(nextLabel), 0, 0) != 0;
             if (next && targetsReady) Queue(c, Command::NextTarget);
@@ -758,6 +775,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             if (targetsReady) {
                 const auto& detail = model->report["details"];
                 if (detail.contains("items") && detail["items"].is_array() && ui->begin_table && ui->table_next_row && ui->table_next_column && ui->end_table) {
+                    const bool showCategory = std::popcount(selection.metrics) > 1;
                     std::vector<const Json*> rows;
                     const auto filter = Fold(c.settings.filter);
                     for (const auto& row : detail["items"]) {
@@ -777,15 +795,21 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         for (std::size_t index = c.settings.page * pageSize; index < end; ++index) {
                             const auto& row = *rows[index];
                             const auto id = row.value<std::int64_t>("id", 0);
+                            const auto metric = RowMetric(row);
+                            auto name = RowName(c, row);
+                            if (showCategory && MetricBit(metric)) {
+                                const std::string_view args[]{name, metricNames[static_cast<unsigned>(metric) - 1]};
+                                name = c.text.Format("target.with-category", "{0} ({1})", args);
+                            }
                             ui->table_next_row(ui->user);
-                            ui->table_next_column(ui->user); ui->text(ui->user, StringView(RowName(c, row)));
+                            ui->table_next_column(ui->user); ui->text(ui->user, StringView(name));
                             ui->table_next_column(ui->user); ui->text(ui->user, StringView(std::to_string(id)));
                             ui->table_next_column(ui->user);
                             if (row.contains("completed") && row["completed"].is_boolean())
                                 ui->text(ui->user, StringView(Completed(row) ? c.text.Text("state.complete", "Completed") : c.text.Text("state.incomplete", "Incomplete")));
                             ui->table_next_column(ui->user);
                             if (HasPosition(row)) {
-                                const auto category = std::to_string(static_cast<unsigned>(RowMetric(row)));
+                                const auto category = std::to_string(static_cast<unsigned>(metric));
                                 const auto label = c.text.Text("action.teleport", "Teleport") + "##explore-" + category + "-" + std::to_string(id);
                                 if (ui->button(ui->user, StringView(label), 0, 0)) {
                                     auto intent = std::make_shared<Intent>(); intent->command = Command::Teleport;

@@ -12,13 +12,15 @@ enum class ProgressMetric : unsigned {
 };
 using MetricMask = unsigned;
 constexpr MetricMask MetricBit(ProgressMetric metric) {
-    return metric == ProgressMetric::None ? 0 : 1u << (static_cast<unsigned>(metric) - 1);
+    if (metric < ProgressMetric::Puzzles || metric > ProgressMetric::KiboEggs) return 0;
+    return 1u << (static_cast<unsigned>(metric) - 1);
 }
 constexpr MetricMask kAllProgressMetrics = (MetricBit(ProgressMetric::KiboEggs) << 1) - 1;
 constexpr const char* MetricKey(ProgressMetric metric) {
     constexpr const char* keys[]{"", "puzzles", "challenges", "umi", "star_oculi", "starlinks", "waypoints", "facilities",
         "strong_enemies", "photo_spots", "gatherables", "kibo_eggs"};
-    return keys[static_cast<unsigned>(metric)];
+    const auto index = static_cast<unsigned>(metric);
+    return index < std::size(keys) ? keys[index] : "";
 }
 
 // C++ equivalent of Kibo's official exploration configuration and progress join
@@ -343,10 +345,16 @@ private:
                     markNames[a.Int(a.Get(row, "worldmapId"))] = a.Name(row);
         }
         Object* playables{};
+        const Method* challengeComplete{};
         if (metrics & MetricBit(ProgressMetric::Challenges)) {
             auto* manager = a.Static("Lens.Gameplay.UI.StoreManager", "Instance"); auto* dictionary = a.Get(manager, "m_typeDict");
             auto* type = a.r.SystemType("Lens.Gameplay.UI.PlayableStore");
             if (dictionary && a.Boolean(a.Call(dictionary, "ContainsKey", {type}))) playables = a.Call(dictionary, "get_Item", {type});
+            if (playables) {
+                auto* cls = a.r.Api().v1.il2cpp_object_get_class(playables);
+                challengeComplete = a.r.TryMethod(cls,"CheckIsCompleted","System.Boolean",{"System.UInt32"});
+                if (!challengeComplete) challengeComplete = a.r.TryMethod(cls,"CheckIsFinish","System.Boolean",{"System.UInt32"});
+            }
         }
         for (const auto& detail : config.details) {
             if (!(metrics & MetricBit(detail.metric))) continue;
@@ -356,11 +364,9 @@ private:
                 if (const auto found = unlocks.find(detail.id); found != unlocks.end()) complete = found->second;
                 else if (progress.complete.value_or(false)) complete = true;
                 else complete = Complete(a, detail.id);
-            } else if (detail.kind == "challenge" && playables && detail.playable > 0) {
-                auto* cls = a.r.Api().v1.il2cpp_object_get_class(playables);
-                const auto* method = a.r.TryMethod(cls,"CheckIsCompleted","System.Boolean",{"System.UInt32"});
-                if (!method) method = a.r.TryMethod(cls,"CheckIsFinish","System.Boolean",{"System.UInt32"});
-                if (method) { auto id = static_cast<std::uint32_t>(detail.playable); complete = a.r.Value<bool>(a.r.Invoke(method,playables,{&id})); }
+            } else if (detail.kind == "challenge" && challengeComplete && detail.playable > 0) {
+                auto id = static_cast<std::uint32_t>(detail.playable);
+                complete = a.r.Value<bool>(a.r.Invoke(challengeComplete,playables,{&id}));
             }
             if (!complete && (detail.kind == "object" || detail.kind == "challenge")) complete = progress.complete.value_or(false) || Complete(a, detail.id);
             else if (!complete && detail.kind == "facility") {
