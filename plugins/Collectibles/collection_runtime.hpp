@@ -36,13 +36,14 @@ struct TargetPresence { CompletionState completion{CompletionState::Unavailable}
 enum class PickupKind { None, Collection, Book, Special };
 struct Target {
     std::int32_t mapId{};
+    std::int32_t spawnerId{};
     std::array<double, 3> position{};
     bool chest{};
     CompletionState completion{CompletionState::Unknown};
     RouteState route{RouteState::Queued};
     std::string kind;
     std::int32_t collectionId{}, categoryId{};
-    std::string categoryLabel, name;
+    std::string categoryLabel, name, nameKey;
     bool official{};
     PickupKind nativePickup{PickupKind::None};
     bool livePosition{};
@@ -216,11 +217,11 @@ inline bool ClassifyTarget(Target& target, const CatalogEntry* entry, PickupKind
     if (entry) {
         target.official = true;
         target.collectionId = entry->collectionId; target.categoryId = entry->typeId;
-        target.categoryLabel = entry->category; target.name = entry->name;
+        target.categoryLabel = entry->category; target.name = entry->name; target.nameKey = entry->nameKey;
         return true;
     }
     if (native != PickupKind::None) { target.nativePickup = native; return true; }
-    return target.kind == "Oculus" || target.kind == "KiboEgg";
+    return target.kind == "Oculus" || target.kind == "KiboEgg" || target.kind == "KiboEggI";
 }
 
 class Collector final {
@@ -385,8 +386,9 @@ public:
         auto* kind = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "EWorldObjectType");
         if (!kind) return Error(std::string(kObjectType) + " class unavailable");
         chests_.clear(); collections_.clear(); actions_.clear(); chestActions_.clear();
-        const auto add = [&](const char* name, std::vector<ScanType>& destination, bool chest) {
+        const auto add = [&](const char* name, std::vector<ScanType>& destination, bool chest, bool optional = false) {
             auto* field = runtime.FindField(kind, name);
+            if (!field && optional) return true;
             if (!field || runtime.TypeName(api.il2cpp_field_get_type(field)) != kObjectType ||
                 (api.il2cpp_field_get_flags(field) & 0x40u) == 0) return Error(std::string(kObjectType) + '.' + name + " literal unavailable");
             std::int32_t value{}; api.il2cpp_field_static_get_value(field, &value);
@@ -398,6 +400,7 @@ public:
             if (!add(name, chests_, true)) return false;
         for (const auto* name : {"Item", "BreakableItem", "PlayableBreakableItem", "Oculus", "KiboEgg"})
             if (!add(name, collections_, false)) return false;
+        if (!add("KiboEggI", collections_, false, true)) return false;
         auto* completeState = runtime.FindClassAnyImage("Azur.Gameplay.World.Service.Map", "EObjectServerCompleteState");
         if (!completeState) return Error("Azur.Gameplay.World.Service.Map.EObjectServerCompleteState class unavailable");
         auto* completeField = runtime.FindField(completeState, "Complete");
@@ -508,6 +511,7 @@ public:
                     if (!Invoke(runtime, Get(Call::MapRow), nullptr, rowArgs, row) || !row) return ScanError("TDWorldmapTable.GetData current-map invocation failed");
                     Root rowRoot(runtime, row); std::int32_t spawner{};
                     if (!StructValue(runtime, Get(Call::MapSpawner), rowRoot.get(), spawner)) return ScanError("TDWorldmap.get_spawnerId invocation failed");
+                    target.spawnerId = spawner;
                     const auto* entry = catalog_.Find(spawner);
                     const auto native = loadedPickups_.find(id);
                     if (!ClassifyTarget(target, entry, native == loadedPickups_.end() ? PickupKind::None : native->second)) {
