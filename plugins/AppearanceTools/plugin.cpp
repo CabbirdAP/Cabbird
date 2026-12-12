@@ -281,5 +281,5 @@ void CABBIRD_CALL Unload(void* raw)noexcept{try{delete static_cast<Context*>(raw
 }
 CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* descriptor){
     if(!descriptor||descriptor->struct_size<sizeof(*descriptor)||descriptor->api_major!=CABBIRD_PLUGIN_API_V1_MAJOR)return Failure(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
-    *descriptor={sizeof(*descriptor),CABBIRD_PLUGIN_API_V1_MAJOR,CABBIRD_PLUGIN_API_V1_MINOR,StringView("cabbird.appearance-tools"),StringView("Appearance Tools"),StringView("Cabbird / CarolBicsi"),StringView("1.0.0"),Load,Start,Stop,Unload,Update,Draw};return Ok();
+    *descriptor={sizeof(*descriptor),CABBIRD_PLUGIN_API_V1_MAJOR,CABBIRD_PLUGIN_API_V1_MINOR,StringView("cabbird.appearance-tools"),StringView("Appearance Tools"),StringView("Cabbird / CarolBicsi / DayDreamerDD"),StringView("1.1.0"),Load,Start,Stop,Unload,Update,Draw};return Ok();
 }
