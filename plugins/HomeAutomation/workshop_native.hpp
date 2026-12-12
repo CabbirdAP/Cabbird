@@ -9,6 +9,7 @@
 // - Goods: the goods page of the workbench and the studio. Outputs of the goods item type are goods; boards,
 //   ingots and flours on that page are raw materials and are left out. ReqNormalProductStart orders them.
 // Cooking and goods orders go out one at a time and count as taken once a material drops or a queue grows.
+#include "cabbird/plugin_support/home_names.hpp"
 #include "mill_native.hpp"
 
 #include <algorithm>

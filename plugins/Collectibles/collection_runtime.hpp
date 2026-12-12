@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <sstream>
 #include <map>
@@ -27,22 +28,35 @@ using Method = CabbirdMethodInfoV1;
 using Field = CabbirdFieldInfoV1;
 struct Vector3 { float x{}, y{}, z{}; };
 enum class CompletionState { Unknown, Incomplete, Complete, Unavailable };
-enum class RouteState { AlreadyComplete, Queued, Moving, Waiting, Interacting, Complete, Skipped, UnknownTimeout, Unsupported, InteractionTimeout, Stopped, Failed, NotSpawned, Filtered };
+enum class RouteState { AlreadyComplete, Queued, Moving, Waiting, Interacting, Complete, Skipped, UnknownTimeout, Unsupported, InteractionTimeout, Stopped, Failed, NotSpawned, Filtered, FilteredByName, FilteredByDistance };
 enum class PresenceState { MayLoad, NotSpawned, Unavailable };
 struct TargetPresence { CompletionState completion{CompletionState::Unavailable}; PresenceState presence{PresenceState::Unavailable};
     // A failed native read is not the same as "this target is unavailable": the route can retry
     // or skip one target instead of ending the whole run.
     bool transient{}; };
 enum class PickupKind { None, Collection, Book, Special };
+struct TargetDisplayText {
+    // The host freezes locale/catalogs for a plugin generation, so these strings stay valid until that generation unloads.
+    // Once built, the record is published as const and must be replaced rather than edited.
+    std::string category;
+    std::string name;
+    // This preserves the existing "only unidentified names" rule independently of translated wording.
+    bool hasSpecificName{};
+};
 struct Target {
     std::int32_t mapId{};
+    std::int32_t spawnerId{};
     std::array<double, 3> position{};
     bool chest{};
     CompletionState completion{CompletionState::Unknown};
     RouteState route{RouteState::Queued};
     std::string kind;
     std::int32_t collectionId{}, categoryId{};
-    std::string categoryLabel, name;
+    std::string categoryLabel, name, nameKey;
+    // Computed when queued; recompute this value if target IDs or category rules change.
+    std::int32_t effectiveCategoryId{};
+    // Queue entries and copied result-page rows share one immutable record instead of deep-copying its strings.
+    std::shared_ptr<const TargetDisplayText> displayText;
     bool official{};
     PickupKind nativePickup{PickupKind::None};
     bool livePosition{};
@@ -216,11 +230,11 @@ inline bool ClassifyTarget(Target& target, const CatalogEntry* entry, PickupKind
     if (entry) {
         target.official = true;
         target.collectionId = entry->collectionId; target.categoryId = entry->typeId;
-        target.categoryLabel = entry->category; target.name = entry->name;
+        target.categoryLabel = entry->category; target.name = entry->name; target.nameKey = entry->nameKey;
         return true;
     }
     if (native != PickupKind::None) { target.nativePickup = native; return true; }
-    return target.kind == "Oculus" || target.kind == "KiboEgg";
+    return target.kind == "Oculus" || target.kind == "KiboEgg" || target.kind == "KiboEggI";
 }
 
 class Collector final {
@@ -385,8 +399,9 @@ public:
         auto* kind = runtime.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "EWorldObjectType");
         if (!kind) return Error(std::string(kObjectType) + " class unavailable");
         chests_.clear(); collections_.clear(); actions_.clear(); chestActions_.clear();
-        const auto add = [&](const char* name, std::vector<ScanType>& destination, bool chest) {
+        const auto add = [&](const char* name, std::vector<ScanType>& destination, bool chest, bool optional = false) {
             auto* field = runtime.FindField(kind, name);
+            if (!field && optional) return true;
             if (!field || runtime.TypeName(api.il2cpp_field_get_type(field)) != kObjectType ||
                 (api.il2cpp_field_get_flags(field) & 0x40u) == 0) return Error(std::string(kObjectType) + '.' + name + " literal unavailable");
             std::int32_t value{}; api.il2cpp_field_static_get_value(field, &value);
@@ -398,6 +413,7 @@ public:
             if (!add(name, chests_, true)) return false;
         for (const auto* name : {"Item", "BreakableItem", "PlayableBreakableItem", "Oculus", "KiboEgg"})
             if (!add(name, collections_, false)) return false;
+        if (!add("KiboEggI", collections_, false, true)) return false;
         auto* completeState = runtime.FindClassAnyImage("Azur.Gameplay.World.Service.Map", "EObjectServerCompleteState");
         if (!completeState) return Error("Azur.Gameplay.World.Service.Map.EObjectServerCompleteState class unavailable");
         auto* completeField = runtime.FindField(completeState, "Complete");
@@ -508,6 +524,7 @@ public:
                     if (!Invoke(runtime, Get(Call::MapRow), nullptr, rowArgs, row) || !row) return ScanError("TDWorldmapTable.GetData current-map invocation failed");
                     Root rowRoot(runtime, row); std::int32_t spawner{};
                     if (!StructValue(runtime, Get(Call::MapSpawner), rowRoot.get(), spawner)) return ScanError("TDWorldmap.get_spawnerId invocation failed");
+                    target.spawnerId = spawner;
                     const auto* entry = catalog_.Find(spawner);
                     const auto native = loadedPickups_.find(id);
                     if (!ClassifyTarget(target, entry, native == loadedPickups_.end() ? PickupKind::None : native->second)) {
