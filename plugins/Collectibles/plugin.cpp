@@ -378,8 +378,8 @@ std::int32_t EffectiveCategoryId(const Target& target) {
 }
 bool CategoryEnabled(const Settings& settings, const Target& target) {
     if (target.chest || settings.categories.empty()) return true;
-    const auto categoryId = EffectiveCategoryId(target);
-    return std::find(settings.categories.begin(), settings.categories.end(), categoryId) !=
+    // Queued targets receive this resolved ID before filters or route selection can inspect them.
+    return std::find(settings.categories.begin(), settings.categories.end(), target.effectiveCategoryId) !=
         settings.categories.end();
 }
 double HorizontalDistanceSquared(const std::array<double, 3>& origin, const Target& target) {
@@ -410,7 +410,8 @@ bool MigrateLegacyCategoryIds(Context& c, Settings& settings) {
         bool needsMigration{};
         for (const auto& target : c.queue) {
             if (target.chest || target.categoryId != legacyId) continue;
-            const auto categoryId = EffectiveCategoryId(target);
+            // Migrate old settings against the same category ID used by the UI filters.
+            const auto categoryId = target.effectiveCategoryId;
             currentIds.push_back(categoryId);
             needsMigration = needsMigration || categoryId != legacyId;
         }
@@ -549,30 +550,39 @@ void RebuildCategories(Context& c) {
     std::map<std::int32_t, CategoryRow> rows;
     for (const auto& target : c.queue) {
         if (target.chest) continue;
-        const auto categoryId = EffectiveCategoryId(target);
-        auto& row = rows[categoryId];
-        row.id = categoryId;
-        if (IsStarLaw(target))
-            row.label = c.text.Text("category.starlaw", "Star Law");
-        else if (IsKiboEgg(target))
-            row.label = c.text.Text("category.kibo_egg", "Kibo Egg");
-        else if (IsBerryFruitTree(target))
-            row.label = c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)");
-        else if (IsBerry(target))
-            row.label = c.text.Text("category.berry", "Berries");
-        else if (IsMedicinal(target))
-            row.label = c.text.Text("category.medicinal", "Medicinal herbs");
-        else if (IsFlower(target))
-            row.label = c.text.Text("category.flower", "Flowers");
-        else if (IsBuildingMaterialWood(target))
-            row.label = c.text.Text("category.material_wood", "Building materials (wood)");
-        else if (IsBuildingMaterialOre(target))
-            row.label = c.text.Text("category.material_ore", "Building materials (ore)");
-        else if (IsBuildingMaterialTextile(target))
-            row.label = c.text.Text("category.material_textile", "Building materials (textile)");
-        else if (IsFood(target))
-            row.label = c.text.Text("category.food", "Food");
-        else if (row.label.empty()) row.label = target.categoryLabel;
+        // Reuse the enqueue-time category decision; do not rerun ID lookup during rebuilding.
+        const auto categoryId = target.effectiveCategoryId;
+        auto [position, inserted] = rows.try_emplace(categoryId);
+        auto& row = position->second;
+        if (inserted) {
+            row.id = categoryId;
+            switch (categoryId) {
+                case kStarLawCategoryId:
+                    row.label = c.text.Text("category.starlaw", "Star Law"); break;
+                case kKiboEggCategoryId:
+                    row.label = c.text.Text("category.kibo_egg", "Kibo Egg"); break;
+                case kBerryFruitTreeCategoryId:
+                    row.label = c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)"); break;
+                case kBerryCategoryId:
+                    row.label = c.text.Text("category.berry", "Berries"); break;
+                case kMedicinalCategoryId:
+                    row.label = c.text.Text("category.medicinal", "Medicinal herbs"); break;
+                case kFlowerCategoryId:
+                    row.label = c.text.Text("category.flower", "Flowers"); break;
+                case kBuildingMaterialWoodCategoryId:
+                    row.label = c.text.Text("category.material_wood", "Building materials (wood)"); break;
+                case kBuildingMaterialOreCategoryId:
+                    row.label = c.text.Text("category.material_ore", "Building materials (ore)"); break;
+                case kBuildingMaterialTextileCategoryId:
+                    row.label = c.text.Text("category.material_textile", "Building materials (textile)"); break;
+                case kFoodCategoryId:
+                    row.label = c.text.Text("category.food", "Food"); break;
+                default:
+                    row.label = target.categoryLabel; break;
+            }
+        } else if (row.label.empty() && !target.categoryLabel.empty()) {
+            row.label = target.categoryLabel;
+        }
         ++row.count;
     }
     c.game.categories.clear();
@@ -847,7 +857,12 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             ++c.queueRevision;
             c.categoriesDirty = true;
         }
-        for (auto index = before; index < c.queue.size(); ++index) Changed(c, index);
+        for (auto index = before; index < c.queue.size(); ++index) {
+            // Resolve the stable category while the new target and its source IDs are together.
+            c.queue[index].effectiveCategoryId = EffectiveCategoryId(c.queue[index]);
+            // Mark this appended row for view publication only after its cached category is ready.
+            Changed(c, index);
+        }
         c.game.total = static_cast<std::uint32_t>(c.queue.size());
         if (result == ScanState::Complete) {
             c.game.phase = Phase::Ready; c.game.scanValid = true;
@@ -1247,7 +1262,14 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
         }
         Work work{&c, player, command};
+        // Keep the append boundary so display names are prepared only for this scan batch.
+        const auto firstNewTarget = c.queue.size();
         const auto runtimeStatus = c.il2cpp->with_runtime(c.il2cpp->user, RuntimeEntry, &work);
+        // Resolve display names after leaving the IL2CPP callback; Update still runs on the Game thread.
+        for (auto index = firstNewTarget; index < c.queue.size(); ++index) {
+            // Store the exact name that later UI, filtering, and sorting will share.
+            c.queue[index].displayName = NameText(c, c.queue[index]);
+        }
         if (!Succeeded(runtimeStatus) && c.game.failure == Failure::None)
             Fail(c, Failure::Binding, StatusDetail("il2cpp.with_runtime", runtimeStatus));
         if (command == Command::Scan && c.game.phase == Phase::Scanning && c.core && c.core->log) {

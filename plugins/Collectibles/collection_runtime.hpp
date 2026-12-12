@@ -44,6 +44,10 @@ struct Target {
     std::string kind;
     std::int32_t collectionId{}, categoryId{};
     std::string categoryLabel, name, nameKey;
+    // Computed when queued; recompute this value if target IDs or category rules change.
+    std::int32_t effectiveCategoryId{};
+    // Resolved when queued; refresh it on locale changes before UI consumers use it.
+    std::string displayName;
     bool official{};
     PickupKind nativePickup{PickupKind::None};
     bool livePosition{};
