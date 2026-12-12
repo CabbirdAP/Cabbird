@@ -172,6 +172,7 @@ public:
         cook_.Reset();
         goods_.Reset();
         local_.hatching = local_.cooking = local_.crafting = false;
+        local_.cardSkipped = 0;
         ++local_.version;
         std::scoped_lock guard(lock_);
         inbox_.clear();
@@ -406,8 +407,12 @@ private:
     }
 
     void TickHatch(Runtime& r) {
-        const auto [sent, collected, skipped, missingCard] =
+        const auto [sent, collected, skipped, missingCard, cardError] =
             hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
+        if (!cardError.empty() && !hatchCardWarned_) {
+            hatchCardWarned_ = true;
+            Log("catch cards unreadable, hatching without the card check: " + cardError);
+        }
         local_.hatched += static_cast<std::uint64_t>(sent);
         local_.collected += static_cast<std::uint64_t>(collected);
         if (sent > 0) Note(F("workshop.log.hatch_sent", "Queued {0} eggs", {std::to_string(sent)}));
@@ -518,6 +523,7 @@ private:
             hatchRun_ = settingsSeen_ = command.settings;
             hatchery_.Reset();
             local_.cardSkipped = 0;
+            hatchCardWarned_ = false;
             nextTick_ = {};
             hatching_ = true;
             hatchHome_ = {command.resumed, false};
@@ -527,6 +533,7 @@ private:
         case Kind::StopHatch:
             if (hatching_) Note(T("workshop.log.hatch_stop", "Hatching stopped"));
             hatching_ = false;
+            local_.cardSkipped = 0;
             break;
         case Kind::StartCook:
             cookRun_ = settingsSeen_ = command.settings;
@@ -978,6 +985,7 @@ private:
     std::vector<Command> resumed_;          // Load fills, Game sends once: the last session's runs
     std::optional<std::pair<std::set<int>, std::map<int, int>>> risingResume_;  // Load fills, StartGoods takes
     Home hatchHome_, cookHome_, goodsHome_;
+    bool hatchCardWarned_{};  // the unreadable catch cards were logged for this hatching run
     Layout layout_;  // from the package Profile, immutable after Bind
     std::string layoutError_;
 
