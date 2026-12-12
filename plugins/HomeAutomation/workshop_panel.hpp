@@ -111,6 +111,7 @@ class Panel final {
         std::vector<Site> benches;
         std::map<int, int> cookLeft, goodsLeft;
         std::uint64_t hatched{}, cooked{}, crafted{}, collected{};
+        std::string noCard;  // the catch card that stopped hatching, until the next start
         std::string error;
         std::deque<std::string> log;
         std::uint64_t version{};
@@ -304,11 +305,11 @@ private:
     std::string F(std::string_view key, std::string_view english, std::initializer_list<std::string_view> arguments) const {
         return text_->Format(key, english, std::span<const std::string_view>(arguments.begin(), arguments.size()));
     }
-    void Log(std::string_view message) const noexcept {
+    void Log(std::string_view message, CabbirdCoreLogLevelV1 level = CABBIRD_CORE_LOG_LEVEL_V1_WARNING) const noexcept {
         if (!core_ || !core_->log) return;
         try {
             const auto line = "HomeAutomation: " + std::string(message);
-            core_->log(core_->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(line));
+            core_->log(core_->user, level, StringView(line));
         } catch (...) {}
     }
     static std::string Label(int id, const std::string& name) { return name.empty() ? std::to_string(id) : name; }
@@ -405,11 +406,22 @@ private:
     }
 
     void TickHatch(Runtime& r) {
-        const auto [sent, collected] = hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
+        const auto [sent, collected, missingCard] =
+            hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
         local_.hatched += static_cast<std::uint64_t>(sent);
         local_.collected += static_cast<std::uint64_t>(collected);
         if (sent > 0) Note(F("workshop.log.hatch_sent", "Queued {0} eggs", {std::to_string(sent)}));
         if (collected > 0) Note(F("workshop.log.hatch_collected", "Collected {0} hatches", {std::to_string(collected)}));
+        // The next wanted egg needs a card the bag lacks: stop rather than leave the run idle. This tick has
+        // already collected what was ready; eggs still hatching are collected by the next start, which
+        // collects before it looks for cards, once the player has added cards.
+        if (missingCard) {
+            hatching_ = false;
+            local_.noCard = Label(missingCard, ItemName(r, missingCard));
+            Note(F("workshop.log.hatch_no_card", "Hatching stopped: no {0} left", {local_.noCard}));
+            Log("stopped egg hatching: no catch card " + std::to_string(missingCard) + " left", CABBIRD_CORE_LOG_LEVEL_V1_INFO);
+            return;
+        }
         if (!local_.stakes.empty()) {
             hatchHome_ = {true, false};
         } else if (!WaitForHome(hatchHome_)) {
@@ -507,6 +519,7 @@ private:
         case Kind::StartHatch:
             hatchRun_ = settingsSeen_ = command.settings;
             hatchery_.Reset();
+            local_.noCard.clear();
             nextTick_ = {};
             hatching_ = true;
             hatchHome_ = {command.resumed, false};
@@ -689,6 +702,9 @@ private:
         if (running) {
             SameLine();
             Text(F("workshop.hatch.running", "Running, {0} eggs queued", {std::to_string(shown_.hatched)}));
+        } else if (!shown_.noCard.empty()) {
+            SameLine();
+            Text(F("workshop.hatch.no_card", "No {0} left", {shown_.noCard}));
         }
         if (shown_.stakes.empty()) Text(T("workshop.hatch.no_stake", "No hatch stake in the home"));
         for (const auto& stake : shown_.stakes)
