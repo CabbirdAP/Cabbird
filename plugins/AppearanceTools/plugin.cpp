@@ -21,7 +21,7 @@ namespace appearance=cabbird::plugins::appearance;
 using Json=nlohmann::json;
 constexpr std::array<const char*,11> kKeys{"unlockWardrobe","unlockHeroSkins","unlockPetSkins","unlockDormSkins","unlockAllHeroes","heroLevel","heroRank","heroStar","heroGrade","heroMaxLevel","heroMaxTuning"};
 constexpr std::array<const char*,11> kLabelKeys{"wardrobe","hero-skins","pet-skins","dorm","trial-heroes","level","rank","star","grade","max-level","max-tuning"};
-constexpr std::array<const char*,11> kLabels{"Player wardrobe","Character skins","Kibo skins","Dorm backgrounds","Trial all characters","Level","Ascension","Stars","Grade","Max character level","Max character tuning"};
+constexpr std::array<const char*,11> kLabels{"Player wardrobe","Character skins","Kibo skins","Dorm backgrounds","Trial all characters","Level","Ascension","Stars","Grade","Max character level","Max character tuning (visual only, no effects)"};
 constexpr const char* kConfigId="appearance-settings-v1";
 struct Settings {
     std::array<std::uint32_t,11> values{0,0,0,0,0,80,6,6,6,0,0};
@@ -141,7 +141,7 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw,const CabbirdIl2CppApiV2* api)no
             }else{
                 Diagnostic(c,detail);std::scoped_lock lock(c.mutex);
                 c.errors[i]=c.text.Text("error.feature","This setting is unavailable in the current game state");
-                if(c.settings.values[i]==desired.values[i])c.settings.values[i]=c.applied[i];
+                // Keep the requested value so the next Game tick retries after readiness or cleanup recovers.
             }
         }
         const auto action=c.action.exchange(Action::None);
@@ -162,7 +162,7 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw,const CabbirdIl2CppApiV2* api)no
         for(std::size_t i=0;i<kKeys.size();++i)if(c.applied[i]&&(i<5||i>8)){
             const auto reason=appearance::world::Reason(kKeys[i]);
             if(reason!=c.feature_diagnostics[i]){c.feature_diagnostics[i]=reason;Log(c,reason);}
-            std::scoped_lock lock(c.mutex);c.errors[i]=reason.empty()?std::string{}:c.text.Text("error.feature","This setting is unavailable in the current game state");
+            if(c.applied[i]==desired.values[i]){std::scoped_lock lock(c.mutex);c.errors[i]=reason.empty()?std::string{}:c.text.Text("error.feature","This setting is unavailable in the current game state");}
         }
         const auto records=appearance::world::SaveSelections();
         {std::scoped_lock lock(c.mutex);c.settings.records=records;PersistLocked(c);}
