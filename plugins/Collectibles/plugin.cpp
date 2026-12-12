@@ -43,10 +43,13 @@ constexpr std::int32_t kBuildingMaterialWoodCategoryId = kKiboEggCategoryId - 6;
 constexpr std::int32_t kBuildingMaterialOreCategoryId = kKiboEggCategoryId - 7;
 constexpr std::int32_t kBuildingMaterialTextileCategoryId = kKiboEggCategoryId - 8;
 constexpr std::int32_t kStarLawCategoryId = kKiboEggCategoryId - 9;
-constexpr std::uint32_t kUnsortedColumn = 10;
-constexpr std::uint32_t kLegacyUnsortedColumn = 11;
-constexpr std::uint32_t kSortableColumnCount = 10;
-constexpr auto kSchema = R"({"type":"object","required":["chests","collections","settleSeconds"],"additionalProperties":false,"properties":{"chests":{"type":"integer","minimum":0,"maximum":1},"collections":{"type":"integer","minimum":0,"maximum":1},"settleSeconds":{"type":"number","minimum":0.2,"maximum":3},"page":{"type":"integer","minimum":0,"maximum":1000000},"categories":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":64},"readySeconds":{"type":"number","minimum":4,"maximum":30},"skipCompleteChests":{"type":"integer","minimum":0,"maximum":1},"startIndex":{"type":"integer","minimum":1,"maximum":1000000},"earlySkipEmpty":{"type":"integer","minimum":0,"maximum":1},"onlyUnknownNames":{"type":"integer","minimum":0,"maximum":1},"nameFilter":{"type":"string","maxLength":127},"sortColumn":{"type":"integer","minimum":0,"maximum":11},"sortAscending":{"type":"integer","minimum":0,"maximum":1}}})";
+constexpr std::int32_t kPaipaiTreeSpawnerId = 11596;
+constexpr double kPaipaiTreeLandingOffset = 1.0;
+constexpr std::uint32_t kUnsortedColumn = 11;
+constexpr std::uint32_t kLegacyUnsortedColumn = 10;
+constexpr std::uint32_t kDistanceSortColumn = 7;
+constexpr std::uint32_t kSortableColumnCount = 11;
+constexpr auto kSchema = R"({"type":"object","required":["chests","collections","settleSeconds"],"additionalProperties":false,"properties":{"chests":{"type":"integer","minimum":0,"maximum":1},"collections":{"type":"integer","minimum":0,"maximum":1},"settleSeconds":{"type":"number","minimum":0.2,"maximum":3},"page":{"type":"integer","minimum":0,"maximum":1000000},"categories":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":64},"readySeconds":{"type":"number","minimum":4,"maximum":30},"skipCompleteChests":{"type":"integer","minimum":0,"maximum":1},"startIndex":{"type":"integer","minimum":1,"maximum":1000000},"earlySkipEmpty":{"type":"integer","minimum":0,"maximum":1},"onlyUnknownNames":{"type":"integer","minimum":0,"maximum":1},"nameFilter":{"type":"string","maxLength":127},"distanceFilter":{"type":"integer","minimum":0,"maximum":1},"distanceMeters":{"type":"number","minimum":10,"maximum":5000},"sortColumn":{"type":"integer","minimum":0,"maximum":11},"sortAscending":{"type":"integer","minimum":0,"maximum":1}}})";
 struct Settings {
     int chests{1}, collections{1};
     float settleSeconds{.8f};
@@ -61,6 +64,8 @@ struct Settings {
     int earlySkipEmpty{0};
     int onlyUnknownNames{};
     std::string nameFilter;
+    int distanceFilter{};
+    float distanceMeters{300.f};
     std::uint32_t page{};
     std::uint32_t sortColumn{kUnsortedColumn};
     int sortAscending{1};
@@ -69,14 +74,17 @@ struct Settings {
 
     bool operator==(const Settings&) const = default;
 };
-void to_json(Json& j, const Settings& s) { j = {{"chests",s.chests},{"collections",s.collections},{"settleSeconds",s.settleSeconds},{"readySeconds",s.readySeconds},{"skipCompleteChests",s.skipCompleteChests},{"startIndex",s.startIndex},{"earlySkipEmpty",s.earlySkipEmpty},{"onlyUnknownNames",s.onlyUnknownNames},{"nameFilter",s.nameFilter},{"page",s.page},{"sortColumn",s.sortColumn},{"sortAscending",s.sortAscending},{"categories",s.categories}}; }
+void to_json(Json& j, const Settings& s) { j = {{"chests",s.chests},{"collections",s.collections},{"settleSeconds",s.settleSeconds},{"readySeconds",s.readySeconds},{"skipCompleteChests",s.skipCompleteChests},{"startIndex",s.startIndex},{"earlySkipEmpty",s.earlySkipEmpty},{"onlyUnknownNames",s.onlyUnknownNames},{"nameFilter",s.nameFilter},{"distanceFilter",s.distanceFilter},{"distanceMeters",s.distanceMeters},{"page",s.page},{"sortColumn",s.sortColumn},{"sortAscending",s.sortAscending},{"categories",s.categories}}; }
 void from_json(const Json& j, Settings& s) { j.at("chests").get_to(s.chests); j.at("collections").get_to(s.collections); j.at("settleSeconds").get_to(s.settleSeconds); s.readySeconds = j.value("readySeconds", 10.f);
     s.skipCompleteChests = j.value("skipCompleteChests", 1);
     s.startIndex = j.value("startIndex", 1u);
     s.earlySkipEmpty = j.value("earlySkipEmpty", 0); s.onlyUnknownNames = j.value("onlyUnknownNames", 0);
-    s.nameFilter = j.value("nameFilter", std::string{}); s.page = j.value("page", 0u);
+    s.nameFilter = j.value("nameFilter", std::string{}); s.distanceFilter = j.value("distanceFilter", 0);
+    s.distanceMeters = j.value("distanceMeters", 300.f); s.page = j.value("page", 0u);
     s.sortColumn = j.value("sortColumn", kUnsortedColumn);
     if (s.sortColumn == kLegacyUnsortedColumn) s.sortColumn = kUnsortedColumn;
+    else if (s.sortColumn >= kDistanceSortColumn && s.sortColumn < kSortableColumnCount - 1)
+        ++s.sortColumn;
     s.sortAscending = j.value("sortAscending", 1);
     s.categories.clear();
     if (const auto found = j.find("categories"); found != j.end() && found->is_array())
@@ -88,6 +96,8 @@ bool Valid(const Settings& s) {
         std::isfinite(s.readySeconds) && s.readySeconds >= 4 && s.readySeconds <= 30 &&
         (s.skipCompleteChests == 0 || s.skipCompleteChests == 1) && s.startIndex >= 1 && s.startIndex <= 1000000 &&
         (s.earlySkipEmpty == 0 || s.earlySkipEmpty == 1) && (s.onlyUnknownNames == 0 || s.onlyUnknownNames == 1) &&
+        (s.distanceFilter == 0 || s.distanceFilter == 1) &&
+        std::isfinite(s.distanceMeters) && s.distanceMeters >= 10 && s.distanceMeters <= 5000 &&
         s.nameFilter.size() <= 127 && s.page <= 1000000 &&
         s.sortColumn <= kUnsortedColumn && (s.sortAscending == 0 || s.sortAscending == 1);
 }
@@ -123,7 +133,7 @@ constexpr std::array<KnownCollectible, 28> kKnownCollectibles{{
     {11510, NamedCategory::BuildingMaterialTextile, "name.moonhemp", "Moonhemp"},
     {11594, NamedCategory::BuildingMaterialWood, "name.autumn_oak", "Autumn Oak"},
     {11595, NamedCategory::BuildingMaterialWood, "name.xinye_tree", "Xinye Tree"},
-    {11596, NamedCategory::Food, "name.paipai_tree", "Paipai Tree"},
+    {kPaipaiTreeSpawnerId, NamedCategory::Food, "name.paipai_tree", "Paipai Tree"},
     {550001, NamedCategory::None, "name.normal_kibo_egg", "Ordinary Enzan Kibo Egg"},
     {552012, NamedCategory::None, "name.sparkle_sparrow_egg", "Sparkle Sparrow Egg"},
     {552013, NamedCategory::None, "name.softwind_eagle_egg", "Softwind Eagle Egg"},
@@ -133,6 +143,11 @@ constexpr const KnownCollectible* KnownCollectibleFor(std::int32_t spawnerId) {
     for (const auto& item : kKnownCollectibles)
         if (item.spawnerId == spawnerId) return &item;
     return nullptr;
+}
+std::array<double, 3> TeleportPosition(const Target& target) {
+    auto position = target.position;
+    if (target.spawnerId == kPaipaiTreeSpawnerId) position[1] -= kPaipaiTreeLandingOffset;
+    return position;
 }
 static_assert(KnownCollectibleFor(11190)->category == NamedCategory::None);
 static_assert(KnownCollectibleFor(11230)->category == NamedCategory::BuildingMaterialWood);
@@ -272,12 +287,23 @@ struct Context {
     std::atomic<Command> command{};
     std::atomic_bool active{};
     std::vector<Target> queue;
+    std::vector<std::size_t> routeOrder;
+    std::vector<std::size_t> routeIndex;
     // Category selection the current run started with; changing it restarts the route from the top.
     std::vector<std::int32_t> runCategories;
     std::string runNameFilter;
+    bool runDistanceSort{};
+    int runDistanceSortAscending{1};
     std::array<char, 128> nameFilterInput{};
     std::string buildInfo;
     std::string buildInfoLocale;
+    std::array<double, 3> playerPosition{};
+    bool playerPositionValid{};
+    Clock::time_point playerPositionUpdated{};
+    std::atomic<std::shared_ptr<const std::array<double, 3>>> distanceOrigin;
+    std::array<double, 3> runDistanceOrigin{};
+    bool runDistanceOriginValid{}, runDistanceFilter{};
+    float runDistanceMeters{300.f};
     // Server completion state seen just before the native action; a transition out of it proves
     // this run collected the target even when no reward packet is observable.
     CompletionState preCompletion{CompletionState::Unknown};
@@ -355,6 +381,16 @@ bool CategoryEnabled(const Settings& settings, const Target& target) {
     const auto categoryId = EffectiveCategoryId(target);
     return std::find(settings.categories.begin(), settings.categories.end(), categoryId) !=
         settings.categories.end();
+}
+double HorizontalDistanceSquared(const std::array<double, 3>& origin, const Target& target) {
+    // This game reports coordinates as X, height-Z, Y; the ground plane is components 0 and 2.
+    const double dx = target.position[0] - origin[0];
+    const double dy = target.position[2] - origin[2];
+    return dx * dx + dy * dy;
+}
+bool WithinDistance(const std::array<double, 3>& origin, const Target& target, float meters) {
+    const double radius = meters;
+    return HorizontalDistanceSquared(origin, target) <= radius * radius;
 }
 bool IsSyntheticCategoryId(std::int32_t categoryId) {
     return categoryId >= kStarLawCategoryId && categoryId <= kKiboEggCategoryId;
@@ -455,6 +491,31 @@ void ClearResults(Context& c) {
     c.gamePages.clear(); c.dirtyPages.clear();
     c.results.store(std::make_shared<Results>());
     c.resultPublished = Clock::now();
+    c.routeOrder.clear();
+    c.routeIndex.clear();
+}
+std::size_t RouteQueueIndex(const Context& c) { return c.routeOrder.at(c.game.visited); }
+Target& RouteTarget(Context& c) { return c.queue.at(RouteQueueIndex(c)); }
+void BuildRouteOrder(Context& c, bool distanceSorted) {
+    c.routeOrder.clear();
+    c.routeOrder.reserve(c.queue.size());
+    if (distanceSorted) {
+        // Visit distance-sorted visible targets first, then let the route mark excluded targets filtered.
+        std::vector<std::uint8_t> included(c.queue.size());
+        for (const auto* target : c.view) {
+            const auto index = static_cast<std::size_t>(target - c.queue.data());
+            c.routeOrder.push_back(index);
+            included[index] = 1;
+        }
+        for (std::size_t index = 0; index < c.queue.size(); ++index)
+            if (!included[index]) c.routeOrder.push_back(index);
+    } else {
+        for (std::size_t index = 0; index < c.queue.size(); ++index)
+            c.routeOrder.push_back(index);
+    }
+    c.routeIndex.resize(c.queue.size());
+    for (std::size_t position = 0; position < c.routeOrder.size(); ++position)
+        c.routeIndex[c.routeOrder[position]] = position;
 }
 void Changed(Context& c, std::size_t index) {
     // Pages are built from the filtered list, so a queue index has to be translated first;
@@ -532,7 +593,8 @@ bool HasSpecificName(const Context& c, const Target& target) {
     return MappedItemName(c, target) != nullptr;
 }
 bool NameMatchesFilter(Context& c, const Target& target, std::string_view filter);
-void SortResultView(Context& c, std::uint32_t column, int ascending);
+void SortResultView(Context& c, std::uint32_t column, int ascending,
+    const std::shared_ptr<const std::array<double, 3>>& distanceOrigin);
 void RebuildView(Context& c) {
     c.view.clear();
     c.resultView.clear();
@@ -540,16 +602,28 @@ void RebuildView(Context& c) {
     c.gamePages.clear();
     c.dirtyPages.clear();
     const auto settings = c.options.load();
+    const auto distanceOrigin = c.distanceOrigin.load(std::memory_order_acquire);
     for (std::size_t index = 0; index < c.queue.size(); ++index) {
         const auto& target = c.queue[index];
         if (settings && !CategoryEnabled(*settings, target)) continue;
         if (settings && !NameMatchesFilter(c, target, settings->nameFilter)) continue;
+        if (settings && settings->distanceFilter &&
+            (!distanceOrigin || !WithinDistance(*distanceOrigin, target, settings->distanceMeters))) continue;
         c.view.push_back(&target);
         if (settings && settings->onlyUnknownNames && (target.chest || HasSpecificName(c, target))) continue;
         c.resultView.push_back(&target);
     }
+    if (settings && settings->sortColumn == kDistanceSortColumn && distanceOrigin) {
+        const bool ascending = settings->sortAscending != 0;
+        std::stable_sort(c.view.begin(), c.view.end(),
+            [ascending, &distanceOrigin](const Target* left, const Target* right) {
+                const double leftDistance = HorizontalDistanceSquared(*distanceOrigin, *left);
+                const double rightDistance = HorizontalDistanceSquared(*distanceOrigin, *right);
+                return ascending ? leftDistance < rightDistance : leftDistance > rightDistance;
+            });
+    }
     if (settings && settings->sortColumn < kSortableColumnCount)
-        SortResultView(c, settings->sortColumn, settings->sortAscending);
+        SortResultView(c, settings->sortColumn, settings->sortAscending, distanceOrigin);
     for (std::size_t position = 0; position < c.resultView.size(); ++position) {
         const auto index = static_cast<std::size_t>(c.resultView[position] - c.queue.data());
         if (index < c.resultIndex.size())
@@ -602,6 +676,8 @@ void CommitUiSettings(Context& c, const Settings& before, const Settings& edited
         if (edited.onlyUnknownNames != before.onlyUnknownNames)
             updated.onlyUnknownNames = edited.onlyUnknownNames;
         if (edited.nameFilter != before.nameFilter) updated.nameFilter = edited.nameFilter;
+        if (edited.distanceFilter != before.distanceFilter) updated.distanceFilter = edited.distanceFilter;
+        if (edited.distanceMeters != before.distanceMeters) updated.distanceMeters = edited.distanceMeters;
         if (edited.page != before.page) updated.page = edited.page;
         if (edited.sortColumn != before.sortColumn) updated.sortColumn = edited.sortColumn;
         if (edited.sortAscending != before.sortAscending) updated.sortAscending = edited.sortAscending;
@@ -638,8 +714,9 @@ void ScanLog(Context& c) {
 void Fail(Context& c, Failure failure, std::string_view detail = {}) {
     c.hold.End();
     const bool changed = c.game.phase != Phase::Unavailable || c.game.failure != failure;
-    if (Executing(c.game.phase) && c.game.phase != Phase::Scanning && c.game.visited < c.queue.size()) {
-        c.queue[c.game.visited].route = RouteState::Failed; Changed(c, c.game.visited);
+    if (Executing(c.game.phase) && c.game.phase != Phase::Scanning && c.game.visited < c.routeOrder.size()) {
+        const auto index = RouteQueueIndex(c);
+        c.queue[index].route = RouteState::Failed; Changed(c, index);
     }
     c.game.phase = Phase::Unavailable;
     c.game.failure = failure;
@@ -684,14 +761,15 @@ bool RetryTarget(Context& c, Clock::time_point now, std::string_view reason) {
     if (c.attempts >= kTargetAttempts) return false;
     ++c.attempts;
     c.retryAt = now + std::chrono::seconds(1);
-    LogTargetResult(c, c.queue.at(c.game.visited), reason);
+    LogTargetResult(c, RouteTarget(c), reason);
     return true;
 }
 void Advance(Context& c, bool completed, bool unknown = false, RouteState result = RouteState::Skipped) {
     c.hold.End();
     if (!c.collector.CancelInteraction(c.il2cpp)) { Fail(c, Failure::Binding, "puzzle discovery handle cleanup failed"); return; }
-    c.queue[c.game.visited].route = completed ? RouteState::Complete : unknown ? RouteState::UnknownTimeout : result;
-    Changed(c, c.game.visited);
+    const auto index = RouteQueueIndex(c);
+    c.queue[index].route = completed ? RouteState::Complete : unknown ? RouteState::UnknownTimeout : result;
+    Changed(c, index);
     if (completed) ++c.game.completed;
     else {
         ++c.game.skipped;
@@ -710,7 +788,7 @@ void Advance(Context& c, bool completed, bool unknown = false, RouteState result
     if (completed) c.consecutiveFailures = 0;
     c.hitsIssued = 0; c.nextHit = {};
     c.registryCount = 0; c.registryStable = {}; c.nextRefresh = {};
-    c.game.phase = c.game.visited == c.queue.size() ? Phase::Complete : Phase::Moving;
+    c.game.phase = c.game.visited == c.routeOrder.size() ? Phase::Complete : Phase::Moving;
     c.deadline = {};
 }
 struct Work {
@@ -740,9 +818,10 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             c.playerId = work.player.entity_id;
             c.deadline = {}; c.settled = {}; c.haveBaseline = c.sequenceObserved = false;
             c.attempts = 0; c.consecutiveFailures = 0; c.retryAt = {};
-            if (Executing(c.game.phase) && c.game.phase != Phase::Scanning && c.game.visited < c.queue.size()) {
+            if (Executing(c.game.phase) && c.game.phase != Phase::Scanning && c.game.visited < c.routeOrder.size()) {
+                const auto index = RouteQueueIndex(c);
                 c.game.phase = Phase::Moving;
-                c.queue[c.game.visited].route = RouteState::Queued; Changed(c, c.game.visited);
+                c.queue[index].route = RouteState::Queued; Changed(c, index);
             }
         }
     }
@@ -787,20 +866,59 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
         // list the user sees (the category filter decides which targets that list holds).
         const auto settings = c.options.load();
         const std::string nameFilter = settings ? settings->nameFilter : std::string{};
-        const bool fresh = c.game.phase != Phase::Stopped && c.game.phase != Phase::Unavailable ||
-            (settings && c.runCategories != settings->categories) || c.runNameFilter != nameFilter;
+        const bool distanceSort = settings && settings->sortColumn == kDistanceSortColumn;
+        const bool distanceSortChanged = c.runDistanceSort != distanceSort ||
+            (distanceSort && c.runDistanceSortAscending != settings->sortAscending);
+        const bool fresh = (c.game.phase != Phase::Stopped && c.game.phase != Phase::Unavailable) ||
+            (settings && (c.runCategories != settings->categories ||
+                c.runDistanceFilter != (settings->distanceFilter != 0) ||
+                c.runDistanceMeters != settings->distanceMeters)) ||
+            distanceSortChanged || c.runNameFilter != nameFilter;
         if (fresh) {
+            c.runDistanceFilter = settings && settings->distanceFilter != 0;
+            c.runDistanceMeters = settings ? settings->distanceMeters : 300.f;
+            c.runDistanceSort = distanceSort;
+            c.runDistanceSortAscending = settings ? settings->sortAscending : 1;
+            c.runDistanceOriginValid = false;
+            if (c.runDistanceFilter || c.runDistanceSort) {
+                if (!PlayerValid(work.player) ||
+                    !std::isfinite(work.player.position[0]) ||
+                    !std::isfinite(work.player.position[1]) ||
+                    !std::isfinite(work.player.position[2])) {
+                    Fail(c, Failure::Player);
+                    return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+                }
+                std::copy_n(work.player.position, c.runDistanceOrigin.size(), c.runDistanceOrigin.begin());
+                c.runDistanceOriginValid = true;
+                c.distanceOrigin.store(
+                    std::make_shared<const std::array<double, 3>>(c.runDistanceOrigin),
+                    std::memory_order_release);
+            } else {
+                c.distanceOrigin.store(std::shared_ptr<const std::array<double, 3>>{},
+                    std::memory_order_release);
+            }
+            c.viewDirty.store(true, std::memory_order_release);
             if (ConsumeViewDirty(c)) RebuildView(c);
+            BuildRouteOrder(c, c.runDistanceSort);
             c.game.visited = 0;
             c.game.listStart = 0;
             const auto position = settings && settings->startIndex > 0 ? settings->startIndex - 1 : 0;
             if (position < c.view.size() && !c.view.empty() && !c.queue.empty()) {
                 const auto index = static_cast<std::size_t>(c.view[position] - c.queue.data());
-                if (index < c.queue.size()) { c.game.visited = index; c.game.listStart = position; }
+                if (index < c.queue.size()) {
+                    c.game.visited = static_cast<std::uint32_t>(c.routeIndex[index]);
+                    c.game.listStart = position;
+                }
             }
             c.game.completed = c.game.skipped = c.game.unknownSkipped = 0;
             if (settings) c.runCategories = settings->categories;
             c.runNameFilter = nameFilter;
+        } else if ((c.runDistanceFilter || c.runDistanceSort) && c.runDistanceOriginValid) {
+            c.distanceOrigin.store(
+                std::make_shared<const std::array<double, 3>>(c.runDistanceOrigin),
+                std::memory_order_release);
+            c.viewDirty.store(true, std::memory_order_release);
+            if (ConsumeViewDirty(c)) RebuildView(c);
         }
         // Only a fresh run re-bases the visible position. A resume keeps the counter it stopped at;
         // recomputing it here made the list number restart at 1 after every pause.
@@ -808,7 +926,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             c.game.filtered = c.game.visited > c.game.listStart
                 ? static_cast<std::uint32_t>(c.game.visited - c.game.listStart) : 0;
         }
-        c.game.phase = c.game.visited < c.queue.size() ? Phase::Moving : Phase::Complete;
+        c.game.phase = c.game.visited < c.routeOrder.size() ? Phase::Moving : Phase::Complete;
         c.game.failure = Failure::None;
         c.lastFailure.clear();
         c.deadline = {};
@@ -817,23 +935,28 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
     if (!Executing(c.game.phase)) return Ok();
     {
         const auto settings = c.options.load();
-        while (c.game.visited < c.queue.size()) {
-            auto& target = c.queue[c.game.visited];
+        while (c.game.visited < c.routeOrder.size()) {
+            const auto index = RouteQueueIndex(c);
+            auto& target = c.queue[index];
             const bool categoryEnabled = CategoryEnabled(*settings, target);
             const bool nameMatches = categoryEnabled && NameMatchesFilter(c, target, c.runNameFilter);
-            if (categoryEnabled && nameMatches) break;
-            target.route = categoryEnabled ? RouteState::FilteredByName : RouteState::Filtered;
-            Changed(c, c.game.visited);
+            const bool distanceMatches = categoryEnabled && nameMatches &&
+                (!c.runDistanceFilter || (c.runDistanceOriginValid &&
+                    WithinDistance(c.runDistanceOrigin, target, c.runDistanceMeters)));
+            if (categoryEnabled && nameMatches && distanceMatches) break;
+            target.route = !categoryEnabled ? RouteState::Filtered :
+                !nameMatches ? RouteState::FilteredByName : RouteState::FilteredByDistance;
+            Changed(c, index);
             ++c.game.visited;
             ++c.game.filtered;
         }
-        if (c.game.visited >= c.queue.size()) {
+        if (c.game.visited >= c.routeOrder.size()) {
             c.game.phase = Phase::Complete;
             c.deadline = {};
             return Ok();
         }
     }
-    auto& target = c.queue.at(c.game.visited);
+    auto& target = RouteTarget(c);
     const auto now = Clock::now();
     if (c.game.phase == Phase::Moving && c.deadline == Clock::time_point{}) {
         if (now < c.retryAt) return Ok();
@@ -845,7 +968,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             return Ok();
         }
         const auto state = presence.completion;
-        target.completion = state; Changed(c, c.game.visited);
+        target.completion = state; Changed(c, RouteQueueIndex(c));
         if (state == CompletionState::Complete && !target.chest && !c.puzzlePrepared) { LogTargetResult(c, target, "previous_complete_no_reward_counted"); Advance(c, false, false, RouteState::AlreadyComplete); return Ok(); }
         if (state == CompletionState::Unavailable) { SkipTarget(c, RouteState::Failed, "server completion state unavailable"); return Ok(); }
         if (presence.presence == PresenceState::Unavailable) { SkipTarget(c, RouteState::Failed, "native target presence query failed"); return Ok(); }
@@ -867,7 +990,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         }
         request.entity_id = work.player.entity_id;
-        c.requested = target.position;
+        c.requested = TeleportPosition(target);
         std::copy(std::begin(work.player.position), std::end(work.player.position), c.departure.begin());
         std::copy(c.requested.begin(), c.requested.end(), request.position);
         const auto submitted = c.teleport->teleport(c.teleport->user, &request);
@@ -876,7 +999,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         }
         c.deadline = now + std::chrono::seconds(10);
-        target.route = RouteState::Moving; Changed(c, c.game.visited);
+        target.route = RouteState::Moving; Changed(c, RouteQueueIndex(c));
         return Ok();
     }
     if (c.game.phase == Phase::Moving) {
@@ -924,7 +1047,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
                 if (!c.collector.RefreshArrival(runtime, target))
                     LogInteractionSkip(c, "arrival AOI refresh failed; settling anyway");
                 c.game.phase = Phase::Settling;
-                target.route = RouteState::Waiting; Changed(c, c.game.visited);
+                target.route = RouteState::Waiting; Changed(c, RouteQueueIndex(c));
                 c.settled = now + std::chrono::duration_cast<Clock::duration>(
                     std::chrono::duration<double>(c.options.load()->settleSeconds));
                 c.deadline = now + std::chrono::duration_cast<Clock::duration>(
@@ -944,7 +1067,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             return Ok();
         }
         const auto state = presence.completion;
-        if (target.completion != state) { target.completion = state; Changed(c, c.game.visited); }
+        if (target.completion != state) { target.completion = state; Changed(c, RouteQueueIndex(c)); }
         if (state == CompletionState::Complete && !target.chest && !c.puzzlePrepared) { LogTargetResult(c, target, "previous_complete_no_reward_counted"); Advance(c, false, false, RouteState::AlreadyComplete); return Ok(); }
         if (state == CompletionState::Unavailable) { SkipTarget(c, RouteState::Failed, "server completion state unavailable while settling"); return Ok(); }
         if (presence.presence == PresenceState::Unavailable) { SkipTarget(c, RouteState::Failed, "native target presence query failed"); return Ok(); }
@@ -957,7 +1080,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             c.settled = now;
         } else if (action == InteractionState::Accepted) {
             c.game.phase = Phase::Interacting;
-            target.route = RouteState::Interacting; Changed(c, c.game.visited);
+            target.route = RouteState::Interacting; Changed(c, RouteQueueIndex(c));
             c.deadline = now + std::chrono::seconds(10);
             c.hitsIssued = c.collector.LastHitCollection() ? 1 : 0;
             c.nextHit = now + std::chrono::milliseconds(300);
@@ -997,7 +1120,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
     if (c.game.phase == Phase::Interacting) {
         bool transient{};
         const auto state = c.collector.Completion(runtime, target, &transient);
-        if (target.completion != state) { target.completion = state; Changed(c, c.game.visited); }
+        if (target.completion != state) { target.completion = state; Changed(c, RouteQueueIndex(c)); }
         if (c.collector.RewardConfirmed()) { LogTargetResult(c, target, "reward_confirmed"); Advance(c, true); }
         else if (state == CompletionState::Complete && c.preCompletion != CompletionState::Complete) {
             // Some native actions never surface the reward packet to the observer, but the server
@@ -1040,8 +1163,9 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.hold.End();
             const bool released = c.collector.CancelScan(c.il2cpp);
             if (c.game.phase == Phase::Scanning) { c.game.scanValid = false; c.scanLogPending = false; }
-            else if (Executing(c.game.phase) && c.game.visited < c.queue.size()) {
-                c.queue[c.game.visited].route = RouteState::Stopped; Changed(c, c.game.visited);
+            else if (Executing(c.game.phase) && c.game.visited < c.routeOrder.size()) {
+                const auto index = RouteQueueIndex(c);
+                c.queue[index].route = RouteState::Stopped; Changed(c, index);
             }
             c.game.phase = Phase::Stopped; c.game.failure = {};
             if (!released) Fail(c, Failure::Binding, "il2cpp.release_handles failed");
@@ -1112,7 +1236,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             else {
                 CabbirdUnityPlayerWriteRequestV1 request{sizeof(request)};
                 request.entity_id = player.entity_id;
-                std::copy(found->position.begin(), found->position.end(), request.position);
+                const auto position = TeleportPosition(*found);
+                std::copy(position.begin(), position.end(), request.position);
                 const auto status = c.teleport->teleport(c.teleport->user, &request);
                 if (!Succeeded(status)) failure = "failed=" + std::to_string(status.code);
             }
@@ -1158,12 +1283,21 @@ std::string RouteText(Context& c, RouteState state) {
         case RouteState::Failed: return c.text.Text("route.failed", "Failed");
         case RouteState::Filtered: return c.text.Text("route.filtered", "Filtered out by category");
         case RouteState::FilteredByName: return c.text.Text("route.filtered_by_name", "Filtered out by name");
+        case RouteState::FilteredByDistance: return c.text.Text("route.filtered_by_distance", "Filtered out by distance");
         default: return c.text.Text("route.queued", "Queued");
     }
 }
-std::string PositionText(const Target& target) {
+std::string PositionText(const std::array<double, 3>& position) {
     char buffer[128]{};
-    std::snprintf(buffer, sizeof(buffer), "%.1f, %.1f, %.1f", target.position[0], target.position[1], target.position[2]);
+    std::snprintf(buffer, sizeof(buffer), "%.1f, %.1f, %.1f", position[0], position[1], position[2]);
+    return buffer;
+}
+std::string PositionText(const Target& target) { return PositionText(target.position); }
+std::string DistanceText(const std::array<double, 3>& origin, const Target& target) {
+    const double distance = std::sqrt(HorizontalDistanceSquared(origin, target));
+    if (!std::isfinite(distance)) return "--";
+    char buffer[32]{};
+    std::snprintf(buffer, sizeof(buffer), "%.1f", distance);
     return buffer;
 }
 std::string CategoryText(Context& c, const Target& target) {
@@ -1239,7 +1373,8 @@ std::string SourceText(Context& c, const Target& target) {
         return std::string(c.text.Text("source.loaded", "Loaded interaction"));
     return std::string(c.text.Text("source.map", "Map"));
 }
-void SortResultView(Context& c, std::uint32_t column, int ascending) {
+void SortResultView(Context& c, std::uint32_t column, int ascending,
+    const std::shared_ptr<const std::array<double, 3>>& distanceOrigin) {
     const auto sortText = [&](auto keyFor) {
         std::vector<std::pair<const Target*, std::string>> keyed;
         keyed.reserve(c.resultView.size());
@@ -1275,9 +1410,15 @@ void SortResultView(Context& c, std::uint32_t column, int ascending) {
                             left->position.begin(), left->position.end());
                 });
             break;
-        case 7: sortBy([](const Target& target) { return target.completion; }); break;
-        case 8: sortBy([](const Target& target) { return target.route; }); break;
-        case 9: sortText([&](const Target& target) { return SourceText(c, target); }); break;
+        case 7:
+            if (distanceOrigin)
+                sortBy([&distanceOrigin](const Target& target) {
+                    return HorizontalDistanceSquared(*distanceOrigin, target);
+                });
+            break;
+        case 8: sortBy([](const Target& target) { return target.completion; }); break;
+        case 9: sortBy([](const Target& target) { return target.route; }); break;
+        case 10: sortText([&](const Target& target) { return SourceText(c, target); }); break;
         default: break;
     }
 }
@@ -1304,6 +1445,30 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             c.buildInfoLocale = locale;
         }
         c.ui->text(c.ui->user, StringView(c.buildInfo));
+        const auto now = Clock::now();
+        if (c.playerPositionUpdated == Clock::time_point{} ||
+            now - c.playerPositionUpdated >= std::chrono::seconds(1)) {
+            c.playerPositionUpdated = now;
+            CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
+            c.playerPositionValid = c.player && c.player->snapshot &&
+                Succeeded(c.player->snapshot(c.player->user, &snapshot)) && PlayerValid(snapshot) &&
+                std::isfinite(snapshot.position[0]) && std::isfinite(snapshot.position[1]) &&
+                std::isfinite(snapshot.position[2]);
+            if (c.playerPositionValid)
+                std::copy_n(snapshot.position, c.playerPosition.size(), c.playerPosition.begin());
+            if (!busy) {
+                std::shared_ptr<const std::array<double, 3>> origin;
+                if (c.playerPositionValid)
+                    origin = std::make_shared<const std::array<double, 3>>(c.playerPosition);
+                c.distanceOrigin.store(std::move(origin), std::memory_order_release);
+                if (c.settings.distanceFilter || c.settings.sortColumn == kDistanceSortColumn)
+                    c.viewDirty.store(true, std::memory_order_release);
+            }
+        }
+        const std::string playerPosition = c.playerPositionValid ? PositionText(c.playerPosition) : "--";
+        const std::string_view playerPositionArgs[]{playerPosition};
+        c.ui->text(c.ui->user, StringView(c.text.Format("player.position",
+            "Current player world coordinates (X, Z height, Y): {0}", playerPositionArgs)));
         const auto before = c.settings;
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.chests", "Chests")), &c.settings.chests);
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.collections", "Collectibles")), &c.settings.collections);
@@ -1351,12 +1516,35 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     !c.settings.categories.empty()))
                 c.settings.categories.clear();
         }
+        if (!busy) {
+            c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.distance_filter",
+                "Enable nearby distance filter (after categories)")), &c.settings.distanceFilter);
+        } else if (c.settings.distanceFilter) {
+            c.ui->text(c.ui->user, StringView(c.text.Text("settings.distance_locked",
+                "Distance filter settings are locked while collecting.")));
+        }
+        if (c.settings.distanceFilter) {
+            if (!busy)
+                c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.distance_radius",
+                    "Horizontal radius (meters)")), &c.settings.distanceMeters, 10.f, 5000.f);
+            c.ui->text(c.ui->user, StringView(c.text.Text("settings.distance_filter_note",
+                "This narrows results and the route after category filtering; the full map scan is unchanged.")));
+        }
+        if (c.settings.sortColumn == kDistanceSortColumn)
+            c.ui->text(c.ui->user, StringView(c.text.Text("settings.distance_route_order",
+                "Starting now will collect in this distance order.")));
+        if ((c.settings.distanceFilter || c.settings.sortColumn == kDistanceSortColumn) &&
+            !c.playerPositionValid)
+            c.ui->text(c.ui->user, StringView(c.text.Text("settings.distance_unavailable",
+                "Player coordinates are unavailable; distance filtering and sorting are unavailable.")));
         if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.scan", "Scan")), 0, 0, !busy))
             c.command.store(Command::Scan);
         const bool resume = model && (model->phase == Phase::Stopped || model->phase == Phase::Unavailable);
         const auto startLabel = resume ? c.text.Text("action.resume", "Resume") : c.text.Text("action.start", "Start");
         if (c.ui->button_enabled(c.ui->user, StringView(startLabel), 0, 0,
                 !busy && model && model->scanValid && model->total > 0 &&
+                (!(c.settings.distanceFilter || c.settings.sortColumn == kDistanceSortColumn) ||
+                    c.playerPositionValid) &&
                 (model->phase == Phase::Ready || resume))) c.command.store(Command::Start);
         if (c.ui->button_enabled(c.ui->user, StringView(c.text.Text("action.stop", "Stop")), 0, 0, busy))
             { c.hold.Cancel(); c.command.store(Command::Stop); }
@@ -1399,7 +1587,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     c.settings.page = static_cast<std::uint32_t>(page + 1);
             };
             pagination("top");
-            if (c.ui->begin_table(c.ui->user, StringView("collectibles-results"), 11, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
+            if (c.ui->begin_table(c.ui->user, StringView("collectibles-results"), 12, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
                 const auto cell = [&](std::string_view text) {
                     c.ui->table_next_column(c.ui->user);
                     if (c.ui->text_wrapped) c.ui->text_wrapped(c.ui->user, StringView(text));
@@ -1434,10 +1622,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 sortableHeader(3, c.text.Text("table.collection_id", "Collection ID"));
                 sortableHeader(4, c.text.Text("table.spawner_id", "Spawner ID"));
                 sortableHeader(5, c.text.Text("table.identity", "Game identifiers"));
-                sortableHeader(6, c.text.Text("table.position", "World coordinates"));
-                sortableHeader(7, c.text.Text("table.completion", "Completion"));
-                sortableHeader(8, c.text.Text("table.result", "Route result"));
-                sortableHeader(9, c.text.Text("table.source", "Source"));
+                sortableHeader(6, c.text.Text("table.position", "World coordinates (X, Z height, Y)"));
+                sortableHeader(7, c.text.Text("table.distance", "Horizontal distance (m)"));
+                sortableHeader(8, c.text.Text("table.completion", "Completion"));
+                sortableHeader(9, c.text.Text("table.result", "Route result"));
+                sortableHeader(10, c.text.Text("table.source", "Source"));
                 cell(c.text.Text("table.action", "Action"));
                 const std::span<const Target> rows = results->pages[page]
                     ? std::span<const Target>(*results->pages[page])
@@ -1449,6 +1638,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     cell(target.collectionId > 0 ? std::to_string(target.collectionId) : std::string{});
                     cell(target.spawnerId > 0 ? std::to_string(target.spawnerId) : std::string{});
                     cell(IdentityText(c, target)); cell(PositionText(target));
+                    cell(c.playerPositionValid ? DistanceText(c.playerPosition, target) : "--");
                     cell(CompletionText(c, target.completion)); cell(RouteText(c, target.route));
                     cell(SourceText(c, target));
                     c.ui->table_next_column(c.ui->user);
@@ -1464,6 +1654,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.ui->end_table(c.ui->user);
             }
             pagination("bottom");
+        } else if (model && model->scanValid && results && c.settings.distanceFilter) {
+            c.ui->text(c.ui->user, StringView(c.text.Text(
+                "table.no_distance_matches", "No targets match the selected categories and distance range.")));
         } else if (model && model->scanValid && results && !c.settings.nameFilter.empty()) {
             c.ui->text(c.ui->user, StringView(c.text.Text(
                 "table.no_name_matches", "No collectibles match this name filter.")));
