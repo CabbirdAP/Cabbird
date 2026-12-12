@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <sstream>
 #include <map>
@@ -34,6 +35,14 @@ struct TargetPresence { CompletionState completion{CompletionState::Unavailable}
     // or skip one target instead of ending the whole run.
     bool transient{}; };
 enum class PickupKind { None, Collection, Book, Special };
+struct TargetDisplayText {
+    // The host freezes locale/catalogs for a plugin generation, so these strings stay valid until that generation unloads.
+    // Once built, the record is published as const and must be replaced rather than edited.
+    std::string category;
+    std::string name;
+    // This preserves the existing "only unidentified names" rule independently of translated wording.
+    bool hasSpecificName{};
+};
 struct Target {
     std::int32_t mapId{};
     std::int32_t spawnerId{};
@@ -46,8 +55,8 @@ struct Target {
     std::string categoryLabel, name, nameKey;
     // Computed when queued; recompute this value if target IDs or category rules change.
     std::int32_t effectiveCategoryId{};
-    // Resolved when queued; refresh it on locale changes before UI consumers use it.
-    std::string displayName;
+    // Queue entries and copied result-page rows share one immutable record instead of deep-copying its strings.
+    std::shared_ptr<const TargetDisplayText> displayText;
     bool official{};
     PickupKind nativePickup{PickupKind::None};
     bool livePosition{};

@@ -223,7 +223,7 @@ static_assert(StableCategoryFor(0, 602001, false) == NamedCategory::None);
 static_assert(StableCategoryFor(0, 303000, true) == NamedCategory::BuildingMaterialOre);
 static_assert(StableCategoryFor(0, 306000, true) == NamedCategory::BerryFruitTree);
 struct Context;
-std::string NameText(Context& c, const Target& target);
+std::shared_ptr<const TargetDisplayText> BuildTargetDisplayText(Context& c, const Target& target);
 bool IsKiboEgg(const Target& target) {
     return target.kind == "KiboEgg" || target.kind == "KiboEggI";
 }
@@ -598,11 +598,7 @@ const std::string* MappedItemName(const Context& c, const Target& target) {
     if (!target.official || target.collectionId <= 0) return nullptr;
     return c.itemNames.Find(home_names::Item, target.collectionId);
 }
-bool HasSpecificName(const Context& c, const Target& target) {
-    if (target.chest || KnownCollectibleFor(target.spawnerId) || !HasGenericName(target)) return true;
-    return MappedItemName(c, target) != nullptr;
-}
-bool NameMatchesFilter(Context& c, const Target& target, std::string_view filter);
+bool NameMatchesFilter(const Target& target, std::string_view filter);
 void SortResultView(Context& c, std::uint32_t column, int ascending,
     const std::shared_ptr<const std::array<double, 3>>& distanceOrigin);
 void RebuildView(Context& c) {
@@ -616,11 +612,12 @@ void RebuildView(Context& c) {
     for (std::size_t index = 0; index < c.queue.size(); ++index) {
         const auto& target = c.queue[index];
         if (settings && !CategoryEnabled(*settings, target)) continue;
-        if (settings && !NameMatchesFilter(c, target, settings->nameFilter)) continue;
+        if (settings && !NameMatchesFilter(target, settings->nameFilter)) continue;
         if (settings && settings->distanceFilter &&
             (!distanceOrigin || !WithinDistance(*distanceOrigin, target, settings->distanceMeters))) continue;
         c.view.push_back(&target);
-        if (settings && settings->onlyUnknownNames && (target.chest || HasSpecificName(c, target))) continue;
+        // The cached flag uses the old HasSpecificName rule, not translated display wording.
+        if (settings && settings->onlyUnknownNames && target.displayText->hasSpecificName) continue;
         c.resultView.push_back(&target);
     }
     if (settings && settings->sortColumn == kDistanceSortColumn && distanceOrigin) {
@@ -954,7 +951,7 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             const auto index = RouteQueueIndex(c);
             auto& target = c.queue[index];
             const bool categoryEnabled = CategoryEnabled(*settings, target);
-            const bool nameMatches = categoryEnabled && NameMatchesFilter(c, target, c.runNameFilter);
+            const bool nameMatches = categoryEnabled && NameMatchesFilter(target, c.runNameFilter);
             const bool distanceMatches = categoryEnabled && nameMatches &&
                 (!c.runDistanceFilter || (c.runDistanceOriginValid &&
                     WithinDistance(c.runDistanceOrigin, target, c.runDistanceMeters)));
@@ -1262,13 +1259,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
         }
         Work work{&c, player, command};
-        // Keep the append boundary so display names are prepared only for this scan batch.
+        // Keep the append boundary so existing targets retain their immutable display records.
         const auto firstNewTarget = c.queue.size();
         const auto runtimeStatus = c.il2cpp->with_runtime(c.il2cpp->user, RuntimeEntry, &work);
-        // Resolve display names after leaving the IL2CPP callback; Update still runs on the Game thread.
+        // Build localized display records on the Game thread, after leaving the IL2CPP callback.
         for (auto index = firstNewTarget; index < c.queue.size(); ++index) {
-            // Store the exact name that later UI, filtering, and sorting will share.
-            c.queue[index].displayName = NameText(c, c.queue[index]);
+            // Finish every new record before Publish can filter, sort, or copy its Target into a result page.
+            c.queue[index].displayText = BuildTargetDisplayText(c, c.queue[index]);
         }
         if (!Succeeded(runtimeStatus) && c.game.failure == Failure::None)
             Fail(c, Failure::Binding, StatusDetail("il2cpp.with_runtime", runtimeStatus));
@@ -1354,20 +1351,38 @@ std::string CategoryText(Context& c, const Target& target) {
     if (target.nativePickup == PickupKind::Special) return c.text.Text("category.special", "Special collectible");
     return c.text.Text("category.unknown", "Unclassified");
 }
-std::string NameText(Context& c, const Target& target) {
+struct ResolvedName {
+    std::string text;
+    bool hasSpecificName{};
+};
+// Keep the former NameText branch order so cached display and filter semantics do not drift.
+ResolvedName ResolveName(Context& c, const Target& target, std::string_view categoryText) {
     if (const auto* known = KnownCollectibleFor(target.spawnerId))
-        return c.text.Text(known->nameKey, known->fallbackName);
-    if (!HasGenericName(target)) return target.name;
-    if (const auto* itemName = MappedItemName(c, target)) return *itemName;
+        return {c.text.Text(known->nameKey, known->fallbackName), true};
+    if (!HasGenericName(target)) return {target.name, true};
+    if (const auto* itemName = MappedItemName(c, target)) return {*itemName, true};
     if (target.official && target.collectionId > 0) {
         const auto id = std::to_string(target.collectionId); const std::string_view args[]{id};
-        return c.text.Format("name.collection_id", "Unidentified name (collection ID {0})", args);
+        // A chest remains a specific target even when it needs the collection-ID fallback text.
+        return {c.text.Format("name.collection_id", "Unidentified name (collection ID {0})", args), target.chest};
     }
-    return target.chest ? CategoryText(c, target) : c.text.Text("name.unknown", "Unidentified name");
+    if (target.chest) return {std::string(categoryText), true};
+    return {c.text.Text("name.unknown", "Unidentified name"), false};
 }
-bool NameMatchesFilter(Context& c, const Target& target, std::string_view filter) {
+std::shared_ptr<const TargetDisplayText> BuildTargetDisplayText(Context& c, const Target& target) {
+    auto display = std::make_shared<TargetDisplayText>();
+    // Resolve the category once; chest names reuse it instead of translating the same text twice.
+    display->category = CategoryText(c, target);
+    auto resolvedName = ResolveName(c, target, display->category);
+    display->name = std::move(resolvedName.text);
+    display->hasSpecificName = resolvedName.hasSpecificName;
+    // Conversion to shared_ptr<const ...> makes the completed cache immutable to every consumer.
+    return display;
+}
+bool NameMatchesFilter(const Target& target, std::string_view filter) {
     if (filter.empty()) return true;
-    const auto name = NameText(c, target);
+    // Search the exact cached name shown in the table; do not resolve or allocate it again.
+    const auto& name = target.displayText->name;
     const auto equalInsensitive = [](unsigned char left, unsigned char right) {
         if (left < 0x80 && right < 0x80)
             return std::tolower(left) == std::tolower(right);
@@ -1375,8 +1390,9 @@ bool NameMatchesFilter(Context& c, const Target& target, std::string_view filter
     };
     return std::search(name.begin(), name.end(), filter.begin(), filter.end(), equalInsensitive) != name.end();
 }
-std::string IdentityText(const Context& c, const Target& target) {
-    if (target.chest || HasSpecificName(c, target)) return {};
+std::string IdentityText(const Target& target) {
+    // Reuse the cached semantic result so this row does not query the item-name map again.
+    if (target.displayText->hasSpecificName) return {};
     std::string identity;
     const auto append = [&identity](std::string_view key, std::string_view value) {
         if (value.empty()) return;
@@ -1397,6 +1413,15 @@ std::string SourceText(Context& c, const Target& target) {
 }
 void SortResultView(Context& c, std::uint32_t column, int ascending,
     const std::shared_ptr<const std::array<double, 3>>& distanceOrigin) {
+    const auto sortCachedText = [&](auto keyFor) {
+        // Compare views into immutable target text directly; do not build or copy a text-key vector.
+        std::stable_sort(c.resultView.begin(), c.resultView.end(),
+            [ascending, &keyFor](const Target* left, const Target* right) {
+                const auto leftText = keyFor(*left);
+                const auto rightText = keyFor(*right);
+                return ascending ? leftText < rightText : rightText < leftText;
+            });
+    };
     const auto sortText = [&](auto keyFor) {
         std::vector<std::pair<const Target*, std::string>> keyed;
         keyed.reserve(c.resultView.size());
@@ -1416,12 +1441,12 @@ void SortResultView(Context& c, std::uint32_t column, int ascending,
             });
     };
     switch (column) {
-        case 0: sortText([&](const Target& target) { return CategoryText(c, target); }); break;
-        case 1: sortText([&](const Target& target) { return NameText(c, target); }); break;
+        case 0: sortCachedText([](const Target& target) { return std::string_view(target.displayText->category); }); break;
+        case 1: sortCachedText([](const Target& target) { return std::string_view(target.displayText->name); }); break;
         case 2: sortBy([](const Target& target) { return target.mapId; }); break;
         case 3: sortBy([](const Target& target) { return target.collectionId; }); break;
         case 4: sortBy([](const Target& target) { return target.spawnerId; }); break;
-        case 5: sortText([&](const Target& target) { return IdentityText(c, target); }); break;
+        case 5: sortText([](const Target& target) { return IdentityText(target); }); break;
         case 6:
             std::stable_sort(c.resultView.begin(), c.resultView.end(),
                 [ascending](const Target* left, const Target* right) {
@@ -1655,11 +1680,12 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     : std::span<const Target>{};
                 for (const auto& target : rows) {
                     c.ui->table_next_row(c.ui->user);
-                    cell(CategoryText(c, target)); cell(NameText(c, target));
+                    // Result-page Targets share immutable text with the queue; drawing never translates target text.
+                    cell(target.displayText->category); cell(target.displayText->name);
                     cell(std::to_string(target.mapId));
                     cell(target.collectionId > 0 ? std::to_string(target.collectionId) : std::string{});
                     cell(target.spawnerId > 0 ? std::to_string(target.spawnerId) : std::string{});
-                    cell(IdentityText(c, target)); cell(PositionText(target));
+                    cell(IdentityText(target)); cell(PositionText(target));
                     cell(c.playerPositionValid ? DistanceText(c.playerPosition, target) : "--");
                     cell(CompletionText(c, target.completion)); cell(RouteText(c, target.route));
                     cell(SourceText(c, target));
@@ -1739,6 +1765,7 @@ bool LoadItemNames(Context& c) {
         LogItemNamesFailure(c, "assets/names.json could not be parsed or contains no names");
         return false;
     }
+    // The host freezes locale/catalogs for this plugin generation; a new generation reloads this table and target caches.
     c.itemNames.SetLocale(c.text.Locale());
     return true;
 }
