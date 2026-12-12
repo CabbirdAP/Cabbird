@@ -2,6 +2,7 @@
 // AGPL-3.0-only. Game state is owned by Game; Render only edits native intents.
 #include "runtime.hpp"
 #include "world.hpp"
+#include "appearance_settings.hpp"
 #include "world_dorm.hpp"
 #include "world_wardrobe.hpp"
 #include "cabbird/sdk/localization.hpp"
@@ -19,27 +20,7 @@ namespace {
 using namespace cabbird::sdk;
 namespace appearance=cabbird::plugins::appearance;
 using Json=nlohmann::json;
-constexpr std::array<const char*,11> kKeys{"unlockWardrobe","unlockHeroSkins","unlockPetSkins","unlockDormSkins","unlockAllHeroes","heroLevel","heroRank","heroStar","heroGrade","heroMaxLevel","heroMaxTuning"};
-constexpr std::array<const char*,11> kLabelKeys{"wardrobe","hero-skins","pet-skins","dorm","trial-heroes","level","rank","star","grade","max-level","max-tuning"};
-constexpr std::array<const char*,11> kLabels{"Player wardrobe","Character skins","Kibo skins","Dorm backgrounds","Trial all characters","Level","Ascension","Stars","Grade","Max character level","Max character tuning (visual only, no effects)"};
-constexpr const char* kConfigId="appearance-settings-v1";
-struct Settings {
-    std::array<std::uint32_t,11> values{0,0,0,0,0,80,6,6,6,0,0};
-    std::string records;
-    std::string file{"skins.cfg"};
-    bool operator==(const Settings&)const=default;
-};
-Json Encode(const Settings& s){return {{"values",s.values},{"records",s.records},{"file",s.file}};}
-Settings Decode(const Json& j){
-    Settings s;s.values=j.at("values").get<decltype(s.values)>();s.records=j.at("records").get<std::string>();s.file=j.at("file").get<std::string>();
-    for(std::size_t i=0;i<s.values.size();++i){const auto min=i==5?1u:0u,max=i==5?100u:i>=6&&i<=8?6u:1u;if(s.values[i]<min||s.values[i]>max)throw std::runtime_error("Invalid appearance setting");}
-    if(s.file.empty()||s.file.size()>=128||s.file.find('\0')!=std::string::npos||s.records.size()>524288)throw std::runtime_error("Invalid appearance record settings");
-    return s;
-}
-Json Schema(){
-    Json values=Json::array();for(std::size_t i=0;i<kKeys.size();++i)values.push_back({{"type","integer"},{"minimum",i==5?1:0},{"maximum",i==5?100:i>=6&&i<=8?6:1}});
-    return {{"type","object"},{"properties",{{"values",{{"type","array"},{"items",values},{"minItems",kKeys.size()},{"maxItems",kKeys.size()},{"additionalItems",false}}},{"records",{{"type","string"},{"maxLength",524288}}},{"file",{{"type","string"},{"minLength",1},{"maxLength",127}}}}},{"required",{"values","records","file"}},{"additionalProperties",false}};
-}
+using namespace appearance::settings;
 enum class Action{None,RestoreWardrobe,Refresh,Clear,Save,Load};
 struct Context {
     explicit Context(const CabbirdHostApiV1* host):text(host){}
@@ -58,14 +39,14 @@ struct Context {
     CabbirdGenerationHandleV1 window{},cleanup{};
     std::mutex mutex;
     Settings settings,saved;
-    std::array<std::uint32_t,11> effective=Settings{}.values;
-    std::array<std::string,11> errors,feature_diagnostics;
+    std::array<std::uint32_t,kKeys.size()> effective=Settings{}.values;
+    std::array<std::string,kKeys.size()> errors,feature_diagnostics;
     std::string action_error,last_diagnostic,pending_export,pending_import,record_path,runtime_error;
     std::array<char,128> record_file_input{};
     std::atomic<Action> action{Action::None};
     std::atomic_bool running{},busy{};
     appearance::Il2cpp runtime;
-    std::array<std::uint32_t,11> applied=Settings{}.values;
+    std::array<std::uint32_t,kKeys.size()> applied=Settings{}.values;
     bool initialized{},selections_loaded{};
     std::uint64_t next_tick{};
 };
@@ -159,7 +140,7 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw,const CabbirdIl2CppApiV2* api)no
             std::scoped_lock lock(c.mutex);c.action_error=c.text.Text("error.operation","This operation is unavailable in the current game state");
         }
         appearance::world::Tick();
-        for(std::size_t i=0;i<kKeys.size();++i)if(c.applied[i]&&(i<5||i>8)){
+        for(std::size_t i=0;i<kKeys.size();++i)if(c.applied[i]&&!IsTrialSetting(i)){
             const auto reason=appearance::world::Reason(kKeys[i]);
             if(reason!=c.feature_diagnostics[i]){c.feature_diagnostics[i]=reason;Log(c,reason);}
             if(c.applied[i]==desired.values[i]){std::scoped_lock lock(c.mutex);c.errors[i]=reason.empty()?std::string{}:c.text.Text("error.feature","This setting is unavailable in the current game state");}
@@ -208,7 +189,7 @@ void CABBIRD_CALL Draw(void* raw,const CabbirdUiServiceV1*)noexcept{
             if(!c.runtime_error.empty())c.ui->text(c.ui->user,StringView(c.runtime_error));
             for(std::size_t i=0;i<kKeys.size();++i){
                 const auto label=c.text.Text(kLabelKeys[i],kLabels[i]);
-                if(i>=5&&i<=8){if(c.ui->input_uint32(c.ui->user,StringView(label),&c.settings.values[i],1,5))c.errors[i].clear();c.settings.values[i]=std::clamp(c.settings.values[i],i==5?1u:0u,i==5?100u:6u);}
+                if(IsTrialSetting(i)){if(c.ui->input_uint32(c.ui->user,StringView(label),&c.settings.values[i],1,5))c.errors[i].clear();c.settings.values[i]=std::clamp(c.settings.values[i],kMinimum[i],kMaximum[i]);}
                 else{int value=c.settings.values[i]!=0;if(c.ui->checkbox(c.ui->user,StringView(label),&value))c.errors[i].clear();c.settings.values[i]=value;}
                 if(!c.errors[i].empty())c.ui->text(c.ui->user,StringView(c.errors[i]));
             }
@@ -254,17 +235,18 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host,void** output)noe
         for(const auto* key:{"dormSceneAck","dormExcludeCommand1","dormExcludeCommand2","dormDefaultLoading"})compatibility.emplace(key,profile.value().Value(key,65536,1));
         c->runtime.Configure(c->il2cpp,c->hooks,std::move(compatibility));
         const auto schema=Schema().dump();CabbirdGenerationHandleV1 registration{};
-        auto status=c->config->register_schema(c->config->user,StringView(kConfigId),1,{reinterpret_cast<const std::uint8_t*>(schema.data()),schema.size()},&registration);if(!Succeeded(status))return status;
-        c->save.Bind(host,c->config,kConfigId,1);
+        auto status=c->config->register_schema(c->config->user,StringView(kConfigId),kConfigVersion,{reinterpret_cast<const std::uint8_t*>(schema.data()),schema.size()},&registration);if(!Succeeded(status))return status;
+        c->save.Bind(host,c->config,kConfigId,kConfigVersion);
         std::uint32_t version{};std::size_t size{};status=c->config->read(c->config->user,StringView(kConfigId),&version,{nullptr,0},&size);
         if(status.code!=CABBIRD_STATUS_V1_NOT_FOUND){
-            if(!Succeeded(status)||version!=1||!size||size>1024*1024)return Failure();
+            if(!Succeeded(status)||version<1||version>kConfigVersion||!size||size>1024*1024)return Failure();
             std::string source(size,'\0');status=c->config->read(c->config->user,StringView(kConfigId),&version,{reinterpret_cast<std::uint8_t*>(source.data()),source.size()},&size);
-            if(!Succeeded(status)||version!=1||size>source.size())return Failure();source.resize(size);c->settings=Decode(Json::parse(source));
+            if(!Succeeded(status)||version<1||version>kConfigVersion||size>source.size())return Failure();source.resize(size);c->settings=Decode(Json::parse(source),version);
         }
-        c->saved=c->settings;c->effective=c->settings.values;std::memcpy(c->record_file_input.data(),c->settings.file.data(),c->settings.file.size());
+        c->saved=c->settings;
+        c->effective=c->settings.values;std::memcpy(c->record_file_input.data(),c->settings.file.data(),c->settings.file.size());
         auto* state=c.get();std::vector<cabbird::plugins::FeatureHotkeys::Entry> entries;
-        for(const std::size_t i:{0u,1u,2u,3u,4u,9u,10u}) {
+        for(const std::size_t i:{0u,1u,2u,3u,4u,8u,9u,10u}) {
             entries.push_back({std::string("appearance.")+kLabelKeys[i],kLabelKeys[i],kLabels[i],
                 [state,i]{std::scoped_lock lock(state->mutex);return state->settings.values[i]!=0;},
                 [state,i](bool value,bool transient){std::scoped_lock lock(state->mutex);state->effective[i]=value;if(!transient){state->settings.values[i]=value;state->errors[i].clear();PersistLocked(*state);}if(state->effective[i]!=state->applied[i])state->next_tick=0;}, {}, {}});
@@ -274,6 +256,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host,void** output)noe
             entries.push_back({std::string("appearance.")+item.key,item.key,item.fallback,{}, {},[state,action=item.action]{if(!state->busy.load()){state->action.store(action);state->next_tick=0;}},{}});
         }
         status=c->hotkeys.Bind(host,c->text,std::move(entries));if(!Succeeded(status))return status;
+        if(version&&version<kConfigVersion&&!c->save.Queue(Encode(c->settings).dump()))return Failure();
         *output=c.release();return Ok();
     }catch(...){return Failure(CABBIRD_STATUS_V1_FAILED);}
 }

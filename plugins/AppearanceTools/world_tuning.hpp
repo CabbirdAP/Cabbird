@@ -9,11 +9,14 @@ struct Bindings {
     void *modules{}, *submodules{}, *hero_modules{}, *combat{}, *display{}, *special{}, *basic_type{}, *duel_manager{};
     const void *populate_base{}, *populate_attr{}, *properties{}, *pack{}, *sync_attrs{};
     const void *hero_entity{}, *set_level{}, *in_duel{}, *nest_coop{};
+    void *hero_manager{}, *runes{}, *systems{}, *skills{}, *preview{}, *preview_config{}, *preview_systems{};
+    const void *rank_rows{}, *rank_value{}, *rank_limit{}, *rank_items{}, *rank_properties{}, *rune_table{}, *rune_skills{}, *system_skills{}, *sync_skills{};
 } t;
 struct Record {
     Root hero, original_combat, original_display, applied_combat, applied_display, entity, synced_combat;
-    std::uint32_t level{}, applied_level{}, rank{};
-    bool dirty{true}, overlaid{};
+    Root original_runes, applied_runes, original_systems, applied_systems, original_skills, applied_skills, synced_skills;
+    std::uint32_t level{}, applied_level{}, rank{}, applied_rank{};
+    bool dirty{true}, overlaid{}, max_rank{};
 };
 std::vector<std::unique_ptr<Record>> records;
 MethodHook base_hook, attr_hook;
@@ -21,7 +24,7 @@ using Populate = void(*)(ManagedObject*, ManagedObject*, const void*);
 Populate original_base{}, original_attr{};
 
 void Bind() {
-    if (Ready()) return;
+    if (Ready() && RankReady()) return;
     auto* hero = Class("Azur.Gameplay.PlayerModule", "HeroData");
     t.module_info = Class("Azur.Gameplay.PlayerModule", "AttrModuleInfo");
     t.module = Class("Azur.Gameplay.PlayerModule", "AttrModule");
@@ -49,12 +52,34 @@ void Bind() {
     t.set_level = Method(Class("Lens.Gameplay.Modules.BigWorld", "BaseData"), "SetLevel", {"System.Int32"}, "System.Void");
     t.populate_base = Method(hero, "Populate", {"Protocal.Cs.HeroItemInfo"}, "System.Void");
     t.populate_attr = Method(hero, "Populate", {"Protocal.Cs.HeroAttrInfo"}, "System.Void");
+    auto* manager = Class("Azur.Gameplay.PlayerModule", "HeroManager");
+    auto* ranks = Class("Azur.Gameplay.Table", "TDTalentRankTable");
+    auto* rank = Class("Azur.Gameplay.Table", "TDTalentRank");
+    t.hero_manager = Field(Class("Lens.Gameplay.Modules.Azur", "AzurWorld"), "<heroMgr>k__BackingField", true);
+    t.runes = Field(hero, "runeIds"); t.systems = Field(hero, "systemSkillLevel"); t.skills = Field(hero, "skillDic");
+    t.preview = Class("Azur.Gameplay.PlayerModule", "HeroPreviewData");
+    t.preview_config = api->FindField(t.preview, "configId", "System.Int32", false);
+    t.preview_systems = Field(t.preview, "systemSkillLevel");
+    t.rank_rows = Method(ranks, "GetTalentRankTplsByHeroId", {"System.Int32"}, "@ref", true);
+    t.rank_value = Method(rank, "get_rank", {}, "System.Int32");
+    t.rank_limit = Method(rank, "get_rankLevelLimit", {}, "System.Int32");
+    t.rank_items = Method(rank, "get_rankBreakthroughItem", {}, "@ref");
+    t.rank_properties = Method(manager, "GetHeroStarGiftByHeroIdAndRank", {"System.Int32", "System.Int32", "@ref"}, "@ref");
+    t.rune_table = Method(Class("Azur.Gameplay.Table", "TDTalentRuneTable"), "GetData", {"System.Int32", "System.Boolean"}, "Azur.Gameplay.Table.TDTalentRune", true);
+    t.rune_skills = Method(Class("Azur.Gameplay.Table", "TDTalentRune"), "get_runeSkill", {}, "@ref");
+    t.system_skills = Method(manager, "GetHeroAllSystemSkills", {"Azur.Gameplay.PlayerModule.HeroPreviewData"}, "@ref");
+    t.sync_skills = Method(Class("Lens.Gameplay.Modules.BigWorld", "EntityServerDataSyncUtility"), "SyncServerSkillLevel",
+        {"System.Int32", "System.Collections.Generic.Dictionary<System.Int32,System.Int32>"}, "System.Void", true);
 }
 bool Ready() {
     return t.module_info && t.module && t.collection && t.attr_proto && t.sub_proto && t.fight_attr && t.attr_one && t.basic_type &&
         t.modules && t.submodules && t.hero_modules && t.combat && t.display && t.special && t.properties &&
         t.pack && t.sync_attrs && t.hero_entity && t.set_level && t.populate_base && t.populate_attr &&
         sb.handle_entity && sb.entity_data && sb.hero_guid && sb.hero_config && sb.alive_guid && t.in_duel && t.duel_manager && t.nest_coop;
+}
+bool RankReady() {
+    return Ready() && t.hero_manager && t.runes && t.systems && t.skills && t.preview && t.preview_config && t.preview_systems &&
+        t.rank_rows && t.rank_value && t.rank_limit && t.rank_items && t.rank_properties && t.rune_table && t.rune_skills && t.system_skills && t.sync_skills;
 }
 Record* Find(ManagedObject* hero) {
     for (auto& record : records) if (Value(record->hero) == hero) return record.get();
@@ -64,13 +89,18 @@ ManagedObject* Baseline(ManagedObject* hero, void* field) {
     if (auto* r = Find(hero); r && r->overlaid) {
         if (field == t.combat) return Value(r->original_combat);
         if (field == t.display) return Value(r->original_display);
+        if (field == t.systems) return Value(r->original_systems);
+        if (field == t.skills) return Value(r->original_skills);
+        if (field == t.runes) return Value(r->original_runes);
     }
     return Read(hero, field);
 }
 void Capture(Record& r) {
     auto* hero = Value(r.hero);
     r.level = Read32(hero, sb.hero_stats[0]);
+    r.rank = Read32(hero, sb.hero_stats[1]);
     r.original_combat = Keep(Read(hero, t.combat)); r.original_display = Keep(Read(hero, t.display));
+    r.original_runes = Keep(Read(hero, t.runes)); r.original_systems = Keep(Read(hero, t.systems)); r.original_skills = Keep(Read(hero, t.skills));
     r.overlaid = false; r.dirty = true;
     for (auto& [guid, trial] : virtual_heroes::created) {
         (void)guid;
@@ -79,20 +109,32 @@ void Capture(Record& r) {
         api->field_set_value(dependent, t.hero_modules, Read(hero, t.hero_modules));
         if (auto* local = Find(dependent)) {
             local->original_combat = Keep(Value(r.original_combat)); local->original_display = Keep(Value(r.original_display));
+            local->original_systems = Keep(Value(r.original_systems));
             local->dirty = true;
         } else {
             api->field_set_value(dependent, t.combat, Value(r.original_combat));
             api->field_set_value(dependent, t.display, Value(r.original_display));
+            if (t.systems) api->field_set_value(dependent, t.systems, Value(r.original_systems));
         }
     }
 }
-// This independent max-level overlay restores only local level/caches
+// Restore local growth fields and private caches
 // before native synchronization, then refresh after all native callers return.
 void BeforePopulate(Record& r) {
     if (!r.overlaid) return;
     auto* hero = Value(r.hero);
     const auto lv = Read32(hero, sb.hero_stats[0]);
     if (lv == r.applied_level) api->field_set_value(hero, sb.hero_stats[0], &r.level); else r.level = lv;
+    const auto rank = Read32(hero, sb.hero_stats[1]);
+    if (rank == r.applied_rank) api->field_set_value(hero, sb.hero_stats[1], &r.rank); else r.rank = rank;
+    for (const auto& fields : {std::tuple{t.runes, &r.original_runes, &r.applied_runes},
+                              std::tuple{t.systems, &r.original_systems, &r.applied_systems},
+                              std::tuple{t.skills, &r.original_skills, &r.applied_skills}}) {
+        auto [field, original, applied] = fields;
+        if (!field) continue;
+        if (Read(hero, field) == Value(*applied)) api->field_set_value(hero, field, Value(*original));
+        else *original = Keep(Read(hero, field));
+    }
     if (Read(hero, t.combat) == Value(r.applied_combat)) api->field_set_value(hero, t.combat, Value(r.original_combat));
     else r.original_combat = Keep(Read(hero, t.combat));
     if (Read(hero, t.display) == Value(r.applied_display)) api->field_set_value(hero, t.display, Value(r.original_display));
@@ -131,6 +173,23 @@ ManagedObject* CopyMap(ManagedObject* source, std::string& error) {
     return copy;
 }
 using Deltas = std::unordered_map<std::uint32_t, std::int64_t>;
+bool PropertyDelta(ManagedObject* properties, int sign, Deltas& delta, std::string& error) {
+    ManagedRoot root(*api, properties);
+    auto* special = ReadStatic(t.special); ManagedRoot special_root(*api, special);
+    if (!special) { error = "Hero attribute units are unavailable"; return false; }
+    const auto* contains = Method(api->object_get_class(special), "Contains", {"System.Int32"}, "System.Boolean");
+    return virtual_heroes::Pairs(properties, [&](ManagedObject* pair) {
+        auto id = virtual_heroes::Id(pair, "Key", error);
+        auto* value = virtual_heroes::Get(pair, "Value", "System.Single", error);
+        if (!value || !error.empty()) return false;
+        float number{}; std::memcpy(&number, api->object_unbox(value), sizeof(number));
+        void* key[]{&id}; bool scaled{};
+        if (!Boolean(Call(contains, special, key, error), scaled) || !error.empty()) return false;
+        // FightAttr stores percentage units as integers scaled by 10000.
+        delta[id] += sign * std::llround(static_cast<double>(number) * (scaled ? 10000.0 : 1.0));
+        return true;
+    }, error);
+}
 bool LevelDelta(std::uint32_t config, std::uint32_t from, std::uint32_t to, std::uint32_t rank, Deltas& delta, std::string& error, std::uint32_t source_config = 0) {
     if (!source_config) source_config = config;
     if (from == to && source_config == config) return true;
@@ -139,21 +198,7 @@ bool LevelDelta(std::uint32_t config, std::uint32_t from, std::uint32_t to, std:
         auto current_config = sign < 0 ? source_config : config;
         void* args[]{&current_config, &level, &rank}; auto* properties = Call(t.properties, nullptr, args, error);
         if (!properties || !error.empty()) return false;
-        ManagedRoot root(*api, properties);
-        auto* special = ReadStatic(t.special); ManagedRoot special_root(*api, special);
-        if (!special) { error = "Hero attribute units are unavailable"; return false; }
-        const auto* contains = Method(api->object_get_class(special), "Contains", {"System.Int32"}, "System.Boolean");
-        if (!virtual_heroes::Pairs(properties, [&](ManagedObject* pair) {
-            auto id = virtual_heroes::Id(pair, "Key", error);
-            auto* value = virtual_heroes::Get(pair, "Value", "System.Single", error);
-            if (!value || !error.empty()) return false;
-            float number{}; std::memcpy(&number, api->object_unbox(value), sizeof(number));
-            void* key[]{&id}; bool scaled{};
-            if (!Boolean(Call(contains, special, key, error), scaled) || !error.empty()) return false;
-            // FightAttr stores percentage units as integers scaled by 10000.
-            delta[id] += sign * std::llround(static_cast<double>(number) * (scaled ? 10000.0 : 1.0));
-            return true;
-        }, error)) return false;
+        if (!PropertyDelta(properties, sign, delta, error)) return false;
     }
     return true;
 }
@@ -229,7 +274,9 @@ bool BuildCollections(Record& r, const Deltas& delta, Root& combat, Root& displa
     return error.empty();
 }
 
-bool SyncEntity(Record& r, std::uint32_t level, ManagedObject* combat, std::string& error) {
+#include "world_talent.hpp"
+
+bool SyncEntity(Record& r, std::uint32_t level, ManagedObject* combat, ManagedObject* skills, std::string& error) {
     // Match HeroStore.SyncHeroDataToEntity's mode boundary. Duel/co-op entities
     // have their own attribute source and must not consume the world overlay.
     if (True(t.in_duel, nullptr, error)) { r.entity.reset(); return true; }
@@ -251,7 +298,8 @@ bool SyncEntity(Record& r, std::uint32_t level, ManagedObject* combat, std::stri
     ManagedRoot data_root(*api, data);
     if (Read64(data, sb.alive_guid) != guid || virtual_heroes::Id(data, "configId", error) != Read32(Value(r.hero), sb.hero_config)) return error.empty();
     if (virtual_heroes::Id(data, "level", error) != level) { void* level_args[]{&level}; Call(t.set_level, data, level_args, error); }
-    if (entity != Value(r.entity) || combat != Value(r.synced_combat) || r.dirty) {
+    const bool changed_entity = entity != Value(r.entity);
+    if (changed_entity || combat != Value(r.synced_combat) || r.dirty) {
         auto id = virtual_heroes::Id(data, "entityId", error);
         // ToList, rather than reinitializing the entity, preserves live actions,
         // skill levels, current HP and the dynamic buff/effect state.
@@ -261,6 +309,13 @@ bool SyncEntity(Record& r, std::uint32_t level, ManagedObject* combat, std::stri
         if (!error.empty()) return false;
         r.entity = Keep(entity); r.synced_combat = Keep(combat);
     }
+    if ((r.max_rank || Value(r.synced_skills)) && t.sync_skills && skills &&
+        (changed_entity || skills != Value(r.synced_skills) || r.dirty)) {
+        auto id = virtual_heroes::Id(data, "entityId", error); void* skill_args[]{&id, skills};
+        Call(t.sync_skills, nullptr, skill_args, error);
+        if (!error.empty()) return false;
+        r.synced_skills = r.max_rank ? Keep(skills) : Root{};
+    }
     return true;
 }
 bool Update(Record& r, std::string& error) {
@@ -269,22 +324,41 @@ bool Update(Record& r, std::string& error) {
         r.level = Read32(hero, sb.hero_stats[0]);
         r.dirty = true;
     }
-    auto rank = Read32(hero, sb.hero_stats[1]);
-    const auto level = hero_max_level ? (std::max)(r.level, 100u) : r.level;
-    const bool rebuild = r.dirty || r.rank != rank || r.applied_level != level;
+    if (r.overlaid && Read32(hero, sb.hero_stats[1]) != r.applied_rank) {
+        r.rank = Read32(hero, sb.hero_stats[1]); r.dirty = true;
+    }
+    const auto level = hero_max_level ? (std::max)(r.level, settings::kMaxLevel) : r.level;
+    const auto config = Read32(hero, sb.hero_config);
+    auto rank = r.rank;
+    if (hero_max_rank) {
+        if (!r.dirty && r.max_rank && r.applied_level == level) rank = r.applied_rank;
+        else if (!RankLimit(config, level, r.rank, rank, error)) return false;
+    }
+    const bool rebuild = r.dirty || r.max_rank != hero_max_rank || r.applied_rank != rank || r.applied_level != level;
     if (rebuild) {
         Deltas delta;
-        auto config = Read32(hero, sb.hero_config), source_config = config, source_level = r.level;
+        auto source_config = config, source_level = r.level, source_rank = r.rank;
+        auto* source_runes = Value(r.original_runes);
         // Trial records borrow server modules from a template. Their configured
         // integers are not the level/grade that produced those borrowed modules.
         const auto trial = virtual_heroes::created.find(Read64(hero, sb.hero_guid));
         if (trial != virtual_heroes::created.end()) {
             auto* source = Value(trial->second.attribute_source);
             source_config = Read32(source, sb.hero_config);
-            if (auto* baseline = Find(source)) { source_level = baseline->level; }
-            else { source_level = Read32(source, sb.hero_stats[0]); }
+            if (auto* baseline = Find(source)) {
+                source_level = baseline->level; source_rank = baseline->rank; source_runes = Value(baseline->original_runes);
+            } else {
+                source_level = Read32(source, sb.hero_stats[0]); source_rank = Read32(source, sb.hero_stats[1]); source_runes = Read(source, t.runes);
+            }
         }
         if (hero_max_level && !LevelDelta(config, source_level, level, rank, delta, error, source_config)) return false;
+        Root runes = Keep(Value(r.original_runes)), systems = Keep(Value(r.original_systems)), skills = Keep(Value(r.original_skills));
+        if (hero_max_rank) {
+            if (!FullRankRunes(config, rank, runes, error)) return false;
+            if (!TalentProperties(source_config, source_rank, source_runes, -1, delta, error) ||
+                !TalentProperties(config, rank, Value(runes), 1, delta, error) ||
+                !TalentSkills(r, config, rank, Value(runes), source_config, source_rank, source_runes, systems, skills, error)) return false;
+        }
         Root combat, display;
         if (std::any_of(delta.begin(), delta.end(), [](const auto& entry) { return entry.second != 0; })) {
             if (!BuildCollections(r, delta, combat, display, error)) return false;
@@ -293,21 +367,26 @@ bool Update(Record& r, std::string& error) {
         // Commit only after both new caches are complete. Never mutate a cache
         // shared with a server record or a synthetic hero's template.
         r.applied_combat = std::move(combat); r.applied_display = std::move(display);
-        r.applied_level = level; r.rank = rank;
+        r.applied_runes = std::move(runes); r.applied_systems = std::move(systems); r.applied_skills = std::move(skills);
+        r.applied_level = level; r.applied_rank = rank; r.max_rank = hero_max_rank;
         api->field_set_value(hero, sb.hero_stats[0], &r.applied_level);
+        api->field_set_value(hero, sb.hero_stats[1], &r.applied_rank);
         api->field_set_value(hero, t.combat, Value(r.applied_combat));
         api->field_set_value(hero, t.display, Value(r.applied_display));
+        for (const auto& [field, value] : {std::pair{t.runes, Value(r.applied_runes)},
+                                         std::pair{t.systems, Value(r.applied_systems)}, std::pair{t.skills, Value(r.applied_skills)}})
+            if (field) api->field_set_value(hero, field, value);
         r.overlaid = true;
     }
-    if (!SyncEntity(r, r.applied_level, Read(hero, t.combat), error)) return false;
+    if (!SyncEntity(r, r.applied_level, Read(hero, t.combat), Read(hero, t.skills), error)) return false;
     r.dirty = false; return true;
 }
 bool HasChanges() { return !records.empty(); }
 bool Tick(std::string& error) {
-    if (!hero_max_level) {
+    if (!hero_max_level && !hero_max_rank) {
         for (auto& r : records) {
             BeforePopulate(*r);
-            if (!SyncEntity(*r, r->level, Value(r->original_combat), error)) return false;
+            if (!SyncEntity(*r, r->level, Value(r->original_combat), Value(r->original_skills), error)) return false;
         }
         records.clear(); return true;
     }
