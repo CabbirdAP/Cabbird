@@ -62,6 +62,8 @@ struct Bindings {
         *create_role{};
     const void *table_instance{}, *table_data{}, *table_count{}, *table_keys{}, *scene_info{}, *hero_id{},
         *unlock_items{}, *default_scene{}, *default_night{}, *default_spawner{};
+    void *table_manager{}, *table_cache{}, *table_stream{}, *table_reader_class{};
+    const void *table_ready{}, *table_offset{}, *table_reader_ctor{};
     const void *cut_world{}, *area_switch{}, *change_table{}, *clear_multiple{}, *time_enter{},
         *process_stop{}, *birth{}, *position_set{}, *player_data{}, *populate{};
     const void *notify_get{}, *notify_set{}, *notify_cmd{}, *notify_info{}, *map_get{}, *map_set{},
@@ -341,7 +343,59 @@ void IndexScene(int id, int hero, bool night) {
             return;
     rows.push_back({hero, night});
 }
+bool DormMemoryStream(Obj *stream) {
+    if (!stream || api->TypeName(api->class_get_type(api->object_get_class(stream))) !=
+                       "Azur.Core.MMap.LittleEndianStream")
+        return false;
+    auto *klass = api->object_get_class(stream);
+    if (Bool(Call(Required(klass, "get_readFromMemory", {}, "System.Boolean"), stream)))
+        return true;
+    auto *view = Read<Obj *>(stream, Field(klass, "m_Stream", "System.IO.Stream"));
+    if (!view || api->TypeName(api->class_get_type(api->object_get_class(view))) !=
+                     "System.IO.MemoryMappedFiles.MemoryMappedViewStream")
+        return false;
+    return Read<bool>(view, Field(api->object_get_class(view), "_isOpen", "System.Boolean"));
+}
+void PrepareSceneReader() {
+    // A cold TableMgr lookup caches null permanently, including before its index is ready.
+    if (!Bool(Call(b.table_ready, nullptr)))
+        Fail("Dorm table manager is not ready");
+    auto *cache = Static(b.table_cache);
+    if (!cache)
+        Fail("Dorm table reader cache is unavailable");
+    ManagedRoot cache_root(*api, cache);
+    constexpr std::string_view table_name = "home_dorm_scene"; // Game data key.
+    auto *key = api->string_new_len(table_name.data(), static_cast<unsigned>(table_name.size()));
+    ManagedRoot key_root(*api, key);
+    Obj *reader{};
+    auto *cache_class = api->object_get_class(cache);
+    const auto *lookup = Required(cache_class, "TryGetValue",
+        {"System.String", "Azur.Gameplay.Core.Table.IDataStreamReader&"}, "System.Boolean");
+    if (Bool(Call(lookup, cache, {key, &reader})) && reader)
+        return;
+    auto *manager = Static(b.table_manager);
+    if (!manager)
+        Fail("Dorm table manager is unavailable");
+    ManagedRoot manager_root(*api, manager);
+    auto *stream = Read<Obj *>(manager, b.table_stream);
+    if (!DormMemoryStream(stream))
+        Fail("Dorm table memory stream is unavailable");
+    ManagedRoot stream_root(*api, stream);
+    const int offset = Int(Call(b.table_offset, nullptr, {key, nullptr}));
+    if (offset <= 0)
+        Fail("Dorm scene table is absent from the loaded table index");
+    // Use the game's existing memory stream; never enter its cold file-loading fallback.
+    reader = api->object_new(b.table_reader_class);
+    if (!reader)
+        Fail("Dorm table reader allocation failed");
+    ManagedRoot reader_root(*api, reader);
+    Call(b.table_reader_ctor, reader, {stream, &offset});
+    const auto *store = Required(cache_class, "set_Item",
+        {"System.String", "Azur.Gameplay.Core.Table.IDataStreamReader"}, "System.Void");
+    Call(store, cache, {key, reader});
+}
 void LoadScenes() {
+    PrepareSceneReader();
     scenes.clear();
     all_items.clear();
     catalog_rows.clear();
@@ -934,6 +988,13 @@ void PositionEnterHookImpl(Obj *self, Obj *notify, const void *method) noexcept 
     try {
         if (PositionActive(method, 6))
             ApplySpawn();
+        else if (Active(method, 6) && notify && original_scene > 0 && redirected_scene > 0 &&
+                 CurrentWorld() == redirected_scene &&
+                 static_cast<int>(UInt(Call(b.notify_get, notify))) == redirected_scene) {
+            // The entry event invokes this subscriber again after EnterSceneInternal returns.
+            SpawnScope scope(ResolveBirth(redirected_scene));
+            ApplySpawn();
+        }
     } catch (...) {
         RecordFailure("Dorm entry position adjustment failed");
     }
@@ -1012,6 +1073,17 @@ void Bind() {
     b.selected = Field(bg, "m_heroGuid2DormSceneItemIdDic", "@ref");
     auto *config = Class("Azur.Gameplay.Table", "TDHomeDormScene");
     auto *table = Class("Azur.Gameplay.Table", "TDHomeDormSceneTable");
+    auto *table_manager = Class("Azur.Gameplay.Core.Table", "TableMgr");
+    b.table_manager = Field(table_manager, "p_instance", "Azur.Gameplay.Core.Table.TableMgr", true);
+    b.table_cache = Field(table_manager, "m_TableCacheDict",
+        "System.Collections.Generic.Dictionary<System.String,Azur.Gameplay.Core.Table.IDataStreamReader>", true);
+    b.table_stream = Field(table_manager, "m_MMaptream", "Azur.Core.MMap.IMMapViewStream");
+    b.table_ready = Required(table_manager, "TableLoadReady", {}, "System.Boolean", true);
+    b.table_offset = Required(table_manager, "GetTableOffset", {"System.String", "System.String"},
+                              "System.Int32", true);
+    b.table_reader_class = Class("Azur.Gameplay.Core.Table", "DataStreamReaderXCMMap");
+    b.table_reader_ctor = Required(b.table_reader_class, ".ctor",
+        {"Azur.Core.MMap.IMMapViewStream", "System.Int32"}, "System.Void");
     b.table_instance =
         Required(table, "GetInstance", {"System.Boolean"}, "Azur.Gameplay.Table.TDHomeDormSceneTable", true);
     b.table_data = Required(table, "GetData", {"System.Int32", "System.Boolean"},

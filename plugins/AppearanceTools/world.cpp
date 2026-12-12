@@ -4,6 +4,7 @@
 #include "world_wardrobe.hpp"
 #include "runtime.hpp"
 #include "appearance_unlock_policy.hpp"
+#include "appearance_settings.hpp"
 #include <atomic>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <limits>
 #include <set>
 #include <type_traits>
+#include <tuple>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -39,7 +41,7 @@ template<class T, class... Members> void MergeResolved(T& current, const T& cand
 }
 ULONGLONG next_binding_retry{};
 std::string skin_error, tuning_error;
-bool hero_max_level{}, hero_max_tuning{};
+bool hero_max_level{}, hero_max_rank{}, hero_max_tuning{};
 ULONGLONG next_tuning_tick{};
 bool HookFailure(std::string_view, std::string_view method, std::string& error) {
     if (error.empty()) error = std::string(method) + " hook installation failed";
@@ -264,7 +266,7 @@ struct Change {
     std::uint32_t original{}, applied{};
     bool pet{};
 };
-std::vector<Change> skin_changes, tuning_changes;
+std::vector<Change> skin_changes;
 std::unordered_map<std::uint64_t, std::uint32_t> chosen_hero_skins, chosen_pet_skins;
 std::unordered_map<std::uint32_t, std::uint32_t> chosen_hero_configs;
 struct PetIdentity { std::uint64_t guid{}, hero{}; std::uint32_t config{}; };
@@ -360,24 +362,15 @@ void RestoreChanges(bool pet) {
     }
     // Refresh only if the formation itself was edited, not for catalog-only changes.
 }
-void WriteTuning(ManagedObject* object, void* field, std::uint32_t value) {
-    const auto current = Read32(object, field);
-    auto it = std::find_if(tuning_changes.begin(), tuning_changes.end(), [&](const Change& change) {
-        return change.object->Get() == object && change.field == field;
-    });
-    if (current == value) return;
-    if (it == tuning_changes.end()) tuning_changes.push_back({std::make_unique<ManagedRoot>(*api, object), field, current, value, false});
-    else { if (current != it->applied) it->original = current; it->applied = value; }
-    api->field_set_value(object, field, &value);
-}
-void RestoreTuning() {
-    for (auto it = tuning_changes.begin(); it != tuning_changes.end();) {
-        const bool retain = it->field == sb.hero_stats[0] ? hero_max_level : hero_max_tuning;
-        if (retain) { ++it; continue; }
-        auto* object = it->object->Get();
-        if (object && Read32(object, it->field) == it->applied) api->field_set_value(object, it->field, &it->original);
-        it = tuning_changes.erase(it);
-    }
+namespace local_tuning {
+void Bind();
+bool Ready();
+bool RankReady();
+bool Install(std::string& error);
+bool Tick(std::string& error);
+bool Stop(std::string& error);
+bool HasChanges();
+ManagedObject* Baseline(ManagedObject* hero, void* field);
 }
 bool TuningAvailable() {
     return b.loading && sb.player_manager_field && sb.player_data && sb.hero_store && sb.hero_dictionary &&
@@ -389,26 +382,7 @@ ManagedObject* Player(std::string& error) {
     return Call(sb.player_data, manager, nullptr, error);
 }
 bool ApplyTuning(std::string& error) {
-    RestoreTuning();
-    if (!hero_max_level && !hero_max_tuning) return true;
-    if (True(b.loading, nullptr, error)) return true;
-    if (!error.empty()) return false;
-    auto* player = Player(error);
-    if (!player) return false;
-    ManagedRoot root(*api, player);
-    auto* store = Read(player, sb.hero_store);
-    std::vector<Entry> records;
-    if (!store || !Dictionary(Read(store, sb.hero_dictionary), false, records, error)) return false;
-    // 0x18005AB50 -> 0x1800597C0 modifies existing HeroData and retains each
-    // original value. The four configurable values belong to synthetic heroes;
-    // these two independent toggles use the original fixed maxima 100 and 6.
-    for (auto& record : records) {
-        auto* hero = record.value->Get();
-        if (!hero) continue;
-        if (hero_max_level) WriteTuning(hero, sb.hero_stats[0], 100);
-        if (hero_max_tuning) for (std::size_t i = 1; i < sb.hero_stats.size(); ++i) WriteTuning(hero, sb.hero_stats[i], 6);
-    }
-    return true;
+    return local_tuning::Tick(error);
 }
 ManagedObject* Adapter(std::string& error) {
     auto* manager = ReadStatic(sb.player_manager_field);
@@ -976,9 +950,14 @@ bool InstallSkillHooks(std::string& error) {
 // Local trial heroes, original 0x18005CB30 / 0x180061610. All game access
 // follows managed metadata; these records do not grant server-side ownership.
 namespace virtual_heroes {
-struct Options { bool enabled{}; std::uint32_t level{80}, rank{6}, star{6}, grade{6}; } options;
+struct Options {
+    bool enabled{};
+    std::uint32_t level{settings::kDefaultLevel}, rank{settings::kDefaultRank}, grade{settings::kDefaultGrade};
+} options;
+constexpr std::array<std::size_t,3> kTrialStatFields{0,1,3}; // lv, heroRank, heroGrade; never heroStar.
 struct Binding {
     const void* all{}; const void* table{}; const void* usable{}; const void* collectible{};
+    const void* max_rank{}; const void* rank_value{};
     const void* clothing{}; const void* clothing_id{}; const void* battle_id{}; const void* battle{};
     const void* attack{}; std::array<const void*,5> skill_lists{}; const void* refresh_skill{};
     const void* sync_base{}; const void* sync_attr{}; const void* sync_battle{};
@@ -994,7 +973,7 @@ struct MethodContract {
     std::vector<std::string> parameters;
 };
 std::vector<MethodContract> validated_contracts;
-struct Record { std::uint32_t config{}; std::unique_ptr<ManagedRoot> object; };
+struct Record { std::uint32_t config{}; std::unique_ptr<ManagedRoot> object, attribute_source; };
 struct Formation { std::uint32_t type{}, index{}; std::vector<std::uint64_t> heroes; std::uint64_t control{}; };
 std::unordered_map<std::uint64_t,Record> created;
 std::unordered_map<std::uint64_t,std::uint64_t> replacements;
@@ -1010,7 +989,7 @@ struct BuildStamp {
     void* version_field{};
     const void* count_method{};
     std::uint32_t count{}, version{};
-    std::array<std::uint32_t,4> stats{};
+    std::array<std::uint32_t,3> stats{};
     bool complete{};
 } build_stamp;
 MethodHook formation_hook;
@@ -1124,6 +1103,22 @@ bool Restore(std::string& error) {
     created.clear();formations.clear();replacements.clear();owned.clear();owned_known=false;store_root.reset();
     build_stamp={};waiting_for_attributes=false;return true;
 }
+bool TrialStats(std::uint32_t config, std::array<std::uint32_t,3>& values, std::string& error) {
+    void* args[]{&config};
+    auto* row=Call(v.max_rank,nullptr,args,error);
+    if(!row||!error.empty())return false;
+    ManagedRoot root(*api,row);std::uint32_t maximum{};
+    if(!Integer(Call(v.rank_value,row,nullptr,error),maximum)||!error.empty())return false;
+    if(!maximum){error="Trial hero talent rank configuration is unavailable";return false;}
+    values={options.level,(std::min)(options.rank,maximum),options.grade};
+    return true;
+}
+bool ApplyTrialStats(ManagedObject* hero, std::uint32_t config, std::string& error) {
+    std::array<std::uint32_t,3> values{};
+    if(!TrialStats(config,values,error))return false;
+    for(std::size_t i=0;i<values.size();++i)api->field_set_value(hero,sb.hero_stats[kTrialStatFields[i]],&values[i]);
+    return true;
+}
 bool Build(std::string& error) {
     error.clear();
     if(!options.enabled)return true;
@@ -1143,12 +1138,12 @@ bool Build(std::string& error) {
     std::uint32_t map_count{},map_version{};
     if(!Integer(Call(build_stamp.count_method,hero_map,nullptr,error),map_count)||!error.empty())return false;
     if(build_stamp.version_field)api->field_get_value(hero_map,build_stamp.version_field,&map_version);
-    const std::array<std::uint32_t,4> stats{hero_max_level?100:options.level,hero_max_tuning?6:options.rank,
-        hero_max_tuning?6:options.star,hero_max_tuning?6:options.grade};
+    // Maxima are a separate overlay. Construct trial records at their configured
+    // baseline so toggling tuning cannot write rank/star or emit a grade event.
+    const std::array<std::uint32_t,3> stats{options.level,options.rank,options.grade};
     if(build_stamp.complete&&build_stamp.version_field&&map_count==build_stamp.count&&map_version==build_stamp.version){
         if(stats!=build_stamp.stats)for(auto& [guid,record]:created){
-            (void)guid;for(std::size_t i=0;i<stats.size();++i)
-                api->field_set_value(record.object->Get(),sb.hero_stats[i],const_cast<std::uint32_t*>(&stats[i]));
+            (void)guid;if(!ApplyTrialStats(record.object->Get(),record.config,error))return false;
         }
         build_stamp.stats=stats;reason.clear();return true;
     }
@@ -1177,8 +1172,7 @@ bool Build(std::string& error) {
         const std::uint64_t guid=(seed&0xff000000ffffffffULL)|(static_cast<std::uint64_t>(config&0x00ffffffU)<<32);
         auto found=created.find(guid);
         if(found!=created.end()){
-            for(std::size_t i=0;i<stats.size();++i)api->field_set_value(found->second.object->Get(),sb.hero_stats[i],const_cast<std::uint32_t*>(&stats[i]));
-            return true;
+            return ApplyTrialStats(found->second.object->Get(),config,error);
         }
         void* ca[]{&config};auto* clothing=Call(v.clothing,nullptr,ca,error);if(!clothing||!error.empty())return false;ManagedRoot cr(*api,clothing);
         std::uint32_t clothing_id{},battle_id{};Integer(Call(v.clothing_id,clothing,nullptr,error),clothing_id);Integer(Call(v.battle_id,clothing,nullptr,error),battle_id);
@@ -1187,13 +1181,17 @@ bool Build(std::string& error) {
         std::uint32_t usable{},collectible{};Integer(Call(v.usable,table,nullptr,error),usable);Integer(Call(v.collectible,table,nullptr,error),collectible);
         if(!error.empty())return false;if(!usable||!collectible)return true;
         auto* info=New(v.info,error);if(!info)return false;ManagedRoot info_root(*api,info);
-        auto local_guid=guid;std::array<std::uint32_t,6> values{config,hero_max_level?100:options.level,hero_max_tuning?6:options.rank,hero_max_tuning?6:options.star,hero_max_tuning?6:options.grade,clothing_id};
+        std::array<std::uint32_t,3> trial_stats{};if(!TrialStats(config,trial_stats,error))return false;
+        auto local_guid=guid;std::array<std::uint32_t,5> values{config,trial_stats[0],trial_stats[1],trial_stats[2],clothing_id};
         if(!Put(info,"guid","System.UInt64",&local_guid,error))return false;
-        const std::array<std::string_view,6> names{"confId","heroLv","heroRank","heroStar","heroGrade","heroSkin"};
+        // Populate copies heroGrade only when the protocol heroStar presence bit
+        // is set. Keep that retired field at zero for newly allocated trial records.
+        std::uint32_t protocol_star=0;if(!Put(info,"heroStar","System.UInt32",&protocol_star,error))return false;
+        const std::array<std::string_view,5> names{"confId","heroLv","heroRank","heroGrade","heroSkin"};
         for(std::size_t i=0;i<names.size();++i)if(!Put(info,names[i],"System.UInt32",&values[i],error))return false;
         Registration registration{store,guid,config};
         void* ia[]{info};auto* hero=Call(v.sync_base,store,ia,error);if(!hero||!error.empty())return false;
-        created.emplace(guid,Record{config,std::make_unique<ManagedRoot>(*api,hero)});
+        created.emplace(guid,Record{config,std::make_unique<ManagedRoot>(*api,hero),std::make_unique<ManagedRoot>(*api,template_hero)});
         api->field_set_value(hero,sb.hero_clothing,&clothing_id);
         auto* attr=New(v.attr,error);if(!attr)return false;ManagedRoot ar(*api,attr);std::uint32_t zero=0;
         if(!Put(attr,"heroGuid","System.UInt64",&local_guid,error)||!Put(attr,"heroConfId","System.UInt32",&config,error)||!Put(attr,"type","System.UInt32",&zero,error))return false;
@@ -1202,7 +1200,7 @@ bool Build(std::string& error) {
         // IL2CPP's reference-field setter takes the managed object itself. An
         // address of this local pointer would be stored as an object reference
         // and crash the game's later systemSkillLevel/attribute clone.
-        for(auto* field:v.borrowed)if(auto* value=Read(template_hero,field))api->field_set_value(hero,field,value);
+        for(auto* field:v.borrowed)if(auto* value=local_tuning::Baseline(template_hero,field))api->field_set_value(hero,field,value);
         if(!Skills(hero,battle_id,error))return false;
         auto* battle=New(v.battle_info,error);if(!battle)return false;ManagedRoot br(*api,battle);std::uint32_t hp=5000,sp=100;
         if(!Put(battle,"uuid","System.UInt64",&local_guid,error)||!Put(battle,"hp","System.UInt32",&hp,error)||!Put(battle,"sp","System.UInt32",&sp,error)||!Put(battle,"reason","System.UInt32",&zero,error)||!Put(battle,"aliveState","System.UInt32",&zero,error))return false;
@@ -1352,6 +1350,8 @@ void Bind() {
     auto* table=Class("Azur.Gameplay.Table","TDHeroTable");auto* row=Class("Azur.Gameplay.Table","TDHero");
     auto* clothing=Class("Azur.Gameplay.Table","TDHeroClothing");auto* battle=Class("Azur.Gameplay.Table","TDHeroBattleInfo");
     if(!v.all)v.all=Method(table,"GetAllHeroList",{},"@ref",true);if(!v.table)v.table=Method(table,"GetData",{"System.Int32","System.Boolean"},"Azur.Gameplay.Table.TDHero",true);
+    if(!v.max_rank)v.max_rank=Method(Class("Azur.Gameplay.Table","TDTalentRankTable"),"GetTalentRankMaxTpl",{"System.Int32"},"Azur.Gameplay.Table.TDTalentRank",true);
+    if(!v.rank_value)v.rank_value=Method(Class("Azur.Gameplay.Table","TDTalentRank"),"get_rank",{},"System.Int32");
     if(!v.usable)v.usable=Method(row,"get_isUsable",{},"System.Int32");if(!v.collectible)v.collectible=Method(row,"get_isCollect",{},"System.Int32");
     if(!v.clothing)v.clothing=Method(Class("Azur.Gameplay.Table","TDHeroClothingTable"),"GetHeroClothingData",{"System.Int32"},"Azur.Gameplay.Table.TDHeroClothing",true);
     if(!v.clothing_id)v.clothing_id=Method(clothing,"get_clothingid",{},"System.Int32");if(!v.battle_id)v.battle_id=Method(clothing,"get_battleInfo",{},"System.Int32");
@@ -1376,7 +1376,7 @@ void Bind() {
     if(!v.get_formation)v.get_formation=Method(manager,"GetFormation",{"System.UInt32","System.UInt32"},"Azur.Gameplay.PlayerModule.Formation");
     if(!v.refresh_formation)v.refresh_formation=Method(manager,"RefreshMyPlayerFormationData",{},"System.Void");if(!v.dispatch)v.dispatch=Method(manager,"TempDispatchSwitchToFormation",{"System.Boolean"},"System.Void");
     if(!v.positions)v.positions=Field(formation,"posData");if(!v.control)v.control=api->FindField(formation,"mainControl","System.UInt64",false);
-    ready=TuningAvailable()&&sb.send&&sb.packet_data&&sb.hero_guid&&sb.hero_config&&sb.hero_clothing&&v.all&&v.table&&v.usable&&v.collectible&&v.clothing&&v.clothing_id&&v.battle_id&&v.battle&&v.attack&&v.refresh_skill&&v.info&&v.attr&&v.battle_info&&v.sync_base&&v.sync_attr&&v.sync_battle&&v.config_map&&v.soul&&v.skills&&v.skill_info&&v.formation_manager&&v.sync_formation&&v.get_formation&&v.refresh_formation&&v.dispatch&&v.positions&&v.control;
+    ready=TuningAvailable()&&sb.send&&sb.packet_data&&sb.hero_guid&&sb.hero_config&&sb.hero_clothing&&v.all&&v.table&&v.usable&&v.collectible&&v.max_rank&&v.rank_value&&v.clothing&&v.clothing_id&&v.battle_id&&v.battle&&v.attack&&v.refresh_skill&&v.info&&v.attr&&v.battle_info&&v.sync_base&&v.sync_attr&&v.sync_battle&&v.config_map&&v.soul&&v.skills&&v.skill_info&&v.formation_manager&&v.sync_formation&&v.get_formation&&v.refresh_formation&&v.dispatch&&v.positions&&v.control;
     for(auto* field:v.borrowed)ready=ready&&field;for(auto* method:v.skill_lists)ready=ready&&method;
     auto need=[&](void* klass,std::string_view name,std::initializer_list<std::string_view> params,std::string_view result){
         for(const auto& contract:validated_contracts)
@@ -1420,6 +1420,9 @@ void Bind() {
 }
 
 } // namespace virtual_heroes
+
+#include "world_tuning.hpp"
+#include "world_tuning_visual.hpp"
 
 std::uint32_t SelectedPetSkin(ManagedObject* pet) {
     const auto guid = Read64(pet, sb.pet_guid);
@@ -1757,6 +1760,8 @@ void InitializeSkins() {
         &HeroSkillBindings::slot, &HeroSkillBindings::no_slot, &HeroSkillBindings::add_mapping, &HeroSkillBindings::is_skinned,
         &HeroSkillBindings::skills, &HeroSkillBindings::no_slot_skills, &HeroSkillBindings::skin_forward, &HeroSkillBindings::skin_reverse,
         &HeroSkillBindings::grade_reverse, &HeroSkillBindings::skill_id, &HeroSkillBindings::skill_priority);
+    local_tuning::Bind();
+    visual_tuning::Bind();
 }
 bool Game(std::string& error) {
     if (!api || !api->IsGameThread()) { error = "Appearance access requires the Game domain"; return false; }
@@ -1996,8 +2001,10 @@ bool Available(std::string_view key) {
         sb.adapter && sb.refresh && sb.mount_control && sb.formations && sb.formation_hero_status && sb.formation_pet_status;
     if (world_dorm::Owns(key)) return world_dorm::Available(key);
     if (world_wardrobe::Owns(key)) return world_wardrobe::Available(key);
-    if (key == "unlockAllHeroes" || key == "heroLevel" || key == "heroRank" || key == "heroStar" || key == "heroGrade") return virtual_heroes::ready && TrialHookCoverage().empty();
-    if (key == "heroMaxLevel" || key == "heroMaxTuning") return TuningAvailable();
+    if (key == "unlockAllHeroes" || key == "heroLevel" || key == "heroRank" || key == "heroGrade") return virtual_heroes::ready && TrialHookCoverage().empty();
+    if (key == "heroMaxLevel") return TuningAvailable() && local_tuning::Ready();
+    if (key == "heroMaxRank") return TuningAvailable() && local_tuning::RankReady();
+    if (key == "heroMaxTuning") return visual_tuning::Ready();
     if (key == "unlockHeroSkins") return SkinAvailable(false);
     if (key == "unlockPetSkins") return SkinAvailable(true);
 
@@ -2010,15 +2017,16 @@ std::string Reason(std::string_view key) {
     if (key == "unlockHeroSkins" || key == "unlockPetSkins") {
         auto coverage = SkinHookCoverage(key == "unlockPetSkins"); if (!coverage.empty()) return coverage;
     }
-    if (key == "unlockAllHeroes" || key == "heroLevel" || key == "heroRank" || key == "heroStar" || key == "heroGrade")
+    if (key == "unlockAllHeroes" || key == "heroLevel" || key == "heroRank" || key == "heroGrade")
         if (auto coverage = TrialHookCoverage(); !coverage.empty()) return coverage;
     if (key == "refreshHeroes") if (auto coverage = RefreshHookCoverage(); !coverage.empty()) return coverage;
     if (key == "refreshHeroes" || key == "clearLocalSkins")
         return Available(key) ? skin_error : "Player formation refresh metadata is unavailable";
     if (world_dorm::Owns(key)) return world_dorm::Reason(key);
     if (world_wardrobe::Owns(key)) return world_wardrobe::Reason(key);
-    if (key == "unlockAllHeroes" || key == "heroLevel" || key == "heroRank" || key == "heroStar" || key == "heroGrade") return virtual_heroes::reason;
-    if (key == "heroMaxLevel" || key == "heroMaxTuning") return Available(key) ? tuning_error : "Hero tuning metadata is unavailable";
+    if (key == "unlockAllHeroes" || key == "heroLevel" || key == "heroRank" || key == "heroGrade") return virtual_heroes::reason;
+    if (key == "heroMaxLevel" || key == "heroMaxRank") return Available(key) ? tuning_error : "Hero growth metadata is unavailable";
+    if (key == "heroMaxTuning") return Available(key) ? visual_tuning::last_error : "Grade UI Lua metadata is unavailable";
     if (key == "unlockHeroSkins" || key == "unlockPetSkins")
         return Available(key) ? skin_error : "Required local appearance metadata is unavailable";
     return "Required appearance metadata is unavailable";
@@ -2048,13 +2056,15 @@ bool Set(std::string_view key, double value, std::string& error) {
         }
         return true;
     }
-    const bool restoring = value == 0 && (key == "unlockHeroSkins" || key == "unlockPetSkins" || key == "unlockAllHeroes");
+    const bool restoring = value == 0 && (key == "unlockHeroSkins" || key == "unlockPetSkins" || key == "unlockAllHeroes" ||
+        key == "heroMaxLevel" || key == "heroMaxRank" || key == "heroMaxTuning");
     if (!restoring && !Available(key)) { error = Reason(key);  return false; }
 
-    if (key == "heroLevel" || key == "heroRank" || key == "heroStar" || key == "heroGrade") {
-        const auto maximum=key=="heroLevel"?100.0:6.0; const auto minimum=key=="heroLevel"?1.0:0.0;
+    if (key == "heroLevel" || key == "heroRank" || key == "heroGrade") {
+        const auto maximum=key=="heroLevel"?settings::kMaxLevel:key=="heroRank"?settings::kMaxRank:settings::kMaxGrade;
+        const auto minimum=key=="heroGrade"?0u:1u;
         if(!std::isfinite(value)||value<minimum||value>maximum||std::floor(value)!=value){error="Trial hero setting is outside its integer range";return false;}
-        auto& o=virtual_heroes::options;auto* target=key=="heroLevel"?&o.level:key=="heroRank"?&o.rank:key=="heroStar"?&o.star:&o.grade;
+        auto& o=virtual_heroes::options;auto* target=key=="heroLevel"?&o.level:key=="heroRank"?&o.rank:&o.grade;
         *target=static_cast<std::uint32_t>(value);next_tuning_tick=0;
         return true;
     }
@@ -2072,10 +2082,13 @@ bool Set(std::string_view key, double value, std::string& error) {
         }
         virtual_heroes::reason.clear();return true;
     }
-    if (key == "heroMaxLevel" || key == "heroMaxTuning") {
-        if (key == "heroMaxLevel") hero_max_level = value != 0;
-        else hero_max_tuning = value != 0;
-        RestoreTuning(); next_tuning_tick = 0; tuning_error.clear();  return true;
+    if (key == "heroMaxTuning") return visual_tuning::Set(value != 0, error);
+    if (key == "heroMaxLevel" || key == "heroMaxRank") {
+        if (value != 0 && !local_tuning::Install(error)) return false;
+        (key == "heroMaxLevel" ? hero_max_level : hero_max_rank) = value != 0;
+        next_tuning_tick = 0;
+        if (!ApplyTuning(error)) { tuning_error = error; return false; }
+        tuning_error.clear(); return true;
     }
     if (key == "unlockHeroSkins" || key == "unlockPetSkins") {
         const bool pet = key == "unlockPetSkins";
@@ -2146,7 +2159,7 @@ void Tick() {
         next_binding_retry = GetTickCount64() + 1000;
         // Metadata may appear after the initial frame. Fill only missing
         // pointers, preserving active hooks, selections and restoration journals.
-        if (!TuningAvailable() || !SkinMetadataAvailable(false) || !SkinMetadataAvailable(true)) InitializeSkins();
+        if (!TuningAvailable() || !local_tuning::Ready() || !local_tuning::RankReady() || !visual_tuning::Ready() || !SkinMetadataAvailable(false) || !SkinMetadataAvailable(true)) InitializeSkins();
         if (!virtual_heroes::ready) virtual_heroes::Bind();
         std::string dependency_error;
         world_dorm::Initialize(*api, dependency_error);
@@ -2154,7 +2167,8 @@ void Tick() {
     }
     world_dorm::Tick();
     world_wardrobe::Tick();
-    if ((hero_max_level || hero_max_tuning || virtual_heroes::options.enabled || !tuning_changes.empty()) && GetTickCount64() >= next_tuning_tick) {
+    visual_tuning::Tick();
+    if ((hero_max_level || hero_max_rank || virtual_heroes::options.enabled || local_tuning::HasChanges()) && GetTickCount64() >= next_tuning_tick) {
         next_tuning_tick = GetTickCount64() + 250;
         try {
             std::string detail;
@@ -2187,10 +2201,11 @@ bool Stop(std::string& error) {
     error.clear();
     if (!api) return true;
     if (!Game(error)) return false;
-    hero_max_level = hero_max_tuning = false;
+    hero_max_level = hero_max_rank = hero_max_tuning = false;
+    if (!visual_tuning::Stop(error)) return false;
+    if (!local_tuning::Stop(error)) return false;
     virtual_heroes::options.enabled = false;
     if ((virtual_heroes::store_root || !virtual_heroes::created.empty()) && (!virtual_heroes::RestoreFormations(error) || !virtual_heroes::Restore(error))) return false;
-    RestoreTuning();
     hero_enabled.store(false, std::memory_order_release);
     pet_enabled.store(false, std::memory_order_release);
     if (!send_hook.Disable(error) || !hero_hook.Disable(error) || !pet_sync_hook.Disable(error) ||
