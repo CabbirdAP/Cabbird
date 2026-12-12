@@ -27,7 +27,7 @@ using Method = CabbirdMethodInfoV1;
 using Field = CabbirdFieldInfoV1;
 struct Vector3 { float x{}, y{}, z{}; };
 enum class CompletionState { Unknown, Incomplete, Complete, Unavailable };
-enum class RouteState { AlreadyComplete, Queued, Moving, Waiting, Interacting, Complete, Skipped, UnknownTimeout, Unsupported, InteractionTimeout, Stopped, Failed, NotSpawned, Filtered };
+enum class RouteState { AlreadyComplete, Queued, Moving, Waiting, Interacting, Complete, Skipped, UnknownTimeout, Unsupported, InteractionTimeout, Stopped, Failed, NotSpawned, Filtered, FilteredByName };
 enum class PresenceState { MayLoad, NotSpawned, Unavailable };
 struct TargetPresence { CompletionState completion{CompletionState::Unavailable}; PresenceState presence{PresenceState::Unavailable};
     // A failed native read is not the same as "this target is unavailable": the route can retry

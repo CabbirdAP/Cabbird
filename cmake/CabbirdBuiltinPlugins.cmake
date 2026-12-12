@@ -80,7 +80,8 @@ set_property(TARGET HomeKiboPlanner PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 cabbird_add_plugin(HomeAutomation
     SOURCES plugins/HomeAutomation/plugin.cpp
     MANIFEST plugins/HomeAutomation/manifest.json
-    PACKAGE_NAME HomeAutomation)
+    PACKAGE_NAME HomeAutomation
+    SHARED_ASSET plugins/shared/assets/names.json)
 target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomation PRIVATE /utf-8)
 cabbird_add_plugin(DormOutfit
@@ -265,7 +266,14 @@ set_property(TARGET RarityScan PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 cabbird_add_plugin(Collectibles
     SOURCES plugins/Collectibles/plugin.cpp
     MANIFEST plugins/Collectibles/manifest.json
-    PACKAGE_NAME Collectibles)
+    PACKAGE_NAME Collectibles
+    SHARED_ASSET plugins/shared/assets/names.json)
+set(collectibles_manifest "${CMAKE_CURRENT_SOURCE_DIR}/plugins/Collectibles/manifest.json")
+file(READ "${collectibles_manifest}" collectibles_manifest_json)
+string(JSON collectibles_version GET "${collectibles_manifest_json}" version)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${collectibles_manifest}")
+target_compile_definitions(Collectibles PRIVATE
+    "CABBIRD_COLLECTIBLES_VERSION=\"${collectibles_version}\"")
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(KiboRelease

@@ -4,11 +4,13 @@
 #include "cabbird/sdk/config_save_queue.hpp"
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
-#include "../HomeAutomation/names.hpp"
+#include "cabbird/plugin_support/home_names.hpp"
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -29,6 +31,8 @@ namespace home_names = cabbird::plugins::home_names;
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 constexpr auto kConfig = "settings";
+constexpr std::string_view kPluginVersion = CABBIRD_COLLECTIBLES_VERSION;
+constexpr std::string_view kCompileTimestamp = __DATE__ " " __TIME__;
 constexpr std::int32_t kKiboEggCategoryId = std::numeric_limits<std::int32_t>::max();
 constexpr std::int32_t kBerryCategoryId = kKiboEggCategoryId - 1;
 constexpr std::int32_t kBerryFruitTreeCategoryId = kKiboEggCategoryId - 2;
@@ -39,7 +43,8 @@ constexpr std::int32_t kBuildingMaterialWoodCategoryId = kKiboEggCategoryId - 6;
 constexpr std::int32_t kBuildingMaterialOreCategoryId = kKiboEggCategoryId - 7;
 constexpr std::int32_t kBuildingMaterialTextileCategoryId = kKiboEggCategoryId - 8;
 constexpr std::int32_t kStarLawCategoryId = kKiboEggCategoryId - 9;
-constexpr std::uint32_t kUnsortedColumn = 11;
+constexpr std::uint32_t kUnsortedColumn = 10;
+constexpr std::uint32_t kLegacyUnsortedColumn = 11;
 constexpr std::uint32_t kSortableColumnCount = 10;
 constexpr auto kSchema = R"({"type":"object","required":["chests","collections","settleSeconds"],"additionalProperties":false,"properties":{"chests":{"type":"integer","minimum":0,"maximum":1},"collections":{"type":"integer","minimum":0,"maximum":1},"settleSeconds":{"type":"number","minimum":0.2,"maximum":3},"page":{"type":"integer","minimum":0,"maximum":1000000},"categories":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":64},"readySeconds":{"type":"number","minimum":4,"maximum":30},"skipCompleteChests":{"type":"integer","minimum":0,"maximum":1},"startIndex":{"type":"integer","minimum":1,"maximum":1000000},"earlySkipEmpty":{"type":"integer","minimum":0,"maximum":1},"onlyUnknownNames":{"type":"integer","minimum":0,"maximum":1},"nameFilter":{"type":"string","maxLength":127},"sortColumn":{"type":"integer","minimum":0,"maximum":11},"sortAscending":{"type":"integer","minimum":0,"maximum":1}}})";
 struct Settings {
@@ -71,6 +76,7 @@ void from_json(const Json& j, Settings& s) { j.at("chests").get_to(s.chests); j.
     s.earlySkipEmpty = j.value("earlySkipEmpty", 0); s.onlyUnknownNames = j.value("onlyUnknownNames", 0);
     s.nameFilter = j.value("nameFilter", std::string{}); s.page = j.value("page", 0u);
     s.sortColumn = j.value("sortColumn", kUnsortedColumn);
+    if (s.sortColumn == kLegacyUnsortedColumn) s.sortColumn = kUnsortedColumn;
     s.sortAscending = j.value("sortAscending", 1);
     s.categories.clear();
     if (const auto found = j.find("categories"); found != j.end() && found->is_array())
@@ -85,7 +91,8 @@ bool Valid(const Settings& s) {
         s.nameFilter.size() <= 127 && s.page <= 1000000 &&
         s.sortColumn <= kUnsortedColumn && (s.sortAscending == 0 || s.sortAscending == 1);
 }
-enum class NamedCategory { None, Food, Berry, BerryFruitTree, BuildingMaterialWood, BuildingMaterialOre, BuildingMaterialTextile, StarLaw };
+// None is authoritative for a known ID: it has no custom Collectibles category.
+enum class NamedCategory { None, Food, Berry, BerryFruitTree, Medicinal, Flower, BuildingMaterialWood, BuildingMaterialOre, BuildingMaterialTextile, StarLaw };
 struct KnownCollectible {
     std::int32_t spawnerId;
     NamedCategory category;
@@ -122,66 +129,94 @@ constexpr std::array<KnownCollectible, 28> kKnownCollectibles{{
     {552013, NamedCategory::None, "name.softwind_eagle_egg", "Softwind Eagle Egg"},
     {8001700, NamedCategory::StarLaw, "name.starlaw_new_sprout_valley", "Star Law - New Sprout Valley"},
 }};
-const KnownCollectible* KnownCollectibleFor(std::int32_t spawnerId) {
-    const auto found = std::find_if(kKnownCollectibles.begin(), kKnownCollectibles.end(),
-        [spawnerId](const KnownCollectible& item) { return item.spawnerId == spawnerId; });
-    return found == kKnownCollectibles.end() ? nullptr : &*found;
+constexpr const KnownCollectible* KnownCollectibleFor(std::int32_t spawnerId) {
+    for (const auto& item : kKnownCollectibles)
+        if (item.spawnerId == spawnerId) return &item;
+    return nullptr;
 }
-struct BerryName {
-    std::string_view key;
-    std::string_view fallback;
+static_assert(KnownCollectibleFor(11190)->category == NamedCategory::None);
+static_assert(KnownCollectibleFor(11230)->category == NamedCategory::BuildingMaterialWood);
+static_assert(KnownCollectibleFor(11090)->category == NamedCategory::BuildingMaterialWood);
+static_assert(KnownCollectibleFor(-1) == nullptr);
+struct CollectionCategory {
+    std::int32_t collectionId;
+    NamedCategory category;
 };
-constexpr std::array<BerryName, 10> kBerryNames{{
-    {"name.red_fruit", "Red Fruit"},
-    {"name.qingyue_fruit", "Qingyue Fruit"},
-    {"name.kuyang_fruit", "Kuyang Fruit"},
-    {"name.tao_li_zi", "Taolizi"},
-    {"name.zhi_shi", "Zhishi"},
-    {"name.ban_hong_gu", "Spotted Red Mushroom"},
-    {"name.fen_ying_dian", "Fenyingdian"},
-    {"name.fen_ying_dian_variant", "Mist Glow Reed"},
-    {"name.chi_hua_zhi_shi", "Chihua Zhishi"},
-    {"name.jing_you_berry", "Crystal Glowberry"},
+// These IDs were resolved against both locale partitions of the shipped item-name catalog.
+constexpr std::array<CollectionCategory, 37> kCollectionCategories{{
+    {303000, NamedCategory::BuildingMaterialOre},
+    {303001, NamedCategory::BuildingMaterialOre},
+    {305901, NamedCategory::BuildingMaterialTextile},
+    {305902, NamedCategory::BuildingMaterialTextile},
+    {306000, NamedCategory::BerryFruitTree},
+    {306001, NamedCategory::Berry},
+    {306002, NamedCategory::Berry},
+    {306003, NamedCategory::BerryFruitTree},
+    {306004, NamedCategory::BerryFruitTree},
+    {306006, NamedCategory::Berry},
+    {306012, NamedCategory::Food},
+    {307000, NamedCategory::Medicinal},
+    {307001, NamedCategory::Medicinal},
+    {307002, NamedCategory::Medicinal},
+    {307003, NamedCategory::Medicinal},
+    {307004, NamedCategory::Medicinal},
+    {307005, NamedCategory::Medicinal},
+    {307006, NamedCategory::Medicinal},
+    {307007, NamedCategory::Medicinal},
+    {307008, NamedCategory::Medicinal},
+    {314001, NamedCategory::Flower},
+    {314002, NamedCategory::Flower},
+    {314003, NamedCategory::Flower},
+    {314004, NamedCategory::Flower},
+    {400101, NamedCategory::Food},
+    {400201, NamedCategory::Food},
+    {400301, NamedCategory::Food},
+    {400401, NamedCategory::Food},
+    {400501, NamedCategory::Food},
+    {400601, NamedCategory::Food},
+    {400701, NamedCategory::Food},
+    {400801, NamedCategory::Food},
+    {400901, NamedCategory::Food},
+    {401001, NamedCategory::Food},
+    {602001, NamedCategory::Berry},
+    {602002, NamedCategory::Berry},
+    {602003, NamedCategory::Berry},
 }};
-constexpr std::array<BerryName, 10> kMedicinalNames{{
-    {"name.mandragora", "Mandragora"},
-    {"name.shuilin_flower", "Shuilin Flower"},
-    {"name.ember_mushroom", "Ember Mushroom"},
-    {"name.lotus_of_void", "Lotus of the Void"},
-    {"name.frost_wolf_grass", "Frostwolf Grass"},
-    {"name.thunder_fruit", "Thunder Fruit"},
-    {"name.cat_whisker_grass", "Cat Whisker Grass"},
-    {"name.nightlight_mushroom", "Nightlight Mushroom"},
-    {"name.xun_ying_grass", "Xunying Grass"},
-    {"name.xun_ying_grass_variant", "Xunying Grass"},
-}};
-constexpr std::array<BerryName, 4> kFlowerNames{{
-    {"name.golden_dew_flower", "Golden Dewflower"},
-    {"name.lanling_flower", "Lanling Flower"},
-    {"name.flying_swallow_flower", "Flying Swallow Flower"},
-    {"name.jiadulian", "Jiadulian"},
-}};
-constexpr std::array<BerryName, 11> kFoodNames{{
-    {"name.eagle_bite_bean", "Eagle-Bite Bean"},
-    {"name.ordinary_golden_wheat", "Ordinary Golden Wheat"},
-    {"name.ordinary_new_moon_potato", "Ordinary New Moon Potato"},
-    {"name.ordinary_abundant_corn", "Ordinary Abundant Corn"},
-    {"name.ordinary_crispy_red_carrot", "Ordinary Crispy Red Carrot"},
-    {"name.ordinary_red_tomato", "Ordinary Red Tomato"},
-    {"name.ordinary_sweet_cabbage", "Ordinary Sweet Cabbage"},
-    {"name.ordinary_wolf_pepper", "Ordinary Wolf Pepper"},
-    {"name.ordinary_watermelon", "Ordinary Watermelon"},
-    {"name.ordinary_golden_pumpkin", "Ordinary Golden Pumpkin"},
-    {"name.ordinary_paipai", "Ordinary Paipai"},
-}};
+constexpr const CollectionCategory* CollectionCategoryFor(std::int32_t collectionId) {
+    for (const auto& item : kCollectionCategories)
+        if (item.collectionId == collectionId) return &item;
+    return nullptr;
+}
+constexpr bool HasUniqueCollectionCategoryIds() {
+    for (std::size_t left = 0; left < kCollectionCategories.size(); ++left)
+        for (std::size_t right = left + 1; right < kCollectionCategories.size(); ++right)
+            if (kCollectionCategories[left].collectionId == kCollectionCategories[right].collectionId)
+                return false;
+    return true;
+}
+static_assert(HasUniqueCollectionCategoryIds());
+constexpr NamedCategory StableCategoryFor(std::int32_t spawnerId, std::int32_t collectionId, bool official) {
+    if (const auto* known = KnownCollectibleFor(spawnerId)) return known->category;
+    if (official) {
+        if (const auto* known = CollectionCategoryFor(collectionId)) return known->category;
+    }
+    return NamedCategory::None;
+}
+static_assert(StableCategoryFor(11190, 602001, true) == NamedCategory::None);
+static_assert(StableCategoryFor(0, 602001, true) == NamedCategory::Berry);
+static_assert(StableCategoryFor(0, 602001, false) == NamedCategory::None);
+static_assert(StableCategoryFor(0, 303000, true) == NamedCategory::BuildingMaterialOre);
+static_assert(StableCategoryFor(0, 306000, true) == NamedCategory::BerryFruitTree);
 struct Context;
 std::string NameText(Context& c, const Target& target);
 bool IsKiboEgg(const Target& target) {
     return target.kind == "KiboEgg" || target.kind == "KiboEggI";
 }
+bool IsKnownCategory(const Target& target, NamedCategory category) {
+    return StableCategoryFor(target.spawnerId, target.collectionId, target.official) == category;
+}
 bool IsStarLaw(const Target& target) {
-    const auto* known = KnownCollectibleFor(target.spawnerId);
-    return known && known->category == NamedCategory::StarLaw;
+    return IsKnownCategory(target, NamedCategory::StarLaw);
 }
 enum class Command { None, Scan, Start, Stop };
 enum class Phase { Stopped, Scanning, Ready, Moving, Settling, Interacting, Complete, Unavailable };
@@ -241,6 +276,8 @@ struct Context {
     std::vector<std::int32_t> runCategories;
     std::string runNameFilter;
     std::array<char, 128> nameFilterInput{};
+    std::string buildInfo;
+    std::string buildInfoLocale;
     // Server completion state seen just before the native action; a transition out of it proves
     // this run collected the target even when no reward packet is observable.
     CompletionState preCompletion{CompletionState::Unknown};
@@ -250,11 +287,12 @@ struct Context {
     // Queue index -> position in the result-only view, so a route change marks the right page.
     static constexpr std::uint32_t kNotInView = 0xffffffffu;
     std::vector<std::uint32_t> resultIndex;
-    bool viewDirty{true};
+    std::atomic_bool viewDirty{true};
     std::uint32_t queueRevision{}, viewRevision{};
     std::vector<const Target*> resultView;
     std::vector<std::shared_ptr<const ResultPage>> gamePages;
     std::set<std::size_t> dirtyPages;
+    bool categoriesDirty{true};
     Clock::time_point resultPublished{};
     bool scanLogPending{};
     bool scanPlayerWaitLogged{};
@@ -279,118 +317,112 @@ struct Context {
     Clock::time_point nextHit{};
     Clock::time_point retryAt{};
 };
-bool IsBerry(Context& c, const Target& target) {
-    if (const auto* known = KnownCollectibleFor(target.spawnerId);
-        known && known->category == NamedCategory::Berry) return true;
-    if (!target.categoryLabel.empty() &&
-        (target.categoryLabel == c.text.Text("category.berry", "Berries") ||
-         target.categoryLabel == c.text.Text("category.berry_simplified", "Berries") ||
-         target.categoryLabel == c.text.Text("category.berry_traditional", "Berries")))
-        return true;
-    const auto name = NameText(c, target);
-    return std::any_of(kBerryNames.begin(), kBerryNames.end(), [&](const BerryName& item) {
-        return name == c.text.Text(item.key, item.fallback);
-    });
+bool IsBerry(const Target& target) { return IsKnownCategory(target, NamedCategory::Berry); }
+bool IsBerryFruitTree(const Target& target) { return IsKnownCategory(target, NamedCategory::BerryFruitTree); }
+bool IsMedicinal(const Target& target) { return IsKnownCategory(target, NamedCategory::Medicinal); }
+bool IsFlower(const Target& target) { return IsKnownCategory(target, NamedCategory::Flower); }
+bool IsFood(const Target& target) { return IsKnownCategory(target, NamedCategory::Food); }
+bool IsBuildingMaterialWood(const Target& target) { return IsKnownCategory(target, NamedCategory::BuildingMaterialWood); }
+bool IsBuildingMaterialTextile(const Target& target) { return IsKnownCategory(target, NamedCategory::BuildingMaterialTextile); }
+bool IsBuildingMaterialOre(const Target& target) { return IsKnownCategory(target, NamedCategory::BuildingMaterialOre); }
+constexpr std::int32_t SyntheticCategoryId(NamedCategory category) {
+    switch (category) {
+        case NamedCategory::Food: return kFoodCategoryId;
+        case NamedCategory::Berry: return kBerryCategoryId;
+        case NamedCategory::BerryFruitTree: return kBerryFruitTreeCategoryId;
+        case NamedCategory::Medicinal: return kMedicinalCategoryId;
+        case NamedCategory::Flower: return kFlowerCategoryId;
+        case NamedCategory::BuildingMaterialWood: return kBuildingMaterialWoodCategoryId;
+        case NamedCategory::BuildingMaterialOre: return kBuildingMaterialOreCategoryId;
+        case NamedCategory::BuildingMaterialTextile: return kBuildingMaterialTextileCategoryId;
+        case NamedCategory::StarLaw: return kStarLawCategoryId;
+        case NamedCategory::None: return 0;
+    }
+    return 0;
 }
-bool IsBerryFruitTree(Context& c, const Target& target) {
-    if (const auto* known = KnownCollectibleFor(target.spawnerId);
-        known && known->category == NamedCategory::BerryFruitTree) return true;
-    const auto name = NameText(c, target);
-    constexpr std::array<BerryName, 5> names{{
-        {"name.red_fruit", "Red Fruit"},
-        {"name.tao_li_zi", "Taolizi"},
-        {"name.zhi_shi", "Zhishi"},
-        {"name.zhi_guo", "Zhi Fruit"},
-        {"name.zhi_guo_variant", "Zhiguo"},
-    }};
-    return std::any_of(names.begin(), names.end(), [&](const BerryName& item) {
-        return name == c.text.Text(item.key, item.fallback);
-    });
-}
-bool IsMedicinal(Context& c, const Target& target) {
-    if (!target.categoryLabel.empty() &&
-        (target.categoryLabel == c.text.Text("category.medicinal", "Medicinal herbs") ||
-         target.categoryLabel == c.text.Text("category.medicinal_simplified", "Medicinal herbs") ||
-         target.categoryLabel == c.text.Text("category.medicinal_traditional", "Medicinal herbs")))
-        return true;
-    const auto name = NameText(c, target);
-    return std::any_of(kMedicinalNames.begin(), kMedicinalNames.end(), [&](const BerryName& item) {
-        return name == c.text.Text(item.key, item.fallback);
-    });
-}
-bool IsFlower(Context& c, const Target& target) {
-    const auto name = NameText(c, target);
-    return std::any_of(kFlowerNames.begin(), kFlowerNames.end(), [&](const BerryName& item) {
-        return name == c.text.Text(item.key, item.fallback);
-    });
-}
-bool IsFood(Context& c, const Target& target) {
-    if (!target.categoryLabel.empty() &&
-        (target.categoryLabel == c.text.Text("category.food", "Food") ||
-         target.categoryLabel == c.text.Text("category.food_simplified", "Food") ||
-         target.categoryLabel == c.text.Text("category.food_traditional", "Food")))
-        return true;
-    const auto* known = KnownCollectibleFor(target.spawnerId);
-    if (known && known->category == NamedCategory::Food) return true;
-    const auto name = NameText(c, target);
-    return std::any_of(kFoodNames.begin(), kFoodNames.end(), [&](const BerryName& item) {
-        return name == c.text.Text(item.key, item.fallback);
-    });
-}
-bool IsBuildingMaterialWood(Context& c, const Target& target) {
-    if (const auto* known = KnownCollectibleFor(target.spawnerId);
-        known && known->category == NamedCategory::BuildingMaterialWood) return true;
-    const auto name = NameText(c, target);
-    constexpr std::array<BerryName, 4> names{{
-        {"name.shrub", "Shrub"},
-        {"name.fengfeng_tree", "Fengfeng Tree"},
-        {"name.autumn_oak", "Autumn Oak"},
-        {"name.xinye_tree", "Xinye Tree"},
-    }};
-    return std::any_of(names.begin(), names.end(), [&](const BerryName& item) {
-        return name == c.text.Text(item.key, item.fallback);
-    });
-}
-bool IsBuildingMaterialTextile(Context& c, const Target& target) {
-    if (const auto* known = KnownCollectibleFor(target.spawnerId);
-        known && known->category == NamedCategory::BuildingMaterialTextile) return true;
-    const auto name = NameText(c, target);
-    constexpr std::array<BerryName, 2> names{{
-        {"name.moonhemp", "Moonhemp"},
-        {"name.cloud_cotton", "Cloud Cotton"},
-    }};
-    return std::any_of(names.begin(), names.end(), [&](const BerryName& item) {
-        return name == c.text.Text(item.key, item.fallback);
-    });
-}
-bool IsBuildingMaterialOre(Context& c, const Target& target) {
-    if (IsBuildingMaterialWood(c, target)) return false;
-    if (IsBuildingMaterialTextile(c, target)) return false;
-    if (const auto* known = KnownCollectibleFor(target.spawnerId);
-        known && known->category == NamedCategory::BuildingMaterialOre) return true;
-    if (target.categoryLabel.empty()) return false;
-    return target.categoryLabel == c.text.Text("category.material", "Building materials") ||
-        target.categoryLabel == c.text.Text("category.material_simplified", "Building materials") ||
-        target.categoryLabel == c.text.Text("category.material_traditional", "Building materials");
-}
-std::int32_t EffectiveCategoryId(Context& c, const Target& target) {
-    if (IsStarLaw(target)) return kStarLawCategoryId;
+static_assert(SyntheticCategoryId(KnownCollectibleFor(11190)->category) == 0);
+static_assert(SyntheticCategoryId(KnownCollectibleFor(11230)->category) == kBuildingMaterialWoodCategoryId);
+static_assert(SyntheticCategoryId(KnownCollectibleFor(11090)->category) == kBuildingMaterialWoodCategoryId);
+std::int32_t EffectiveCategoryId(const Target& target) {
     if (IsKiboEgg(target)) return kKiboEggCategoryId;
-    if (IsBerryFruitTree(c, target)) return kBerryFruitTreeCategoryId;
-    if (IsBerry(c, target)) return kBerryCategoryId;
-    if (IsMedicinal(c, target)) return kMedicinalCategoryId;
-    if (IsFlower(c, target)) return kFlowerCategoryId;
-    if (IsBuildingMaterialWood(c, target)) return kBuildingMaterialWoodCategoryId;
-    if (IsBuildingMaterialOre(c, target)) return kBuildingMaterialOreCategoryId;
-    if (IsBuildingMaterialTextile(c, target)) return kBuildingMaterialTextileCategoryId;
-    if (IsFood(c, target)) return kFoodCategoryId;
+    const auto categoryId = SyntheticCategoryId(
+        StableCategoryFor(target.spawnerId, target.collectionId, target.official));
+    if (categoryId != 0) return categoryId;
     return target.categoryId;
 }
-bool CategoryEnabled(Context& c, const Settings& settings, const Target& target) {
+bool CategoryEnabled(const Settings& settings, const Target& target) {
     if (target.chest || settings.categories.empty()) return true;
-    const auto categoryId = EffectiveCategoryId(c, target);
+    const auto categoryId = EffectiveCategoryId(target);
     return std::find(settings.categories.begin(), settings.categories.end(), categoryId) !=
         settings.categories.end();
+}
+bool IsSyntheticCategoryId(std::int32_t categoryId) {
+    return categoryId >= kStarLawCategoryId && categoryId <= kKiboEggCategoryId;
+}
+bool MigrateLegacyCategoryIds(Context& c, Settings& settings) {
+    std::vector<std::int32_t> legacyIds;
+    for (const auto categoryId : settings.categories)
+        if (categoryId != 0 && !IsSyntheticCategoryId(categoryId) &&
+            std::find(legacyIds.begin(), legacyIds.end(), categoryId) == legacyIds.end())
+            legacyIds.push_back(categoryId);
+    if (legacyIds.empty()) return false;
+
+    std::vector<std::int32_t> resolvedIds;
+    std::vector<std::int32_t> migratedIds;
+    for (const auto legacyId : legacyIds) {
+        std::vector<std::int32_t> currentIds;
+        bool needsMigration{};
+        for (const auto& target : c.queue) {
+            if (target.chest || target.categoryId != legacyId) continue;
+            const auto categoryId = EffectiveCategoryId(target);
+            currentIds.push_back(categoryId);
+            needsMigration = needsMigration || categoryId != legacyId;
+        }
+        if (!needsMigration) continue;
+        resolvedIds.push_back(legacyId);
+        for (const auto categoryId : currentIds)
+            if (std::find(migratedIds.begin(), migratedIds.end(), categoryId) == migratedIds.end())
+                migratedIds.push_back(categoryId);
+    }
+    if (resolvedIds.empty()) return false;
+
+    std::vector<std::int32_t> categories;
+    for (const auto categoryId : settings.categories)
+        if (std::find(resolvedIds.begin(), resolvedIds.end(), categoryId) == resolvedIds.end() &&
+            std::find(categories.begin(), categories.end(), categoryId) == categories.end())
+            categories.push_back(categoryId);
+    for (const auto categoryId : migratedIds)
+        if (std::find(categories.begin(), categories.end(), categoryId) == categories.end())
+            categories.push_back(categoryId);
+    if (categories.size() > 64) return false;
+    if (categories == settings.categories) return false;
+    settings.categories = std::move(categories);
+    return true;
+}
+bool NormalizeCategoriesAfterScan(Context& c) {
+    auto settings = c.options.load();
+    while (settings) {
+        Settings updated = *settings;
+        bool changed = MigrateLegacyCategoryIds(c, updated);
+        if (!updated.categories.empty()) {
+            const bool any = std::any_of(c.queue.begin(), c.queue.end(),
+                [&](const Target& target) {
+                    return !target.chest && CategoryEnabled(updated, target);
+                });
+            if (!any) {
+                updated.categories.clear();
+                changed = true;
+            }
+        }
+        if (!changed) return false;
+        const auto replacement = std::make_shared<const Settings>(updated);
+        if (c.options.compare_exchange_weak(settings, replacement)) {
+            c.viewDirty.store(true, std::memory_order_release);
+            static_cast<void>(c.saves.Queue(Json(updated).dump()));
+            return true;
+        }
+    }
+    return false;
 }
 CabbirdStatusV1 Status(std::uint32_t code) noexcept { return {code, 0, {}}; }
 template<class T> const T* Query(const CabbirdHostApiV1* host, std::string_view id) {
@@ -432,7 +464,7 @@ void Changed(Context& c, std::size_t index) {
         if (position != Context::kNotInView) c.dirtyPages.insert(position / kRowsPerPage);
         return;
     }
-    c.viewDirty = true;
+    c.viewDirty.store(true, std::memory_order_release);
 }
 std::string_view FailureName(Failure failure) {
     switch (failure) {
@@ -456,28 +488,28 @@ void RebuildCategories(Context& c) {
     std::map<std::int32_t, CategoryRow> rows;
     for (const auto& target : c.queue) {
         if (target.chest) continue;
-        const auto categoryId = EffectiveCategoryId(c, target);
+        const auto categoryId = EffectiveCategoryId(target);
         auto& row = rows[categoryId];
         row.id = categoryId;
         if (IsStarLaw(target))
             row.label = c.text.Text("category.starlaw", "Star Law");
         else if (IsKiboEgg(target))
             row.label = c.text.Text("category.kibo_egg", "Kibo Egg");
-        else if (IsBerryFruitTree(c, target))
+        else if (IsBerryFruitTree(target))
             row.label = c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)");
-        else if (IsBerry(c, target))
+        else if (IsBerry(target))
             row.label = c.text.Text("category.berry", "Berries");
-        else if (IsMedicinal(c, target))
+        else if (IsMedicinal(target))
             row.label = c.text.Text("category.medicinal", "Medicinal herbs");
-        else if (IsFlower(c, target))
+        else if (IsFlower(target))
             row.label = c.text.Text("category.flower", "Flowers");
-        else if (IsBuildingMaterialWood(c, target))
+        else if (IsBuildingMaterialWood(target))
             row.label = c.text.Text("category.material_wood", "Building materials (wood)");
-        else if (IsBuildingMaterialOre(c, target))
+        else if (IsBuildingMaterialOre(target))
             row.label = c.text.Text("category.material_ore", "Building materials (ore)");
-        else if (IsBuildingMaterialTextile(c, target))
+        else if (IsBuildingMaterialTextile(target))
             row.label = c.text.Text("category.material_textile", "Building materials (textile)");
-        else if (IsFood(c, target))
+        else if (IsFood(target))
             row.label = c.text.Text("category.food", "Food");
         else if (row.label.empty()) row.label = target.categoryLabel;
         ++row.count;
@@ -510,7 +542,7 @@ void RebuildView(Context& c) {
     const auto settings = c.options.load();
     for (std::size_t index = 0; index < c.queue.size(); ++index) {
         const auto& target = c.queue[index];
-        if (settings && !CategoryEnabled(c, *settings, target)) continue;
+        if (settings && !CategoryEnabled(*settings, target)) continue;
         if (settings && !NameMatchesFilter(c, target, settings->nameFilter)) continue;
         c.view.push_back(&target);
         if (settings && settings->onlyUnknownNames && (target.chest || HasSpecificName(c, target))) continue;
@@ -525,14 +557,20 @@ void RebuildView(Context& c) {
     }
     for (std::size_t index = 0; index < c.resultView.size(); index += kRowsPerPage)
         c.dirtyPages.insert(index / kRowsPerPage);
-    c.viewDirty = false;
     c.viewRevision = c.queueRevision;
     c.game.total = static_cast<std::uint32_t>(c.view.size());
 }
+bool ConsumeViewDirty(Context& c) {
+    const bool dirty = c.viewDirty.exchange(false, std::memory_order_acq_rel);
+    return dirty || c.viewRevision != c.queueRevision;
+}
 void Publish(Context& c) {
-    if (c.viewDirty || c.viewRevision != c.queueRevision) RebuildView(c);
-    c.dirtyPages.insert(c.settings.page);
-    if (!c.dirtyPages.empty()) RebuildCategories(c);
+    if (ConsumeViewDirty(c)) RebuildView(c);
+    if (const auto settings = c.options.load()) c.dirtyPages.insert(settings->page);
+    if (c.categoriesDirty && c.game.phase != Phase::Scanning) {
+        RebuildCategories(c);
+        c.categoriesDirty = false;
+    }
     const auto old = c.model.load();
     if (!old || *old != c.game) c.model.store(std::make_shared<Model>(c.game));
     if (c.dirtyPages.empty() || Clock::now() - c.resultPublished < std::chrono::milliseconds(250)) return;
@@ -548,6 +586,37 @@ void Publish(Context& c) {
     c.results.store(std::make_shared<Results>(Results{c.gamePages, c.resultView.size()}));
     c.game.total = static_cast<std::uint32_t>(c.view.size());
     c.dirtyPages.clear(); c.resultPublished = Clock::now();
+}
+void CommitUiSettings(Context& c, const Settings& before, const Settings& edited) {
+    auto expected = c.options.load();
+    for (;;) {
+        Settings updated = expected ? *expected : edited;
+        if (edited.chests != before.chests) updated.chests = edited.chests;
+        if (edited.collections != before.collections) updated.collections = edited.collections;
+        if (edited.settleSeconds != before.settleSeconds) updated.settleSeconds = edited.settleSeconds;
+        if (edited.readySeconds != before.readySeconds) updated.readySeconds = edited.readySeconds;
+        if (edited.skipCompleteChests != before.skipCompleteChests)
+            updated.skipCompleteChests = edited.skipCompleteChests;
+        if (edited.startIndex != before.startIndex) updated.startIndex = edited.startIndex;
+        if (edited.earlySkipEmpty != before.earlySkipEmpty) updated.earlySkipEmpty = edited.earlySkipEmpty;
+        if (edited.onlyUnknownNames != before.onlyUnknownNames)
+            updated.onlyUnknownNames = edited.onlyUnknownNames;
+        if (edited.nameFilter != before.nameFilter) updated.nameFilter = edited.nameFilter;
+        if (edited.page != before.page) updated.page = edited.page;
+        if (edited.sortColumn != before.sortColumn) updated.sortColumn = edited.sortColumn;
+        if (edited.sortAscending != before.sortAscending) updated.sortAscending = edited.sortAscending;
+        // A scan may migrate IDs while this UI frame still shows the previous category rows.
+        if (expected && expected->categories != before.categories)
+            updated.categories = expected->categories;
+        else if (edited.categories != before.categories)
+            updated.categories = edited.categories;
+        const auto replacement = std::make_shared<const Settings>(updated);
+        if (!c.options.compare_exchange_weak(expected, replacement)) continue;
+        c.settings = updated;
+        c.viewDirty.store(true, std::memory_order_release);
+        static_cast<void>(c.saves.Queue(Json(updated).dump()));
+        return;
+    }
 }
 void ScanLog(Context& c) {
     if (!c.scanLogPending || (c.game.phase != Phase::Ready && c.game.phase != Phase::Unavailable)) return;
@@ -695,22 +764,16 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
         const auto before = c.queue.size();
         const auto result = c.collector.ScanStep(runtime, c.queue);
         // The list is built from the queue, so every growth has to invalidate the view.
-        if (c.queue.size() != before) ++c.queueRevision;
+        if (c.queue.size() != before) {
+            ++c.queueRevision;
+            c.categoriesDirty = true;
+        }
         for (auto index = before; index < c.queue.size(); ++index) Changed(c, index);
         c.game.total = static_cast<std::uint32_t>(c.queue.size());
         if (result == ScanState::Complete) {
-            c.game.phase = Phase::Ready; c.game.scanValid = true; c.viewDirty = true;
-            // A category selection saved in another world can hide everything here. Falling back to
-            // "all" keeps the run usable instead of leaving an empty list with nothing to start.
-            if (!c.settings.categories.empty()) {
-                const bool any = std::any_of(c.queue.begin(), c.queue.end(),
-                    [&](const Target& target) { return CategoryEnabled(c, c.settings, target); });
-                if (!any) {
-                    c.settings.categories.clear();
-                    c.options.store(std::make_shared<Settings>(c.settings));
-                    static_cast<void>(c.saves.Queue(Json(c.settings).dump()));
-                }
-            }
+            c.game.phase = Phase::Ready; c.game.scanValid = true;
+            c.viewDirty.store(true, std::memory_order_release);
+            static_cast<void>(NormalizeCategoriesAfterScan(c));
         }
         else if (result == ScanState::Unavailable) { c.game.scanValid = false; Fail(c, Failure::Scan); }
         return result == ScanState::Unavailable ? Status(CABBIRD_STATUS_V1_UNAVAILABLE) : Ok();
@@ -725,18 +788,18 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
         const auto settings = c.options.load();
         const std::string nameFilter = settings ? settings->nameFilter : std::string{};
         const bool fresh = c.game.phase != Phase::Stopped && c.game.phase != Phase::Unavailable ||
-            c.runCategories != c.settings.categories || c.runNameFilter != nameFilter;
+            (settings && c.runCategories != settings->categories) || c.runNameFilter != nameFilter;
         if (fresh) {
-            if (c.viewDirty || c.viewRevision != c.queueRevision) RebuildView(c);
+            if (ConsumeViewDirty(c)) RebuildView(c);
             c.game.visited = 0;
             c.game.listStart = 0;
-            const auto position = c.settings.startIndex > 0 ? c.settings.startIndex - 1 : 0;
+            const auto position = settings && settings->startIndex > 0 ? settings->startIndex - 1 : 0;
             if (position < c.view.size() && !c.view.empty() && !c.queue.empty()) {
                 const auto index = static_cast<std::size_t>(c.view[position] - c.queue.data());
                 if (index < c.queue.size()) { c.game.visited = index; c.game.listStart = position; }
             }
             c.game.completed = c.game.skipped = c.game.unknownSkipped = 0;
-            c.runCategories = c.settings.categories;
+            if (settings) c.runCategories = settings->categories;
             c.runNameFilter = nameFilter;
         }
         // Only a fresh run re-bases the visible position. A resume keeps the counter it stopped at;
@@ -754,10 +817,12 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
     if (!Executing(c.game.phase)) return Ok();
     {
         const auto settings = c.options.load();
-        while (c.game.visited < c.queue.size() &&
-               (!CategoryEnabled(c, *settings, c.queue[c.game.visited]) ||
-                !NameMatchesFilter(c, c.queue[c.game.visited], c.runNameFilter))) {
-            c.queue[c.game.visited].route = RouteState::Filtered;
+        while (c.game.visited < c.queue.size()) {
+            auto& target = c.queue[c.game.visited];
+            const bool categoryEnabled = CategoryEnabled(*settings, target);
+            const bool nameMatches = categoryEnabled && NameMatchesFilter(c, target, c.runNameFilter);
+            if (categoryEnabled && nameMatches) break;
+            target.route = categoryEnabled ? RouteState::FilteredByName : RouteState::Filtered;
             Changed(c, c.game.visited);
             ++c.game.visited;
             ++c.game.filtered;
@@ -903,7 +968,9 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
         } else if (action == InteractionState::Unsupported) {
             LogInteractionSkip(c, "unsupported native action");
             Advance(c, false, false, RouteState::Unsupported);
-        } else if (c.settings.earlySkipEmpty != 0 && c.collector.LastTargetMatches() == 0) {
+        } else if (const auto settings = c.options.load();
+                   settings && settings->earlySkipEmpty != 0 &&
+                   c.collector.LastTargetMatches() == 0) {
             // No entry for this target yet. Loading grows the registry, so a registry that keeps the
             // same size for a moment means the scene is settled and the object simply is not there.
             if (c.collector.LastRegistered() != c.registryCount) {
@@ -990,7 +1057,10 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
             c.hold.End();
             if (!c.collector.CancelScan(c.il2cpp)) { Fail(c, Failure::Binding, "il2cpp.release_handles failed"); Publish(c); return; }
-            c.queue.clear(); ClearResults(c); c.game = {}; c.viewDirty = true; ++c.queueRevision;
+            c.queue.clear(); ClearResults(c);
+            c.game = {};
+            c.viewDirty.store(true, std::memory_order_release);
+            c.categoriesDirty = true; ++c.queueRevision;
             c.collector.ResetScanReport(); c.scanLogPending = true;
         }
         // A pending manual teleport has to get past this idle shortcut, because it is handled below
@@ -1086,7 +1156,8 @@ std::string RouteText(Context& c, RouteState state) {
         case RouteState::InteractionTimeout: return c.text.Text("route.interaction_timeout", "Skipped: no confirmed completion");
         case RouteState::Stopped: return c.text.Text("route.stopped", "Stopped");
         case RouteState::Failed: return c.text.Text("route.failed", "Failed");
-    case RouteState::Filtered: return c.text.Text("route.filtered", "Filtered out by category");
+        case RouteState::Filtered: return c.text.Text("route.filtered", "Filtered out by category");
+        case RouteState::FilteredByName: return c.text.Text("route.filtered_by_name", "Filtered out by name");
         default: return c.text.Text("route.queued", "Queued");
     }
 }
@@ -1098,17 +1169,17 @@ std::string PositionText(const Target& target) {
 std::string CategoryText(Context& c, const Target& target) {
     if (IsStarLaw(target)) return c.text.Text("category.starlaw", "Star Law");
     if (IsKiboEgg(target)) return c.text.Text("category.kibo_egg", "Kibo Egg");
-    if (IsBerryFruitTree(c, target)) return c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)");
-    if (IsBerry(c, target)) return c.text.Text("category.berry", "Berries");
-    if (IsMedicinal(c, target)) return c.text.Text("category.medicinal", "Medicinal herbs");
-    if (IsFlower(c, target)) return c.text.Text("category.flower", "Flowers");
-    if (IsBuildingMaterialWood(c, target))
+    if (IsBerryFruitTree(target)) return c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)");
+    if (IsBerry(target)) return c.text.Text("category.berry", "Berries");
+    if (IsMedicinal(target)) return c.text.Text("category.medicinal", "Medicinal herbs");
+    if (IsFlower(target)) return c.text.Text("category.flower", "Flowers");
+    if (IsBuildingMaterialWood(target))
         return c.text.Text("category.material_wood", "Building materials (wood)");
-    if (IsBuildingMaterialOre(c, target))
+    if (IsBuildingMaterialOre(target))
         return c.text.Text("category.material_ore", "Building materials (ore)");
-    if (IsBuildingMaterialTextile(c, target))
+    if (IsBuildingMaterialTextile(target))
         return c.text.Text("category.material_textile", "Building materials (textile)");
-    if (IsFood(c, target)) return c.text.Text("category.food", "Food");
+    if (IsFood(target)) return c.text.Text("category.food", "Food");
     if (target.official) {
         if (!target.categoryLabel.empty()) return target.categoryLabel;
         if (target.categoryId == 0) return c.text.Text("category.catalogue", "Catalog collectible");
@@ -1223,6 +1294,16 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (!visible) { c.hotkeys.CancelCapture(); return; }
         const auto model = c.model.load();
         const bool busy = model && Executing(model->phase);
+        if (const auto settings = c.options.load(); settings && c.settings != *settings)
+            c.settings = *settings;
+        const auto locale = c.text.Locale();
+        if (c.buildInfo.empty() || c.buildInfoLocale != locale) {
+            const std::string_view buildArgs[]{kPluginVersion, kCompileTimestamp};
+            c.buildInfo = c.text.Format("plugin.build_info",
+                "Plugin version {0} | compiled {1}", buildArgs);
+            c.buildInfoLocale = locale;
+        }
+        c.ui->text(c.ui->user, StringView(c.buildInfo));
         const auto before = c.settings;
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.chests", "Chests")), &c.settings.chests);
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.collections", "Collectibles")), &c.settings.collections);
@@ -1333,9 +1414,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     buttonLabel += "##collectibles-sort-" + std::to_string(column);
                     c.ui->table_next_column(c.ui->user);
                     if (c.ui->button_enabled(c.ui->user, StringView(buttonLabel), 0, 0, true)) {
-                        if (c.settings.sortColumn == column)
-                            c.settings.sortAscending = c.settings.sortAscending ? 0 : 1;
-                        else {
+                        if (c.settings.sortColumn == column) {
+                            if (c.settings.sortAscending) c.settings.sortAscending = 0;
+                            else {
+                                c.settings.sortColumn = kUnsortedColumn;
+                                c.settings.sortAscending = 1;
+                            }
+                        } else {
                             c.settings.sortColumn = column;
                             c.settings.sortAscending = 1;
                         }
@@ -1379,18 +1464,14 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.ui->end_table(c.ui->user);
             }
             pagination("bottom");
-        } else if (results && !c.settings.nameFilter.empty()) {
+        } else if (model && model->scanValid && results && !c.settings.nameFilter.empty()) {
             c.ui->text(c.ui->user, StringView(c.text.Text(
                 "table.no_name_matches", "No collectibles match this name filter.")));
-        } else if (results && c.settings.onlyUnknownNames) {
+        } else if (model && model->scanValid && results && c.settings.onlyUnknownNames) {
             c.ui->text(c.ui->user, StringView(c.text.Text(
                 "table.no_unknown_names", "No unidentified names in this result set.")));
         }
-        if (c.settings != before) {
-            c.viewDirty = true;
-            c.options.store(std::make_shared<Settings>(c.settings));
-            static_cast<void>(c.saves.Queue(Json(c.settings).dump()));
-        }
+        if (c.settings != before) CommitUiSettings(c, before, c.settings);
         c.hotkeys.Draw(c.ui);
     } catch (...) {}
 }
