@@ -173,7 +173,8 @@ public:
 
     struct TickResult {
         int sent{}, collected{};
-        int missingCard{};  // a card the next wanted egg needs and the bag lacks, 0 for none
+        int skipped{};      // wanted eggs whose catch card the bag lacks
+        int missingCard{};  // one such card, 0 for none
     };
     // kinds: egg kinds to hatch, in priority order.
     TickResult Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait) {
@@ -196,24 +197,12 @@ public:
                     ++collected;
                 }
         }
-        // One egg at a time, sent once the last one shows on its stake (in the egg list or the stake queue;
-        // the egg list syncs first). An egg still not on the stake after confirmWait was refused.
-        auto eggs = Eggs(r);
-        if (pending_) {
-            const auto stake = std::find_if(stakes.begin(), stakes.end(), [&](const Building& b) { return b.guid == pending_->stake; });
-            const bool queued = (stake != stakes.end() && static_cast<int>(QueueItems(r, stake->data).size()) > pending_->queued) ||
-                std::any_of(eggs.begin(), eggs.end(), [&](const Egg& e) { return e.guid == pending_->egg && e.stake == pending_->stake; });
-            if (queued) pending_.reset();
-            else if (Seconds(pending_->sent) < confirmWait) return {sent, collected};
-            else {
-                refused_.insert(pending_->egg);
-                pending_.reset();
-            }
-        }
         // No stake: the home is not loaded yet, so the bag is not read for cards either.
         if (kinds.empty() || stakes.empty()) return {sent, collected};
+        auto eggs = Eggs(r);
         // Hatching uses the egg's catch card. With none left the game refuses the egg with a message, and
-        // every following egg would show it again, so eggs whose card is used up are not sent.
+        // every following egg would show it again, so eggs whose card is used up are skipped. The bag is
+        // read again every check, so they go out once the player adds cards.
         auto* bag = Bag(r);
         std::map<int, int> cards;
         const auto stocked = [&](int card) {
@@ -222,21 +211,38 @@ public:
             if (added) it->second = Have(r, bag, card);
             return it->second > 0;
         };
-        const Egg* chosen{};
-        int missing{};
-        for (const auto kind : kinds) {
-            for (const auto& egg : eggs) {
-                if (egg.kind != kind || !egg.free || refused_.contains(egg.guid)) continue;
-                if (!stocked(egg.card)) {
-                    if (!missing) missing = egg.card;
-                    continue;
-                }
-                chosen = &egg;
-                break;
+        const auto wanted = [&](const Egg& egg) {
+            return egg.free && !refused_.contains(egg.guid) && std::find(kinds.begin(), kinds.end(), egg.kind) != kinds.end();
+        };
+        TickResult result{sent, collected};
+        for (const auto& egg : eggs) {
+            if (!wanted(egg) || stocked(egg.card)) continue;
+            ++result.skipped;
+            if (!result.missingCard) result.missingCard = egg.card;
+        }
+        // One egg at a time, sent once the last one shows on its stake (in the egg list or the stake queue;
+        // the egg list syncs first). An egg still not on the stake after confirmWait was refused.
+        if (pending_) {
+            const auto stake = std::find_if(stakes.begin(), stakes.end(), [&](const Building& b) { return b.guid == pending_->stake; });
+            const bool queued = (stake != stakes.end() && static_cast<int>(QueueItems(r, stake->data).size()) > pending_->queued) ||
+                std::any_of(eggs.begin(), eggs.end(), [&](const Egg& e) { return e.guid == pending_->egg && e.stake == pending_->stake; });
+            if (queued) pending_.reset();
+            else if (Seconds(pending_->sent) < confirmWait) return result;
+            else {
+                refused_.insert(pending_->egg);
+                pending_.reset();
             }
+        }
+        const Egg* chosen{};
+        for (const auto kind : kinds) {
+            for (const auto& egg : eggs)
+                if (egg.kind == kind && wanted(egg) && stocked(egg.card)) {
+                    chosen = &egg;
+                    break;
+                }
             if (chosen) break;
         }
-        if (!chosen) return {sent, collected, missing};
+        if (!chosen) return result;
         for (const auto& stake : stakes) {
             // Eggs already given to the stake hold a place even before its queue shows them.
             const auto queued = static_cast<int>(QueueItems(r, stake.data).size());
@@ -251,10 +257,10 @@ public:
             r.Invoke(r.Method("Azur.Gameplay.PlayerModule.PetManager", "ReqHatchPetEgg", "System.Void",
                 {"System.UInt32", "System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}), manager, {&building, &guid, nullptr});
             pending_ = Pending{guid, stake.guid, queued, Clock::now()};
-            ++sent;
+            ++result.sent;
             break;
         }
-        return {sent, collected};
+        return result;
     }
     [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
 
