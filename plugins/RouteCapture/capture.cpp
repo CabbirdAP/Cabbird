@@ -968,16 +968,22 @@ void DamageNumbers(Context& c, native::Runtime& r, bool hide) {
 
 // The month card's daily page sends its reward claim as it opens; closing it once shown skips the
 // card animation and the reward window that follow its continue button.
+// A side setting: a failure is logged and retried on its own, it does not hold up capturing.
 void SkipMonthCard(Context& c, native::Runtime& r, Clock::time_point now) {
     if (now < c.next_month_card) return;
     c.next_month_card = now + 1s;
-    constexpr std::string_view ui = "Azur.Gameplay.UI.UIManager";
-    auto* page = r.String("pageMonthCardDailyReward");  // game page name: data
-    if (!r.Value<bool>(r.Invoke(r.Method(ui, "IsPageShowed", "System.Boolean", {"System.String"}, true), nullptr, {page}))) return;
-    bool immediate{};
-    r.Invoke(r.Method(ui, "Close", "System.Void", {"System.String", "Azur.Gameplay.UI.UIOptions", "System.Action", "System.Boolean"}, true),
-             nullptr, {page, nullptr, nullptr, &immediate});
-    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": " + c.w.Text("note.month_card", "Closed the month card reward page"));
+    try {
+        constexpr std::string_view ui = "Azur.Gameplay.UI.UIManager";
+        auto* page = r.String("pageMonthCardDailyReward");  // game page name: data
+        if (!r.Value<bool>(r.Invoke(r.Method(ui, "IsPageShowed", "System.Boolean", {"System.String"}, true), nullptr, {page}))) return;
+        bool immediate{};
+        r.Invoke(r.Method(ui, "Close", "System.Void", {"System.String", "Azur.Gameplay.UI.UIOptions", "System.Action", "System.Boolean"}, true),
+                 nullptr, {page, nullptr, nullptr, &immediate});
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, std::string(kName) + ": " + c.w.Text("note.month_card", "Closed the month card reward page"));
+    } catch (const std::exception& error) {
+        c.next_month_card = now + 60s;
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("Month card page: ") + error.what());
+    }
 }
 
 // Mining ends here without going back; what it had counted so far goes with it.
