@@ -5,9 +5,7 @@
 #include "cabbird/sdk/services/ui_resources.h"
 #include <miniz.h>
 #include <algorithm>
-#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <span>
@@ -26,6 +24,8 @@ class ReportIcons {
     std::vector<Image*> resident_;
     std::uint64_t frame_{};
     unsigned requested_{};
+
+    void LoadOverrides(const std::filesystem::path& directory, std::size_t remaining);
 
     static bool Named(std::string_view name) {
         const auto dash = name.find('-');
@@ -59,20 +59,7 @@ public:
                 images_[info.m_filename].png = std::move(bytes);
             }
         }
-        std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(package / "icons", ec)) {
-            if (!entry.is_regular_file(ec) || entry.is_symlink(ec)) continue;
-            const auto name = entry.path().filename().u8string();
-            const std::string key(name.begin(), name.end());
-            const auto size = entry.file_size(ec);
-            if (!Named(key) || ec || !size || size > 1024 * 1024 || size > remaining) continue;
-            std::ifstream stream(entry.path(), std::ios::binary);
-            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
-            if (!stream.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
-                bytes.size() < 8 || std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8)) continue;
-            remaining -= bytes.size();
-            images_[key].png = std::move(bytes);
-        }
+        LoadOverrides(package / "icons", remaining);
         resident_.reserve(images_.size());
     }
 

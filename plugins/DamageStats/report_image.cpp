@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <map>
 #include <random>
 
@@ -34,15 +36,72 @@ std::string Decimal(double value) {
 }
 }
 
+static bool HasIconContent(Gdiplus::Bitmap& image) {
+    using namespace Gdiplus;
+    Rect bounds(0, 0, int(image.GetWidth()), int(image.GetHeight()));
+    BitmapData data{};
+    if (image.LockBits(&bounds, ImageLockModeRead, PixelFormat32bppPARGB, &data) != Ok) return false;
+    const auto* pixels = static_cast<const BYTE*>(data.Scan0);
+    // GDI+ can accept malformed filter bytes and return rows of flat stripes.
+    bool varied = false;
+    for (int y = 0; y < bounds.Height && !varied; ++y) {
+        const auto* line = reinterpret_cast<const ARGB*>(pixels + y * data.Stride);
+        varied = std::any_of(line + 1, line + bounds.Width, [first = line[0]](ARGB p) { return p != first; });
+    }
+    return image.UnlockBits(&data) == Ok && varied;
+}
+
+// Keep the source stream alive for as long as GDI+ uses the bitmap.
+static auto IconStream(std::span<const std::uint8_t> bytes) {
+    IStream* stream{};
+    if (!bytes.empty() && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
+        if (FAILED(stream->Write(bytes.data(), static_cast<ULONG>(bytes.size()), nullptr)) ||
+            FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr))) {
+            stream->Release();
+            stream = nullptr;
+        }
+    }
+    return std::unique_ptr<IStream, void(*)(IStream*)>(stream, [](IStream* s) { s->Release(); });
+}
+
+void ReportIcons::LoadOverrides(const std::filesystem::path& directory, std::size_t remaining) {
+    // Only validate external replacements here. The archive is checked before release.
+    std::error_code ec;
+    const std::filesystem::directory_iterator entries(directory, ec);
+    if (ec || entries == std::filesystem::directory_iterator{}) return;
+    Gdiplus::GdiplusStartupInput startup;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &startup, nullptr) != Gdiplus::Ok) return;
+    struct Shutdown { ULONG_PTR token; ~Shutdown() { Gdiplus::GdiplusShutdown(token); } } shutdown{token};
+    for (const auto& entry : entries) {
+        if (!entry.is_regular_file(ec) || entry.is_symlink(ec)) continue;
+        const auto name = entry.path().filename().u8string();
+        const std::string key(name.begin(), name.end());
+        const auto size = entry.file_size(ec);
+        if (!Named(key) || ec || size < 45 || size > 1024 * 1024) continue;
+        const auto found = images_.find(key);
+        const auto available = remaining + (found == images_.end() ? 0 : found->second.png.size());
+        if (size > available) continue;
+        std::ifstream input(entry.path(), std::ios::binary);
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+        if (!input.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
+            std::memcmp(bytes.data(), "\x89PNG\r\n\x1a\n", 8) ||
+            std::memcmp(bytes.data() + size - 12, "\0\0\0\0IEND\xae\x42\x60\x82", 12)) continue;
+        auto stream = IconStream(bytes);
+        if (!stream) continue;
+        Gdiplus::Bitmap image(stream.get());
+        if (image.GetLastStatus() != Gdiplus::Ok || image.GetWidth() > 2048 || image.GetHeight() > 2048 ||
+            !HasIconContent(image)) continue;
+        remaining = available - bytes.size();
+        images_[key].png = std::move(bytes);
+    }
+}
+
 static std::unique_ptr<Gdiplus::Bitmap> IconBitmap(std::span<const std::uint8_t> bytes, int size, bool portrait = false) {
     using namespace Gdiplus;
-    if (bytes.empty()) return nullptr;
-    IStream* stream{};
-    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return nullptr;
-    const std::unique_ptr<IStream, void(*)(IStream*)> owner(stream, [](IStream* s) { s->Release(); });
-    if (FAILED(stream->Write(bytes.data(), static_cast<ULONG>(bytes.size()), nullptr)) ||
-        FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr))) return nullptr;
-    Bitmap original(stream);
+    auto stream = IconStream(bytes);
+    if (!stream) return nullptr;
+    Bitmap original(stream.get());
     if (original.GetLastStatus() != Ok || original.GetWidth() > 2048 || original.GetHeight() > 2048) return nullptr;
     auto icon = std::make_unique<Bitmap>(size, size, PixelFormat32bppARGB);
     Graphics resize(icon.get());

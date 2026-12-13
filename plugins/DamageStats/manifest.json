@@ -4,7 +4,7 @@
   "name": "Damage Replay Viewer",
   "author": "CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Show live damage rankings, save local observations and review Azur Fight history, events, buffs and builds.",
   "entry": "plugin.dll",
   "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
