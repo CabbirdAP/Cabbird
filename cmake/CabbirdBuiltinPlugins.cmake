@@ -161,6 +161,13 @@ cabbird_add_plugin(TrialKibo
 target_link_libraries(TrialKibo PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(TrialKibo PRIVATE /utf-8)
 
+cabbird_add_plugin(CaptureBook
+    SOURCES plugins/CaptureBook/plugin.cpp
+    MANIFEST plugins/CaptureBook/manifest.json
+    PACKAGE_NAME CaptureBook)
+target_link_libraries(CaptureBook PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(CaptureBook PRIVATE /utf-8)
+
 cabbird_add_plugin(EntityOverlay
     SOURCES plugins/EntityOverlay/plugin.cpp
     MANIFEST plugins/EntityOverlay/manifest.json

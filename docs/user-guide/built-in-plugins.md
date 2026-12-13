@@ -6,6 +6,7 @@
 | 插件 | 插件 ID | 作者 | 功能 |
 | --- | --- | --- | --- |
 | Entity Overlay | `cabbird.entity-overlay` | Cabbird / CarolBicsi | 实体框、标签、分类与距离筛选 |
+| 捕捉图鉴（Capture Book） | `cabbird.capture-book` | CarolBicsi | 显示附近还未抓满的物种及已捕捉次数 |
 | IL2CPP Dump | `cabbird.unity-dump` | Cabbird | IL2CPP 类型资料、明文 metadata 与资源清单导出 |
 | Lua Console | `cabbird.lua-console` | Cabbird | 运行本机 Lua 脚本，仅开发者模式显示 |
 | Player Coordinates | `cabbird.player-coords` | Cabbird | 读取玩家坐标、持续或手动刷新 |
@@ -99,6 +100,7 @@
 | 插件 | 配置文件 |
 | --- | --- |
 | Entity Overlay | `config-entity-overlay-settings.json` |
+| 捕捉图鉴（Capture Book） | `config-cabbird.capture-book.json` |
 | IL2CPP Dump | `config-unity-dump-settings.json` |
 | Player Coordinates | `config-player-coordinates-settings.json` |
 | 状态条（Status Bar） | `config-status-bar-settings.json` |
@@ -157,6 +159,14 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 扫描通过游戏原生同步入口连续采样各刷新区域，临时调整发给服务端的位置报告，本地角色位置保持不变；整轮结束后恢复真实位置报告，
 停用或切图时清理扫描。远处目标使用游戏刷新坐标，不要求对应实体已加载，近处也保留同款引导图标。
 捕获与目标失效由游戏原有流程更新，停用时恢复原生距离范围，插件加载开关由宿主保存。
+
+## 捕捉图鉴（Capture Book）
+
+在大世界主界面显示图鉴捕获次数还未达到 5 次的可捕捉奇波。每种只标记最近的一处，默认显示范围内全部未集齐的种类，勾选「只标记最近的 8 种奇波」可精简标记。设置窗口列出范围内的种类数量和最近五种的进度。例如 `2/5` 表示还差 3 次。距离带「约」时，位置来自怪群中心，实际个体可能在附近。
+
+默认范围为 1500 米，可调整至 50–6000 米。距离包含高度差。打开全屏菜单或进入副本时，标记会隐藏。
+
+取消「显示奇波头像」后，标记使用圆点，名称、捕获进度、距离和方向仍会显示。
 
 ## Entity Overlay
 
