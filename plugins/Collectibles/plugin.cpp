@@ -133,7 +133,7 @@ constexpr std::array<KnownCollectible, 28> kKnownCollectibles{{
     {11510, NamedCategory::BuildingMaterialTextile, "name.moonhemp", "Moonhemp"},
     {11594, NamedCategory::BuildingMaterialWood, "name.autumn_oak", "Autumn Oak"},
     {11595, NamedCategory::BuildingMaterialWood, "name.xinye_tree", "Xinye Tree"},
-    {kPaipaiTreeSpawnerId, NamedCategory::Food, "name.paipai_tree", "Paipai Tree"},
+    {kPaipaiTreeSpawnerId, NamedCategory::Food, "name.ordinary_paipai", "Ordinary Paipai"},
     {550001, NamedCategory::None, "name.normal_kibo_egg", "Ordinary Enzan Kibo Egg"},
     {552012, NamedCategory::None, "name.sparkle_sparrow_egg", "Sparkle Sparrow Egg"},
     {552013, NamedCategory::None, "name.softwind_eagle_egg", "Softwind Eagle Egg"},
