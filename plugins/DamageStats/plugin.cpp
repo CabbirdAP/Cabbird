@@ -41,6 +41,7 @@ struct Document {
     damage_stats::HistoryLabel meta;
     std::filesystem::path path;
     damage_stats::Encounter encounter;
+    std::int64_t previewStart{};
 };
 
 struct PlayerFilter {
@@ -49,17 +50,28 @@ struct PlayerFilter {
     bool Accept(const std::string& id) const { return !selected || id == *selected; }
 };
 
-struct LaneJob {
+struct LaneSelection {
     std::shared_ptr<const Document> document;
-    const damage_stats::Formation* formation{};
     std::vector<const damage_stats::Timeline*> events;
     std::vector<const damage_stats::BuffRange*> ranges;
     double from{}, to{};
-    int page{};
+};
+
+struct LaneJob {
+    std::shared_ptr<const LaneSelection> selection;
+    std::size_t player{};
+    int page{}, requestedPage{};
     damage_stats::TimelineArt art;
     std::atomic_bool ready{};
     bool uploaded{};
+    std::array<CabbirdGenerationHandleV1, 6> tracks{};
+    CabbirdGenerationHandleV1 bands{};
+
+    const damage_stats::Formation& Formation() const {
+        return selection->document->encounter.formations[player];
+    }
 };
+using LaneList = std::vector<std::shared_ptr<LaneJob>>;
 
 struct LiveBoard {
     bool compact{};
@@ -99,6 +111,11 @@ struct BuildWindow {
     double from{-1}, to{};
     std::vector<BuildTrack> players;
     std::size_t selected{};
+
+    std::size_t Current() const {
+        const auto& track = players[selected];
+        return track.changes[track.cursor];
+    }
 
     void Select(const std::vector<damage_stats::Build>& rows, double begin, double end) {
         from = begin;
@@ -172,6 +189,11 @@ struct Context {
     const CabbirdInputServiceV1* input{};
     bool mouseDown{}, openReport{}, openLive{}, reportRequested{};
     std::optional<std::int64_t> requestedFight;
+    std::atomic<std::int64_t> previewRequest{};
+    std::atomic<std::shared_ptr<const damage_stats::Recording>> previewReady;
+    std::shared_ptr<const damage_stats::Recording> pendingPreview;
+    bool reportWasOpen{};
+    std::map<std::int64_t, std::string> savedReports;
     std::int64_t savedStart{};
     std::string savedPath;
     int overlay{1}, livePlayer{};
@@ -242,12 +264,9 @@ struct Context {
     std::vector<const damage_stats::Timeline*> timeline_events;
     std::vector<const damage_stats::BuffRange*> timeline_ranges;
     CabbirdGenerationHandleV1 timeline_graph{};
-    std::array<CabbirdGenerationHandleV1, 6> timeline_lanes{};
-    CabbirdGenerationHandleV1 timeline_bands{};
-    std::shared_ptr<LaneJob> lanes;
+    LaneList lanes, overviewLanes;
     std::atomic<std::shared_ptr<LaneJob>> queuedLanes;
     std::atomic_bool painting{};
-    int bandPage{};
     const damage_stats::Timeline* marked_event{};
     const damage_stats::Timeline* jumpEvent{};
     const damage_stats::Timeline* seekEvent{};
@@ -323,13 +342,21 @@ void Log(Context& c, std::string_view value) noexcept {
     } catch (...) {}
 }
 
+void ReleaseLaneTextures(Context& c, LaneJob& job) {
+    if (job.bands.id) c.textures->release(c.textures->user, std::exchange(job.bands, {}));
+    for (auto& lane : job.tracks)
+        if (lane.id) c.textures->release(c.textures->user, std::exchange(lane, {}));
+}
+
+void ReleaseLanes(Context& c, LaneList& lanes) {
+    for (auto& job : lanes) ReleaseLaneTextures(c, *job);
+    lanes.clear();
+}
+
 void ReleaseTimelineGraph(Context& c) {
     c.queuedLanes.store({});
-    c.lanes.reset();
-    if (c.timeline_bands.id) c.textures->release(c.textures->user, std::exchange(c.timeline_bands, {}));
+    ReleaseLanes(c, c.lanes);
     if (c.timeline_graph.id) c.textures->release(c.textures->user, std::exchange(c.timeline_graph, {}));
-    for (auto& lane : c.timeline_lanes)
-        if (lane.id) c.textures->release(c.textures->user, std::exchange(lane, {}));
 }
 
 void ReleaseComparison(Context& c) {
@@ -387,8 +414,9 @@ void ResetSelection(Context& c) {
     c.actions_query.fill(0);
     c.actions_cache = nullptr;
     c.filtered_actions.clear();
-    c.formation = c.unit = c.timeline_ranges_page = 0;
-    c.bandPage = 0;
+    c.formation = c.timeline_ranges_page = 0;
+    c.unit = kAllUnits;
+    ReleaseLanes(c, c.overviewLanes);
     c.timeline_from = 0;
     c.timeline_to = 0;
     c.timeline_query.fill(0);
@@ -444,18 +472,27 @@ void CABBIRD_CALL Import(void* raw, CabbirdGenerationHandleV1) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         std::string pending;
+        std::shared_ptr<const damage_stats::Recording> preview;
         {
             std::scoped_lock lock(c.mutex);
             pending = std::move(c.pending_path);
+            preview = std::move(c.pendingPreview);
         }
         const auto path = Utf8Path(pending);
-        auto result = damage_stats::ReadEncounter(path, Cancelled, &c, &c.names);
+        auto result = preview ? damage_stats::AnalyzeRecording(*preview, &c.names)
+                              : damage_stats::ReadEncounter(path, Cancelled, &c, &c.names);
         std::shared_ptr<Document> document;
         if (result.error == damage_stats::Error::None) {
             document = std::make_shared<Document>();
             document->path = path;
-            document->name = PathUtf8(path.filename());
-            document->meta = damage_stats::DescribeHistory(path);
+            if (preview) {
+                document->previewStart = preview->hits.front().time;
+                document->name = T(c, "report.preview", "Battle snapshot");
+                document->meta.date = document->name;
+            } else {
+                document->name = PathUtf8(path.filename());
+                document->meta = damage_stats::DescribeHistory(path);
+            }
             document->encounter = std::move(result.encounter);
             if (c.textures) {
                 try {
@@ -479,12 +516,21 @@ void CABBIRD_CALL Import(void* raw, CabbirdGenerationHandleV1) noexcept {
     }
 }
 
-void RequestImport(Context& c, std::string_view path) {
-    if (path.empty()) return;
+void CancelReportFollow(Context& c) {
+    c.requestedFight.reset();
+    c.previewReady.store({});
+    c.previewRequest = 0;
+}
+
+void RequestImport(Context& c, std::string_view path,
+                   std::shared_ptr<const damage_stats::Recording> preview = {}) {
+    if (path.empty() && !preview) return;
+    if (!preview) CancelReportFollow(c);
     {
         std::scoped_lock lock(c.mutex);
         if (c.importing || c.exporting) return;
         c.pending_path = path;
+        c.pendingPreview = std::move(preview);
         c.importing = true;
         c.error = {};
     }
@@ -494,6 +540,7 @@ void RequestImport(Context& c, std::string_view path) {
         {
             std::scoped_lock lock(c.mutex);
             c.pending_path.clear();
+            c.pendingPreview.reset();
             c.importing = false;
             c.error = damage_stats::Error::File;
         }
@@ -504,6 +551,9 @@ void RequestImport(Context& c, std::string_view path) {
 void ForgetFiles(Context& c, const std::vector<std::filesystem::path>& removed) {
     {
         std::scoped_lock lock(c.recordingsMutex);
+        std::erase_if(c.savedReports, [&](const auto& entry) {
+            return std::find(removed.begin(), removed.end(), Utf8Path(entry.second)) != removed.end();
+        });
         if (std::find(removed.begin(), removed.end(), Utf8Path(c.savedPath)) != removed.end()) {
             c.savedPath.clear();
             auto rows = c.ranking.load();
@@ -618,7 +668,10 @@ damage_stats::ReportLabels ReportText(Context& c) {
         T(c,"report.trend","Damage over time"), T(c,"report.composition","Damage by skill"),
         T(c,"report.peak","Peak"), T(c,"report.other","Other"), T(c,"report.no_time","No timed hits"),
         T(c,"report.team","Team contribution"), T(c,"report.details","Skill breakdown"),
-        T(c,"report.cumulative","Cumulative")};
+        T(c,"report.cumulative","Cumulative"),
+        T(c,"tab.actions","Actions"), T(c,"report.units","Combat units"),
+        T(c,"timeline.ranges","Buff intervals"), T(c,"tab.timeline","Timeline"),
+        T(c,"report.snapshot","First observation"), T(c,"record.local","Local observation")};
 }
 
 void RequestExport(Context& c, const Document& document, bool png = false) {
@@ -827,6 +880,28 @@ bool DisplayBoard(Context& c, const damage_stats::Encounter& e, CabbirdGeneratio
     ChartSurface surface(*c.ui,scale);
     const float progress=std::min(1.f,elapsed/1.05f);
     const auto phase = ChartSurface::Phase(1.8);
+    if (layout.statusHeight && surface.Available() && surface.hover &&
+        surface.y >= layout.StatusTop() && surface.y < layout.StatusTop()+76) {
+        static constexpr std::array links{"tab.timeline", "tab.actions", "tab.buffs", "tab.builds"};
+        for (int i=0; i<4; ++i) {
+            const auto x=40.f+i*(layout.StatusWidth()+12.f);
+            if (surface.x < x || surface.x >= x+layout.StatusWidth()) continue;
+            surface.Ring(x+layout.StatusWidth()-26,layout.StatusTop()+40.f,13+phase*4,0x84de791d,1.4f);
+            if (surface.pressed) {
+                c.selectedSection=links[i];
+                c.timeline_from=c.timeline_to=0;
+                c.focus_target.clear();
+                c.action_filter={};
+                c.buff_filter={};
+                c.actions_query.fill(0);
+                c.timeline_query.fill(0);
+                c.actions_cache=c.timeline_cache=nullptr;
+                c.buff_from=-1;
+                c.formation=0;
+                c.unit=kAllUnits;
+            }
+        }
+    }
     if (layout.buffRows && surface.Available()) {
         const float left=static_cast<float>(layout.BuffLeft()), right=static_cast<float>(layout.BuffRight());
         const float top=static_cast<float>(layout.BuffTop()+52), bottom=static_cast<float>(layout.Height()-34);
@@ -1056,22 +1131,41 @@ void CABBIRD_CALL PaintLanes(void* raw, CabbirdGenerationHandleV1) noexcept {
     auto job = c.queuedLanes.exchange({});
     if (job && !c.stopping) {
         try {
-            job->art = damage_stats::PaintTimeline(job->document->encounter, *job->formation, c.names, c.icons,
-                job->events, job->ranges, job->from, job->to, job->page);
+            const auto& data = *job->selection;
+            job->art = damage_stats::PaintTimeline(data.document->encounter, job->Formation(), c.names, c.icons,
+                data.events, data.ranges, data.from, data.to, job->page);
         } catch (...) { Log(c, "DamageStats: could not paint timeline lanes"); }
         job->ready.store(true);
     }
     c.painting.store(false);
 }
 
-void PresentLanes(Context& c) {
-    if (!c.lanes) return;
-    auto& job = *c.lanes;
+void PrepareLanes(LaneList& lanes, std::shared_ptr<const LaneSelection> selection, std::size_t formation) {
+    const auto& teams = selection->document->encounter.formations;
+    const auto first = formation ? formation - 1 : 0;
+    const auto last = formation ? formation : teams.size();
+    for (auto i = first; i < last; ++i) {
+        auto job = std::make_shared<LaneJob>();
+        job->selection = selection;
+        job->player = i;
+        lanes.push_back(std::move(job));
+    }
+}
+
+void PresentLanes(Context& c, const std::shared_ptr<LaneJob>& current) {
+    auto& job = *current;
+    if (job.page != job.requestedPage) {
+        ReleaseLaneTextures(c, job);
+        job.page = job.requestedPage;
+        job.art = {};
+        job.uploaded = false;
+        job.ready = false;
+    }
     if (job.uploaded) return;
     if (c.painting.load()) return;
     if (!job.ready.load()) {
         c.painting.store(true);
-        c.queuedLanes.store(c.lanes);
+        c.queuedLanes.store(current);
         CabbirdGenerationHandleV1 task{};
         if (Succeeded(c.scheduler->schedule(c.scheduler->user, 0, PaintLanes, &c, &task)) && task.id) return;
         c.queuedLanes.store({});
@@ -1079,42 +1173,68 @@ void PresentLanes(Context& c) {
         Log(c, "DamageStats: timeline worker unavailable");
     }
     auto& art = job.art;
+    const auto& data = *job.selection;
     for (std::size_t i = 0; i < art.lanes.size(); ++i) {
         auto& lane = art.lanes[i];
-        if (!lane.empty()) RequestTimelineTexture(c, lane, art.laneHeight, c.timeline_lanes[i]);
-        else if (!job.formation->units[i].id.empty()) {
-            const auto fallback = damage_stats::MakeUnitLane(job.document->encounter, job.formation->units[i],
-                job.from, job.to, damage_stats::LaneFilter{job.events, job.ranges});
-            RequestTimelineTexture(c, fallback, damage_stats::kUnitLaneHeight, c.timeline_lanes[i]);
+        if (!lane.empty()) RequestTimelineTexture(c, lane, art.laneHeight, job.tracks[i]);
+        else if (!job.Formation().units[i].id.empty()) {
+            const auto fallback = damage_stats::MakeUnitLane(data.document->encounter, job.Formation().units[i],
+                data.from, data.to, damage_stats::LaneFilter{data.events, data.ranges});
+            RequestTimelineTexture(c, fallback, damage_stats::kUnitLaneHeight, job.tracks[i]);
         }
         std::vector<std::uint32_t>().swap(lane);
     }
     if (!art.bands.empty()) {
-        RequestTimelineTexture(c, art.bands, art.buffHeight * art.rows, c.timeline_bands);
+        RequestTimelineTexture(c, art.bands, art.buffHeight * art.rows, job.bands);
         std::vector<std::uint32_t>().swap(art.bands);
     }
     job.uploaded = true;
 }
 
+std::string BuffName(const Context& c, const std::string& id);
+
 struct ChartPointer {
     double left, right;
     bool pressed{}, released{};
     std::optional<double> hover;
-    const damage_stats::UnitTrack* lane{};
-    void Read(Context& c, const damage_stats::UnitTrack* track) {
+    const damage_stats::Timeline* event{};
+
+    void Read(Context& c, const damage_stats::Encounter& e,
+              const std::vector<const damage_stats::Timeline*>& events, bool unit) {
         float fraction{};
-        if (c.ui->struct_size >= offsetof(CabbirdUiServiceV1, draw_item_primitives) && c.ui->item_hover_fraction &&
-            c.ui->item_hover_fraction(c.ui->user, &fraction)) {
-            hover = left + (right - left) * fraction;
-            lane = track;
+        if (c.ui->struct_size < offsetof(CabbirdUiServiceV1, draw_item_primitives) || !c.ui->item_hover_fraction ||
+            !c.ui->item_hover_fraction(c.ui->user, &fraction)) return;
+        const auto time = left + (right - left) * fraction;
+        hover = time;
+        const auto it = std::lower_bound(events.begin(), events.end(), time,
+            [](const auto* row, double t) { return row->seconds && *row->seconds < t; });
+        const auto* before = it == events.begin() ? nullptr : *std::prev(it);
+        const auto* after = it == events.end() ? nullptr : *it;
+        const auto* nearest = !after || !after->seconds ||
+            (before && time - *before->seconds < *after->seconds - time) ? before : after;
+        if (!nearest || *nearest->seconds < left || *nearest->seconds > right ||
+            (unit && std::abs(time - *nearest->seconds) > (right - left) * 24 / damage_stats::TimelineArt::width))
+            return;
+        event = nearest;
+        auto caption = Time(event->seconds) + "  " + event->source + "  " + event->label + "  " + event->target;
+        if (event->amount) caption += "  " + std::to_string(*event->amount);
+        for (const auto& buff : e.buff_ranges) {
+            if (buff.from > *event->seconds) break;
+            if (buff.target_id == event->source_id && buff.Contains(*event->seconds))
+                caption += "  /  " + BuffName(c, buff.buff_id);
         }
+        c.ui->text_wrapped(c.ui->user, StringView(caption));
     }
 };
 
-void DrawUnitLanes(Context& c, const damage_stats::Formation& formation, float width, ChartPointer& pointer) {
-    PresentLanes(c);
-    if (!c.lanes || !c.lanes->uploaded) return;
-    const auto& art = c.lanes->art;
+void DrawUnitLanes(Context& c, const std::shared_ptr<LaneJob>& current, float width, ChartPointer& pointer, bool overview) {
+    PresentLanes(c, current);
+    auto& job = *current;
+    if (!job.uploaded) return;
+    const auto& formation = job.Formation();
+    const auto& art = job.art;
+    const auto player = std::to_string(job.player);
+    if (overview || !c.formation) Text(c, formation.name);
     const float heading = std::clamp(width * 0.16f, 90.f, 168.f);
     const float chartWidth = width - heading - 6;
     for (std::size_t i = 0; i < formation.units.size(); ++i) {
@@ -1122,37 +1242,48 @@ void DrawUnitLanes(Context& c, const damage_stats::Formation& formation, float w
         if (formation.observed && unit.id.empty()) continue;
         auto label = formation.observed ? unit.name : UnitSlot(c, i / 2, i % 2 != 0);
         if (!formation.observed && !unit.name.empty()) label += " · " + unit.name;
-        label += "###damage-timeline-unit-" + std::to_string(i);
+        label += "###damage-timeline-unit-" + player + "-" + std::to_string(i);
         if (c.ui->button_enabled(c.ui->user, StringView(label), heading, 34, !unit.id.empty())) {
-            if (c.formation && c.unit == i) c.unit = kAllUnits;
-            else {
-                if (!c.formation) c.formation = 1;
-                c.unit = i;
+            if (overview) {
+                c.selectedSection = "tab.timeline";
+                c.timeline_query.fill(0);
+                c.focus_target.clear();
+                c.timeline_from = c.timeline_to = 0;
             }
-            c.bandPage = 0;
+            c.unit = !overview && c.formation == job.player + 1 && c.unit == i ? kAllUnits : i;
+            c.formation = job.player + 1;
             c.timeline_cache = nullptr;
             c.timeline_page = c.timeline_ranges_page = 0;
         }
         c.ui->same_line(c.ui->user, 0, 6);
-        if (const auto texture = c.timeline_lanes[i]; texture.id &&
+        if (const auto texture = job.tracks[i]; texture.id &&
             Succeeded(c.textures->draw(c.textures->user, texture, chartWidth, art.laneHeight, 0xffffffff)))
-            pointer.Read(c, &unit);
+            pointer.Read(c, job.selection->document->encounter, art.actions[i], true);
     }
     if (art.totalRows > art.pageRows) {
-        if (Button(c, "timeline.previous_bands", "Previous buffs", c.bandPage > 0)) {
-            --c.bandPage;
-            c.timeline_cache = nullptr;
-        }
+        const auto prev = T(c, "timeline.previous_bands", "Previous buffs") + "###damage-prev-buffs-" + player;
+        const auto next = T(c, "timeline.next_bands", "More buffs") + "###damage-next-buffs-" + player;
+        if (c.ui->button_enabled(c.ui->user, StringView(prev), 0, 0, job.page > 0)) --job.requestedPage;
         c.ui->same_line(c.ui->user, 0, -1);
-        if (Button(c, "timeline.next_bands", "More buffs", (c.bandPage + 1) * art.pageRows < art.totalRows)) {
-            ++c.bandPage;
-            c.timeline_cache = nullptr;
-        }
+        if (c.ui->button_enabled(c.ui->user, StringView(next), 0, 0, (job.page + 1) * art.pageRows < art.totalRows))
+            ++job.requestedPage;
     }
-    if (c.timeline_bands.id) {
+    if (job.bands.id) {
         Text(c, T(c, "timeline.ranges", "Buff intervals"));
         c.ui->same_line(c.ui->user, heading + 14, 0);
-        c.textures->draw(c.textures->user, c.timeline_bands, chartWidth, float(art.rows * art.buffHeight), 0xffffffff);
+        if (!Succeeded(c.textures->draw(c.textures->user, job.bands, chartWidth, float(art.rows * art.buffHeight), 0xffffffff)))
+            return;
+        const cabbird::plugins::ChartSurface surface(*c.ui, 1.f);
+        if (!surface.hover) return;
+        const auto* buff = art.BuffAt(int(surface.x * art.width / chartWidth), int(surface.y));
+        if (!buff) return;
+        const auto count = std::to_string(buff->stacks);
+        auto label = BuffName(c, buff->buff_id) + "  ·  " + (buff->target.empty() ? buff->target_id : buff->target)
+            + "  ·  " + Number(buff->from) + " – " + Number(buff->to) + " s  ·  "
+            + c.text.Format("buff.stack_count", "Stacks ×{0}", std::array<std::string_view, 1>{count});
+        if (!buff->source.empty()) label += "  ·  " + T(c, "column.source", "Source") + "  " + buff->source;
+        if (buff->open_boundary || buff->start_unknown || buff->end_unknown) label += "  ·  " + BuffBoundary(c, *buff);
+        c.ui->text_wrapped(c.ui->user, StringView(label));
     }
 }
 
@@ -1258,7 +1389,6 @@ bool ScopeControls(Context& c, const damage_stats::Encounter& e, bool withTime =
     c.event_dirty = true;
     c.timeline_cache = c.actions_cache = nullptr;
     c.timeline_page = c.timeline_ranges_page = c.event_page = 0;
-    c.bandPage = 0;
     c.buff_from = -1;
     return true;
 }
@@ -1376,6 +1506,29 @@ void EventLog(Context& c, const damage_stats::Encounter& e) {
     if (!ReportSection(c,e,6)) EventTable(c, c.events, c.event_page);
 }
 
+float TimelineWidth(Context& c) {
+    float width = 640, height{};
+    if (c.ui->get_window_size) c.ui->get_window_size(c.ui->user, &width, &height);
+    return std::clamp(width - 40, 300.0f, 1280.0f);
+}
+
+void OverviewTimeline(Context& c, const damage_stats::Encounter& e) {
+    if (!c.textures || e.formations.empty() || e.duration <= 0) return;
+    if (c.overviewLanes.empty()) {
+        auto selection = std::make_shared<LaneSelection>();
+        selection->document = c.history.at(c.selected);
+        selection->to = e.duration;
+        selection->events.reserve(e.timeline.size());
+        selection->ranges.reserve(e.buff_ranges.size());
+        for (const auto& event : e.timeline) selection->events.push_back(&event);
+        for (const auto& buff : e.buff_ranges) selection->ranges.push_back(&buff);
+        PrepareLanes(c.overviewLanes, std::move(selection), 0);
+    }
+    ChartPointer pointer{0, e.duration};
+    const auto width = TimelineWidth(c);
+    for (const auto& job : c.overviewLanes) DrawUnitLanes(c, job, width, pointer, true);
+}
+
 void Timeline(Context& c, const damage_stats::Encounter& e) {
     if (c.sheets[2].overview) {
         c.sheets[2].page = 0;
@@ -1414,7 +1567,6 @@ void Timeline(Context& c, const damage_stats::Encounter& e) {
         c.ui->same_line(c.ui->user, 0, -1);
         if (c.formation == 0) {
             Text(c, T(c, "filter.all", "All players"));
-            selected_formation = &e.formations.front();
         }
         else if (c.formation > e.formations.size()) {
             Text(c, T(c, "timeline.unassigned", "Unassigned"));
@@ -1477,9 +1629,8 @@ void Timeline(Context& c, const damage_stats::Encounter& e) {
     const auto visible = [&](double from, double to) {
         return to >= c.timeline_from && (!c.timeline_to || from <= c.timeline_to);
     };
-    const auto duration = e.seconds.value_or(0);
+    const auto duration = e.seconds.value_or(e.duration);
     const auto end = c.timeline_to > 0 ? (std::min)(c.timeline_to, duration) : duration;
-    if (changed) c.bandPage = 0;
     if (changed || c.timeline_cache != &e) {
         c.timeline_cache = &e;
         DiscardSheet(c,c.sheets[2]);
@@ -1518,74 +1669,38 @@ void Timeline(Context& c, const damage_stats::Encounter& e) {
             const auto graph = damage_stats::MakeTimelineGraph(bins.damage, c.timeline_events, c.timeline_ranges,
                 end - c.timeline_from, c.timeline_from, end, {}, 0, c.timeline_from);
             RequestTimelineTexture(c, graph, damage_stats::kTimelineHeight, c.timeline_graph);
-            if (selected_formation) {
-                auto job = std::make_shared<LaneJob>();
-                job->document = c.history.at(c.selected);
-                job->formation = selected_formation;
-                job->events = c.timeline_events;
-                job->ranges = c.timeline_ranges;
-                job->from = c.timeline_from;
-                job->to = end;
-                job->page = c.bandPage;
-                c.lanes = std::move(job);
+            if (!e.formations.empty() && (!c.formation || selected_formation)) {
+                auto selection = std::make_shared<LaneSelection>();
+                selection->document = c.history.at(c.selected);
+                selection->events = c.timeline_events;
+                selection->ranges = c.timeline_ranges;
+                selection->from = c.timeline_from;
+                selection->to = end;
+                PrepareLanes(c.lanes, std::move(selection), c.formation);
             }
         }
     }
     if (c.timeline_graph.id) {
-        float width = 640, height{};
-        if (c.ui->get_window_size) c.ui->get_window_size(c.ui->user, &width, &height);
-        width = std::clamp(width - 40, 300.0f, 1280.0f);
+        const auto width = TimelineWidth(c);
         CabbirdInputSnapshotV1 input{sizeof(input)};
         const bool down = c.input && c.input->snapshot && Succeeded(c.input->snapshot(c.input->user, &input)) &&
             (input.mouse_buttons & 1);
         ChartPointer pointer{c.timeline_from, end, down && !c.chartDown, !down && c.chartDown};
         c.chartDown = down;
         if (Succeeded(c.textures->draw(c.textures->user, c.timeline_graph, width, 80, 0xffffffff))) {
-            pointer.Read(c, nullptr);
+            pointer.Read(c, e, c.timeline_events, false);
             Text(c, T(c, "timeline.legend", "Total damage · Events · Buff coverage"));
         }
-        if (selected_formation) {
-            if (!c.formation) Text(c, selected_formation->name);
-            DrawUnitLanes(c, *selected_formation, width, pointer);
-        }
+        for (const auto& job : c.lanes) DrawUnitLanes(c, job, width, pointer, false);
         if (pointer.pressed) c.dragStart = pointer.hover;
-        if (pointer.hover) {
+        if (pointer.hover && pointer.released && c.dragStart) {
             const auto time = *pointer.hover;
-            const auto nearest = [&](const auto& events, auto get) -> const damage_stats::Timeline* {
-                const auto it = std::lower_bound(events.begin(), events.end(), time, [&](const auto& index,double t) {
-                    const auto& row = get(index);
-                    return row.seconds && *row.seconds < t;
-                });
-                const auto* before = it == events.begin() ? nullptr : &get(*std::prev(it));
-                const auto* after = it == events.end() ? nullptr : &get(*it);
-                if (!after || !after->seconds) return before;
-                return before && time - *before->seconds < *after->seconds - time ? before : after;
-            };
-            const auto& events = pointer.lane ?
-                c.lanes->art.actions[pointer.lane - selected_formation->units.data()] : c.timeline_events;
-            auto* event = nearest(events, [](auto* row) -> const auto& { return *row; });
-            if (event && pointer.lane && std::abs(time - *event->seconds) > (end - c.timeline_from) * 24 / damage_stats::TimelineArt::width)
-                event = nullptr;
-            if (event && (*event->seconds < c.timeline_from || *event->seconds > end)) event = nullptr;
-            if (event) {
-                auto caption = Time(event->seconds) + "  " + event->source + "  " + event->label + "  " + event->target;
-                if (event->amount) caption += "  " + std::to_string(*event->amount);
-                for (const auto& buff : e.buff_ranges) {
-                    if (buff.from > *event->seconds) break;
-                    if (buff.target_id == event->source_id && buff.Contains(*event->seconds))
-                        caption += "  /  " + BuffName(c, buff.buff_id);
-                }
-                c.ui->text_wrapped(c.ui->user, StringView(caption));
-            }
-            if (pointer.released && c.dragStart) {
-                if (std::abs(time - *c.dragStart) > (end - c.timeline_from) * 0.01) {
-                    c.timeline_from = std::min(time, *c.dragStart);
-                    c.timeline_to = std::max(time, *c.dragStart);
-                    c.bandPage = 0;
-                    c.timeline_cache = nullptr;
-                    c.timeline_page = c.timeline_ranges_page = 0;
-                } else c.jumpEvent = event;
-            }
+            if (std::abs(time - *c.dragStart) > (end - c.timeline_from) * 0.01) {
+                c.timeline_from = std::min(time, *c.dragStart);
+                c.timeline_to = std::max(time, *c.dragStart);
+                c.timeline_cache = nullptr;
+                c.timeline_page = c.timeline_ranges_page = 0;
+            } else c.jumpEvent = pointer.event;
         }
         if (!down) c.dragStart.reset();
     }
@@ -1706,6 +1821,10 @@ void Actions(Context& c, const damage_stats::Encounter& e) {
 }
 
 void Buffs(Context& c, const damage_stats::Encounter& e) {
+    if (e.buffs.empty()) {
+        Text(c,T(c,"report.no_effects","No status effects recorded for this fight"));
+        return;
+    }
     ScopeControls(c, e);
     const double end = c.timeline_to ? (std::min)(c.timeline_to, e.duration) : e.duration;
     const bool bounded = c.timeline_from > 0 || end < e.duration || !c.scope.target.empty();
@@ -2081,18 +2200,56 @@ void EquipmentStrip(Context& c, const std::string& table, const damage_stats::Bu
     c.ui->end_table(c.ui->user);
 }
 
-void Builds(Context& c, const damage_stats::Encounter& e) {
-    if (e.builds.empty()) return;
-    ReportSection(c,e,8);
+std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::BuildUnit& unit) {
+    std::vector<damage_stats::Readout> fields;
+    if (!unit.observed_attributes.empty()) {
+        const auto value = [&](std::string_view key) -> std::optional<std::int64_t> {
+            for (const auto& [name,n] : unit.observed_attributes) if (name==key) return n;
+            return {};
+        };
+        const auto gauge = [&](std::string label, const char* current, const char* maximum) {
+            const auto n=value(current), limit=value(maximum);
+            if (!n && !limit) return;
+            auto text=n ? std::to_string(*n) : std::string("–");
+            if (limit) text+=" / "+std::to_string(*limit);
+            fields.push_back({std::move(label),std::move(text),n && limit && *limit>0 ?
+                              std::clamp(double(*n)/double(*limit),0.,1.) : -1.});
+        };
+        gauge(AttributeName(c,5),"hp","max_hp");
+        gauge(T(c,"report.sp","Energy"),"sp","max_sp");
+        for (auto [key,id] : {std::pair{"attack",1},{"defense",3},{"crit_bp",7},{"crit_dmg_bp",8},
+                             {"bonus_bp",21},{"reduction_bp",22}}) {
+            if (auto n=value(key)) fields.push_back({AttributeName(c,id),
+                id < 7 ? std::to_string(*n) : Number(double(*n)/100.)+"%"});
+        }
+    } else {
+        for (const auto& a : unit.attributes) {
+            if (a.raw) continue;
+            fields.push_back({AttributeName(c,a.id),Number(a.percent ? a.value*100 : a.value)+(a.percent?"%":"")});
+        }
+    }
+    return fields;
+}
+
+void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false) {
+    if (e.builds.empty()) {
+        Text(c,T(c,"report.no_stats","No unit attributes recorded for this fight"));
+        return;
+    }
     auto& view = c.buildWindow;
-    if (view.from != c.timeline_from || view.to != c.timeline_to) {
-        view.Select(e.builds, c.timeline_from, c.timeline_to);
+    const double begin=overview ? 0. : c.timeline_from, end=overview ? 0. : c.timeline_to;
+    if (view.from != begin || view.to != end) {
+        view.Select(e.builds, begin, end);
+        DiscardSheet(c,c.sheets[8]);
         c.selectedGear.reset();
     }
     if (view.players.empty()) {
         Text(c, T(c, "build.no_snapshot", "No snapshot in this time range"));
         return;
     }
+    const auto previousBuild = view.Current();
+    const bool allObserved = overview && std::all_of(e.builds.begin(),e.builds.end(),[](const auto& b){return b.observed_units;});
+    if (allObserved && ReportSection(c,e,8,true)) return;
     if (view.players.size() > 1 && Table(c, "build-players", static_cast<int>((std::min)(view.players.size(), std::size_t{3})))) {
         for (std::size_t i = 0; i < view.players.size(); ++i) {
             if (i % 3 == 0) c.ui->table_next_row(c.ui->user);
@@ -2117,8 +2274,14 @@ void Builds(Context& c, const damage_stats::Encounter& e) {
         if (Button(c, "build.latest", "Latest snapshot", player.cursor < latest)) player.cursor = latest;
         if (previous != player.cursor) c.selectedGear.reset();
     }
-    const auto& row = e.builds[player.changes[player.cursor]];
-    Text(c, row.player + "    " + Time(row.seconds));
+    if (!overview && previousBuild != view.Current()) {
+        DiscardSheet(c,c.sheets[8]);
+        c.sheets[8].page = 0;
+    }
+    const auto& row = e.builds[view.Current()];
+    const bool chart = !allObserved && ReportSection(c,e,8,overview);
+    if (chart && row.observed_units) return;
+    Text(c, row.player + "    " + (row.seconds ? Time(row.seconds)+" s" : T(c,"build.seen","Observed units")));
     if (row.observed_units) {
         if (Table(c,"observed-build-units",3)) {
             Header(c, {{"build.seen","Observed units"},{"column.source","Source"},{"build.level","Level"}});
@@ -2129,10 +2292,25 @@ void Builds(Context& c, const damage_stats::Encounter& e) {
                 if (c.icons.Draw(c.textures,unit.companion ? "kibo" : "hero",unit.config_id,24))
                     c.ui->same_line(c.ui->user,0,6);
                 Text(c,unit.name.empty() ? "#" + unit.config_id : unit.name);
-                Cell(c,unit.level);
+                Cell(c,unit.level.empty() ? T(c,"build.not_captured","Not recorded") : unit.level);
             }
             c.ui->end_table(c.ui->user);
         }
+        for (const auto& unit:row.units) {
+            const auto fields=UnitReadouts(c,unit);
+            if (fields.empty()) continue;
+            Text(c,unit.name);
+            if (!Table(c,"observed-attributes-"+std::to_string(&unit-row.units.data()),2)) continue;
+            for (const auto& field:fields) {
+                c.ui->table_next_row(c.ui->user);
+                Cell(c,field.label);
+                ShareCell(c,field.value,field.fraction,0xff79aa1e);
+            }
+            c.ui->end_table(c.ui->user);
+        }
+        if (std::none_of(row.units.begin(),row.units.end(),[](const auto& unit) {
+                return !unit.observed_attributes.empty();
+            })) Text(c,T(c,"report.no_stats","No unit attributes recorded for this fight"));
         return;
     }
     if (Button(c, "build.pair", "Team overview / unit details")) c.paired = !c.paired;
@@ -2369,6 +2547,15 @@ std::optional<std::size_t> AnimateSheet(Context& c, SheetView& view, float scale
         const float pace = std::clamp((elapsed - .043f*float(i)) / .68f, 0.f, 1.f);
         const float t = 1 - (1-pace)*(1-pace)*(1-pace);
         if (t == 1 && !hover) continue;
+        const float pitch=float((model.Width()-72)/4);
+        for (std::size_t j=0;j<row.readouts.size();++j) {
+            const auto f=row.readouts[j].fraction;
+            if (f<=0) continue;
+            const auto x=50.f+float(j%4)*pitch, cy=top+model.MetricTop()+float(j/4)*60+48.5f;
+            const auto edge=x+(pitch-28)*float(f);
+            if (t<1.f) layer.Line(x+(edge-x)*t,cy,edge,cy,0xffebdfd8,3.f);
+            if (hover) layer.Dot(edge,cy,3.f,0xffe88220);
+        }
         const auto at = [&](double u) { return left + (right-left)*float(std::clamp(u,0.,1.)); };
         const auto highlight = [&](float begin, float end, float cy, unsigned ink) {
             const auto x = begin + (end-begin)*t;
@@ -2402,12 +2589,17 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
     const auto& buffs = !overview && (c.timeline_from>0 || (c.timeline_to && c.timeline_to<e.duration) ||
         !c.scope.target.empty() || c.buff_filter.selected) ? c.selected_buffs : e.buffs;
     const bool playerOnly = !overview && c.player.has_value();
+    std::size_t unitCount{};
+    if (index==8) {
+        if (overview) unitCount=e.unit_cards.size();
+        else unitCount=std::max<std::size_t>(1,e.builds[c.buildWindow.Current()].units.size());
+    }
     const std::array counts{e.players.size(),playerOnly ? c.filtered_details.size() : e.details.size(),
         overview ? e.timeline.size() : c.timeline_events.size(),
         overview ? e.actions.size() : c.filtered_actions.size(),buffs.size(),
         overview ? e.buff_ranges.size() : c.timeline_ranges.size(),
         overview ? e.timeline.size()+e.notices.size() : c.events.size(),
-        e.settlements.size(),e.builds.size(),c.compare_results.rows.size()};
+        e.settlements.size(),unitCount,c.compare_results.rows.size()};
     const auto count = counts[index];
     if (!count) return false;
     const auto eventAt = [&](std::size_t i) -> const damage_stats::Timeline& {
@@ -2453,17 +2645,20 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
         const auto opt = [](std::optional<std::uint64_t> n){return n ? Grouped(*n) : std::string("–");};
         const auto amount = Grouped(e.damage);
         const auto hits = [&](std::uint64_t n){return c.labels.hits+"  "+Grouped(n);};
-        const auto period = seconds(e.duration);
+        const bool scoped = !overview && ((index>=2 && index<=6) || index==8);
+        const auto begin=Number(scoped ? c.timeline_from : 0.);
+        const auto end=Number(scoped && c.timeline_to ? std::min(c.timeline_to,e.duration) : e.duration);
+        const auto period = c.text.Format("report.range", "{0} – {1} s",std::array<std::string_view,2>{begin,end});
         switch (index) {
         case 0: metric("Players",c.labels.team,c.labels.damage,amount); break;
         case 1: metric("Damage details",c.labels.breakdown,c.labels.damage,amount); break;
         case 2: metric("Timeline",T(c,"timeline.legend","Damage / events / buff coverage"),c.labels.time,Number(e.duration)); break;
-        case 3: metric("Actions",c.labels.breakdown,c.labels.skill,Grouped(count)); break;
-        case 4: metric("Buff coverage",T(c,"column.uptime","Uptime %"),T(c,"column.buff","Buff"),Grouped(count)); break;
+        case 3: metric("Actions",period,c.labels.skill,Grouped(count)); break;
+        case 4: metric("Buff coverage",period,T(c,"column.buff","Buff"),Grouped(count)); break;
         case 5: metric("Buff intervals",period,c.labels.buffs,Grouped(count)); break;
         case 6: metric("Event log",period,T(c,"column.event","Event"),Grouped(count)); break;
         case 7: metric("Official totals",T(c,"official.observed","Observed damage"),c.labels.damage,amount); break;
-        case 8: metric("Build snapshots",period,T(c,"tab.builds","Build snapshots"),Grouped(count)); break;
+        case 8: metric("Build snapshots",period,T(c,"report.units","Combat units"),Grouped(count)); break;
         case 9: metric("Comparison",T(c,"compare.current","Current damage")+"  /  "+T(c,"compare.other","Compared damage"),
             T(c,"sheet.other","Reference encounter"),c.comparison < c.history.size()?c.history[c.comparison]->meta.date:""); break;
         }
@@ -2491,20 +2686,30 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                 auto label = EventTitle(c,r);
                 out={label.empty()?Kind(c,r.kind):label,ActorLine(r.player_name,r.source,r.target),opt(r.amount),
                     r.seconds?seconds(*r.seconds):"–",Kind(c,r.kind),SheetChart::Moment,r.seconds?ratio(*r.seconds):-1.};
+                if (r.cast_end && r.seconds) {
+                    out.chart=SheetChart::Interval;
+                    out.second=ratio(*r.cast_end);
+                    out.value=seconds(*r.cast_end-*r.seconds);
+                    out.secondary=Number(*r.seconds)+" – "+seconds(*r.cast_end);
+                    if (r.sampled) out.note=T(c,"actions.observed_span","Observed cast duration");
+                }
                 break;
             }
             case 3: {
                 const auto& a=actionAt(i);
-                auto stats = T(c,"actions.executions","Executions")+" "+ExecutionCount(c,a)+"  ·  "+hits(a.hits);
-                if (a.damage_per_execution) {
-                    const auto value = Time(a.damage_per_execution);
-                    stats += "  ·  " + (a.sampled ? c.text.Format("actions.sampled_average",
-                        "{0} (same sample)",std::array<std::string_view,1>{value}) :
-                        T(c,"actions.per_execution","Damage per linked execution")+" "+value);
-                }
+                auto stats = T(c,"actions.executions","Executions")+" "+ExecutionCount(c,a);
                 out={a.skill.empty()?a.skill_id:a.skill,ActorLine(a.player_name,a.source,{}),Grouped(a.damage),pct(a.damage),
                     std::move(stats),
                     SheetChart::Share,share(a.damage)};
+                out.readouts={{T(c,"actions.first_cast","First cast"),a.first_cast?seconds(*a.first_cast):"–"},
+                    {T(c,"actions.last_cast","Last cast"),a.last_cast?seconds(*a.last_cast):"–"},
+                    {T(c,"actions.mean_interval","Mean interval (s)"),Time(a.mean_interval)},
+                    {a.sampled?T(c,"actions.sample_damage","Damage per sampled cast"):T(c,"actions.per_execution","Damage per linked execution"),
+                        Time(a.damage_per_execution)},
+                    {T(c,"actions.on_field","On-field damage"),Grouped(a.on_field)},
+                    {T(c,"actions.off_field","Off-field damage"),Grouped(a.off_field)},
+                    {T(c,"actions.unknown_field","Unknown field status"),Grouped(a.unknown_field)},
+                    {c.labels.hits,Grouped(a.hits)}};
                 break;
             }
             case 4: {
@@ -2512,6 +2717,10 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                 out={b.name.empty()?BuffName(c,b.id):b.name,ActorLine(b.player,b.source,b.target),Number(b.percent)+"%",
                     seconds(b.seconds),T(c,"column.stacks","Peak stacks")+" "+Grouped(b.stacks)+"  ·  "+BuffBoundary(c,b),
                     SheetChart::Share,std::clamp(b.percent/100,0.,1.)};
+                out.readouts={{T(c,"column.damage","Damage"),Grouped(b.dealt)},
+                    {T(c,"column.damage_taken","Damage taken"),Grouped(b.taken)},
+                    {T(c,"column.target","Target"),b.target},
+                    {T(c,"column.source","Source"),b.source}};
                 break;
             }
             case 5: {
@@ -2530,15 +2739,22 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                 break;
             }
             case 8: {
-                const auto& b=e.builds[i];
-                std::string names;
-                for (const auto& unit:b.units) if(!unit.name.empty()) {
-                    names+=(names.empty()?"":"  /  ")+unit.name;
-                    if (!unit.level.empty()) names+="  "+T(c,"build.level","Level")+" "+unit.level;
+                const auto [build,at]=overview ? e.unit_cards[i] : std::pair{c.buildWindow.Current(),i};
+                const auto& b=e.builds[build];
+                if (b.units.empty()) {
+                    out.title=b.player;
+                    out.note=T(c,"report.no_stats","No unit attributes recorded for this fight");
+                    break;
                 }
-                out={b.player,names,b.seconds?seconds(*b.seconds):"–",Grouped(b.units.size()),
-                    b.observed_units ? T(c,"build.seen","Observed units") : period,SheetChart::Moment,
-                    b.seconds?ratio(*b.seconds):-1.};
+                const auto& unit=b.units[at];
+                const auto when=b.observed_units ? unit.observed_at : b.seconds;
+                out={unit.name.empty()?b.player:unit.name,{},when?seconds(*when):"–",{},
+                    b.observed_units ? T(c,"report.snapshot","First observation") : period,
+                    SheetChart::Moment,when?ratio(*when):-1.};
+                out.subtitle=b.player+"  ·  "+(unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero"));
+                if (!unit.level.empty()) out.secondary=T(c,"build.level","Level")+" "+unit.level;
+                out.readouts=UnitReadouts(c,unit);
+                if (out.readouts.empty()) out.note=T(c,"report.no_stats","No unit attributes recorded for this fight");
                 break;
             }
             case 9: {
@@ -2621,8 +2837,22 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                     c.settlement=i;
                     c.official_page=i/kRowsPerPage;
                     c.units_page=0;
+                } else if (index==8) {
+                    c.timeline_from=c.timeline_to=0;
+                    auto& window=c.buildWindow;
+                    const auto [build,at]=e.unit_cards[i];
+                    for (std::size_t p=0;p<window.players.size();++p) {
+                        auto& track=window.players[p];
+                        const auto pos=std::find(track.changes.begin(),track.changes.end(),build);
+                        if (pos==track.changes.end()) continue;
+                        window.selected=p;
+                        track.cursor=static_cast<std::size_t>(pos-track.changes.begin());
+                        view.jumpRow=at;
+                        c.selectedGear.reset();
+                        break;
+                    }
                 }
-                if (index!=2 && index!=6) view.jumpRow=i;
+                if (index!=2 && index!=6 && index!=8) view.jumpRow=i;
                 if (index==5 || (index==2 && eventAt(i).seconds)) {
                     c.timeline_seek=float(index==5 ? intervalAt(i).from : *eventAt(i).seconds);
                     c.seekFromOverview=true;
@@ -2693,7 +2923,10 @@ void OverviewSections(Context& c, const damage_stats::Encounter& e) {
             }
             while (notice!=e.notices.end()) c.orderedLog.push_back(&*notice++);
         }
-        for (unsigned i = 0; i < 9; ++i) ReportSection(c,e,i,true);
+        Builds(c,e,true);
+        OverviewTimeline(c,e);
+        if (e.buffs.empty()) Text(c,T(c,"report.no_effects","No status effects recorded for this fight"));
+        for (unsigned i : {4U,5U,0U,1U,2U,3U,6U,7U}) ReportSection(c,e,i,true);
         if (std::none_of(c.sheets.begin(),c.sheets.begin()+9,[](const auto& view){return view.failed;})) {
             if (c.history.size() >= 2) Comparison(c,e);
             return;
@@ -2766,7 +2999,7 @@ void OverviewSections(Context& c, const damage_stats::Encounter& e) {
     });
     if (c.selectedSection == "timeline.ranges") c.selectedSection = "tab.timeline";
     if (!e.settlements.empty()) Official(c,e);
-    if (!e.builds.empty()) Builds(c,e);
+    if (!c.textures || !c.scheduler) Builds(c,e,true);
     if (c.history.size() >= 2) Comparison(c,e);
 }
 
@@ -2803,6 +3036,8 @@ void CABBIRD_CALL WriteFights(void* raw, CabbirdGenerationHandleV1) noexcept {
                         std::scoped_lock lock(c.recordingsMutex);
                         c.savedStart = recording.hits.front().time;
                         c.savedPath = PathUtf8(saved);
+                        c.savedReports[c.savedStart] = c.savedPath;
+                        while (c.savedReports.size() > 32) c.savedReports.erase(c.savedReports.begin());
                     }
                     c.refreshHistory = true;
                     if (c.core && c.core->log)
@@ -2841,6 +3076,7 @@ CabbirdStatusV1 CABBIRD_CALL Sample(void* raw, const CabbirdIl2CppApiV1* api) no
         Require(ApiAvailable(api) && api->il2cpp_array_length, "Live damage API unavailable");
         c.live.Poll(Runtime(*api), *c.entities);
         QueueFights(c);
+        if (const auto start = c.previewRequest.exchange(0)) c.previewReady.store(c.live.Preview(start));
         const auto now = damage_stats::Meter::Clock::now();
         if (now >= c.live.report && c.core && c.core->log && c.live.stats.hits) {
             c.live.report = now + std::chrono::seconds(60);
@@ -2953,6 +3189,43 @@ std::string PlayerLabel(Context& c, const damage_stats::LiveRow& row) {
     return row.local ? c.live.selfLabel : T(c, "value.unknown", "Unknown");
 }
 
+void OpenFightReport(Context& c, const damage_stats::Fight* fight) {
+    c.openLive = false;
+    c.openReport = true;
+    c.show_history = !fight;
+    CancelReportFollow(c);
+    if (fight) {
+        c.requestedFight = fight->started;
+        if (fight->started) c.previewRequest = fight->started;
+    }
+}
+
+// Requests come from the HUD, the plugin window and previous/next in the live
+// list. Only a matching saved report may replace an in-progress snapshot.
+void ResolveFightReport(Context& c) {
+    if (!c.requestedFight) return;
+    {
+        std::scoped_lock lock(c.mutex);
+        if (c.importing || c.exporting || c.imported) return;
+    }
+    const auto start = *c.requestedFight;
+    std::string path;
+    {
+        std::scoped_lock lock(c.recordingsMutex);
+        if (start == c.savedStart) path = c.savedPath;
+        else if (auto found = c.savedReports.find(start); found != c.savedReports.end()) path = found->second;
+    }
+    if (!path.empty()) {
+        RequestImport(c, path);
+    } else if (auto preview = c.previewReady.exchange({}); preview && !preview->hits.empty() &&
+               preview->hits.front().time == start) {
+        RequestImport(c, {}, std::move(preview));
+    } else return;
+    c.show_history = 0;
+    c.openLive = false;
+    c.openReport = true;
+}
+
 void LiveOverlay(Context& c) {
     if (!c.enabled || !c.overlay) return;
     const auto history = c.ranking.load();
@@ -3025,10 +3298,7 @@ void LiveOverlay(Context& c) {
         if (c.core && c.core->log) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
             StringView("DamageStats: report requested from meter"));
         c.fightNumber = 0;
-        c.openLive = fight != nullptr;
-        c.openReport = !fight;
-        if (fight) c.requestedFight = fight->started;
-        else c.show_history = 1;
+        OpenFightReport(c, fight);
     }
     c.mouseDown = down;
     rect(295, 4, 75, 26, hover ? 0xffe17002 : 0xffffeedd, 13);
@@ -3208,6 +3478,8 @@ void DrawMeter(Context& c) {
     if (fight) {
         c.ui->same_line(c.ui->user, 0, -1);
         Text(c, fight->number ? "#" + std::to_string(fight->number) : T(c, "live.last", "Last fight"));
+        c.ui->same_line(c.ui->user, 0, -1);
+        if (Button(c, "report.open", "Full report")) OpenFightReport(c, fight);
     }
     const bool chart = fight && DrawLiveBoard(c, (*history)[index]);
     // While a new texture is pending, show its predecessor's numbers alongside it.
@@ -3387,7 +3659,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             RemoveExpiredDocuments(c, expired);
         }
         CabbirdWindowStateV1 state{sizeof(state)};
-        if (!c.window.id || !Succeeded(c.windows->state(c.windows->user, c.window, &state)) || !state.open) return;
+        if (!c.window.id || !Succeeded(c.windows->state(c.windows->user, c.window, &state)) || !state.open) {
+            c.reportWasOpen = false;
+            return;
+        }
         std::int32_t visible{};
         if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0, &visible))) return;
         struct End { Context& c; ~End() { static_cast<void>(c.windows->end(c.windows->user, c.window)); } } end{c};
@@ -3403,25 +3678,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.ui->end_tab_bar(c.ui->user);
             }
         } tabs{c};
-        if (c.requestedFight) {
-            std::string path;
-            {
-                std::scoped_lock lock(c.recordingsMutex);
-                if (*c.requestedFight == c.savedStart) path = c.savedPath;
-            }
-            bool busy;
-            {
-                std::scoped_lock lock(c.mutex);
-                busy = c.importing || c.exporting;
-            }
-            if (!path.empty() && !busy) {
-                RequestImport(c, path);
-                c.requestedFight.reset();
-                c.show_history = 0;
-                c.openLive = false;
-                c.openReport = true;
-            }
+        if (!std::exchange(c.reportWasOpen, true) && !c.requestedFight) {
+            const auto rows = c.ranking.load();
+            if (rows && !rows->empty()) OpenFightReport(c, rows->back().get());
         }
+        ResolveFightReport(c);
         if (c.ui->begin_tab_item(c.ui->user, StringView(T(c, "live.title", "Damage meter")), nullptr,
                 c.openLive ? CABBIRD_UI_TAB_ITEM_V1_SET_SELECTED : 0, 1)) {
             c.openLive = false;
@@ -3457,6 +3718,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             auto existing = std::find_if(c.history.begin(), c.history.end(), [&](const auto& document) {
                 return document->path == imported->path;
             });
+            if (existing == c.history.end() && !imported->previewStart && c.selected < c.history.size() &&
+                c.history[c.selected]->previewStart) {
+                std::scoped_lock lock(c.recordingsMutex);
+                const auto it = c.savedReports.find(c.history[c.selected]->previewStart);
+                if (it != c.savedReports.end() && Utf8Path(it->second) == imported->path)
+                    existing = c.history.begin() + c.selected;
+            }
             if (existing != c.history.end()) {
                 c.selected = static_cast<std::size_t>(existing - c.history.begin());
                 *existing = std::move(imported);
@@ -3475,18 +3743,32 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (c.fileTools && Button(c, "import.open", "Import archive", !busy)) RequestImport(c, PathText(c.path.data()));
         else Failures(c, error);
         DrawHistory(c, busy);
-        if (c.history.empty()) return;
+        if (c.history.empty()) {
+            if (c.requestedFight && !busy && c.saveFailed) Text(c,T(c,"error.file","Could not open the archive"));
+            return;
+        }
         c.selected = (std::min)(c.selected, c.history.size() - 1);
-        if (Button(c, "history.previous", "Previous encounter", c.selected > 0)) { --c.selected; ResetSelection(c); }
+        if (Button(c, "history.previous", "Previous encounter", !busy && c.selected > 0)) { CancelReportFollow(c); --c.selected; ResetSelection(c); }
         c.ui->same_line(c.ui->user, 0, -1);
-        if (Button(c, "history.next", "Next encounter", c.selected + 1 < c.history.size())) { ++c.selected; ResetSelection(c); }
+        if (Button(c, "history.next", "Next encounter", !busy && c.selected + 1 < c.history.size())) { CancelReportFollow(c); ++c.selected; ResetSelection(c); }
         const auto& document = *c.history[c.selected];
         c.ui->same_line(c.ui->user, 0, -1);
         if (Button(c, "report.save", "Save PNG", !busy)) RequestExport(c, document, true);
-        Text(c, document.meta.date.empty() ? document.name : document.meta.date + "  " + document.meta.players);
+        if (document.previewStart) {
+            c.ui->same_line(c.ui->user, 0, -1);
+            if (Button(c, "report.refresh", "Refresh snapshot", !busy)) {
+                c.requestedFight = document.previewStart;
+                c.previewRequest = document.previewStart;
+            }
+        }
+        auto heading=document.meta.date.empty() ? document.name : document.meta.date + "  " + document.meta.players;
+        if (!document.previewStart && !document.encounter.interrupted &&
+            (!document.encounter.partial || document.encounter.local_observation))
+            heading += "    ·    "+T(c,"report.finished","Battle ended");
+        Text(c,heading);
         if (c.fileTools && c.ui->input_text(c.ui->user, StringView(T(c, "export.path", "Output .azurfight path")),
                              c.destination.data(), c.destination.size(), 0)) SavePaths(c);
-        if (c.fileTools && Button(c, "export.save", "Export archive", !busy && c.destination[0])) RequestExport(c, document);
+        if (c.fileTools && Button(c, "export.save", "Export archive", !busy && c.destination[0] && !document.previewStart)) RequestExport(c, document);
         else if (exported && !pngSaved.empty()) c.ui->text_wrapped(c.ui->user, StringView(pngSaved));
         else if (exported) Text(c, T(c, "export.done", "Archive saved"));
         else Failures(c, export_error);
@@ -3520,7 +3802,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         tab("tab.actions", "Actions", [&] { Actions(c, e); });
         tab("tab.buffs", "Buff coverage", [&] { Buffs(c, e); });
         if (!e.settlements.empty()) tab("tab.official", "Official totals", [&] { Official(c, e); });
-        if (!e.builds.empty()) tab("tab.builds", "Build snapshots", [&] { Builds(c, e); });
+        tab("tab.builds", "Build snapshots", [&] { Builds(c, e); });
         tab("tab.compare", "Comparison", [&] { Comparison(c, e); });
         c.ui->end_tab_bar(c.ui->user);
     } catch (...) { Log(c, "DamageStats window draw failed"); }
@@ -3758,7 +4040,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.2.2"),
+          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.0"),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

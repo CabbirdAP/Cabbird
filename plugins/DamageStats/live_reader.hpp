@@ -80,6 +80,46 @@ class LiveReader {
     std::map<std::uint64_t, ObservedUnit> observed;
     std::map<int, std::string> effectNames;
     unsigned sampledEffects{}, sampleErrors{};
+    // The first observed hit is a combat snapshot, not a permanent base build.
+    // Resolve the public enum and the typed getter on the current client.
+    auto CombatStats(const Runtime& r, Object* data) {
+        std::vector<std::pair<std::string, std::int64_t>> values;
+        try {
+            auto alive = Get(r, data, "get_aliveProperty", "Lens.Gameplay.Modules.BigWorld.AliveProperty");
+            if (!alive.get()) return values;
+            const auto stat = [&](const char* key, const char* getter) {
+                const auto n = m.Value<float>(r, alive.get(), getter, "System.Single");
+                if (std::isfinite(n) && n >= 0 && n <= 1e12f)
+                    values.emplace_back(key, std::llround(n));
+            };
+            stat("hp", "get_hp");
+            stat("max_hp", "get_maxHp");
+            stat("sp", "get_sp");
+            stat("max_sp", "get_maxSp");
+            constexpr auto type = "Lens.Gameplay.Modules.BigWorld.EBattlePropertyType";
+            struct Property { const char* name; const char* key; bool ratio; };
+            static constexpr Property fields[]{
+                {"ATK", "attack", false}, {"DEF", "defense", false},
+                {"CRI", "crit_bp", true}, {"CRI_DMG", "crit_dmg_bp", true},
+                {"SHOOT_DMGUP", "bonus_bp", true}, {"SUFFER_DMGDOWN", "reduction_bp", true}
+            };
+            for (const auto& field : fields) {
+                auto id = m.StaticField<int>(r, type, field.name, type);
+                void* select[]{&id};
+                Root attr(r, m.Invoke(r, m.Member(r, alive.get(), "GetBattlePropertyData",
+                    "Lens.Gameplay.Modules.BigWorld.BattlePropertyData", {"System.Int32"}), alive.get(), select));
+                if (!attr.get() || m.Value<int>(r, attr.get(), "get_id", "System.Int32") != id) continue;
+                auto ratio = m.Value<bool>(r, attr.get(), "get_isRatio", "System.Boolean");
+                if (ratio != field.ratio) continue;
+                void* args[]{&id, &ratio, nullptr};
+                auto value = m.Value<float>(r, alive.get(), "GetBattlePropertyCurrentValue", "System.Single",
+                    {"System.Int32","System.Boolean","System.Collections.Generic.List<System.Int32>"}, args);
+                if (!std::isfinite(value) || std::abs(value) > 1e12f) continue;
+                values.emplace_back(field.key, std::llround(value * (ratio ? 10000. : 1.)));
+            }
+        } catch (const std::exception&) { ++sampleErrors; }
+        return values;
+    }
     void ObserveUnit(const Runtime& r, Object* data, ObservedUnit& unit, Clock::time_point now,
                      bool ownerConfirmed = false) {
         if (unit.lastSkill == now || !meter.Active() || unit.encounter != meter.Number()) return;
@@ -91,7 +131,7 @@ class LiveReader {
             const auto config = m.Value<int>(r,data,"get_configId","System.Int32");
             const auto level = m.Value<int>(r,data,"get_level","System.Int32");
             if (config > 0 && level > 0) {
-                meter.Describe(now,who,level,config);
+                meter.Describe(now,who,level,config,CombatStats(r,data));
                 unit.described = true;
             }
         } catch (const std::exception&) { ++sampleErrors; }
@@ -272,6 +312,7 @@ public:
         return static_cast<unsigned>(std::count_if(names.begin(), names.end(), [](const auto& row){return !row.second.name.empty();}));
     }
     auto Snapshot() const { return meter.History(); }
+    auto Preview(std::int64_t start) const { return meter.Preview(start); }
     bool DiscardExpired() { return meter.DiscardExpired(std::chrono::system_clock::now()); }
     bool Forget(std::int64_t start) { return meter.Forget(start); }
     auto Take() { return meter.Take(); }

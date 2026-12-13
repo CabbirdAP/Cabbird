@@ -117,6 +117,7 @@ struct UnitDescription {
     std::int64_t time{};
     Participant actor;
     int level{}, config{};
+    std::vector<std::pair<std::string, std::int64_t>> attributes;
 };
 struct Recording {
     std::vector<LiveHit> hits;
@@ -193,14 +194,15 @@ public:
         }
         else if (wasInBattle) Finish("battle_end");
     }
-    void Describe(Clock::time_point now, const Participant& actor, int level, int config) {
+    void Describe(Clock::time_point now, const Participant& actor, int level, int config,
+                  std::vector<std::pair<std::string, std::int64_t>> attributes = {}) {
         if (!Active() || !players.contains(actor.player) || actor.kind == SourceKind::Unknown || level <= 0 || config <= 0) return;
         auto& previous = states[actor];
         if (previous.level == level && previous.config == config) return;
         previous.level = level;
         previous.config = config;
         units.push_back({started + std::chrono::duration_cast<std::chrono::nanoseconds>(now - first).count(),
-                         actor, level, config});
+                         actor, level, config, std::move(attributes)});
     }
     void Observe(Clock::time_point now, const Participant& actor, const ActiveEffects* effects, int skill, int frame) {
         if (!Active() || !players.contains(actor.player)) return;
@@ -306,6 +308,21 @@ public:
         if (!players.empty() && now - last >= std::chrono::seconds(12)) Finish("timeout");
     }
     std::vector<Recording> Take() { return std::exchange(completed, {}); }
+    // Only requested by an open report. The HUD keeps using the lightweight Fight.
+    std::shared_ptr<const Recording> Preview(std::int64_t start) const {
+        if (!Active() || started != start) return {};
+        auto view = std::make_shared<Recording>();
+        view->map = world;
+        view->hits = hits;
+        for (const auto& [id, _] : targets) view->targetLabels.emplace(id, TargetLabel(id));
+        for (const auto& [id, player] : players)
+            if (!player.name.empty()) view->names.emplace(id, player.name);
+        for (const auto& event : observations)
+            if (event.time <= hits.back().time) view->observations.push_back(event);
+        for (const auto& unit : units)
+            if (unit.time <= hits.back().time) view->units.push_back(unit);
+        return view;
+    }
     bool Forget(std::int64_t start) {
         return std::erase_if(history, [start](const auto& fight) { return fight->started == start; }) != 0;
     }

@@ -5,6 +5,11 @@
 
 namespace damage_stats {
 enum class SheetChart { Share, Split, Moment, Interval, Compare };
+struct Readout {
+    std::string label, value;
+    double fraction{-1};
+    bool operator==(const Readout&) const = default;
+};
 struct SheetRow {
     std::string title, subtitle, value, secondary, note;
     // Share: [0, first], Split: [0, first] + [first, second],
@@ -12,6 +17,7 @@ struct SheetRow {
     SheetChart chart{SheetChart::Share};
     double first{}, second{};
     bool start_unknown{}, end_unknown{};
+    std::vector<Readout> readouts;
     bool operator==(const SheetRow&) const = default;
 };
 struct Sheet {
@@ -23,7 +29,12 @@ struct Sheet {
     bool operator==(const Sheet&) const = default;
     int Width() const { return compact ? 740 : 1120; }
     int Top() const { return 114; }
-    int RowHeight() const { return compact ? 112 : 90; }
+    int MetricTop() const { return compact ? 108 : 84; }
+    int RowHeight() const {
+        std::size_t cells{};
+        for (const auto& row : rows) cells = std::max(cells, row.readouts.size());
+        return (compact ? 112 : 90) + 60 * static_cast<int>((cells+3)/4);
+    }
     int Height() const { return Top() + static_cast<int>(rows.size()) * RowHeight() + 22; }
     int TrackLeft() const { return compact ? 74 : 448; }
     int TrackRight() const { return compact ? 662 : 846; }
@@ -33,10 +44,26 @@ std::vector<std::uint8_t> SheetPng(const Sheet&);
 
 struct TimelineArt {
     static constexpr int width = 960, laneHeight = 34, buffHeight = 22, pageRows = 24;
+    struct Band {
+        const BuffRange* data;
+        int left, right;
+    };
     std::array<std::vector<std::uint32_t>, 6> lanes;
     std::array<std::vector<const Timeline*>, 6> actions;
     std::vector<std::uint32_t> bands;
+    std::array<std::vector<Band>, pageRows> bandRows;
     int rows{}, totalRows{};
+
+    const BuffRange* BuffAt(int x, int y) const {
+        if (y < 0 || y >= rows * buffHeight || y % buffHeight == 0 || y % buffHeight == buffHeight - 1)
+            return nullptr;
+        const auto& row = bandRows[y / buffHeight];
+        const auto it = std::upper_bound(row.begin(), row.end(), x,
+            [](int pixel, const Band& band) { return pixel < band.left; });
+        if (it == row.begin()) return nullptr;
+        const auto& band = *std::prev(it);
+        return x < band.right ? band.data : nullptr;
+    }
 };
 class ReportIcons;
 struct Fight;
@@ -47,6 +74,7 @@ struct ReportLabels {
     std::string timeline, buffs;
     std::string trend, composition, peak, other, noTiming;
     std::string team, breakdown, cumulative;
+    std::string actions, attributes, coverage, events, snapshot, observed;
 };
 struct ReportSlice {
     std::string name;
@@ -64,6 +92,7 @@ struct ReportComposition {
 struct ReportLayout {
     int players{},skills{},top{},teamSize{},detailSize{},detailTop{};
     int trendY{}, ringX{}, ringY{}, detailX{}, buffRows{};
+    int statusHeight{};
     bool compact{}, charts{};
     explicit ReportLayout(const Encounter& e,bool exportAll=false,bool narrow=false) : compact(narrow) {
         players = static_cast<int>(std::min<std::size_t>(e.players.size(),exportAll?16:3));
@@ -84,9 +113,13 @@ struct ReportLayout {
         } else if (players && skills) {
             teamSize=detailSize=std::max(teamSize,detailSize);
         }
+        if (!e.timeline.empty() || !e.builds.empty() || !e.buffs.empty()) statusHeight = 94;
+        top += statusHeight;
         detailTop=top+(compact && players ? teamSize+18 : 0);
     }
     int Width() const {return compact ? 786 : 1280;}
+    int StatusTop() const { return top - statusHeight; }
+    int StatusWidth() const { return (Width() - 80 - 36) / 4; }
     int BuffTop() const {return skills ? detailTop+detailSize+18 : players ? top+teamSize+18 : top;}
     int Height() const {return BuffTop() + (buffRows ? 94 + buffRows * 44 : 0);}
     int BuffLeft() const {return compact ? 306 : 458;}

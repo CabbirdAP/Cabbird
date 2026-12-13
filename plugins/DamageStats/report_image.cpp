@@ -146,8 +146,6 @@ static TimelineArt PaintTimelinePixels(const Encounter& encounter, const Formati
         });
     }
     // Pack non-overlapping intervals on the same row, keeping each recipient together.
-    struct Band { const BuffRange* data; int y; };
-    std::vector<Band> bands;
     const int begin = page * TimelineArt::pageRows;
     for (const auto& unit : formation.units) {
         if (unit.id.empty()) continue;
@@ -161,7 +159,10 @@ static TimelineArt PaintTimelinePixels(const Encounter& encounter, const Formati
                 ends.erase(ends.begin());
             } else line = result.totalRows++;
             ends.emplace(buff.to, line);
-            if (line >= begin && line < begin + TimelineArt::pageRows) bands.push_back({&buff, line - begin});
+            if (line >= begin && line < begin + TimelineArt::pageRows) {
+                const int left = x(buff.from);
+                result.bandRows[line - begin].push_back({&buff, left, std::max(left + 1, x(buff.to))});
+            }
         }
     }
     result.rows = std::clamp(result.totalRows - begin, 0, TimelineArt::pageRows);
@@ -172,13 +173,15 @@ static TimelineArt PaintTimelinePixels(const Encounter& encounter, const Formati
             const auto value = group->find(id);
             return value != group->end() && value->is_string() ? value->get<std::string>() : std::string{};
         };
-        for (const auto& band : bands) {
+        for (int i = 0; i < result.rows; ++i) for (const auto& band : result.bandRows[i]) {
             const auto& b = *band.data;
-            const int px = x(b.from), py = band.y * row + 1, w = std::max(1, x(b.to) - px);
+            const int px = band.left, py = i * row + 1, w = band.right - px;
             SolidBrush fill(colors[b.group % colors.size()]);
             g.FillRectangle(&fill, px, py, w, row - 2);
             if (w < 15) continue;
-            auto name = lookup("buffs", b.buff_id);
+            const auto known = encounter.buff_names.find(b.buff_id);
+            const auto name = known != encounter.buff_names.end() && !known->second.empty()
+                ? known->second : lookup("buffs", b.buff_id);
             auto label = b.target + "  /  " + (name.empty() ? b.buff_id : name);
             if (b.stacks > 1) label += " ×" + std::to_string(b.stacks);
             const auto effect = lookup("buff_descriptions", b.buff_id);
@@ -421,6 +424,23 @@ void Dashboard(Graphics& g, const Encounter& e, const HistoryLabel& meta, const 
     const auto distinct = composition.distinct;
     const auto& skills = composition.slices;
     if (compact) g.ResetTransform();
+    if (layout.statusHeight) {
+        const auto units=e.unique_units;
+        const std::array<std::string_view,4> titles{labels.events, labels.actions, labels.coverage, labels.attributes};
+        const std::array counts{e.timeline.size(),e.actions.size(),e.buff_ranges.size(),units};
+        const int y=layout.StatusTop(), w=layout.StatusWidth();
+        for (int i=0;i<4;++i) {
+            const int x=40+i*(w+12);
+            const auto color=kPalette[i];
+            Panel(g,x,y,w,76,20);
+            Panel(g,x+14,y+14,5,48,2,color);
+            text(x+30,y+7,w-42,25,compact?15:16,std::string(titles[i]),kMuted,true);
+            text(x+29,y+27,w-76,44,26,Group(counts[i]),color,true,StringAlignmentNear,true);
+            dot(x+w-26,y+40,13,(color&0xffffffu)|0x18000000u);
+            line(x+w-28,y+36,x+w-24,y+40,color,2);
+            line(x+w-24,y+40,x+w-28,y+44,color,2);
+        }
+    }
     if(layout.charts) {
         if (compact) g.TranslateTransform(0,float(layout.trendY));
         Panel(g,40,223,706,263,24);
@@ -882,6 +902,21 @@ void DrawSheet(Graphics& g, const Sheet& sheet) {
         const int valueWidth=width-valueX-35;
         text(valueX,y+(compact?4:8),valueWidth,38,25,row.value,kInk,true,StringAlignmentFar,true);
         text(valueX,y+(compact?35:44),valueWidth,28,16,row.secondary,kMuted,false,StringAlignmentFar);
+        const int pitch=(width-72)/4;
+        for (std::size_t j=0;j<row.readouts.size();++j) {
+            const auto& field=row.readouts[j];
+            const int x=40+int(j%4)*pitch, top=y+sheet.MetricTop()+int(j/4)*60;
+            const int w=pitch-8;
+            Panel(g,x,top,w,52,12,0xfff4f6fa);
+            text(x+11,top+2,w-21,20,14,field.label,kMuted);
+            text(x+11,top+19,w-21,30,compact?17:19,field.value,kInk,true,StringAlignmentNear,true);
+            if (field.fraction>=0.) {
+                const auto color = j==0 ? 0xff1eaa79u : 0xff137ce6u;
+                const int length=int((w-20)*std::clamp(field.fraction,0.,1.));
+                Panel(g,x+10,top+47,w-20,3,1,0xffd8dfeb);
+                if (length>1) Panel(g,x+10,top+47,length,3,1,color);
+            }
+        }
     }
 }
 

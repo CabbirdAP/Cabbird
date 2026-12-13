@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 
@@ -56,6 +57,7 @@ struct Action : Total {
     std::optional<double> mean_interval;
     std::uint64_t on_field{}, off_field{}, unknown_field{};
     bool sampled{};
+    std::optional<double> first_cast, last_cast;
 };
 
 enum class BuffOp { Unknown, Gap, Baseline, Add, Change, Remove };
@@ -85,6 +87,7 @@ struct Timeline {
     BuffOp operation{};
     std::optional<std::uint64_t> stacks;
     bool sampled{};
+    std::optional<double> cast_end;
 };
 
 enum class TimeAnchor { Start, FirstBreak, Clear };
@@ -150,6 +153,9 @@ struct BuildUnit {
     std::uint64_t rarity{};
     bool combined_attributes{};
     std::array<bool, 6> empty_slots{};
+    // Values sampled during combat are distinct from the build's base stats.
+    std::vector<std::pair<std::string, std::int64_t>> observed_attributes;
+    std::optional<double> observed_at;
 };
 
 struct Build {
@@ -225,6 +231,8 @@ struct Encounter : Total {
     // settlements belong in the log only. They never add damage or casts.
     std::vector<Timeline> notices;
     std::vector<Build> builds;
+    std::vector<std::pair<std::size_t,std::size_t>> unit_cards;
+    std::size_t unique_units{};
     std::vector<Buff> buffs;
     std::map<std::string, std::string> buff_names;
     std::vector<BuffRange> buff_ranges;
@@ -293,6 +301,7 @@ nlohmann::json LoadNames(const std::filesystem::path& assets, std::string_view l
 Result ReadEncounter(const std::filesystem::path& path, Cancelled cancelled = nullptr,
                      const void* user = nullptr, const nlohmann::json* names = nullptr);
 struct Recording;
+Result AnalyzeRecording(const Recording& recording, const nlohmann::json* names = nullptr);
 Error SaveRecording(const Recording& recording, const std::filesystem::path& folder,
                     std::filesystem::path* saved = nullptr, std::string_view recorder = {});
 Error ExportEncounter(const std::filesystem::path& source, const std::filesystem::path& output,
