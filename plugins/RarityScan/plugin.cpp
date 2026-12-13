@@ -206,18 +206,20 @@ constexpr ULONGLONG kEmptyHideMs = 10ull * 60ull * 1000ull;
 constexpr ULONGLONG kBossHideMs = 60ull * 1000ull;
 
 constexpr auto kSpecialType = "Lens.Gameplay.Modules.BigWorld.EMonsterSpecialType";
-// The day of today, as the cache writes it.
-//
-// The rare pets of the map are new every day, and the walk of the map is
-// what tells where they are. The record of the walk is therefore dated: the
-// places of the pets do not change from one day to the next, but which
-// pets are there does.
-std::string Today() {
+constexpr WORD kSpawnResetHour = 4;
+
+// The spawn day starts at 04:00 local time, so earlier observations still
+// belong to the preceding calendar date.
+std::string SpawnDay() {
+    using namespace std::chrono;
     SYSTEMTIME time{};
     ::GetLocalTime(&time);
+    auto date = year{time.wYear} / month{time.wMonth} / day{time.wDay};
+    if (time.wHour < kSpawnResetHour) date = sys_days{date} - days{1};
     char buffer[16]{};
-    std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d",
-        time.wYear, time.wMonth, time.wDay);
+    std::snprintf(buffer, sizeof(buffer), "%04d-%02u-%02u",
+        static_cast<int>(date.year()), static_cast<unsigned>(date.month()),
+        static_cast<unsigned>(date.day()));
     return buffer;
 }
 
@@ -6067,7 +6069,7 @@ std::string CompletionOf(Context& c, const Target& target, bool wasTaken) {
     bool cacheIsToday{};
     {
         std::scoped_lock lock(c.cacheDayMutex_);
-        cacheIsToday = c.cacheDay_ == Today();
+        cacheIsToday = c.cacheDay_ == SpawnDay();
     }
     if ((cacheIsToday && wasTaken) || c.takenIds_.count(target.objectId)) return caught;
     // The group of the pet stands near the player and the game does not have
@@ -7307,7 +7309,7 @@ void ScanStepBody(void* raw) {
                 bool cacheIsToday{};
                 {
                     std::scoped_lock lock(c.cacheDayMutex_);
-                    cacheIsToday = c.cacheDay_ == Today();
+                    cacheIsToday = c.cacheDay_ == SpawnDay();
                 }
                 const auto wasTaken = cacheIsToday &&
                     target.completion == c.text.Text("state.caught", "Caught") &&
@@ -7938,19 +7940,15 @@ void LoadKnown(Context& c) {
     try {
         Json cache = Json::parse(bytes.begin(), bytes.begin() + read);
         if (!cache.is_object()) return;
-        // The day of the record.
+        const auto today = SpawnDay();
+        // Midnight-based caches retain their positions but cannot establish
+        // which spawn day their dynamic observations belong to.
+        const bool cacheIsToday = cache.contains("resetHour") &&
+            cache["resetHour"] == kSpawnResetHour &&
+            cache.contains("day") && cache["day"] == today;
         {
             std::scoped_lock lock(c.cacheDayMutex_);
-            if (cache.contains("day") && cache["day"].is_string())
-                c.cacheDay_ = cache["day"].get<std::string>();
-            // A record without a day is a record of today: it was written
-            // before the day was written into it.
-            if (c.cacheDay_.empty()) c.cacheDay_ = Today();
-        }
-        bool cacheIsToday{};
-        {
-            std::scoped_lock lock(c.cacheDayMutex_);
-            cacheIsToday = c.cacheDay_ == Today();
+            c.cacheDay_ = today;
         }
         // The members of the groups the walk has reached.
         //
@@ -8018,8 +8016,7 @@ void LoadKnown(Context& c) {
                         if (found == packaged->second.end() && cached.memberIndex < 0 && index < packaged->second.size())
                             found = packaged->second.begin() + index;
                         if (found == packaged->second.end()) continue;
-                        if (cached.memberIndex >= 0) found->memberIndex = cached.memberIndex;
-                        if (!cacheIsToday) continue;
+                        if (!cacheIsToday || cached.configId != found->configId) continue;
                         found->rarity = cached.rarity;
                         found->colorfulId = cached.colorfulId;
                         found->caught = cached.caught;
@@ -8051,12 +8048,7 @@ void LoadKnown(Context& c) {
         // The groups the walk has come to. The answer is about the day the
         // walk was made: the rare pets are new every day, so a group that
         // held nothing then may hold one now.
-        std::string recordDay;
-    {
-        std::scoped_lock lock(c.cacheDayMutex_);
-        recordDay = c.cacheDay_;
-    }
-    if (recordDay == Today() && cache.contains("visited") && cache["visited"].is_array()) {
+        if (cacheIsToday && cache.contains("visited") && cache["visited"].is_array()) {
             const auto& list = cache["visited"];
             for (std::size_t number = 0; number < list.size(); ++number) {
                 if (!list[number].is_string()) continue;
@@ -8187,7 +8179,11 @@ std::string BuildCache(Context& c) {
     Json cache = Json::object();
     // The day of the record. The places of the pets do not change from one
     // day to the next, but which pets are there does.
-    cache["day"] = Today();
+    {
+        std::scoped_lock lock(c.cacheDayMutex_);
+        cache["day"] = c.cacheDay_;
+    }
+    cache["resetHour"] = kSpawnResetHour;
     Json pets = Json::object();
     const auto caughtText = c.text.Text("state.caught", "Caught");
     for (const auto& entry : c.known_) {
@@ -9335,7 +9331,7 @@ void CABBIRD_CALL Unload(void* raw) noexcept {
 }
 
 bool RefreshCacheDay(Context& c) {
-    const auto today = Today();
+    const auto today = SpawnDay();
     bool changed{};
     {
         std::scoped_lock lock(c.cacheDayMutex_);
@@ -9356,6 +9352,11 @@ bool RefreshCacheDay(Context& c) {
     c.wholeMapRolled_.clear(); c.wholeMapRolls_.clear(); c.sweepRolled_.clear();
     c.targets_.clear(); c.nodeTargets_.clear(); c.groupTargets_.clear();
     c.liveTargets_.clear(); c.aliveTargets_.clear();
+    c.liveFound_.clear();
+    c.alive_.clear();
+    c.aliveRead_ = false;
+    c.aliveTotal_ = 0;
+    c.lastAliveRead_ = {};
     c.wholeMapIndex_ = 0; c.wholeMapDone_ = false;
     c.publishRequested.store(true);
     return true;
