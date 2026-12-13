@@ -34,21 +34,24 @@ std::string Decimal(double value) {
 }
 }
 
-static std::unique_ptr<Gdiplus::Bitmap> SkillBitmap(const ReportIcons& icons, const std::string& id, int size) {
+static std::unique_ptr<Gdiplus::Bitmap> IconBitmap(std::span<const std::uint8_t> bytes, int size, bool portrait = false) {
     using namespace Gdiplus;
-        const auto bytes = icons.Skill(id);
-        if (bytes.empty()) return nullptr;
-        IStream* stream{};
-        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return nullptr;
-        const std::unique_ptr<IStream, void(*)(IStream*)> owner(stream, [](IStream* s) { s->Release(); });
-        if (FAILED(stream->Write(bytes.data(), static_cast<ULONG>(bytes.size()), nullptr)) ||
-            FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr))) return nullptr;
-        Bitmap original(stream);
-        if (original.GetLastStatus() != Ok || original.GetWidth() > 2048 || original.GetHeight() > 2048) return nullptr;
-        auto icon = std::make_unique<Bitmap>(size, size, PixelFormat32bppARGB);
-        Graphics resize(icon.get());
-        resize.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-        if (resize.DrawImage(&original, 0, 0, size, size) != Ok) return nullptr;
+    if (bytes.empty()) return nullptr;
+    IStream* stream{};
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return nullptr;
+    const std::unique_ptr<IStream, void(*)(IStream*)> owner(stream, [](IStream* s) { s->Release(); });
+    if (FAILED(stream->Write(bytes.data(), static_cast<ULONG>(bytes.size()), nullptr)) ||
+        FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr))) return nullptr;
+    Bitmap original(stream);
+    if (original.GetLastStatus() != Ok || original.GetWidth() > 2048 || original.GetHeight() > 2048) return nullptr;
+    auto icon = std::make_unique<Bitmap>(size, size, PixelFormat32bppARGB);
+    Graphics resize(icon.get());
+    resize.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+    if (portrait) {
+        const int w = int(original.GetWidth()), h = int(original.GetHeight()), side = std::min(w,h);
+        if (resize.DrawImage(&original, Rect(0,0,size,size), (w-side)/2, (h-side)/2, side, side, UnitPixel) != Ok)
+            return nullptr;
+    } else if (resize.DrawImage(&original, 0, 0, size, size) != Ok) return nullptr;
     return icon;
 }
 
@@ -96,7 +99,7 @@ static TimelineArt PaintTimelinePixels(const Encounter& encounter, const Formati
         if (id.empty()) return nullptr;
         auto [it, inserted] = decoded.try_emplace(id);
         if (!inserted) return it->second.get();
-        auto icon=SkillBitmap(icons,id,24);
+        auto icon=IconBitmap(icons.Skill(id),24);
         it->second = std::move(icon);
         return it->second.get();
     };
@@ -660,7 +663,7 @@ void Dashboard(Graphics& g, const Encounter& e, const HistoryLabel& meta, const 
             Bitmap* image{};
             if(!d.skill_id.empty()) {
                 auto [entry,fresh]=cache.try_emplace(d.skill_id);
-                if(fresh)entry->second=SkillBitmap(icons,d.skill_id,38);
+                if(fresh)entry->second=IconBitmap(icons.Skill(d.skill_id),38);
                 image=entry->second.get();
             }
             Panel(g,x+21,y+9,46,46,13,image ? 0xff30394f : (color&0xffffffu)|0x19000000u);
@@ -840,6 +843,77 @@ void SheetTrack(Graphics& g, const Sheet& sheet, const SheetRow& row, int y, She
     }
 }
 
+void DrawBuildRow(Graphics& g, const Sheet& sheet, std::size_t i, const auto& text) {
+    const auto& row = sheet.rows[i];
+    const int y = sheet.RowTop(i), width = sheet.Width(), height = sheet.RowHeight(i) - 8;
+    const SheetInk accent = row.companion ? SheetInk{0xff007e72,0xff28bba7} : SheetInk{0xff1662c7,0xff559ef2};
+    const ARGB tint = row.companion ? 0xffdbf6ef : 0xffdeecff;
+    Panel(g,16,y+2,width-32,height,23);
+    const auto state = g.Save();
+    GraphicsPath card;
+    RoundRectPath(card,16,y+2,width-32,height,23);
+    g.SetClip(&card,CombineModeIntersect);
+    LinearGradientBrush wash(Rect(16,y+2,width-32,sheet.MetricTop()),
+        Color(row.companion ? 0xffedfaf7 : 0xffeef5ff), Color(0xffffffff),90.f);
+    g.FillRectangle(&wash,16,y+2,width-32,sheet.MetricTop());
+
+    constexpr int avatar = 76;
+    GraphicsPath frame;
+    RoundRectPath(frame,40,y+16,avatar,avatar,21);
+    SolidBrush backing(tint);
+    g.FillPath(&backing,&frame);
+    if (auto portrait = IconBitmap(row.portrait,avatar,true)) {
+        g.SetClip(&frame,CombineModeIntersect);
+        g.DrawImage(portrait.get(),40,y+16,avatar,avatar);
+    } else {
+        text(40,y+15,avatar,avatar,26,Group(sheet.offset+i+1),accent.ink,true,StringAlignmentCenter,true);
+    }
+    g.Restore(state);
+    Pen outline(Color(0x15112944),1.f);
+    g.DrawPath(&outline,&frame);
+
+    const int left=135, right=width-40, titleRight=sheet.compact ? right-174 : sheet.TrackLeft()-24;
+    text(left,y+9,titleRight-left,39,26,row.title,kInk,true);
+    int playerX=left;
+    if (!row.badge.empty()) {
+        const int badgeWidth=std::clamp(21+int(Wide(row.badge).size()-1)*14,62,124);
+        Panel(g,left,y+48,badgeWidth,26,13,tint);
+        text(left,y+47,badgeWidth,27,15,row.badge,accent.ink,true,StringAlignmentCenter);
+        playerX+=badgeWidth+10;
+    }
+    text(playerX,y+46,titleRight-playerX,29,17,row.subtitle,kMuted);
+    const int valueX=sheet.compact ? titleRight+10 : sheet.TrackRight()+18;
+    text(valueX,y+11,right-valueX,36,24,row.value,kInk,true,StringAlignmentFar,true);
+    text(valueX,y+46,right-valueX,29,17,row.secondary,accent.ink,true,StringAlignmentFar);
+    text(sheet.TrackLeft(),y+(sheet.compact?75:15),sheet.TrackRight()-sheet.TrackLeft(),28,
+         16,row.note,kMuted);
+    if (row.chart==SheetChart::Moment) SheetTrack(g,sheet,row,y+sheet.TrackY(),accent);
+
+    for (const auto& [start,label] : row.groups) {
+        if (start>=row.readouts.size()) break;
+        const int top=y+int(sheet.ReadoutPos(i,start).second)-48-Sheet::groupHeight;
+        Panel(g,42,top+8,4,17,2,accent.tint);
+        text(56,top,right-56,32,17,label,kInk,true);
+    }
+    const int cellWidth=sheet.ReadoutPitch()-8;
+    for (std::size_t j=0;j<row.readouts.size();++j) {
+        const auto& field=row.readouts[j];
+        const auto [gx,gy]=sheet.ReadoutPos(i,j);
+        const int x=int(gx)-10, top=y+int(gy)-48;
+        const bool gauge=field.fraction>=0.;
+        const ARGB color=j==0 ? 0xff078363 : 0xff1867c0;
+        Panel(g,x,top,cellWidth,56,13,gauge ? (j==0 ? 0xffeaf8f2 : 0xffedf5ff) : 0xfff4f6fa);
+        text(x+11,top+2,cellWidth-22,22,15,field.label,gauge ? color : kMuted);
+        const bool numeric=field.value.find_first_not_of("0123456789., +-%/")==std::string::npos;
+        text(x+11,top+(gauge?18:21),cellWidth-22,31,20,field.value,kInk,true,StringAlignmentNear,numeric);
+        if (gauge) {
+            const int length=int((cellWidth-20)*std::clamp(field.fraction,0.,1.));
+            Panel(g,x+10,top+47,cellWidth-20,3,1,0xffd8dfeb);
+            if (length>1) Panel(g,x+10,top+47,length,3,1,color);
+        }
+    }
+}
+
 void DrawSheet(Graphics& g, const Sheet& sheet) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
@@ -884,6 +958,10 @@ void DrawSheet(Graphics& g, const Sheet& sheet) {
     text(metricX+16,42,width-metricX-48,46,31,sheet.metric,0xffffffff,true,StringAlignmentNear,true);
 
     for (std::size_t i=0;i<sheet.rows.size();++i) {
+        if (sheet.section==8) {
+            DrawBuildRow(g,sheet,i,text);
+            continue;
+        }
         const auto& row=sheet.rows[i];
         const auto ordinal=sheet.offset+i+1;
         const int y=sheet.Top()+static_cast<int>(i)*sheet.RowHeight();

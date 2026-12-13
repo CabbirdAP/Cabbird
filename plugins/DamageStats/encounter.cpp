@@ -331,15 +331,14 @@ void ReadGear(BuildUnit& unit, const Json& row, const Json& modules, const Json&
     std::stable_sort(unit.equipment.begin(), unit.equipment.end(), [](const auto& a, const auto& b) { return a.slot < b.slot; });
 }
 
-BuildUnit ReadBuildUnit(const Json& slot, std::size_t index, bool companion, const Json& catalog) {
-    const auto& row = Field(slot, companion ? "kibo" : "character");
+BuildUnit ReadBuildUnit(const Json& row, std::size_t index, bool companion, const Json& names) {
+    const auto& catalog = Field(names, "build_rules");
     BuildUnit unit;
     unit.slot = index;
     unit.companion = companion;
-    unit.id = Text(slot, companion ? "kibo_id" : "character_id");
     if (companion) unit.name = Text(row, "name");
-    unit.config_id = companion ? First(row, {"config_id", "pet_id"}) : First(row, {"conf_id", "hero_conf_id", "hero_id"});
-    unit.level = companion ? First(row, {"lv", "level"}) : First(row, {"hero_lv", "hero_level", "lv"});
+    unit.config_id = companion ? First(row, {"config_id", "pet_id"}) : First(row, {"conf_id", "hero_conf_id", "hero_id", "config_id"});
+    unit.level = companion ? First(row, {"lv", "level"}) : First(row, {"hero_lv", "hero_level", "lv", "level"});
     unit.rank = companion ? Text(row, "rank") : First(row, {"hero_rank", "rank"});
     unit.attunement = companion ? std::string{} : Text(row, "hero_grade");
     const auto& modules = Field(row, "attribute_modules");
@@ -384,6 +383,19 @@ BuildUnit ReadBuildUnit(const Json& slot, std::size_t index, bool companion, con
         if (unit.skills.empty()) for (auto& level : Values(Field(row, "system_skill_levels")))
             unit.skills.push_back({{}, {}, std::move(level), static_cast<std::uint32_t>(unit.skills.size() + 1)});
         ReadGear(unit, row, modules, catalog);
+    }
+    for (auto& gene : unit.genes) {
+        if (gene.name.empty()) gene.name = Text(Field(names, "genes"), gene.id);
+        if (gene.name.empty()) gene.name = Text(Field(names, "skill"), gene.id);
+        gene.rarity = Number(Field(catalog, "gene_rarity"), gene.id).value_or(0);
+    }
+    for (auto& skill : unit.skills)
+        if (skill.name.empty()) skill.name = Text(Field(names, "skill"), skill.id);
+    for (auto& gift : unit.gifts)
+        if (auto title = Text(Field(names, "gifts"), gift); !title.empty()) gift = std::move(title);
+    for (auto& item : unit.equipment) {
+        if (!item.slot && item.name.empty()) item.name = Text(Field(names, "essence"), item.id);
+        for (auto& skill : item.skills) skill.name = Text(Field(names, "skill"), skill.id);
     }
     return unit;
 }
@@ -683,6 +695,67 @@ bool LogOnly(std::string_view kind) {
            kind == "zero_hit" || kind == "action_echo" || kind == "stop_echo";
 }
 
+void AttachBuildCombat(Encounter& result, const Json& actors) {
+    if (result.builds.empty()) return;
+    using Identity = std::tuple<std::string, bool, std::string>;
+    std::map<Identity, BuildCombat> totals;
+    // A legacy source ID may represent both a hero and a pet. Match each
+    // action by its skill, and leave conflicting attributions unresolved.
+    using ActionKey = std::pair<std::string_view, std::string_view>;
+    std::map<ActionKey, const Timeline*> sources;
+    for (const auto& event : result.timeline) {
+        if ((event.kind != "action" && event.kind != "hit") || event.preparation ||
+            (event.kind == "hit" && !event.amount.value_or(0))) continue;
+        const auto [it, inserted] = sources.emplace(ActionKey{event.source_id, event.skill_id}, &event);
+        if (!inserted && it->second && (it->second->player != event.player ||
+            it->second->actor_kind != event.actor_kind)) it->second = nullptr;
+    }
+    for (std::size_t i = 0; i < result.actions.size(); ++i) {
+        const auto& action = result.actions[i];
+        const auto it = sources.find({action.source_id, action.skill_id});
+        if (it == sources.end() || !it->second || action.player.empty() || action.source_id.empty()) continue;
+        const auto& kind = it->second->actor_kind;
+        if (kind != "hero" && kind != "pet") continue;
+        auto& total = totals[{action.player, kind == "pet", action.source_id}];
+        total.damage += action.damage;
+        total.hits += action.hits;
+        total.actions += action.executions;
+        if (!action.skill_id.empty() && action.skill_id != "0") ++total.skills;
+        total.action_indices.push_back(i);
+    }
+    std::map<Identity, std::set<std::string_view>> effects;
+    for (std::size_t i = 0; i < result.buffs.size(); ++i) {
+        const auto& buff = result.buffs[i];
+        const auto kind = Text(Field(actors, buff.target_id), "kind");
+        const auto player = Owner(actors, buff.target_id);
+        if (player.empty() || (kind != "hero" && kind != "pet")) continue;
+        const Identity key{player, kind == "pet", buff.target_id};
+        auto& total = totals[key];
+        if (effects[key].insert(buff.id).second) ++total.buffs;
+        total.buff_indices.push_back(i);
+    }
+    // Early observed rosters did not save actor IDs. Only a unique match
+    // within the same player and unit kind is safe to link by name.
+    std::map<Identity, std::string> byName;
+    if (result.local_observation) for (const auto& [id, actor] : actors.items()) {
+        const auto kind = Text(actor, "kind");
+        if (kind != "hero" && kind != "pet") continue;
+        const auto canonical = CanonicalUnit(actors, id);
+        const Identity key{Owner(actors, id), kind == "pet", Actor(actors, canonical, id)};
+        const auto [it, inserted] = byName.emplace(key, canonical);
+        if (!inserted && it->second != canonical) it->second.clear();
+    }
+    for (auto& build : result.builds) for (auto& unit : build.units) {
+        auto id = CanonicalUnit(actors, unit.id);
+        if (build.observed_units && unit.id.empty() && !unit.name.empty()) {
+            const auto found = byName.find({build.player_id, unit.companion, unit.name});
+            if (found != byName.end()) id = found->second;
+        }
+        const auto it = totals.find({build.player_id, unit.companion, id});
+        if (it != totals.end()) unit.combat = it->second;
+    }
+}
+
 Encounter Analyze(const Reader& reader, const Json& manifest, const std::string& events,
                   const std::string& builds, const Json& names) {
     Encounter result;
@@ -768,11 +841,9 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
                 for (const auto& item : observed) {
                     const auto kind = Text(item, "kind");
                     if (kind != "hero" && kind != "pet") continue;
-                    auto& unit = snapshot.units.emplace_back();
-                    unit.companion = kind == "pet";
+                    auto& unit = snapshot.units.emplace_back(ReadBuildUnit(item, 0, kind == "pet", names));
+                    unit.id = Text(item, "actor_id");
                     unit.name = Text(item, "name");
-                    unit.config_id = Text(item, "config_id");
-                    unit.level = Text(item, "level");
                     if (unit.name.empty()) unit.name = Text(Field(names, kind), unit.config_id);
                     const auto& attributes = Field(item, "attributes");
                     if (attributes.is_array()) for (const auto& attr : attributes) {
@@ -791,10 +862,11 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
             std::set<std::string> ids;
             const auto count = (std::min)(slots.size(), formation.units.size() / 2);
             for (std::size_t i = 0; i < count * 2; ++i) {
-                const auto& rules = Field(names, "build_rules");
                 const auto& slot = slots[i / 2];
-                auto prepared = ReadBuildUnit(slot, i / 2, i % 2 != 0, rules);
-                const auto& record = Field(slot, prepared.companion ? "kibo" : "character");
+                const bool pet = i % 2 != 0;
+                const auto& record = Field(slot, pet ? "kibo" : "character");
+                auto prepared = ReadBuildUnit(record, i / 2, pet, names);
+                prepared.id = Text(slot, pet ? "kibo_id" : "character_id");
                 if (prepared.id == "0" && record.empty()) continue;
                 const auto kind = prepared.companion ? "pet" : "hero";
                 auto id = CanonicalUnit(actors, prepared.id);
@@ -803,19 +875,6 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
                 const auto resolved_name = prepared.name;
                 if (prepared.name.empty()) prepared.name = Text(slot, prepared.companion ? "kibo_name" : "character_name");
                 if (!prepared.companion && prepared.name.empty()) prepared.name = Text(record, "name");
-                for (auto& gene : prepared.genes) {
-                    if (gene.name.empty()) gene.name = Text(Field(names, "genes"), gene.id);
-                    if (gene.name.empty()) gene.name = Text(Field(names, "skill"), gene.id);
-                    gene.rarity = Number(Field(rules, "gene_rarity"), gene.id).value_or(0);
-                }
-                for (auto& skill : prepared.skills)
-                    if (skill.name.empty()) skill.name = Text(Field(names, "skill"), skill.id);
-                for (auto& gift : prepared.gifts)
-                    if (auto title = Text(Field(names, "gifts"), gift); !title.empty()) gift = std::move(title);
-                for (auto& item : prepared.equipment) {
-                    if (!item.slot && item.name.empty()) item.name = Text(Field(names, "essence"), item.id);
-                    for (auto& skill : item.skills) skill.name = Text(Field(names, "skill"), skill.id);
-                }
                 auto& unit = formation.units[i];
                 unit.name = prepared.name;
                 if (record.is_object() || (!prepared.id.empty() && prepared.id != "0") || !prepared.name.empty())
@@ -1196,6 +1255,7 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
             result.builds.push_back(std::move(build));
         }
     }
+    AttachBuildCombat(result, actors);
     // Observed rosters are cumulative. A pet joining does not imply a new
     // sample of its owner's combat stats. Keep the original snapshot time.
     using UnitKey=std::tuple<std::string_view,bool,std::string_view,std::string_view,std::string_view>;
@@ -1755,7 +1815,9 @@ static Archive RecordingArchive(const Recording& recording) {
         auto& roster = seen[actor.player];
         auto& description = roster[actor];
         description = {{"kind", actor.kind == SourceKind::Pet ? "pet" : "hero"},
-                         {"name", actor.name}, {"config_id", item.config}, {"level", item.level}};
+                       {"name", actor.name}, {"config_id", item.config}, {"level", item.level}};
+        if (const auto found = units.find({actor.player, actor.name, actor.kind, 0}); found != units.end())
+            description["actor_id"] = found->second;
         for (const auto& [key, value] : item.attributes)
             description["attributes"].push_back({{"key", key}, {"value", value}});
         auto build = Json::object();

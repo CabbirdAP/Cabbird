@@ -139,6 +139,11 @@ struct BuildGear {
     bool inferred_level{}, inferred_grade{};
 };
 
+struct BuildCombat {
+    std::uint64_t damage{}, hits{}, skills{}, buffs{}, actions{};
+    std::vector<std::size_t> action_indices, buff_indices;
+};
+
 struct BuildUnit {
     std::size_t slot{};
     bool companion{};
@@ -156,6 +161,7 @@ struct BuildUnit {
     // Values sampled during combat are distinct from the build's base stats.
     std::vector<std::pair<std::string, std::int64_t>> observed_attributes;
     std::optional<double> observed_at;
+    std::optional<BuildCombat> combat;
 };
 
 struct Build {

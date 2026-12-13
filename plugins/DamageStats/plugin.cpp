@@ -2200,7 +2200,8 @@ void EquipmentStrip(Context& c, const std::string& table, const damage_stats::Bu
     c.ui->end_table(c.ui->user);
 }
 
-std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::BuildUnit& unit) {
+std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::BuildUnit& unit,
+        std::vector<std::pair<std::size_t,std::string>>* groups=nullptr) {
     std::vector<damage_stats::Readout> fields;
     if (!unit.observed_attributes.empty()) {
         const auto value = [&](std::string_view key) -> std::optional<std::int64_t> {
@@ -2217,18 +2218,133 @@ std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::
         };
         gauge(AttributeName(c,5),"hp","max_hp");
         gauge(T(c,"report.sp","Energy"),"sp","max_sp");
-        for (auto [key,id] : {std::pair{"attack",1},{"defense",3},{"crit_bp",7},{"crit_dmg_bp",8},
-                             {"bonus_bp",21},{"reduction_bp",22}}) {
-            if (auto n=value(key)) fields.push_back({AttributeName(c,id),
-                id < 7 ? std::to_string(*n) : Number(double(*n)/100.)+"%"});
+        using damage_stats::StatGroup;
+        auto current=StatGroup::Base;
+        if (groups) groups->emplace_back(0,T(c,"snapshot.base","Combat attributes"));
+        for (const auto& stat:damage_stats::combatFields) {
+            const auto n=value(stat.key);
+            const auto old=stat.labelId==7 && !n ? value("crit_bp") : std::nullopt;
+            if (!n && !old) continue;
+            if (groups && stat.group!=current) {
+                current=stat.group;
+                auto label=current==StatGroup::Advanced ? T(c,"snapshot.advanced","Break, penetration and cooldowns") :
+                    current==StatGroup::Recovery ? T(c,"snapshot.recovery","Healing and energy") :
+                    T(c,"snapshot.elements","Elemental damage bonuses");
+                if (groups->back().first==fields.size()) groups->back().second=std::move(label);
+                else groups->emplace_back(fields.size(),std::move(label));
+            }
+            // Version 0.3.0 stored CRI with an extra factor of 10,000.
+            auto formatted=old ? Number(double(*old)/1000000.)+"%" :
+                stat.ratio ? Number(double(*n)/100.)+"%" : std::to_string(*n);
+            fields.push_back({AttributeName(c,stat.labelId),std::move(formatted)});
         }
+        if (groups && fields.empty()) groups->clear();
     } else {
         for (const auto& a : unit.attributes) {
             if (a.raw) continue;
+            if (groups && fields.empty()) groups->emplace_back(0,unit.combined_attributes ?
+                T(c,"build.combined","Combined attributes") : T(c,"build.total_attributes","Total attributes"));
             fields.push_back({AttributeName(c,a.id),Number(a.percent ? a.value*100 : a.value)+(a.percent?"%":"")});
         }
     }
     return fields;
+}
+
+std::string Grouped(std::uint64_t n);
+
+void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage_stats::Build& b,
+                      const damage_stats::BuildUnit& unit, damage_stats::SheetRow& out) {
+    out.companion=unit.companion;
+    out.badge=unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero");
+    const auto portrait=c.icons.Portrait(unit.companion,unit.config_id,unit.elements);
+    out.portrait.assign(portrait.begin(),portrait.end());
+    out.subtitle=b.player;
+    if (!unit.elements.empty()) out.subtitle+="  ·  "+BuildElements(c,unit);
+    if (unit.rarity) out.subtitle+="  ·  "+std::to_string(unit.rarity)+"★";
+    if (!unit.level.empty()) out.secondary=T(c,"build.level","Level")+" "+unit.level;
+    auto& cells=out.readouts;
+    cells=UnitReadouts(c,unit,&out.groups);
+    if (cells.empty()) out.note=T(c,"report.no_stats","No unit attributes recorded for this fight");
+
+    const auto section=[&](std::string name,auto fill) {
+        const auto start=cells.size();
+        fill();
+        if (cells.size()!=start) out.groups.emplace_back(start,std::move(name));
+    };
+    const auto field=[&](std::string name,std::string value) {
+        if (!value.empty()) cells.push_back({std::move(name),std::move(value)});
+    };
+    const auto attributes=[&](const auto& stats) {
+        for (const auto& a:stats) {
+            if (a.raw) continue;
+            field(AttributeName(c,a.id),Number(a.percent ? a.value*100 : a.value)+(a.percent?"%":""));
+        }
+    };
+    const auto skills=[&](const auto& entries) {
+        for (const auto& item:entries) {
+            auto value=item.level.empty() ? std::string{} : T(c,"build.level","Level")+" "+item.level;
+            if (item.rarity) value+="  "+std::to_string(item.rarity)+"★";
+            if (value.empty()) field(T(c,"column.skill","Skill"),SkillName(item));
+            else field(SkillName(item),std::move(value));
+        }
+    };
+    section(T(c,"snapshot.progress","Progression"),[&] {
+        field(T(c,"build.rank","Ascension rank"),unit.rank);
+        field(T(c,"build.attunement","Attunement"),unit.attunement);
+        for (const auto& gift:unit.gifts) if (gift!="0") field(T(c,"build.gifts","Star Gifts"),gift);
+        for (const auto& talent:unit.talents) if (talent!="0") field(T(c,"build.talents","Innate talents"),talent);
+    });
+    if (!unit.skills.empty()) section(T(c,"build.skills","Skills"),[&]{skills(unit.skills);});
+    if (!unit.genes.empty()) section(T(c,"build.genes","Genes"),[&]{skills(unit.genes);});
+    for (const auto& item:unit.equipment) {
+        auto name=GearSlot(c,item.slot);
+        if (!item.name.empty()) name+="  ·  "+item.name;
+        if (!item.main.empty()) name+="  ·  "+GearSource(c,item);
+        section(std::move(name),[&] {
+            field(T(c,"build.level","Level"),GearValue(c,item.level,item.inferred_level));
+            field(T(c,"build.rank","Ascension rank"),item.rank);
+            field(GearGrade(c,item.slot),GearValue(c,item.grade,item.inferred_grade));
+            if (item.rarity) field(T(c,"build.rarity","Rarity"),std::to_string(item.rarity)+"★");
+            attributes(item.main);
+            skills(item.skills);
+        });
+        if (!item.bonus.empty()) section(GearSlot(c,item.slot)+"  ·  "+T(c,"build.bonus_attributes","Bonus attributes"),
+            [&]{attributes(item.bonus);});
+    }
+    if (!unit.set_bonus.empty()) section(T(c,"build.set_bonus","Set bonus"),[&]{attributes(unit.set_bonus);});
+    if (unit.combat) {
+        const auto& combat=*unit.combat;
+        section(T(c,"snapshot.results","Battle contribution"),[&] {
+            field(c.labels.damage,Grouped(combat.damage));
+            field(c.labels.hits,Grouped(combat.hits));
+            field(T(c,"snapshot.skill_count","Distinct skills"),Grouped(combat.skills));
+            field(T(c,"snapshot.effect_count","Distinct effects"),Grouped(combat.buffs));
+            if (combat.actions) field(T(c,"actions.executions","Executions"),Grouped(combat.actions));
+            if (e.damage) field(c.labels.share,Number(100.*combat.damage/e.damage)+"%");
+            if (e.seconds && *e.seconds>0) field(c.labels.dps,Number(combat.damage / *e.seconds));
+        });
+        section(T(c,"snapshot.skills","Combat skills and damage"),[&] {
+            std::map<std::string_view,std::size_t> byName;
+            for (auto i:combat.action_indices) ++byName[e.actions[i].skill];
+            for (auto i:combat.action_indices) {
+                const auto& a=e.actions[i];
+                auto label=a.skill.empty()?a.skill_id:a.skill;
+                if (!a.skill.empty() && byName[a.skill]>1) {
+                    if (a.first_cast) label+="  ·  "+Number(*a.first_cast)+" s";
+                    else label+="  ·  #"+a.skill_id;
+                }
+                field(std::move(label),Grouped(a.damage)+"   ·   "+c.labels.hits+" "+Grouped(a.hits));
+            }
+        });
+        section(T(c,"snapshot.effects","Effects received and uptime"),[&] {
+            for (auto i:combat.buff_indices) {
+                const auto& effect=e.buffs[i];
+                auto name=effect.name.empty()?BuffName(c,effect.id):effect.name;
+                if (!effect.source.empty() && effect.source_id!=effect.target_id) name+="  ·  "+effect.source;
+                field(std::move(name),Number(effect.percent)+"%   ·   "+Number(effect.seconds)+" s");
+            }
+        });
+    }
 }
 
 void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false) {
@@ -2536,22 +2652,23 @@ std::optional<std::size_t> AnimateSheet(Context& c, SheetView& view, float scale
     using damage_stats::SheetChart;
     for (std::size_t i = 0; i < model.rows.size(); ++i) {
         const auto& row = model.rows[i];
-        const float top = float(model.Top() + int(i) * model.RowHeight());
+        const float top = float(model.RowTop(i));
         const float y = top + float(model.TrackY());
-        const bool hover = layer.hover && layer.y >= top && layer.y < top + model.RowHeight() &&
+        const bool hover = layer.hover && layer.y >= top && layer.y < top + model.RowHeight(i) &&
                            layer.x >= 22 && layer.x < model.Width() - 22;
         if (hover) {
-            layer.Line(26,top+12,26,top+model.RowHeight()-12,0xffe37100,4);
+            layer.Line(26,top+12,26,top+model.RowHeight(i)-12,0xffe37100,4);
             if (layer.pressed) clicked = model.offset + i;
         }
         const float pace = std::clamp((elapsed - .043f*float(i)) / .68f, 0.f, 1.f);
         const float t = 1 - (1-pace)*(1-pace)*(1-pace);
         if (t == 1 && !hover) continue;
-        const float pitch=float((model.Width()-72)/4);
+        const float pitch=float(model.ReadoutPitch());
         for (std::size_t j=0;j<row.readouts.size();++j) {
             const auto f=row.readouts[j].fraction;
             if (f<=0) continue;
-            const auto x=50.f+float(j%4)*pitch, cy=top+model.MetricTop()+float(j/4)*60+48.5f;
+            auto [x,cy]=model.ReadoutPos(i,j);
+            cy+=top;
             const auto edge=x+(pitch-28)*float(f);
             if (t<1.f) layer.Line(x+(edge-x)*t,cy,edge,cy,0xffebdfd8,3.f);
             if (hover) layer.Dot(edge,cy,3.f,0xffe88220);
@@ -2611,7 +2728,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
     const auto intervalAt = [&](std::size_t i) -> const damage_stats::BuffRange& {
         return overview ? e.buff_ranges[i] : *c.timeline_ranges[i];
     };
-    const auto perPage = overview ? 5u : 8u;
+    const auto perPage = index==8 ? 2u : overview ? 5u : 8u;
     if (view.overview != overview) {
         DiscardSheet(c,view);
         view.overview = overview;
@@ -2751,10 +2868,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                 out={unit.name.empty()?b.player:unit.name,{},when?seconds(*when):"–",{},
                     b.observed_units ? T(c,"report.snapshot","First observation") : period,
                     SheetChart::Moment,when?ratio(*when):-1.};
-                out.subtitle=b.player+"  ·  "+(unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero"));
-                if (!unit.level.empty()) out.secondary=T(c,"build.level","Level")+" "+unit.level;
-                out.readouts=UnitReadouts(c,unit);
-                if (out.readouts.empty()) out.note=T(c,"report.no_stats","No unit attributes recorded for this fight");
+                PopulateUnitCard(c,e,b,unit,out);
                 break;
             }
             case 9: {
@@ -4040,7 +4154,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.0"),
+          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.1"),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -18,6 +18,10 @@ struct SheetRow {
     double first{}, second{};
     bool start_unknown{}, end_unknown{};
     std::vector<Readout> readouts;
+    std::vector<std::uint8_t> portrait;
+    std::string badge;
+    bool companion{};
+    std::vector<std::pair<std::size_t, std::string>> groups;
     bool operator==(const SheetRow&) const = default;
 };
 struct Sheet {
@@ -29,16 +33,51 @@ struct Sheet {
     bool operator==(const Sheet&) const = default;
     int Width() const { return compact ? 740 : 1120; }
     int Top() const { return 114; }
-    int MetricTop() const { return compact ? 108 : 84; }
+    int MetricTop() const { return section == 8 ? (compact ? 128 : 104) : compact ? 108 : 84; }
+    int ReadoutColumns() const { return section == 8 && compact ? 3 : 4; }
+    int ReadoutPitch() const { return (Width() - 72) / ReadoutColumns(); }
+    static constexpr int groupHeight = 34;
+    // Row-local origin of a gauge. A new group always starts a fresh line.
+    std::pair<float,float> ReadoutPos(std::size_t i, std::size_t j) const {
+        const auto columns = static_cast<std::size_t>(ReadoutColumns());
+        const int step = section == 8 ? 64 : 60;
+        int top = MetricTop();
+        if (section == 8) {
+            std::size_t first{};
+            for (const auto& [start, label] : rows[i].groups) {
+                if (start > j) break;
+                top += int((start - first + columns - 1) / columns) * step + groupHeight;
+                first = start;
+            }
+            j -= first;
+        }
+        return {50.f + int(j % columns) * ReadoutPitch(), top + int(j / columns) * step + 48.5f};
+    }
+    int RowHeight(std::size_t i) const {
+        if (section != 8) return RowHeight();
+        const auto count = rows[i].readouts.size();
+        return count ? int(ReadoutPos(i,count-1).second) + 26 : MetricTop() + 8;
+    }
     int RowHeight() const {
+        if (section == 8) {
+            int largest{};
+            for (std::size_t i=0; i<rows.size(); ++i) largest=std::max(largest, RowHeight(i));
+            return largest;
+        }
         std::size_t cells{};
         for (const auto& row : rows) cells = std::max(cells, row.readouts.size());
         return (compact ? 112 : 90) + 60 * static_cast<int>((cells+3)/4);
     }
-    int Height() const { return Top() + static_cast<int>(rows.size()) * RowHeight() + 22; }
-    int TrackLeft() const { return compact ? 74 : 448; }
-    int TrackRight() const { return compact ? 662 : 846; }
-    int TrackY() const { return compact ? 85 : 57; }
+    int RowTop(std::size_t i) const {
+        if (section != 8) return Top() + int(i) * RowHeight();
+        int top = Top();
+        for (std::size_t n=0; n<i; ++n) top += RowHeight(n);
+        return top;
+    }
+    int Height() const { return RowTop(rows.size()) + 22; }
+    int TrackLeft() const { return section == 8 ? (compact ? 135 : 506) : compact ? 74 : 448; }
+    int TrackRight() const { return section == 8 ? (compact ? 696 : 860) : compact ? 662 : 846; }
+    int TrackY() const { return section == 8 ? (compact ? 111 : 69) : compact ? 85 : 57; }
 };
 std::vector<std::uint8_t> SheetPng(const Sheet&);
 

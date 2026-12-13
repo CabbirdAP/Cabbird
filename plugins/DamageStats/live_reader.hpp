@@ -5,6 +5,48 @@
 
 namespace damage_stats {
 namespace managed = cabbird::plugins::automation;
+// battle_info distinguishes display ratios from combat fractions. CRI and
+// cooldown reductions are already in basis points. Lookup uses enum names,
+// while labelId only selects the existing localized build attribute.
+enum class StatGroup { Base, Advanced, Recovery, Elements };
+struct CombatField {
+    const char* name;
+    const char* key;
+    unsigned labelId;
+    bool ratio, fractional;
+    StatGroup group;
+};
+inline constexpr CombatField combatFields[]{
+    {"ATK", "attack", 1, false, false, StatGroup::Base},
+    {"DEF", "defense", 3, false, false, StatGroup::Base},
+    {"CRI", "crit_rate_bp", 7, true, false, StatGroup::Base},
+    {"CRI_DMG", "crit_dmg_bp", 8, true, true, StatGroup::Base},
+    {"SHOOT_DMGUP", "bonus_bp", 21, true, true, StatGroup::Base},
+    {"SUFFER_DMGDOWN", "reduction_bp", 22, true, true, StatGroup::Base},
+    {"MASTERY", "ex_intensity", 229, false, false, StatGroup::Advanced},
+    {"BREAK_VALUE", "break_value", 230, false, false, StatGroup::Advanced},
+    {"MASTERY_INC", "ex_crit_bp", 231, true, false, StatGroup::Advanced},
+    {"WDM_TAG_HEAVYATTACK", "stagger_bp", 222, true, true, StatGroup::Advanced},
+    {"PERPIERCING", "penetration_bp", 29, true, true, StatGroup::Advanced},
+    {"PIERCING", "penetration", 107, false, false, StatGroup::Advanced},
+    {"CD_SKILL", "skill_cd_bp", 115, true, false, StatGroup::Advanced},
+    {"CD_SKILL_3", "chime_cd_bp", 118, true, false, StatGroup::Advanced},
+    {"SHOOT_HEALUP", "healing_bp", 23, true, true, StatGroup::Recovery},
+    {"SUFFER_HEALUP", "received_bp", 24, true, true, StatGroup::Recovery},
+    {"SPGETUP", "energy_bp", 105, true, true, StatGroup::Recovery},
+    {"SPGETUP_ATK", "attack_energy_bp", 228, true, true, StatGroup::Recovery},
+    {"SPR_SEC", "sp_sec", 110, false, false, StatGroup::Recovery},
+    {"NORMAL_SHOOTDMGUP", "normal_damage_bp", 51, true, true, StatGroup::Elements},
+    {"FIRE_SHOOTDMGUP", "fire_damage_bp", 52, true, true, StatGroup::Elements},
+    {"WIND_SHOOTDMGUP", "wind_damage_bp", 53, true, true, StatGroup::Elements},
+    {"EARTH_SHOOTDMGUP", "earth_damage_bp", 54, true, true, StatGroup::Elements},
+    {"WOOD_SHOOTDMGUP", "wood_damage_bp", 55, true, true, StatGroup::Elements},
+    {"ICE_SHOOTDMGUP", "ice_damage_bp", 56, true, true, StatGroup::Elements},
+    {"WATER_SHOOTDMGUP", "water_damage_bp", 57, true, true, StatGroup::Elements},
+    {"ELEC_SHOOTDMGUP", "elec_damage_bp", 58, true, true, StatGroup::Elements},
+    {"LIGHT_SHOOTDMGUP", "light_damage_bp", 59, true, true, StatGroup::Elements},
+    {"DARK_SHOOTDMGUP", "dark_damage_bp", 60, true, true, StatGroup::Elements},
+};
 class LiveReader {
     using Runtime = managed::Runtime;
     using Object = managed::Object;
@@ -97,13 +139,8 @@ class LiveReader {
             stat("sp", "get_sp");
             stat("max_sp", "get_maxSp");
             constexpr auto type = "Lens.Gameplay.Modules.BigWorld.EBattlePropertyType";
-            struct Property { const char* name; const char* key; bool ratio; };
-            static constexpr Property fields[]{
-                {"ATK", "attack", false}, {"DEF", "defense", false},
-                {"CRI", "crit_bp", true}, {"CRI_DMG", "crit_dmg_bp", true},
-                {"SHOOT_DMGUP", "bonus_bp", true}, {"SUFFER_DMGDOWN", "reduction_bp", true}
-            };
-            for (const auto& field : fields) {
+            values.reserve(4+std::size(combatFields));
+            for (const auto& field : combatFields) try {
                 auto id = m.StaticField<int>(r, type, field.name, type);
                 void* select[]{&id};
                 Root attr(r, m.Invoke(r, m.Member(r, alive.get(), "GetBattlePropertyData",
@@ -115,8 +152,8 @@ class LiveReader {
                 auto value = m.Value<float>(r, alive.get(), "GetBattlePropertyCurrentValue", "System.Single",
                     {"System.Int32","System.Boolean","System.Collections.Generic.List<System.Int32>"}, args);
                 if (!std::isfinite(value) || std::abs(value) > 1e12f) continue;
-                values.emplace_back(field.key, std::llround(value * (ratio ? 10000. : 1.)));
-            }
+                values.emplace_back(field.key, std::llround(value * (field.fractional ? 10000. : 1.)));
+            } catch (const std::exception&) { ++sampleErrors; }
         } catch (const std::exception&) { ++sampleErrors; }
         return values;
     }
