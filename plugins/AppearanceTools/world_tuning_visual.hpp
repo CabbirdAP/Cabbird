@@ -2,7 +2,7 @@
 // receive a private read environment; the shared HeroStore and HeroData stay real.
 namespace visual_tuning {
 const void *started{}, *evaluate{};
-bool installed{};
+bool installed{}, polling{};
 ULONGLONG next_poll{};
 std::string last_error;
 
@@ -19,12 +19,16 @@ if not enabled then
         end
     end
     for instance, original in pairs(state.instances) do
-        original(instance)
-        if instance.heroGuid then state.realGrades[instance.heroGuid] = instance.heroStar end
+        pcall(function()
+            original(instance)
+            if instance.heroGuid then state.realGrades[instance.heroGuid] = instance.heroStar end
+        end)
     end
     for instance, detail in pairs(state.details) do
-        detail.options.heroStar = state.realGrades[detail.options.heroGuid] or detail.options.heroStar
-        detail.original(instance, detail.options)
+        pcall(function()
+            detail.options.heroStar = state.realGrades[detail.options.heroGuid] or detail.options.heroStar
+            detail.original(instance, detail.options)
+        end)
     end
     rawset(_G, key, nil)
     return
@@ -108,7 +112,7 @@ local function installDetail(class)
     -- use the cosmetic grade to invoke a real upgrade or reward operation.
     patch(class, "preOpen", function(original)
         return function(self, options, ...)
-            if not state.enabled then return original(self, options, ...) end
+            if not state.enabled or type(options) ~= "table" then return original(self, options, ...) end
             local preview = {}
             for name, value in pairs(options) do preview[name] = value end
             local realOptions = {}
@@ -142,8 +146,16 @@ local function inspect(cache)
     end
 end
 -- Modules are loaded on demand. Inspect caches without requiring/opening pages.
-inspect(package.loaded)
-inspect(package.pageLoaded)
+state.poll = function()
+    inspect(package.loaded)
+    inspect(package.pageLoaded)
+end
+state.poll()
+)lua";
+constexpr std::string_view kPollScript = R"lua(
+local state = rawget(_G, "__cabbird_appearance_grade_visual_v1")
+assert(state and type(state.poll) == "function", "Grade UI poll is unavailable")
+state.poll()
 )lua";
 
 void Bind() {
@@ -155,16 +167,22 @@ bool Ready() { return started && evaluate; }
 bool Apply(bool enabled, std::string& error) {
     if (!enabled && !installed) return true;
     if (!Ready()) { error = "Grade UI Lua metadata is unavailable"; return false; }
-    if (!True(started, nullptr, error)) { if (error.empty()) error = "Grade UI Lua VM has not started"; return false; }
-    const std::string script = std::string("local enabled = ") + (enabled ? "true\n" : "false\n") + std::string(kPresenterScript);
+    if (!True(started, nullptr, error)) {
+        if (!error.empty()) return false;
+        installed = polling = false;
+        if (!enabled) return true; // A stopped VM owns no live presenter patches.
+        error = "Grade UI Lua VM has not started"; return false;
+    }
+    const std::string script = enabled && polling ? std::string(kPollScript) :
+        std::string("local enabled = ") + (enabled ? "true\n" : "false\n") + std::string(kPresenterScript);
     auto* managed = api->string_new_len(script.data(), static_cast<unsigned>(script.size()));
     if (!managed) { error = "Grade UI script allocation failed"; return false; }
     ManagedRoot root(*api, managed); void* args[]{managed};
     // Keep cleanup enabled even if a chunk fails after installing some methods.
     installed = true;
     Call(evaluate, nullptr, args, error);
-    if (!error.empty()) return false;
-    installed = enabled; return true;
+    if (!error.empty()) { polling = false; return false; }
+    installed = polling = enabled; return true;
 }
 bool Set(bool enabled, std::string& error) {
     if (!Apply(enabled, error)) { last_error = error; return false; }
@@ -178,6 +196,6 @@ void Tick() {
 }
 bool Stop(std::string& error) {
     if (!Apply(false, error)) return false;
-    started = evaluate = nullptr; next_poll = 0; last_error.clear(); return true;
+    started = evaluate = nullptr; polling = false; next_poll = 0; last_error.clear(); return true;
 }
 } // namespace visual_tuning

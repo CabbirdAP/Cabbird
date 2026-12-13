@@ -6,6 +6,12 @@ ManagedObject* ListItem(ManagedObject* list, std::uint32_t index, std::string_vi
     void* args[]{&index};
     return Call(Method(api->object_get_class(list), "get_Item", {"System.Int32"}, shape), list, args, error);
 }
+bool TalentInteger(ManagedObject* boxed, std::uint32_t& value, std::string& error) {
+    if (!error.empty()) return false;
+    if (Integer(boxed, value)) return true;
+    error = "Hero talent configuration did not return an integer";
+    return false;
+}
 template<class F> bool RankRows(std::uint32_t config, F&& visit, std::string& error) {
     void* args[]{&config}; auto* rows = Call(t.rank_rows, nullptr, args, error);
     if (!rows || !error.empty()) return false;
@@ -14,10 +20,9 @@ template<class F> bool RankRows(std::uint32_t config, F&& visit, std::string& er
         auto* row = virtual_heroes::Get(pair, "Value", "Azur.Gameplay.Table.TDTalentRank", error);
         if (!row || !error.empty()) return false;
         ManagedRoot row_root(*api, row); std::uint32_t rank{}, level{};
-        Integer(Call(t.rank_value, row, nullptr, error), rank);
-        if (!error.empty()) return false;
-        Integer(Call(t.rank_limit, row, nullptr, error), level);
-        return error.empty() && visit(row, rank, level);
+        if (!TalentInteger(Call(t.rank_value, row, nullptr, error), rank, error) ||
+            !TalentInteger(Call(t.rank_limit, row, nullptr, error), level, error)) return false;
+        return visit(row, rank, level);
     }, error);
 }
 bool RankLimit(std::uint32_t config, std::uint32_t level, std::uint32_t current, std::uint32_t& result, std::string& error) {
@@ -43,8 +48,8 @@ bool FullRankRunes(std::uint32_t config, std::uint32_t rank, Root& runes, std::s
         // The list describes slots, so repeated rune IDs and their order matter.
         // Copy it privately; never mutate table data or the server equipment list.
         for (std::uint32_t i = 0; i < count && error.empty(); ++i) {
-            std::uint32_t id{}; Integer(ListItem(items, i, "System.Int32", error), id);
-            if (!error.empty()) return false;
+            std::uint32_t id{};
+            if (!TalentInteger(ListItem(items, i, "System.Int32", error), id, error)) return false;
             void* args[]{&id}; Call(add, Value(runes), args, error);
         }
         found = true;
@@ -66,8 +71,8 @@ using SkillBonuses = std::unordered_map<std::uint32_t, std::int32_t>;
 bool RuneBonuses(ManagedObject* runes, SkillBonuses& bonuses, std::string& error) {
     const auto count = ListCount(runes, error);
     for (std::uint32_t i = 0; i < count && error.empty(); ++i) {
-        std::uint32_t id{}; Integer(ListItem(runes, i, "System.Int32", error), id);
-        if (!error.empty()) return false;
+        std::uint32_t id{};
+        if (!TalentInteger(ListItem(runes, i, "System.Int32", error), id, error)) return false;
         if (!id) continue;
         bool warn = false; void* args[]{&id, &warn}; auto* rune = Call(t.rune_table, nullptr, args, error);
         if (!rune || !error.empty()) return false;
@@ -78,9 +83,9 @@ bool RuneBonuses(ManagedObject* runes, SkillBonuses& bonuses, std::string& error
         for (std::uint32_t j = 0; j < skill_count && error.empty(); ++j) {
             auto* pair = ListItem(skills, j, "@ref", error); if (!pair || !error.empty()) return false;
             ManagedRoot pair_root(*api, pair); std::uint32_t type{}, amount{};
-            Integer(ListItem(pair, 0, "System.Int32", error), type);
-            if (!error.empty()) return false;
-            Integer(ListItem(pair, 1, "System.Int32", error), amount);
+            if (ListCount(pair, error) < 2) { if (error.empty()) error = "Hero talent skill bonus pair is incomplete"; return false; }
+            if (!TalentInteger(ListItem(pair, 0, "System.Int32", error), type, error) ||
+                !TalentInteger(ListItem(pair, 1, "System.Int32", error), amount, error)) return false;
             bonuses[type] += static_cast<std::int32_t>(amount);
         }
     }
@@ -111,8 +116,8 @@ bool TalentSkills(Record& r, std::uint32_t config, std::uint32_t rank, ManagedOb
     const auto* add = Method(api->object_get_class(source), "Add", {"System.Int32"}, "System.Void");
     const auto count = ListCount(source, error);
     for (std::uint32_t i = 0; i < count && error.empty(); ++i) {
-        std::uint32_t level{}; Integer(ListItem(source, i, "System.Int32", error), level);
-        if (!error.empty()) return false;
+        std::uint32_t level{};
+        if (!TalentInteger(ListItem(source, i, "System.Int32", error), level, error)) return false;
         auto effective = (std::max)(1, static_cast<std::int32_t>(level) + after[i] - before[i]);
         void* args[]{&effective}; Call(add, Value(systems), args, error);
     }

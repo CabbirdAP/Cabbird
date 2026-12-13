@@ -106,6 +106,7 @@ void Capture(Record& r) {
         (void)guid;
         if (Value(trial.attribute_source) != hero) continue;
         auto* dependent = Value(trial.object);
+        if (!dependent) continue;
         api->field_set_value(dependent, t.hero_modules, Read(hero, t.hero_modules));
         if (auto* local = Find(dependent)) {
             local->original_combat = Keep(Value(r.original_combat)); local->original_display = Keep(Value(r.original_display));
@@ -140,10 +141,11 @@ void BeforePopulate(Record& r) {
     if (Read(hero, t.display) == Value(r.applied_display)) api->field_set_value(hero, t.display, Value(r.original_display));
     else r.original_display = Keep(Read(hero, t.display));
     r.overlaid = false;
+    r.dirty = true;
 }
 void PopulateHook(MethodHook& hook, Populate original, ManagedObject* hero, ManagedObject* data, const void* method) {
     const auto passthrough = [&] { if (original) original(hero, data, method); };
-    if (!api || !api->RunHook(hook, [&] {
+    if (!hook.MatchesMethod(method) || !api || !api->RunHook(hook, [&] {
         CallbackLease lease;
         if (!api->IsGameThread()) { passthrough(); return; }
         if (auto* r = Find(hero)) BeforePopulate(*r);
@@ -190,13 +192,15 @@ bool PropertyDelta(ManagedObject* properties, int sign, Deltas& delta, std::stri
         return true;
     }, error);
 }
-bool LevelDelta(std::uint32_t config, std::uint32_t from, std::uint32_t to, std::uint32_t rank, Deltas& delta, std::string& error, std::uint32_t source_config = 0) {
+bool LevelDelta(std::uint32_t config, std::uint32_t from, std::uint32_t to, std::uint32_t rank, Deltas& delta, std::string& error,
+                std::uint32_t source_config, std::uint32_t source_rank) {
     if (!source_config) source_config = config;
-    if (from == to && source_config == config) return true;
+    if (from == to && source_rank == rank && source_config == config) return true;
     for (int sign : {-1, 1}) {
         auto level = sign < 0 ? from : to;
         auto current_config = sign < 0 ? source_config : config;
-        void* args[]{&current_config, &level, &rank}; auto* properties = Call(t.properties, nullptr, args, error);
+        auto current_rank = sign < 0 ? source_rank : rank;
+        void* args[]{&current_config, &level, &current_rank}; auto* properties = Call(t.properties, nullptr, args, error);
         if (!properties || !error.empty()) return false;
         if (!PropertyDelta(properties, sign, delta, error)) return false;
     }
@@ -300,6 +304,7 @@ bool SyncEntity(Record& r, std::uint32_t level, ManagedObject* combat, ManagedOb
     if (virtual_heroes::Id(data, "level", error) != level) { void* level_args[]{&level}; Call(t.set_level, data, level_args, error); }
     const bool changed_entity = entity != Value(r.entity);
     if (changed_entity || combat != Value(r.synced_combat) || r.dirty) {
+        if (!combat) { error = "Hero combat attributes are unavailable"; return false; }
         auto id = virtual_heroes::Id(data, "entityId", error);
         // ToList, rather than reinitializing the entity, preserves live actions,
         // skill levels, current HP and the dynamic buff/effect state.
@@ -344,6 +349,7 @@ bool Update(Record& r, std::string& error) {
         const auto trial = virtual_heroes::created.find(Read64(hero, sb.hero_guid));
         if (trial != virtual_heroes::created.end()) {
             auto* source = Value(trial->second.attribute_source);
+            if (!source) { error = "Trial hero attribute source is unavailable"; return false; }
             source_config = Read32(source, sb.hero_config);
             if (auto* baseline = Find(source)) {
                 source_level = baseline->level; source_rank = baseline->rank; source_runes = Value(baseline->original_runes);
@@ -351,7 +357,7 @@ bool Update(Record& r, std::string& error) {
                 source_level = Read32(source, sb.hero_stats[0]); source_rank = Read32(source, sb.hero_stats[1]); source_runes = Read(source, t.runes);
             }
         }
-        if (hero_max_level && !LevelDelta(config, source_level, level, rank, delta, error, source_config)) return false;
+        if ((hero_max_level || hero_max_rank) && !LevelDelta(config, source_level, level, rank, delta, error, source_config, source_rank)) return false;
         Root runes = Keep(Value(r.original_runes)), systems = Keep(Value(r.original_systems)), skills = Keep(Value(r.original_skills));
         if (hero_max_rank) {
             if (!FullRankRunes(config, rank, runes, error)) return false;
@@ -384,10 +390,13 @@ bool Update(Record& r, std::string& error) {
 bool HasChanges() { return !records.empty(); }
 bool Tick(std::string& error) {
     if (!hero_max_level && !hero_max_rank) {
+        std::string first_error;
+        for (auto& r : records) BeforePopulate(*r);
         for (auto& r : records) {
-            BeforePopulate(*r);
-            if (!SyncEntity(*r, r->level, Value(r->original_combat), Value(r->original_skills), error)) return false;
+            std::string detail;
+            if (!SyncEntity(*r, r->level, Value(r->original_combat), Value(r->original_skills), detail) && first_error.empty()) first_error = detail;
         }
+        if (!first_error.empty()) { error = first_error; return false; }
         records.clear(); return true;
     }
     if (!base_hook.Healthy() || !attr_hook.Healthy()) {
@@ -425,8 +434,20 @@ bool Tick(std::string& error) {
     return true;
 }
 bool Stop(std::string& error) {
-    if (!Tick(error)) return false;
-    if (!base_hook.Remove(error) || !attr_hook.Remove(error)) return false;
-    t = {}; original_base = original_attr = nullptr; return true;
+    std::string first_error;
+    for (auto& r : records) BeforePopulate(*r);
+    for (auto& r : records) {
+        std::string detail;
+        if (!SyncEntity(*r, r->level, Value(r->original_combat), Value(r->original_skills), detail) && first_error.empty()) first_error = detail;
+    }
+    records.clear();
+    std::string base_error, attr_error;
+    const bool base_removed = base_hook.Remove(base_error);
+    const bool attr_removed = attr_hook.Remove(attr_error);
+    if (first_error.empty()) first_error = !base_removed ? base_error : attr_error;
+    // A failed drain still owns callbacks, so retain their bindings for Stop's retry.
+    if (base_removed && attr_removed) { t = {}; original_base = original_attr = nullptr; }
+    error = first_error;
+    return base_removed && attr_removed && error.empty();
 }
 } // namespace local_tuning

@@ -2085,9 +2085,19 @@ bool Set(std::string_view key, double value, std::string& error) {
     if (key == "heroMaxTuning") return visual_tuning::Set(value != 0, error);
     if (key == "heroMaxLevel" || key == "heroMaxRank") {
         if (value != 0 && !local_tuning::Install(error)) return false;
-        (key == "heroMaxLevel" ? hero_max_level : hero_max_rank) = value != 0;
+        auto& flag = key == "heroMaxLevel" ? hero_max_level : hero_max_rank;
+        const bool previous = flag;
+        flag = value != 0;
         next_tuning_tick = 0;
-        if (!ApplyTuning(error)) { tuning_error = error; return false; }
+        if (!ApplyTuning(error)) {
+            flag = previous;
+            const auto failure = error;
+            std::string restore_error;
+            ApplyTuning(restore_error); // Undo any records committed before another record failed.
+            error = failure;
+            if (!restore_error.empty()) error += "; restore: " + restore_error;
+            tuning_error = error; return false;
+        }
         tuning_error.clear(); return true;
     }
     if (key == "unlockHeroSkins" || key == "unlockPetSkins") {
@@ -2202,8 +2212,10 @@ bool Stop(std::string& error) {
     if (!api) return true;
     if (!Game(error)) return false;
     hero_max_level = hero_max_rank = hero_max_tuning = false;
-    if (!visual_tuning::Stop(error)) return false;
-    if (!local_tuning::Stop(error)) return false;
+    std::string growth_error, detail;
+    if (!visual_tuning::Stop(detail)) growth_error = detail;
+    detail.clear();
+    if (!local_tuning::Stop(detail) && growth_error.empty()) growth_error = detail;
     virtual_heroes::options.enabled = false;
     if ((virtual_heroes::store_root || !virtual_heroes::created.empty()) && (!virtual_heroes::RestoreFormations(error) || !virtual_heroes::Restore(error))) return false;
     hero_enabled.store(false, std::memory_order_release);
@@ -2224,6 +2236,7 @@ bool Stop(std::string& error) {
         !pet_normal_hook.Remove(error) || !pet_trial_hook.Remove(error)) return false;
     for (auto& hook : skill_hooks) if (!hook.Remove(error)) return false;
     if (!virtual_heroes::formation_hook.Remove(error)) return false;
+    if (!growth_error.empty()) { error = growth_error; return false; }
     // All owned records are restored and callbacks drained above. A busy or
     // mounted formation may retain its game-owned model until its next normal
     // rebuild; that cosmetic redraw intent must not retain a plugin generation.

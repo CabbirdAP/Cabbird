@@ -366,6 +366,8 @@ void PrepareSceneReader() {
     ManagedRoot cache_root(*api, cache);
     constexpr std::string_view table_name = "home_dorm_scene"; // Game data key.
     auto *key = api->string_new_len(table_name.data(), static_cast<unsigned>(table_name.size()));
+    if (!key)
+        Fail("Dorm table key allocation failed");
     ManagedRoot key_root(*api, key);
     Obj *reader{};
     auto *cache_class = api->object_get_class(cache);
@@ -378,9 +380,9 @@ void PrepareSceneReader() {
         Fail("Dorm table manager is unavailable");
     ManagedRoot manager_root(*api, manager);
     auto *stream = Read<Obj *>(manager, b.table_stream);
+    ManagedRoot stream_root(*api, stream);
     if (!DormMemoryStream(stream))
         Fail("Dorm table memory stream is unavailable");
-    ManagedRoot stream_root(*api, stream);
     const int offset = Int(Call(b.table_offset, nullptr, {key, nullptr}));
     if (offset <= 0)
         Fail("Dorm scene table is absent from the loaded table index");
