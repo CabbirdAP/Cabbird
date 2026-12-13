@@ -405,11 +405,23 @@ private:
     }
 
     void TickHatch(Runtime& r) {
-        const auto [sent, collected] = hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
+        const auto [sent, collected, cancelled, missingCard] =
+            hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
         local_.hatched += static_cast<std::uint64_t>(sent);
         local_.collected += static_cast<std::uint64_t>(collected);
         if (sent > 0) Note(F("workshop.log.hatch_sent", "Queued {0} eggs", {std::to_string(sent)}));
         if (collected > 0) Note(F("workshop.log.hatch_collected", "Collected {0} hatches", {std::to_string(collected)}));
+        if (cancelled > 0)
+            Note(F("workshop.log.hatch_cancelled", "Detected {0} manually canceled eggs. They will not be queued again this run",
+                {std::to_string(cancelled)}));
+        if (missingCard) {
+            hatching_ = false;
+            Note(missingCard->empty()
+                ? T("workshop.log.hatch_card_unset", "Hatching stopped. Select a default capture card and start again")
+                : F("workshop.log.hatch_card_short", "Hatching stopped. No {0} in the bag. Change the capture card and start again",
+                    {*missingCard}));
+            return;
+        }
         if (!local_.stakes.empty()) {
             hatchHome_ = {true, false};
         } else if (!WaitForHome(hatchHome_)) {
@@ -506,7 +518,7 @@ private:
         switch (command.kind) {
         case Kind::StartHatch:
             hatchRun_ = settingsSeen_ = command.settings;
-            hatchery_.Reset();
+            hatchery_.Begin(r);
             nextTick_ = {};
             hatching_ = true;
             hatchHome_ = {command.resumed, false};

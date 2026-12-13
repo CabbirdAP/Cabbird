@@ -143,9 +143,25 @@ inline std::vector<Object*> PageList(Runtime& r, Object* module, std::int32_t bu
 // ------------------------------------------------------------------------------------------------
 // Hatching
 
+struct HatchResult {
+    int sent{}, collected{}, cancelled{};
+    std::optional<std::string> missingCard;
+};
+
 class Hatchery {
 public:
-    void Reset() { pending_.reset(); refused_.clear(); collecting_.clear(); }
+    void Reset() {
+        pending_.reset();
+        refused_.clear();
+        observedQueued_.clear();
+        cancelled_.clear();
+        collecting_.clear();
+    }
+    void Begin(Runtime& r) {
+        Reset();
+        for (const auto& egg : Eggs(r, PetStore(r)))
+            if (egg.stake != 0) observedQueued_.insert(egg.guid);
+    }
 
     std::vector<Stake> Stakes(Runtime& r) {
         std::vector<Stake> result;
@@ -164,7 +180,7 @@ public:
 
     std::vector<EggKind> Kinds(Runtime& r) {
         std::map<int, int> free;
-        for (const auto& egg : Eggs(r))
+        for (const auto& egg : Eggs(r, PetStore(r)))
             if (egg.free) ++free[egg.kind];
         std::vector<EggKind> result;
         for (const auto& [kind, count] : free) result.push_back({kind, count, EggName(r, kind)});
@@ -172,11 +188,11 @@ public:
     }
 
     // kinds: egg kinds to hatch, in priority order. Returns the eggs queued and hatches collected.
-    std::pair<int, int> Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait) {
+    HatchResult Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait) {
         auto* module = Products(r, Store(r));
         const auto now = ServerNow(r);
         const auto stakes = Find(r);
-        int collected{}, sent{};
+        HatchResult result;
         if (collect) {
             for (const auto& stake : stakes)
                 for (auto* entry : QueueItems(r, stake.data)) {
@@ -189,40 +205,54 @@ public:
                     r.Invoke(r.Method(mill::ProductModule, "ReqProductFinishByPGuidList", "System.Void",
                         {"System.UInt32", "System.UInt32[]", "System.Action<System.Int32,Protocal.Cs.SCProductFinish>"}),
                         module, {&building, UIntArray(r, {static_cast<int>(guid)}), nullptr});
-                    ++collected;
+                    ++result.collected;
                 }
         }
-        // One egg at a time, sent once the last one shows on its stake (in the egg list or the stake queue;
-        // the egg list syncs first). An egg still not on the stake after confirmWait was refused.
-        auto eggs = Eggs(r);
+        // Wait for the egg list used for selection to show this exact egg on its stake.
+        auto* petStore = PetStore(r);
+        const auto eggs = Eggs(r, petStore);
+        for (const auto& egg : eggs) {
+            if (egg.stake != 0) observedQueued_.insert(egg.guid);
+            else if (observedQueued_.erase(egg.guid) != 0) {
+                cancelled_.insert(egg.guid);
+                ++result.cancelled;
+            }
+        }
         if (pending_) {
-            const auto stake = std::find_if(stakes.begin(), stakes.end(), [&](const Building& b) { return b.guid == pending_->stake; });
-            const bool queued = (stake != stakes.end() && static_cast<int>(QueueItems(r, stake->data).size()) > pending_->queued) ||
-                std::any_of(eggs.begin(), eggs.end(), [&](const Egg& e) { return e.guid == pending_->egg && e.stake == pending_->stake; });
+            const bool queued = std::any_of(eggs.begin(), eggs.end(), [&](const Egg& e) {
+                return e.guid == pending_->egg && e.stake == pending_->stake;
+            });
             if (queued) pending_.reset();
-            else if (Seconds(pending_->sent) < confirmWait) return {sent, collected};
+            else if (Seconds(pending_->sent) < confirmWait) return result;
             else {
                 refused_.insert(pending_->egg);
                 pending_.reset();
             }
         }
-        if (kinds.empty()) return {sent, collected};
+        if (kinds.empty()) return result;
         const Egg* chosen{};
         for (const auto kind : kinds) {
             for (const auto& egg : eggs)
-                if (egg.kind == kind && egg.free && !refused_.contains(egg.guid)) {
+                if (egg.kind == kind && egg.free && !refused_.contains(egg.guid) && !cancelled_.contains(egg.guid)) {
                     chosen = &egg;
                     break;
                 }
             if (chosen) break;
         }
-        if (!chosen) return {sent, collected};
+        if (!chosen) return result;
         for (const auto& stake : stakes) {
             // Eggs already given to the stake hold a place even before its queue shows them.
             const auto queued = static_cast<int>(QueueItems(r, stake.data).size());
             const auto held = static_cast<int>(std::count_if(eggs.begin(), eggs.end(),
                 [&](const Egg& e) { return e.stake == stake.guid; }));
             if (std::max(queued, held) >= MaxQueue(r, module, stake.id)) continue;
+            const auto card = r.Value<std::uint32_t>(Call(r, petStore, "GetDefaultCatchCardId", "System.UInt32"));
+            if (card == 0 || Have(r, Bag(r), static_cast<std::int32_t>(card)) <= 0) {
+                auto name = card ? ItemName(r, static_cast<int>(card)) : std::string{};
+                if (name.empty() && card != 0) name = std::to_string(card);
+                result.missingCard = std::move(name);
+                return result;
+            }
             auto* manager = r.Invoke(r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_petMgr",
                 "Azur.Gameplay.PlayerModule.PetManager", {}, true));
             native::Require(manager != nullptr, "Kibo manager is not active");
@@ -230,11 +260,11 @@ public:
             auto guid = chosen->guid;
             r.Invoke(r.Method("Azur.Gameplay.PlayerModule.PetManager", "ReqHatchPetEgg", "System.Void",
                 {"System.UInt32", "System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}), manager, {&building, &guid, nullptr});
-            pending_ = Pending{guid, stake.guid, queued, Clock::now()};
-            ++sent;
+            pending_ = Pending{guid, stake.guid, Clock::now()};
+            ++result.sent;
             break;
         }
-        return {sent, collected};
+        return result;
     }
     [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
 
@@ -247,7 +277,6 @@ private:
     };
     struct Pending {
         std::uint32_t egg{}, stake{};
-        int queued{};  // the stake's queue length when the egg was sent
         Clock::time_point sent;
     };
     static double Seconds(Clock::time_point since) { return std::chrono::duration<double>(Clock::now() - since).count(); }
@@ -269,7 +298,7 @@ private:
         const auto finish = r.Read<std::uint32_t>(entry, "finishTime", "System.UInt32");
         return finish > 0 && finish <= now;
     }
-    static std::vector<Egg> Eggs(Runtime& r) {
+    static Object* PetStore(Runtime& r) {
         auto* players = r.Invoke(r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_playerMgr",
             "Azur.Gameplay.PlayerModule.PlayerManager", {}, true));
         native::Require(players != nullptr, "Player manager is not active");
@@ -277,6 +306,9 @@ private:
         native::Require(data != nullptr, "Player data is not active");
         auto* store = Call(r, data, "get_petData", "Lens.Gameplay.UI.PetStore");
         native::Require(store != nullptr, "Kibo store is not active");
+        return store;
+    }
+    static std::vector<Egg> Eggs(Runtime& r, Object* store) {
         const auto normal = r.Enum("Protocal.Cs.PetEggHatchState", "PehsNormal");
         std::vector<Egg> result;
         for (auto* egg : r.Items(Call(r, store, "GetAllEgg",
@@ -300,6 +332,7 @@ private:
 
     std::optional<Pending> pending_;
     std::set<std::uint32_t> refused_;
+    std::set<std::uint32_t> observedQueued_, cancelled_;
     std::map<std::uint64_t, Clock::time_point> collecting_;
 };
 
