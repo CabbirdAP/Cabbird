@@ -887,7 +887,7 @@ void DrawBuildRow(Graphics& g, const Sheet& sheet, std::size_t i, const auto& te
     text(valueX,y+46,right-valueX,29,17,row.secondary,accent.ink,true,StringAlignmentFar);
     text(sheet.TrackLeft(),y+(sheet.compact?75:15),sheet.TrackRight()-sheet.TrackLeft(),28,
          16,row.note,kMuted);
-    if (row.chart==SheetChart::Moment) SheetTrack(g,sheet,row,y+sheet.TrackY(),accent);
+    if (row.chart==SheetChart::Moment || sheet.section==10) SheetTrack(g,sheet,row,y+sheet.TrackY(),accent);
 
     for (const auto& [start,label] : row.groups) {
         if (start>=row.readouts.size()) break;
@@ -945,7 +945,7 @@ void DrawSheet(Graphics& g, const Sheet& sheet) {
         g.DrawString(str.c_str(),-1,&font,RectF(float(x),float(y),float(w),float(h)),&format,&brush);
     };
     const int metricX=width-(compact?238:310);
-    SheetHeaderIcon(g,24,27,sheet.section,palette);
+    SheetHeaderIcon(g,24,27,sheet.UnitSheet() ? 8 : sheet.section,palette);
     const auto page=Group(sheet.offset+1)+"\u2013"+Group(sheet.offset+sheet.rows.size())+" / "+Group(sheet.total);
     const int chipWidth=std::clamp(18+int(page.size())*9,102,compact?160:225);
     const int chipX=metricX-chipWidth-18;
@@ -958,7 +958,7 @@ void DrawSheet(Graphics& g, const Sheet& sheet) {
     text(metricX+16,42,width-metricX-48,46,31,sheet.metric,0xffffffff,true,StringAlignmentNear,true);
 
     for (std::size_t i=0;i<sheet.rows.size();++i) {
-        if (sheet.section==8) {
+        if (sheet.UnitSheet()) {
             DrawBuildRow(g,sheet,i,text);
             continue;
         }
@@ -1047,11 +1047,6 @@ Error SavePng(const Encounter& e, const HistoryLabel& meta, const ReportLabels& 
     struct Shutdown { ULONG_PTR token; ~Shutdown() { GdiplusShutdown(token); } } shutdown{token};
     const ReportLayout layout(e,true);
     int height=layout.Height()+64;
-    // At most one displayed page per chart. Keep the full archive independent
-    // of the image size even for fights with thousands of recorded events.
-    constexpr float pageScale = 1.1f;
-    const auto pageHeight = [=](const Sheet& sheet) { return static_cast<int>(std::ceil(sheet.Height()*pageScale)); };
-    for (const auto& sheet : sections) height += pageHeight(sheet);
     std::vector<TimelineArt> charts;
     if (e.duration > 0 && !e.formations.empty()) {
         std::vector<const Timeline*> events;
@@ -1065,6 +1060,13 @@ Error SavePng(const Encounter& e, const HistoryLabel& meta, const ReportLabels& 
             for (const auto& lane : chart.lanes) if (!lane.empty()) height += chart.laneHeight;
         }
     }
+    // Scale the full set of visible cards together on long three-player reports.
+    int contentHeight{};
+    for (const auto& sheet : sections) contentHeight += sheet.Height();
+    const auto pageScale = contentHeight ? std::min(1.1f, (32000.f-height-sections.size())/contentHeight) : 1.f;
+    if (pageScale<=0.f) return Error::File;
+    const auto pageHeight = [=](const Sheet& sheet) { return static_cast<int>(std::ceil(sheet.Height()*pageScale)); };
+    for (const auto& sheet : sections) height += pageHeight(sheet);
     Bitmap canvas(1280, height, PixelFormat32bppARGB);
     if (canvas.GetLastStatus() != Ok) return Error::File;
     Graphics g(&canvas);

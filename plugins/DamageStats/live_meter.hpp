@@ -242,7 +242,8 @@ public:
             if (prior == previous.effects.end() || prior->second.id != effect.id)
                 observations.push_back({previous.observed ? Observation::Add : Observation::Baseline,
                                         time, actor, instance, effect});
-            else if (prior->second.stacks != effect.stacks)
+            else if (prior->second.stacks != effect.stacks ||
+                     (!effect.from.name.empty() && prior->second.from != effect.from))
                 observations.push_back({Observation::Change, time, actor, instance, effect});
         }
         previous.effects = *effects;

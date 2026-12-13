@@ -33,7 +33,8 @@ struct Sheet {
     bool operator==(const Sheet&) const = default;
     int Width() const { return compact ? 740 : 1120; }
     int Top() const { return 114; }
-    int MetricTop() const { return section == 8 ? (compact ? 128 : 104) : compact ? 108 : 84; }
+    bool UnitSheet() const { return section == 8 || section == 10; }
+    int MetricTop() const { return UnitSheet() ? (compact ? 128 : 104) : compact ? 108 : 84; }
     int ReadoutColumns() const { return section == 8 && compact ? 3 : 4; }
     int ReadoutPitch() const { return (Width() - 72) / ReadoutColumns(); }
     static constexpr int groupHeight = 34;
@@ -54,12 +55,12 @@ struct Sheet {
         return {50.f + int(j % columns) * ReadoutPitch(), top + int(j / columns) * step + 48.5f};
     }
     int RowHeight(std::size_t i) const {
-        if (section != 8) return RowHeight();
+        if (!UnitSheet()) return RowHeight();
         const auto count = rows[i].readouts.size();
         return count ? int(ReadoutPos(i,count-1).second) + 26 : MetricTop() + 8;
     }
     int RowHeight() const {
-        if (section == 8) {
+        if (UnitSheet()) {
             int largest{};
             for (std::size_t i=0; i<rows.size(); ++i) largest=std::max(largest, RowHeight(i));
             return largest;
@@ -69,15 +70,15 @@ struct Sheet {
         return (compact ? 112 : 90) + 60 * static_cast<int>((cells+3)/4);
     }
     int RowTop(std::size_t i) const {
-        if (section != 8) return Top() + int(i) * RowHeight();
+        if (!UnitSheet()) return Top() + int(i) * RowHeight();
         int top = Top();
         for (std::size_t n=0; n<i; ++n) top += RowHeight(n);
         return top;
     }
     int Height() const { return RowTop(rows.size()) + 22; }
-    int TrackLeft() const { return section == 8 ? (compact ? 135 : 506) : compact ? 74 : 448; }
-    int TrackRight() const { return section == 8 ? (compact ? 696 : 860) : compact ? 662 : 846; }
-    int TrackY() const { return section == 8 ? (compact ? 111 : 69) : compact ? 85 : 57; }
+    int TrackLeft() const { return UnitSheet() ? (compact ? 135 : 506) : compact ? 74 : 448; }
+    int TrackRight() const { return UnitSheet() ? (compact ? 696 : 860) : compact ? 662 : 846; }
+    int TrackY() const { return UnitSheet() ? (compact ? 111 : 69) : compact ? 85 : 57; }
 };
 std::vector<std::uint8_t> SheetPng(const Sheet&);
 

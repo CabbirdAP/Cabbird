@@ -156,8 +156,13 @@ struct SheetView {
     bool raw{}, failed{}, overview{}, presented{};
 };
 
+// Each team has three heroes and up to three companions. Keep worker
+// addresses stable and render the lineup without a single giant texture.
+constexpr unsigned kPartyUnits=18, kCardsPerSheet=2;
 struct Context {
-    std::array<SheetView, 10> sheets;
+    std::array<SheetView, 11> sheets;
+    std::array<SheetView, kPartyUnits/kCardsPerSheet-1> moreUnits;
+    bool snapshotHistory{};
     std::vector<const damage_stats::Timeline*> orderedLog;
     std::string activeTab;
     std::optional<EventSelection> event_selection;
@@ -375,6 +380,8 @@ void DiscardSheet(Context& c, SheetView& view) {
 }
 
 void ResetSelection(Context& c) {
+    c.snapshotHistory = false;
+    for (auto& view : c.moreUnits) DiscardSheet(c,view);
     for (auto& view : c.sheets) {
         DiscardSheet(c, view);
         view.page = view.overviewPage = 0;
@@ -680,10 +687,16 @@ void RequestExport(Context& c, const Document& document, bool png = false) {
     // Freeze the displayed pages, including filters and pagination. A subsequent
     // tab change or an expired recording may release their UI textures immediately.
     std::vector<damage_stats::Sheet> sections;
-    if (png) for (const auto& view : c.sheets) {
-        if (!view.presented || !view.work) continue;
+    const auto append = [&](const SheetView& view) {
+        if (!view.presented || !view.work) return;
         sections.push_back(view.work->sheet);
         sections.back().compact = false;
+    };
+    if (png) {
+        append(c.sheets[10]);
+        append(c.sheets[8]);
+        for (const auto& view : c.moreUnits) append(view);
+        for (unsigned i=0; i<10; ++i) if (i!=8) append(c.sheets[i]);
     }
     {
         std::scoped_lock lock(c.mutex);
@@ -1015,7 +1028,7 @@ void PlayerSources(Context& c, const damage_stats::Player& p) {
     ShareCell(c,std::to_string(p.pet),double(p.pet)/p.damage,0xff9cb827);
 }
 
-bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview = false);
+bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview = false, unsigned chunk = 0);
 
 void Players(Context& c, const damage_stats::Encounter& e) {
     if (Button(c, "filter.all", "All players")) {
@@ -1707,13 +1720,14 @@ void Timeline(Context& c, const damage_stats::Encounter& e) {
     // Several effects and hits can share an identical timestamp. A card click
     // carries the selected event itself. Only a time slider uses nearest time.
     if (const auto* exact = std::exchange(c.seekEvent,nullptr)) {
+        c.seekFromOverview=false;
+        c.marked_event=nullptr;
         const auto at = std::find(c.timeline_events.begin(),c.timeline_events.end(),exact);
         if (at != c.timeline_events.end()) {
             c.marked_event = exact;
             const auto i = static_cast<std::size_t>(at - c.timeline_events.begin());
             c.timeline_page = i / kRowsPerPage;
             c.sheets[2].page = i / 8;
-            c.seekFromOverview = false;
         }
     }
     if (end > c.timeline_from && c.ui->slider_float && !c.timeline_events.empty()) {
@@ -2252,13 +2266,23 @@ std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::
 
 std::string Grouped(std::uint64_t n);
 
+std::string CardOwner(const damage_stats::Encounter& e, const damage_stats::Build& b) {
+    // Equal nicknames are legal. Only add an ordinal when the actual names collide.
+    int matches{}, ordinal{};
+    for (const auto& [id,name] : e.participant_names) if (name==b.player) {
+        ++matches;
+        if (id==b.player_id) ordinal=matches;
+    }
+    return matches>1 && ordinal ? b.player+"  ·  "+std::to_string(ordinal) : b.player;
+}
+
 void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage_stats::Build& b,
                       const damage_stats::BuildUnit& unit, damage_stats::SheetRow& out) {
     out.companion=unit.companion;
     out.badge=unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero");
     const auto portrait=c.icons.Portrait(unit.companion,unit.config_id,unit.elements);
     out.portrait.assign(portrait.begin(),portrait.end());
-    out.subtitle=b.player;
+    out.subtitle=CardOwner(e,b);
     if (!unit.elements.empty()) out.subtitle+="  ·  "+BuildElements(c,unit);
     if (unit.rarity) out.subtitle+="  ·  "+std::to_string(unit.rarity)+"★";
     if (!unit.level.empty()) out.secondary=T(c,"build.level","Level")+" "+unit.level;
@@ -2353,7 +2377,13 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
         return;
     }
     auto& view = c.buildWindow;
-    const double begin=overview ? 0. : c.timeline_from, end=overview ? 0. : c.timeline_to;
+    if (!overview && !e.roster_cards.empty()) {
+        if (c.snapshotHistory) {
+            if (Button(c,"snapshot.back","Back to full roster")) c.snapshotHistory=false;
+        } else if (Button(c,"snapshot.history","Browse snapshots by time")) c.snapshotHistory=true;
+    }
+    const bool roster=(overview || !c.snapshotHistory) && !e.roster_cards.empty();
+    const double begin=roster ? 0. : c.timeline_from, end=roster ? 0. : c.timeline_to;
     if (view.from != begin || view.to != end) {
         view.Select(e.builds, begin, end);
         DiscardSheet(c,c.sheets[8]);
@@ -2364,14 +2394,20 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
         return;
     }
     const auto previousBuild = view.Current();
-    const bool allObserved = overview && std::all_of(e.builds.begin(),e.builds.end(),[](const auto& b){return b.observed_units;});
-    if (allObserved && ReportSection(c,e,8,true)) return;
+    if (roster && ReportSection(c,e,10,true)) {
+        const auto start=c.sheets[10].work->sheet.offset;
+        const auto count=std::min<std::size_t>(kPartyUnits,e.roster_cards.size()-start);
+        bool drawn=true;
+        for (unsigned chunk=0; chunk*kCardsPerSheet<count; ++chunk)
+            if (!ReportSection(c,e,8,true,chunk)) drawn=false;
+        if (drawn) return;
+    }
     if (view.players.size() > 1 && Table(c, "build-players", static_cast<int>((std::min)(view.players.size(), std::size_t{3})))) {
         for (std::size_t i = 0; i < view.players.size(); ++i) {
             if (i % 3 == 0) c.ui->table_next_row(c.ui->user);
             c.ui->table_next_column(c.ui->user);
             const auto& latest = e.builds[view.players[i].changes.back()];
-            const auto label = latest.player + "###build-player-" + std::to_string(i);
+            const auto label = CardOwner(e,latest) + "###build-player-" + std::to_string(i);
             if (c.ui->button_enabled(c.ui->user, StringView(label), 0, 0, i != view.selected)) {
                 view.selected = i;
                 c.selectedGear.reset();
@@ -2395,7 +2431,7 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
         c.sheets[8].page = 0;
     }
     const auto& row = e.builds[view.Current()];
-    const bool chart = !allObserved && ReportSection(c,e,8,overview);
+    const bool chart = !roster && ReportSection(c,e,8,false);
     if (chart && row.observed_units) return;
     Text(c, row.player + "    " + (row.seconds ? Time(row.seconds)+" s" : T(c,"build.seen","Observed units")));
     if (row.observed_units) {
@@ -2697,18 +2733,18 @@ std::optional<std::size_t> AnimateSheet(Context& c, SheetView& view, float scale
     return clicked;
 }
 
-bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview) {
+bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview, unsigned chunk) {
     if (!c.textures || !c.scheduler || !c.scheduler->schedule) return false;
     using damage_stats::SheetChart;
     static constexpr std::array tabs{"tab.players","tab.details","tab.timeline","tab.actions","tab.buffs",
-        "timeline.ranges","tab.log","tab.official","tab.builds","tab.compare"};
-    auto& view = c.sheets[index];
+        "timeline.ranges","tab.log","tab.official","tab.builds","tab.compare","snapshot.roster"};
+    auto& view = chunk ? c.moreUnits[chunk-1] : c.sheets[index];
     const auto& buffs = !overview && (c.timeline_from>0 || (c.timeline_to && c.timeline_to<e.duration) ||
         !c.scope.target.empty() || c.buff_filter.selected) ? c.selected_buffs : e.buffs;
     const bool playerOnly = !overview && c.player.has_value();
     std::size_t unitCount{};
     if (index==8) {
-        if (overview) unitCount=e.unit_cards.size();
+        if (overview) unitCount=e.roster_cards.size();
         else unitCount=std::max<std::size_t>(1,e.builds[c.buildWindow.Current()].units.size());
     }
     const std::array counts{e.players.size(),playerOnly ? c.filtered_details.size() : e.details.size(),
@@ -2716,7 +2752,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
         overview ? e.actions.size() : c.filtered_actions.size(),buffs.size(),
         overview ? e.buff_ranges.size() : c.timeline_ranges.size(),
         overview ? e.timeline.size()+e.notices.size() : c.events.size(),
-        e.settlements.size(),unitCount,c.compare_results.rows.size()};
+        e.settlements.size(),unitCount,c.compare_results.rows.size(),e.roster_cards.size()};
     const auto count = counts[index];
     if (!count) return false;
     const auto eventAt = [&](std::size_t i) -> const damage_stats::Timeline& {
@@ -2728,7 +2764,8 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
     const auto intervalAt = [&](std::size_t i) -> const damage_stats::BuffRange& {
         return overview ? e.buff_ranges[i] : *c.timeline_ranges[i];
     };
-    const auto perPage = index==8 ? 2u : overview ? 5u : 8u;
+    const bool continuous=index==8 && overview;
+    const auto perPage = index==10 ? kPartyUnits : index==8 ? kCardsPerSheet : overview ? 5u : 8u;
     if (view.overview != overview) {
         DiscardSheet(c,view);
         view.overview = overview;
@@ -2738,6 +2775,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
         view.page = *view.jumpRow / perPage;
         view.jumpRow.reset();
     }
+    if (continuous) view.page=c.sheets[10].work->sheet.offset/kCardsPerSheet+chunk;
     view.page = (std::min)(view.page, (count-1)/perPage);
     const auto first = view.page*perPage, last = (std::min)(count, first+perPage);
     float width = 1140, height{};
@@ -2775,6 +2813,17 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
         case 5: metric("Buff intervals",period,c.labels.buffs,Grouped(count)); break;
         case 6: metric("Event log",period,T(c,"column.event","Event"),Grouped(count)); break;
         case 7: metric("Official totals",T(c,"official.observed","Observed damage"),c.labels.damage,amount); break;
+        case 10: {
+            const auto pets=std::count_if(e.roster_cards.begin(),e.roster_cards.end(),[&](auto pos) {
+                return e.builds[pos.first].units[pos.second].companion;
+            });
+            model.title=T(c,"snapshot.roster","Full roster");
+            model.context=c.text.Format("snapshot.counts","{0} heroes  ·  {1} Kibo",
+                std::array<std::string_view,2>{std::to_string(count-pets),std::to_string(pets)});
+            model.metricLabel=c.labels.damage;
+            model.metric=amount;
+            break;
+        }
         case 8: metric("Build snapshots",period,T(c,"report.units","Combat units"),Grouped(count)); break;
         case 9: metric("Comparison",T(c,"compare.current","Current damage")+"  /  "+T(c,"compare.other","Compared damage"),
             T(c,"sheet.other","Reference encounter"),c.comparison < c.history.size()?c.history[c.comparison]->meta.date:""); break;
@@ -2855,8 +2904,9 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                     SheetChart::Compare,r.damage.value_or(0)/max,r.observed.value_or(0)/max};
                 break;
             }
+            case 10:
             case 8: {
-                const auto [build,at]=overview ? e.unit_cards[i] : std::pair{c.buildWindow.Current(),i};
+                const auto [build,at]=overview ? e.roster_cards[i] : std::pair{c.buildWindow.Current(),i};
                 const auto& b=e.builds[build];
                 if (b.units.empty()) {
                     out.title=b.player;
@@ -2866,9 +2916,21 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                 const auto& unit=b.units[at];
                 const auto when=b.observed_units ? unit.observed_at : b.seconds;
                 out={unit.name.empty()?b.player:unit.name,{},when?seconds(*when):"–",{},
-                    b.observed_units ? T(c,"report.snapshot","First observation") : period,
+                    b.observed_units ? T(c,"report.snapshot","First observation") : T(c,"tab.builds","Build snapshots"),
                     SheetChart::Moment,when?ratio(*when):-1.};
-                PopulateUnitCard(c,e,b,unit,out);
+                if (index==10) {
+                    out.companion=unit.companion;
+                    out.badge=unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero");
+                    const auto portrait=c.icons.Portrait(unit.companion,unit.config_id,unit.elements);
+                    out.portrait.assign(portrait.begin(),portrait.end());
+                    out.subtitle=CardOwner(e,b);
+                    out.note=when ? out.note+"  "+out.value : "";
+                    if (unit.combat) out.note+=(out.note.empty() ? "" : "   ·   ")+hits(unit.combat->hits);
+                    out.chart=SheetChart::Share;
+                    out.value=unit.combat ? Grouped(unit.combat->damage) : "–";
+                    out.secondary=unit.combat ? pct(unit.combat->damage) : "";
+                    out.first=unit.combat ? share(unit.combat->damage) : 0.;
+                } else PopulateUnitCard(c,e,b,unit,out);
                 break;
             }
             case 9: {
@@ -2951,22 +3013,12 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                     c.settlement=i;
                     c.official_page=i/kRowsPerPage;
                     c.units_page=0;
-                } else if (index==8) {
-                    c.timeline_from=c.timeline_to=0;
-                    auto& window=c.buildWindow;
-                    const auto [build,at]=e.unit_cards[i];
-                    for (std::size_t p=0;p<window.players.size();++p) {
-                        auto& track=window.players[p];
-                        const auto pos=std::find(track.changes.begin(),track.changes.end(),build);
-                        if (pos==track.changes.end()) continue;
-                        window.selected=p;
-                        track.cursor=static_cast<std::size_t>(pos-track.changes.begin());
-                        view.jumpRow=at;
-                        c.selectedGear.reset();
-                        break;
-                    }
+                } else if (index==8 || index==10) {
+                    c.selectedSection="tab.builds";
+                    c.snapshotHistory=false;
+                    c.selectedGear.reset();
                 }
-                if (index!=2 && index!=6 && index!=8) view.jumpRow=i;
+                if (index!=2 && index!=6 && index!=8 && index!=10) view.jumpRow=i;
                 if (index==5 || (index==2 && eventAt(i).seconds)) {
                     c.timeline_seek=float(index==5 ? intervalAt(i).from : *eventAt(i).seconds);
                     c.seekFromOverview=true;
@@ -2997,7 +3049,8 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                 c.selectedSection="tab.log";
             } else if (index==5 || index==6) {
                 const auto when = index==5 ? std::optional<double>(intervalAt(i).from) : eventAt(i).seconds;
-                if (when) {
+                if (when && (index!=6 || std::any_of(e.timeline.begin(),e.timeline.end(),
+                        [&](const auto& entry){ return &entry==&eventAt(i); }))) {
                     if (index==6) c.seekEvent=&eventAt(i);
                     c.timeline_seek=static_cast<float>(*when);
                     c.seekFromOverview=true;
@@ -3011,7 +3064,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
     } else {
         Text(c,work.sheet.title);
     }
-    if (count>perPage) Page(c,view.page,count,std::string("sheet-")+key,perPage);
+    if (!continuous && count>perPage) Page(c,view.page,count,std::string("sheet-")+key,perPage);
     if (overview) view.overviewPage=view.page;
     if (!overview && index!=7 && index!=8) {
         if (count>perPage) c.ui->same_line(c.ui->user,0,-1);
@@ -3298,6 +3351,18 @@ std::string Duration(double seconds) {
     return value;
 }
 
+const damage_stats::LiveRow* LocalRow(const damage_stats::Fight& fight, const std::string& label) {
+    const damage_stats::LiveRow* match{};
+    bool duplicate{};
+    for (const auto& row : fight.rows) {
+        if (row.local) return &row;
+        if (label.empty() || row.name!=label) continue;
+        duplicate |= match!=nullptr;
+        match=&row;
+    }
+    return duplicate ? nullptr : match;
+}
+
 std::string PlayerLabel(Context& c, const damage_stats::LiveRow& row) {
     if (!row.name.empty()) return row.name;
     return row.local ? c.live.selfLabel : T(c, "value.unknown", "Unknown");
@@ -3350,10 +3415,8 @@ void LiveOverlay(Context& c) {
     ui.overlay_viewport_size(ui.user, &width, &height);
     if (width <= 0 || height <= 0) return;
     const auto count = fight ? std::min<std::size_t>(fight->rows.size(), 6) : 0;
-    const auto recent = fight ? std::find_if(fight->rows.begin(), fight->rows.end(), [&](const auto& row) {
-        return (row.local || (!row.name.empty() && row.name == c.live.selfLabel)) && row.latestSkill > 0;
-    }) : std::vector<damage_stats::LiveRow>::const_iterator{};
-    const bool hasRecent = fight && recent != fight->rows.end();
+    const auto* recent = fight ? LocalRow(*fight,c.live.selfLabel) : nullptr;
+    const bool hasRecent = recent && recent->latestSkill > 0;
     const float h = 126 + 28 * static_cast<float>(count) + (hasRecent ? 21 : 0);
     const float scale = std::min({c.zoom, width / 380, height / h});
     const float x = (width - scale * 380) * c.x / 100, y = (height - scale * h) * c.y / 100;
@@ -3621,7 +3684,8 @@ void DrawMeter(Context& c) {
     }
     if (!fight || fight->rows.empty()) return;
     auto selected = std::find_if(fight->rows.begin(), fight->rows.end(), [&](const auto& row) { return row.player == c.livePlayer; });
-    const auto& player = selected == fight->rows.end() ? fight->rows.front() : *selected;
+    const auto* person = selected == fight->rows.end() ? LocalRow(*fight,c.live.selfLabel) : &*selected;
+    const auto& player = person ? *person : fight->rows.front();
     Text(c, T(c, "tab.details", "Damage details") + "  ·  " + PlayerLabel(c, player));
     if (player.latestSkill) {
         c.ui->same_line(c.ui->user, 0, -1);
@@ -3706,8 +3770,8 @@ void DrawHistory(Context& c, bool busy) {
         }
     }
     const auto [first, last] = Page(c, c.history_page, c.matches.size(), "saved-encounters");
-    if (!Table(c, "saved-encounters", 5)) return;
-    Header(c, {{"history.date", "Start time"}, {"history.map", "Map"}, {"column.player", "Player"},
+    if (!Table(c, "saved-encounters", 6)) return;
+    Header(c, {{"history.date", "Start time"}, {"history.map", "Map"}, {"column.damage","Damage"}, {"column.player", "Player"},
                {"history.open", "Open"},{"history.remove","Delete"}});
     const auto open = T(c, "history.open", "Open");
     const auto remove = T(c, "history.remove", "Delete");
@@ -3718,6 +3782,7 @@ void DrawHistory(Context& c, bool busy) {
         c.ui->table_next_row(c.ui->user);
         Cell(c, info.date.empty() ? PathUtf8(file.filename()) : info.date);
         Cell(c, info.map.empty() ? "-" : info.map);
+        Cell(c, info.damage ? Grouped(*info.damage) : "-");
         Cell(c, info.interrupted || (info.partial && !info.local_observation)
             ? info.players + "  " + T(c, "warning.partial", "Incomplete encounter") : info.players);
         c.ui->table_next_column(c.ui->user);
@@ -3890,6 +3955,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         CoverageWarnings(c, e);
         if (!c.ui->begin_tab_bar(c.ui->user, StringView("damage-tabs"), 0)) return;
         for (auto& sheet : c.sheets) sheet.presented = false;
+        for (auto& sheet : c.moreUnits) sheet.presented = false;
         const auto tab = [&](std::string_view key, std::string_view english, auto draw, std::uint32_t flags = 0) {
             if (c.selectedSection == key) {
                 flags = CABBIRD_UI_TAB_ITEM_V1_SET_SELECTED;
@@ -3899,6 +3965,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 if (c.activeTab != key) {
                     c.activeTab = key;
                     for (auto& sheet : c.sheets) sheet.started = {};
+                    for (auto& sheet : c.moreUnits) sheet.started = {};
                 }
                 draw(); c.ui->end_tab_item(c.ui->user);
             }
@@ -4154,7 +4221,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.1"),
+          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.2"),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -238,6 +238,7 @@ struct Encounter : Total {
     std::vector<Timeline> notices;
     std::vector<Build> builds;
     std::vector<std::pair<std::size_t,std::size_t>> unit_cards;
+    std::vector<std::pair<std::size_t,std::size_t>> roster_cards;
     std::size_t unique_units{};
     std::vector<Buff> buffs;
     std::map<std::string, std::string> buff_names;
@@ -287,6 +288,7 @@ struct HistoryLabel {
     bool partial{};
     bool local_observation{}, interrupted{};
     bool can_remove{};
+    std::optional<std::uint64_t> damage;
 };
 std::string NewRecordingId();
 bool IsRecordingId(std::string_view id);

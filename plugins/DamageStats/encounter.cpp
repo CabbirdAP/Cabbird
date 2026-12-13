@@ -734,23 +734,19 @@ void AttachBuildCombat(Encounter& result, const Json& actors) {
         if (effects[key].insert(buff.id).second) ++total.buffs;
         total.buff_indices.push_back(i);
     }
-    // Early observed rosters did not save actor IDs. Only a unique match
-    // within the same player and unit kind is safe to link by name.
-    std::map<Identity, std::string> byName;
-    if (result.local_observation) for (const auto& [id, actor] : actors.items()) {
-        const auto kind = Text(actor, "kind");
-        if (kind != "hero" && kind != "pet") continue;
-        const auto canonical = CanonicalUnit(actors, id);
-        const Identity key{Owner(actors, id), kind == "pet", Actor(actors, canonical, id)};
-        const auto [it, inserted] = byName.emplace(key, canonical);
-        if (!inserted && it->second != canonical) it->second.clear();
+    // An older local recorder could collapse two same-name units into a
+    // single actor ID. Its combined damage does not belong on either card.
+    std::map<Identity, std::string_view> configs;
+    for (const auto& build : result.builds) if (build.observed_units) {
+        for (const auto& unit : build.units) {
+            if (unit.id.empty() || unit.config_id.empty()) continue;
+            const Identity key{build.player_id, unit.companion, unit.id};
+            const auto [it, first] = configs.emplace(key, unit.config_id);
+            if (!first && it->second != unit.config_id) totals.erase(key);
+        }
     }
     for (auto& build : result.builds) for (auto& unit : build.units) {
-        auto id = CanonicalUnit(actors, unit.id);
-        if (build.observed_units && unit.id.empty() && !unit.name.empty()) {
-            const auto found = byName.find({build.player_id, unit.companion, unit.name});
-            if (found != byName.end()) id = found->second;
-        }
+        const auto id = CanonicalUnit(actors, unit.id);
         const auto it = totals.find({build.player_id, unit.companion, id});
         if (it != totals.end()) unit.combat = it->second;
     }
@@ -916,9 +912,10 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
     };
     // Keep every raw snapshot for the range boundary. Compare only the fields
     // used by the archive viewer to distinguish a formation or gear change.
-    std::stable_sort(result.builds.begin(), result.builds.end(), [](const Build& a, const Build& b) {
+    const auto buildOrder = [](const Build& a, const Build& b) {
         return a.player_id != b.player_id ? a.player_id < b.player_id : a.seconds < b.seconds;
-    });
+    };
+    std::stable_sort(result.builds.begin(), result.builds.end(), buildOrder);
     const Build* previous{};
     for (auto& row : result.builds) {
         reader.Check();
@@ -1214,14 +1211,37 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
         std::map<std::string, std::size_t> current;
         std::set<std::string> seen;
         std::map<std::string, Build> identities;
-        std::set<std::pair<std::string, bool>> identified;
+        using Identity = std::tuple<std::string, bool, std::string>;
+        std::set<Identity> identified, unresolved;
+        // Link old snapshots without IDs only to a unique actor of the
+        // same player and unit kind. Display names alone are not identities.
+        std::map<Identity, std::string> byName;
+        for (const auto& [id, actor] : actors.items()) {
+            const auto kind = Text(actor, "kind");
+            if (kind != "hero" && kind != "pet") continue;
+            const auto canonical = CanonicalUnit(actors, id);
+            const Identity key{Owner(actors, id), kind == "pet", Actor(actors, canonical, id)};
+            const auto [it, inserted] = byName.emplace(key, canonical);
+            if (!inserted && it->second != canonical) it->second.clear();
+        }
+        for (auto& build : result.builds) if (build.observed_units) {
+            for (auto& unit : build.units) {
+                const Identity key{build.player_id, unit.companion, unit.name};
+                if (unit.id.empty() && !unit.name.empty()) {
+                    if (const auto it = byName.find(key); it != byName.end()) unit.id = it->second;
+                }
+                if (unit.id.empty()) unresolved.insert(key);
+                else identified.emplace(build.player_id, unit.companion, unit.id);
+            }
+        }
         const auto addUnit = [&](const std::string& player, const std::string& id,
                                  const std::string& name, const std::string& kind) {
-            if (player.empty() || id.empty()) return;
+            if (player.empty() || player == "0" || id.empty() || id == "0") return;
             // Older recordings have no snapshots. Show only confirmed identities,
             // without attributing a level, stats or a snapshot time to them.
-            if (result.builds.empty() && (kind == "hero" || kind == "pet") &&
-                identified.emplace(id, kind == "pet").second) {
+            if ((kind == "hero" || kind == "pet") &&
+                !unresolved.contains({player, kind == "pet", name}) &&
+                identified.emplace(player, kind == "pet", id).second) {
                 auto& unit = identities[player].units.emplace_back();
                 unit.id = id;
                 unit.name = name;
@@ -1239,7 +1259,9 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
             slot.name = name.empty() ? id : name;
         };
         for (const auto& event : result.timeline) {
-            if (event.kind == "hit") addUnit(event.player, event.source_id, event.source, event.actor_kind);
+            if (event.kind == "hit" || event.kind == "action" || event.kind == "action_stop" ||
+                event.kind == "release" || event.kind == "swap")
+                addUnit(event.player, event.source_id, event.source, event.actor_kind);
         }
         for (const auto& buff : result.buffs) {
             for (const auto& id : {buff.target_id, buff.source_id}) {
@@ -1248,35 +1270,72 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
                 if (kind == "hero" || kind == "pet") addUnit(Owner(actors, id), id, Actor(actors, id), kind);
             }
         }
+        // An observed unit can have a snapshot but no casts or hits. Old
+        // archives with no actor ID need a local lane key, never a guessed ID.
+        std::map<std::pair<Identity, std::string>, std::string> snapshotLanes;
+        for (const auto& build : result.builds) if (build.observed_units) {
+            for (const auto& unit : build.units) {
+                auto id = unit.id;
+                if (id.empty()) {
+                    const Identity key{build.player_id, unit.companion, unit.name};
+                    if (byName.contains(key) || (unit.config_id.empty() && unit.name.empty())) continue;
+                    auto& lane = snapshotLanes[{key, unit.config_id}];
+                    if (lane.empty()) lane = "snapshot:" + std::to_string(snapshotLanes.size());
+                    id = lane;
+                }
+                addUnit(build.player_id, id, unit.name, {});
+            }
+        }
         for (auto& [player, build] : identities) {
             build.player_id = player;
             build.player = player_name(player);
             build.observed_units = true;
             result.builds.push_back(std::move(build));
         }
+        if (!identities.empty()) std::stable_sort(result.builds.begin(), result.builds.end(), buildOrder);
     }
     AttachBuildCombat(result, actors);
     // Observed rosters are cumulative. A pet joining does not imply a new
     // sample of its owner's combat stats. Keep the original snapshot time.
     using UnitKey=std::tuple<std::string_view,bool,std::string_view,std::string_view,std::string_view>;
-    std::map<UnitKey,const BuildUnit*> latestUnit;
+    std::map<UnitKey, std::size_t> latestUnit;
     for (std::size_t i=0;i<result.builds.size();++i) {
         auto& build=result.builds[i];
         for (std::size_t j=0;j<build.units.size();++j) {
             auto& unit=build.units[j];
-            auto& prior=latestUnit[{build.player_id,unit.companion,unit.id,unit.config_id,unit.name}];
+            const UnitKey key{build.player_id,unit.companion,unit.id,unit.config_id,unit.name};
+            const auto [it, first] = latestUnit.try_emplace(key, result.roster_cards.size());
+            if (first) result.roster_cards.emplace_back(i,j);
+            auto& card = result.roster_cards[it->second];
             if (build.observed_units) {
-                if (prior && prior->level==unit.level && prior->observed_attributes==unit.observed_attributes) {
-                    unit.observed_at=prior->observed_at;
+                const auto& prior = result.builds[card.first].units[card.second];
+                if (!first && prior.level==unit.level && prior.observed_attributes==unit.observed_attributes) {
+                    unit.observed_at=prior.observed_at;
                     continue;
                 }
                 unit.observed_at=build.seconds;
             }
-            prior=&unit;
+            card = {i,j};
             if (!build.same_as_previous) result.unit_cards.emplace_back(i,j);
         }
     }
     result.unique_units=latestUnit.size();
+    // Group each player's latest cards by first appearance in the fight.
+    // Snapshot-only units retain their relative observation order at the end.
+    std::map<std::string_view, std::size_t> appearance;
+    for (const auto& event : result.timeline) {
+        if (!event.source_id.empty()) appearance.try_emplace(event.source_id, appearance.size());
+        if (event.kind == "buff" || event.kind == "buff_baseline")
+            appearance.try_emplace(event.target_id, appearance.size());
+    }
+    const auto rosterOrder = [&](const auto& card) {
+        const auto& build = result.builds[card.first];
+        const auto it = appearance.find(build.units[card.second].id);
+        return std::pair<std::string_view, std::size_t>{build.player_id,
+            it == appearance.end() ? appearance.size() : it->second};
+    };
+    std::stable_sort(result.roster_cards.begin(), result.roster_cards.end(),
+        [&](const auto& a, const auto& b) { return rosterOrder(a) < rosterOrder(b); });
     std::map<std::string, UnitTrack*> tracks;
     for (auto& formation : result.formations) {
         for (auto& unit : formation.units) {
@@ -1500,6 +1559,7 @@ HistoryLabel DescribeHistory(const std::filesystem::path& path, std::string_view
         const auto& summary = Field(meta, "summary");
         result.partial = Field(meta, "partial") == true || Field(summary, "incomplete") == true;
         result.local_observation = Text(meta, "damage_policy") == "local_observation";
+        if (result.local_observation) result.damage=Number(summary, "total_damage");
         result.can_remove = IsRecordingId(recorder) && OwnRecording(path, meta, recorder);
         result.interrupted = Interrupted(meta, result.local_observation);
         const auto append = [&](const std::string& name) {
