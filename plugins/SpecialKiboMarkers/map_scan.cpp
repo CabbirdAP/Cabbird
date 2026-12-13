@@ -28,7 +28,7 @@ struct MapScan::Impl {
     detail::PacketLayout packet;
     std::uint32_t radius{};
     bool available{}, bound{}, scanning{}, collecting{}, suspended{}, sent{}, needsRestore{};
-    std::string initializationError, bindingError;
+    std::string initializationError, bindingError, cleanupError;
     Clock::time_point nextBindAttempt{};
     std::atomic_bool packetFailed{};
     std::int32_t lastMap{}, mapId{};
@@ -67,10 +67,10 @@ struct MapScan::Impl {
             Finish(r, restore);
             outcome.phase = pendingPhase;
             return true;
-        } catch (...) {
-            outcome.phase = ScanPhase::CleanupPending;
-            return false;
-        }
+        } catch (const std::exception& error) { LogCleanupFailure(error.what()); }
+        catch (...) { LogCleanupFailure("unknown exception"); }
+        outcome.phase = ScanPhase::CleanupPending;
+        return false;
     }
     template<class T> static const T* Query(const Host& host, std::string_view id) {
         const auto service = host.Query<T>(id);
@@ -107,6 +107,16 @@ struct MapScan::Impl {
         const std::array args{detail};
         core->log(core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(text.Format(
             "log.scan-failed", "Special Kibo map scan failed: {0}", args)));
+    }
+    void LogCleanupFailure(std::string_view detail) noexcept {
+        try {
+            if (cleanupError == detail) return;
+            cleanupError = detail;
+            if (!core || !core->log) return;
+            const std::array<std::string_view, 1> args{cleanupError};
+            core->log(core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(text.Format(
+                "log.scan-cleanup-failed", "Special Kibo scan cleanup failed: {0}", args)));
+        } catch (...) {}
     }
     void LogSummary(bool finished) const {
         const auto scene = std::to_string(mapId);
@@ -262,6 +272,7 @@ struct MapScan::Impl {
         if (Read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(state) + packet.objectClass) != packet.stateClass)
             throw std::runtime_error("objectClass");
         auto* list = Field<Object*>(r, move, "<moves>k__BackingField", "System.Collections.Generic.List<Protocal.Cs.MoveItem>");
+        if (!list) throw std::runtime_error("MoveMsg.moves is null");
         const auto* add = r.FindMethodBySignature(api.il2cpp_object_get_class(list), "Add", {"Protocal.Cs.MoveItem"});
         if (!add || r.TypeName(api.il2cpp_method_get_return_type(add)) != "System.Void") throw std::runtime_error("List<MoveItem>.Add");
         void* args[]{item}; Invoke(r, add, list, args);
@@ -314,10 +325,11 @@ struct MapScan::Impl {
         if (!list) return;
         const auto& api = r.Functions();
         const auto count = Field<std::int32_t>(r, list, "_size", "System.Int32");
-        auto* array = Field<Object*>(r, list, "_items", "System.Int32[]");
-        if (count < 0 || count > 30000 || api.il2cpp_array_length(array) < static_cast<std::uint32_t>(count))
-            throw std::runtime_error("List<Int32>._size");
+        if (count < 0 || count > 30000) throw std::runtime_error("List<Int32>._size");
         if (!count) return;
+        auto* array = Field<Object*>(r, list, "_items", "System.Int32[]");
+        if (!array || api.il2cpp_array_length(array) < static_cast<std::uint32_t>(count))
+            throw std::runtime_error("List<Int32>._items is null or shorter than _size");
         const auto begin = ids.size(); ids.resize(begin + count);
         if (!Succeeded(core->read_memory(core->user, reinterpret_cast<std::uintptr_t>(array) + packet.arrayHeader,
             {reinterpret_cast<std::uint8_t*>(ids.data() + begin), count * sizeof(std::int32_t)}))) throw std::runtime_error("List<Int32>._items");
@@ -331,6 +343,7 @@ struct MapScan::Impl {
         worldMap = api.il2cpp_gchandle_new(Invoke(r, getWorldMap), false);
         auto* proxy = Invoke(r, getServiceProxy);
         auto* services = Field<Object*>(r, proxy, "m_ServiceData", "System.Collections.Generic.Dictionary<System.Type,IService>");
+        if (!services) throw std::runtime_error("ServiceProxy.m_ServiceData is null");
         const auto* getItem = r.FindMethodBySignature(api.il2cpp_object_get_class(services), "get_Item", {"System.Type"});
         auto* serviceClass = r.FindClassAnyImage("", "StateUpdateService");
         if (!getItem || !serviceClass || r.TypeName(api.il2cpp_method_get_return_type(getItem)) != "IService") throw std::runtime_error("ServiceProxy.StateUpdateService");
@@ -386,10 +399,13 @@ struct MapScan::Impl {
     }
     void Collect(const Runtime& r) {
         if (!planner) {
+            const auto deadline = Clock::now() + std::chrono::milliseconds(1);
             const auto& api = r.Functions();
             auto* owner = api.il2cpp_gchandle_get_target(worldMap);
+            const auto begin = cursor;
             const auto end = (std::min)(cursor + 128, ids.size());
-            for (; cursor < end; ++cursor) {
+            // Complete at least one query; a managed call cannot be preempted.
+            for (; cursor < end && (cursor == begin || Clock::now() < deadline); ++cursor) {
                 auto id = ids[cursor]; Position position{}; void* args[]{&id, &position};
                 if (!Value<bool>(r, Invoke(r, getPosition, owner, args))) { ++unresolved; continue; }
                 if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) throw std::runtime_error("TDWorldmap.Position");
@@ -450,14 +466,22 @@ struct MapScan::Impl {
         scanning = false;
         if (hook.id) {
             const auto status = hooks->release(hooks->user, hook);
-            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) throw std::runtime_error("cabbird.interop.hook.release");
+            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) {
+                auto detail = "cabbird.interop.hook.release code=" + std::to_string(status.code);
+                if (status.message.data && status.message.size) detail += " " + std::string(status.message.data, status.message.size);
+                throw std::runtime_error(detail);
+            }
             hook = {};
             active.store(nullptr, std::memory_order_release);
         }
         if (refresh && needsRestore) {
-            const auto current = Ready(r, CurrentMap(r));
-            if (current.id == mapId && current.control && Value<std::uint64_t>(r, Invoke(r, getUuid, current.control)) == uuid)
-                Report(r);
+            try {
+                const auto current = Ready(r, CurrentMap(r));
+                if (current.id == mapId && current.control && Value<std::uint64_t>(r, Invoke(r, getUuid, current.control)) == uuid)
+                    Report(r);
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string("position report restore: ") + error.what());
+            }
         }
         const auto& api = r.Functions();
         if (network) { api.il2cpp_gchandle_free(network); network = {}; }
@@ -467,6 +491,7 @@ struct MapScan::Impl {
         planner.reset();
         sent = needsRestore = collecting = suspended = false;
         packetFailed.store(false);
+        cleanupError.clear();
     }
     void Tick(const Runtime& r, bool automatic, bool manual, bool markersReady) {
         if (outcome.phase == ScanPhase::CleanupPending) return;
@@ -577,7 +602,9 @@ ScanSnapshot MapScan::Snapshot() const noexcept {
 }
 CabbirdStatusV1 MapScan::Cleanup(const Runtime& r) noexcept {
     try { impl_->Finish(r, true); impl_->lastMap = 0; impl_->outcome = {}; return Ok(); }
-    catch (...) { return {CABBIRD_STATUS_V1_FAILED, 0, {}}; }
+    catch (const std::exception& error) { impl_->LogCleanupFailure(error.what()); }
+    catch (...) { impl_->LogCleanupFailure("unknown exception"); }
+    return {CABBIRD_STATUS_V1_FAILED, 0, StringView(impl_->cleanupError)};
 }
 bool MapScan::Stopped() const noexcept { return !impl_->hook.id && !impl_->network && !impl_->worldMap && !impl_->stateService; }
 bool MapScan::InProgress() const noexcept { return impl_->scanning; }

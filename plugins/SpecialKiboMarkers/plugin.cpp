@@ -87,7 +87,7 @@ struct Context {
     CabbirdIl2CppClassV1* managerClass{};
     std::array<std::uint32_t, kFields.size()> offsets{};
     bool bound{};
-    std::string bindingError, reportedBindingError;
+    std::string bindingError, reportedBindingError, reportedCleanupError;
     CabbirdIl2CppGCHandleV1 owner{};
     bool applied{};
     std::array<float, kFields.size()> original{};
@@ -271,17 +271,21 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* user, const CabbirdIl2CppApiV1* api)
         const Runtime runtime(*api);
         const bool running = c.running.load();
         if (!running) {
-            const auto status = c.scan->Cleanup(runtime);
-            if (!Succeeded(status)) return status;
-            if (!c.owner) return Ok();
+            const auto scanStatus = c.scan->Cleanup(runtime);
+            Object* current{};
+            // The captured owner can be restored even when the world getter is unavailable.
+            if (c.owner && c.getManager && !runtime.Invoke(c.getManager, nullptr, nullptr, &current)) current = nullptr;
+            const bool restored = Restore(c, runtime, current);
+            if (!restored) return {CABBIRD_STATUS_V1_FAILED, 0, StringView("native marker range restore failed")};
+            return scanStatus;
         }
         const bool bound = Bind(c, runtime);
         Object* manager{};
         const bool resolved = bound && runtime.Invoke(c.getManager, nullptr, nullptr, &manager);
-        const bool ok = resolved && (running ? Apply(c, runtime, manager) : Restore(c, runtime, manager));
+        const bool ok = resolved && Apply(c, runtime, manager);
         if (!bound) LogBinding(c);
         else if (!ok) LogApply(c);
-        if (running) UpdateScan(c, runtime, ok ? manager : nullptr);
+        UpdateScan(c, runtime, ok ? manager : nullptr);
         return ok ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -291,8 +295,15 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* user) noexcept {
         c.running.store(false);
         if (!c.owner && (!c.scan || c.scan->Stopped())) return Ok();
         const auto status = c.il2cpp->with_runtime(c.il2cpp->user, GameWork, &c);
-        if (!Succeeded(status)) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(c.text.Text(
-            "log.restore", "Special Kibo Markers: the original native marker range could not be restored.")));
+        if (!Succeeded(status)) {
+            const auto detail = BindingFailure("cleanup", status);
+            if (detail != c.reportedCleanupError) {
+                c.reportedCleanupError = detail;
+                const std::array<std::string_view, 1> args{detail};
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(c.text.Format(
+                    "log.restore", "Special Kibo cleanup failed: {0}", args)));
+            }
+        } else c.reportedCleanupError.clear();
         return status;
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -510,7 +521,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     descriptor->id = StringView("cabbird.special-kibo-markers");
     descriptor->name = StringView("Special Kibo Markers");
-    descriptor->author = StringView("Cabbird"); descriptor->version = StringView("1.1.5");
+    descriptor->author = StringView("Cabbird"); descriptor->version = StringView("1.1.6");
     descriptor->on_load = Load; descriptor->on_start = Start; descriptor->on_stop = Stop;
     descriptor->on_unload = Unload; descriptor->on_update = Update; descriptor->on_draw = Draw;
     return Ok();
