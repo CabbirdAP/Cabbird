@@ -50,6 +50,19 @@ Windows, Direct3D, DXGI, Segoe UI, Unity, IL2CPP and Azur Promilia are names or
 products of their respective owners. They are not redistributed as third-party
 source components by this repository.
 
+Radar uses the design of AzurPromiliaPlugins/AzurPromilia_Radar_Plugin as a
+reference. Its native chart adapts MinimapWindow and the marker strokes in
+PuzzleMarkerIcons.cs under AGPL-3.0-only. Species names, elements, enemy and pack mappings, and fixed and
+random rosters use that project's kibo-catalog.json under AGPL-3.0-only.
+Offline replay locations use its encounter-locations.json (resource 3292500).
+Game data remains the property of its developer and publisher.
+Original source tables:
+https://github.com/X-Zero-L/AzurPromiliaData/tree/33c71b4ba89bba5be3de0723489f2b0fc0ae3e29
+Source: https://github.com/AzurPromiliaPlugins/AzurPromilia_Radar_Plugin
+The offline capture reader uses the public file and protocol formats from:
+https://github.com/AzurPromiliaPlugins/AzurPromilia_PacketParser
+License: AGPL-3.0-only.
+
 Feature integrations retain code and data from CabbirdAP/Kibo, the CarolBcsi
 maintenance branches of Kibo (7070de6) and Cabbird (3ab4e4d), and the Traditional
 Chinese contribution package supplied with this integration. Original plugin

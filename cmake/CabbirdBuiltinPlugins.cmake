@@ -263,6 +263,13 @@ cabbird_add_plugin(SpecialKiboMarkers
     PACKAGE_NAME SpecialKiboMarkers)
 target_link_libraries(SpecialKiboMarkers PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(Radar
+    SOURCES plugins/Radar/plugin.cpp
+    MANIFEST plugins/Radar/manifest.json
+    PACKAGE_NAME Radar)
+target_link_libraries(Radar PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(Radar PRIVATE /utf-8)
+
 cabbird_add_plugin(MapMarkers
     SOURCES plugins/MapMarkers/plugin.cpp
     MANIFEST plugins/MapMarkers/manifest.json
