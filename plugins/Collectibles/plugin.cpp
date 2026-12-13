@@ -53,10 +53,11 @@ constexpr double kPaipaiTreeLandingOffset = 1.5;
 constexpr std::uint32_t kUnsortedColumn = 11;
 constexpr std::uint32_t kDistanceSortColumn = 7;
 constexpr std::uint32_t kSortableColumnCount = 11;
-constexpr auto kSchema = R"({"type":"object","required":["chests","collections","settleSeconds"],"additionalProperties":false,"properties":{"chests":{"type":"integer","minimum":0,"maximum":1},"collections":{"type":"integer","minimum":0,"maximum":1},"settleSeconds":{"type":"number","minimum":0.2,"maximum":3},"page":{"type":"integer","minimum":0,"maximum":1000000},"categories":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":64},"categoryLayoutVersion":{"type":"integer","minimum":0,"maximum":1},"readySeconds":{"type":"number","minimum":4,"maximum":30},"skipCompleteChests":{"type":"integer","minimum":0,"maximum":1},"startIndex":{"type":"integer","minimum":1,"maximum":1000000},"earlySkipEmpty":{"type":"integer","minimum":0,"maximum":1},"onlyUnknownNames":{"type":"integer","minimum":0,"maximum":1},"hideEagleBiteBean":{"type":"integer","minimum":0,"maximum":1},"hideDustStone":{"type":"integer","minimum":0,"maximum":1},"hideShrubs":{"type":"integer","minimum":0,"maximum":1},"nameFilter":{"type":"string","maxLength":127},"distanceFilter":{"type":"integer","minimum":0,"maximum":1},"distanceMeters":{"type":"number","minimum":10,"maximum":5000},"sortColumn":{"type":"integer","minimum":0,"maximum":11},"sortAscending":{"type":"integer","minimum":0,"maximum":1}}})";
+constexpr auto kSchema = R"({"type":"object","required":["chests","collections","settleSeconds"],"additionalProperties":false,"properties":{"chests":{"type":"integer","minimum":0,"maximum":1},"collections":{"type":"integer","minimum":0,"maximum":1},"settleSeconds":{"type":"number","minimum":0.2,"maximum":10},"page":{"type":"integer","minimum":0,"maximum":1000000},"categories":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":64},"categoryLayoutVersion":{"type":"integer","minimum":0,"maximum":1},"readySeconds":{"type":"number","minimum":4,"maximum":30},"skipCompleteChests":{"type":"integer","minimum":0,"maximum":1},"startIndex":{"type":"integer","minimum":1,"maximum":1000000},"earlySkipEmpty":{"type":"integer","minimum":0,"maximum":1},"onlyUnknownNames":{"type":"integer","minimum":0,"maximum":1},"hideEagleBiteBean":{"type":"integer","minimum":0,"maximum":1},"hideDustStone":{"type":"integer","minimum":0,"maximum":1},"hideShrubs":{"type":"integer","minimum":0,"maximum":1},"nameFilter":{"type":"string","maxLength":127},"distanceFilter":{"type":"integer","minimum":0,"maximum":1},"distanceMeters":{"type":"number","minimum":10,"maximum":5000},"sortColumn":{"type":"integer","minimum":0,"maximum":11},"sortAscending":{"type":"integer","minimum":0,"maximum":1}}})";
 struct Settings {
     int chests{1}, collections{1};
-    float settleSeconds{.8f};
+    // Keep a deliberate pause after each teleport while allowing slower loads when needed.
+    float settleSeconds{3.f};
     // How long a target gets to become interactable after arrival, so a slow AOI load is not skipped.
     float readySeconds{10.f};
     // Keep completed chests in the route (they are usually already-opened, empty registrations).
@@ -74,7 +75,8 @@ struct Settings {
     int distanceFilter{};
     float distanceMeters{300.f};
     std::uint32_t page{};
-    std::uint32_t sortColumn{kUnsortedColumn};
+    // Visit nearby targets first to limit the distance between consecutive teleports.
+    std::uint32_t sortColumn{kDistanceSortColumn};
     int sortAscending{1};
     int categoryLayoutVersion{kBerryCategoryLayoutVersion};
     // Enabled collection categories (TDWorldCollectingType ids). Empty means "every category".
@@ -91,7 +93,7 @@ void from_json(const Json& j, Settings& s) { j.at("chests").get_to(s.chests); j.
     s.hideShrubs = j.value("hideShrubs", 1);
     s.nameFilter = j.value("nameFilter", std::string{}); s.distanceFilter = j.value("distanceFilter", 0);
     s.distanceMeters = j.value("distanceMeters", 300.f); s.page = j.value("page", 0u);
-    s.sortColumn = j.value("sortColumn", kUnsortedColumn);
+    s.sortColumn = j.value("sortColumn", kDistanceSortColumn);
     s.sortAscending = j.value("sortAscending", 1);
     s.categoryLayoutVersion = j.value("categoryLayoutVersion", 0);
     s.categories.clear();
@@ -100,7 +102,7 @@ void from_json(const Json& j, Settings& s) { j.at("chests").get_to(s.chests); j.
 bool Valid(const Settings& s) {
     if (s.categories.size() > 64) return false;
     return (s.chests == 0 || s.chests == 1) && (s.collections == 0 || s.collections == 1) &&
-        std::isfinite(s.settleSeconds) && s.settleSeconds >= .2f && s.settleSeconds <= 3 &&
+        std::isfinite(s.settleSeconds) && s.settleSeconds >= .2f && s.settleSeconds <= 10 &&
         std::isfinite(s.readySeconds) && s.readySeconds >= 4 && s.readySeconds <= 30 &&
         (s.skipCompleteChests == 0 || s.skipCompleteChests == 1) && s.startIndex >= 1 && s.startIndex <= 1000000 &&
         (s.earlySkipEmpty == 0 || s.earlySkipEmpty == 1) && (s.onlyUnknownNames == 0 || s.onlyUnknownNames == 1) &&
@@ -1747,7 +1749,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         const auto before = c.settings;
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.chests", "Chests")), &c.settings.chests);
         c.ui->checkbox(c.ui->user, StringView(c.text.Text("settings.collections", "Collectibles")), &c.settings.collections);
-        c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.settle", "Wait after teleport (seconds)")), &c.settings.settleSeconds, .2f, 3);
+        c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.settle", "Wait after teleport (seconds)")), &c.settings.settleSeconds, .2f, 10);
         c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.ready", "Wait until the target is interactable (seconds)")), &c.settings.readySeconds, 4, 30);
         // Only meaningful while chest scanning is on.
         if (c.settings.chests != 0)
