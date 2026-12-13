@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -91,7 +92,7 @@ struct Context {
     CabbirdIl2CppGCHandleV1 owner{};
     bool applied{};
     std::array<float, kFields.size()> original{};
-    std::chrono::steady_clock::time_point nextUpdate{}, nextCount{};
+    std::chrono::steady_clock::time_point nextUpdate{}, nextCount{}, nextBindAttempt{};
 };
 
 void LogBinding(Context& c) {
@@ -237,7 +238,7 @@ void UpdateScan(Context& c, const Runtime& runtime, Object* manager) {
     const bool automatic = c.automatic.load();
     const auto before = c.scan->Snapshot();
     const bool cancel = c.panel.TakeStop();
-    if (cancel || (!manager && c.scan->InProgress())) {
+    if (cancel) {
         if (before.Busy()) {
             c.scan->Cancel(runtime);
             c.panel.Publish(c.scan->Snapshot());
@@ -279,12 +280,15 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* user, const CabbirdIl2CppApiV1* api)
             if (!restored) return {CABBIRD_STATUS_V1_FAILED, 0, StringView("native marker range restore failed")};
             return scanStatus;
         }
-        const bool bound = Bind(c, runtime);
+        const auto now = std::chrono::steady_clock::now();
+        if (!c.bound && (c.panel.Read().phase == ScanPhase::Queued || now >= c.nextBindAttempt)) {
+            c.nextBindAttempt = now + std::chrono::seconds(2);
+            if (!Bind(c, runtime)) LogBinding(c);
+        }
         Object* manager{};
-        const bool resolved = bound && runtime.Invoke(c.getManager, nullptr, nullptr, &manager);
+        const bool resolved = c.bound && runtime.Invoke(c.getManager, nullptr, nullptr, &manager);
         const bool ok = resolved && Apply(c, runtime, manager);
-        if (!bound) LogBinding(c);
-        else if (!ok) LogApply(c);
+        if (c.bound && !ok) LogApply(c);
         UpdateScan(c, runtime, ok ? manager : nullptr);
         return ok ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -403,11 +407,23 @@ CabbirdStatusV1 LoadSettings(Context& c, const CabbirdHostApiV1* host) {
         {"type", "object"}, {"properties", {{"autoScan", {{"type", "boolean"}}}}},
         {"required", {"autoScan"}}, {"additionalProperties", false}});
     if (!Succeeded(settings)) return settings;
-    if (const auto saved = c.config.Read()) {
-        // Earlier releases used the same schema ID/version with an integer scanOnEnter.
-        const bool automatic = saved->contains("autoScan")
-            ? saved->at("autoScan").get<bool>() : saved->value("scanOnEnter", 1) != 0;
-        c.automatic.store(automatic);
+    c.automatic.store(true);
+    try {
+        if (const auto saved = c.config.Read()) {
+            if (!saved->is_object()) throw std::runtime_error("settings root must be an object");
+            if (const auto current = saved->find("autoScan"); current != saved->end()) {
+                if (!current->is_boolean()) throw std::runtime_error("autoScan must be boolean");
+                c.automatic.store(current->get<bool>());
+            } else if (const auto legacy = saved->find("scanOnEnter"); legacy != saved->end()) {
+                // Earlier releases used the same schema ID/version with an integer scanOnEnter.
+                if (!legacy->is_number_integer()) throw std::runtime_error("scanOnEnter must be an integer");
+                c.automatic.store(*legacy != 0);
+            }
+        }
+    } catch (...) {
+        c.automatic.store(true);
+        if (c.core && c.core->log) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(c.text.Text(
+            "log.settings-invalid", "Invalid scan settings; automatic scanning defaults to enabled")));
     }
     return Ok();
 }
@@ -521,7 +537,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     descriptor->id = StringView("cabbird.special-kibo-markers");
     descriptor->name = StringView("Special Kibo Markers");
-    descriptor->author = StringView("Cabbird"); descriptor->version = StringView("1.1.6");
+    descriptor->author = StringView("Cabbird"); descriptor->version = StringView("1.1.7");
     descriptor->on_load = Load; descriptor->on_start = Start; descriptor->on_stop = Stop;
     descriptor->on_unload = Unload; descriptor->on_update = Update; descriptor->on_draw = Draw;
     return Ok();

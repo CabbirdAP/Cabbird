@@ -23,6 +23,7 @@
     "error.cleanup": "清理未完成，请先点击重试清理",
     "error.markers": "请等待地图加载完成后重新扫描",
     "log.binding": "特殊奇波标记：游戏标记元数据不可用或不兼容（{0}）",
+    "log.settings-invalid": "扫描配置无效，已回退为默认自动扫描",
     "log.load-failed": "特殊奇波标记加载失败，阶段 {0}：{1}",
     "log.apply": "特殊奇波标记：无法更新原生标记范围",
     "log.restore": "特殊奇波清理失败：{0}",

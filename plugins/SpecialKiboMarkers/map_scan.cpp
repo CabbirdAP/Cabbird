@@ -314,6 +314,7 @@ struct MapScan::Impl {
     Scene Ready(const Runtime& r, std::int32_t id) const {
         if (!id) return {};
         auto* world = Invoke(r, getWorld);
+        if (!world) return {};
         auto* scene = Invoke(r, getScene);
         auto* map = scene ? Field<Object*>(r, scene, "map", "Azur.Gameplay.World.Service.Map.MapService") : nullptr;
         const bool prepared = map && Value<bool>(r, Invoke(r, worldStarted, world)) &&
@@ -386,10 +387,16 @@ struct MapScan::Impl {
             Value<std::int32_t>(r, Invoke(r, positionY, value)), Value<std::int32_t>(r, Invoke(r, positionZ, value))};
     }
     void Report(const Runtime& r) {
-        Invoke(r, markDirty, r.Functions().il2cpp_gchandle_get_target(network));
-        auto* service = r.Functions().il2cpp_gchandle_get_target(stateService);
+        const auto& api = r.Functions();
+        auto* movement = network ? api.il2cpp_gchandle_get_target(network) : nullptr;
+        if (!movement) throw std::runtime_error("MoveNetwork target is unavailable");
+        auto* service = stateService ? api.il2cpp_gchandle_get_target(stateService) : nullptr;
+        if (!service) throw std::runtime_error("StateUpdateService target is unavailable");
+        auto* proxy = Invoke(r, getServiceProxy);
+        if (!proxy) throw std::runtime_error("ServiceProxy.Instance is unavailable");
+        Invoke(r, markDirty, movement);
         void* args[]{service};
-        Invoke(r, requestUpdate, Invoke(r, getServiceProxy), args);
+        Invoke(r, requestUpdate, proxy, args);
     }
     void Arm(const Runtime& r) {
         if (index < centers.size()) Encode(r, centers[index]);
@@ -496,8 +503,7 @@ struct MapScan::Impl {
     void Tick(const Runtime& r, bool automatic, bool manual, bool markersReady) {
         if (outcome.phase == ScanPhase::CleanupPending) return;
         if (!available) {
-            outcome.phase = ScanPhase::Failed;
-            if (manual) LogFailure(initializationError);
+            if (manual) { outcome.phase = ScanPhase::Failed; LogFailure(initializationError); }
             return;
         }
         if (!bound && !manual && Clock::now() < nextBindAttempt) return;
@@ -520,7 +526,7 @@ struct MapScan::Impl {
         const auto scene = Ready(r, currentMap);
         // Temporary preparation/control gaps are not map visits. Keep a finished
         // map latched, and resume an unfinished route when control returns.
-        if (!scene.prepared || !scene.control) {
+        if (!markersReady || !scene.prepared || !scene.control) {
             if (scanning) {
                 if (!suspended) pausedAt = Clock::now();
                 suspended = true;
@@ -579,7 +585,7 @@ void MapScan::Tick(const Runtime& r, bool automatic, bool manual, bool markersRe
                 impl_->nextBindAttempt = Clock::now() + std::chrono::seconds(2);
             }
         } catch (...) {}
-        impl_->End(r, ScanPhase::Failed, true);
+        if (impl_->scanning || manual) impl_->End(r, ScanPhase::Failed, true);
     } catch (...) {
         try {
             if (impl_->bound || manual || impl_->bindingError != "CABBIRD_STATUS_V1_FAILED") impl_->LogFailure("CABBIRD_STATUS_V1_FAILED");
@@ -588,7 +594,7 @@ void MapScan::Tick(const Runtime& r, bool automatic, bool manual, bool markersRe
                 impl_->nextBindAttempt = Clock::now() + std::chrono::seconds(2);
             }
         } catch (...) {}
-        impl_->End(r, ScanPhase::Failed, true);
+        if (impl_->scanning || manual) impl_->End(r, ScanPhase::Failed, true);
     }
 }
 void MapScan::Cancel(const Runtime& r) noexcept {

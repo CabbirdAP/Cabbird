@@ -23,6 +23,7 @@
     "error.cleanup": "清理尚未完成，請先點選重試清理",
     "error.markers": "請等地圖載入完成後重新掃描",
     "log.binding": "特殊奇波標記：遊戲標記中繼資料不可用或不相容（{0}）",
+    "log.settings-invalid": "掃描設定無效，已回復為預設自動掃描",
     "log.load-failed": "特殊奇波標記載入失敗，階段 {0}：{1}",
     "log.apply": "特殊奇波標記：無法更新原生標記範圍",
     "log.restore": "特殊奇波清理失敗：{0}",
