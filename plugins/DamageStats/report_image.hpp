@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#pragma once
+#include "encounter.hpp"
+#include <algorithm>
+
+namespace damage_stats {
+enum class SheetChart { Share, Split, Moment, Interval, Compare };
+struct SheetRow {
+    std::string title, subtitle, value, secondary, note;
+    // Share: [0, first], Split: [0, first] + [first, second],
+    // Moment: first, Interval: [first, second], Compare: [0, first] vs [0, second].
+    SheetChart chart{SheetChart::Share};
+    double first{}, second{};
+    bool start_unknown{}, end_unknown{};
+    bool operator==(const SheetRow&) const = default;
+};
+struct Sheet {
+    std::string title, metric, metricLabel, context;
+    std::vector<SheetRow> rows;
+    unsigned section{};
+    std::size_t offset{}, total{};
+    bool compact{};
+    bool operator==(const Sheet&) const = default;
+    int Width() const { return compact ? 740 : 1120; }
+    int Top() const { return 114; }
+    int RowHeight() const { return compact ? 112 : 90; }
+    int Height() const { return Top() + static_cast<int>(rows.size()) * RowHeight() + 22; }
+    int TrackLeft() const { return compact ? 74 : 448; }
+    int TrackRight() const { return compact ? 662 : 846; }
+    int TrackY() const { return compact ? 85 : 57; }
+};
+std::vector<std::uint8_t> SheetPng(const Sheet&);
+
+struct TimelineArt {
+    static constexpr int width = 960, laneHeight = 34, buffHeight = 22, pageRows = 24;
+    std::array<std::vector<std::uint32_t>, 6> lanes;
+    std::array<std::vector<const Timeline*>, 6> actions;
+    std::vector<std::uint32_t> bands;
+    int rows{}, totalRows{};
+};
+class ReportIcons;
+struct Fight;
+TimelineArt PaintTimeline(const Encounter&, const Formation&, const nlohmann::json&, const ReportIcons&,
+    std::span<const Timeline* const>, std::span<const BuffRange* const>, double from, double to, int page);
+struct ReportLabels {
+    std::string title, damage, dps, hits, time, player, share, hero, pet, skill, source, target, partial, map;
+    std::string timeline, buffs;
+    std::string trend, composition, peak, other, noTiming;
+    std::string team, breakdown, cumulative;
+};
+struct ReportSlice {
+    std::string name;
+    std::uint64_t damage{}, hits{};
+    std::string key;
+};
+
+struct ReportComposition {
+    std::vector<ReportSlice> slices;
+    std::size_t distinct{};
+    std::vector<std::size_t> detailSlices;
+    int LegendStep() const { return slices.size() <= 3 ? 54 : 34; }
+    int LegendTop() const { return 371 - LegendStep() * static_cast<int>(slices.size()) / 2; }
+};
+struct ReportLayout {
+    int players{},skills{},top{},teamSize{},detailSize{},detailTop{};
+    int trendY{}, ringX{}, ringY{}, detailX{}, buffRows{};
+    bool compact{}, charts{};
+    explicit ReportLayout(const Encounter& e,bool exportAll=false,bool narrow=false) : compact(narrow) {
+        players = static_cast<int>(std::min<std::size_t>(e.players.size(),exportAll?16:3));
+        skills = static_cast<int>(std::min<std::size_t>(e.details.size(),exportAll?12:4));
+        if (e.duration > 0 && (players || skills))
+            buffRows = static_cast<int>(std::min<std::size_t>(e.buff_ranges.size(),exportAll ? 16 : 6));
+        charts = e.damage && (!e.damage_curve.empty() || skills);
+        top = charts ? 504 : 224;
+        if (players) teamSize=68+(players==1?176:players*92);
+        if (skills) detailSize=68+skills*64;
+        if (compact) {
+            // Offsets also drive hit testing and motion in the scrolled window.
+            trendY=190;
+            ringX=-608;
+            ringY=trendY+281;
+            detailX=-496;
+            top=charts ? 504+ringY : 223+trendY;
+        } else if (players && skills) {
+            teamSize=detailSize=std::max(teamSize,detailSize);
+        }
+        detailTop=top+(compact && players ? teamSize+18 : 0);
+    }
+    int Width() const {return compact ? 786 : 1280;}
+    int BuffTop() const {return skills ? detailTop+detailSize+18 : players ? top+teamSize+18 : top;}
+    int Height() const {return BuffTop() + (buffRows ? 94 + buffRows * 44 : 0);}
+    int BuffLeft() const {return compact ? 306 : 458;}
+    int BuffRight() const {return Width()-145;}
+};
+inline int OverviewHeight(const Encounter& e) { return ReportLayout(e).Height(); }
+std::vector<std::uint8_t> OverviewPng(const Encounter&, const HistoryLabel&, const ReportLabels&, const ReportIcons&, const Fight* live=nullptr, ReportComposition* composition=nullptr, bool compact=false);
+Error SavePng(const Encounter&, const HistoryLabel&, const ReportLabels&, const std::filesystem::path&,
+              const nlohmann::json&, const ReportIcons&, std::span<const Sheet> sections = {});
+}

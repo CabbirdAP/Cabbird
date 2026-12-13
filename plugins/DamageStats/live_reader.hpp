@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#pragma once
+#include "live_meter.hpp"
+#include "cabbird/plugin_support/automation.hpp"
+
+namespace damage_stats {
+namespace managed = cabbird::plugins::automation;
+class LiveReader {
+    using Runtime = managed::Runtime;
+    using Object = managed::Object;
+    using Root = managed::Root;
+    using Clock = Meter::Clock;
+    struct Target {
+        HitWindow ring;
+        bool initialized{};
+        int frame{-1}, tail{-1};
+        Clock::time_point seen{};
+    };
+    managed::Metadata m;
+    std::map<std::uint64_t, Target> targets;
+    std::size_t cursor{};
+    int scene{};
+    Clock::time_point next{};
+    Meter meter;
+    struct PlayerLabel {
+        std::string name;
+        Clock::time_point nextLookup{};
+        bool local{};
+    };
+    std::map<int, PlayerLabel> names;
+    std::string PlayerName(const Runtime& r, int player, bool& local) {
+        constexpr auto world = "Lens.Gameplay.Modules.Azur.AzurWorld";
+        Root manager(r, m.Invoke(r, m.Resolve(r, m.Find(r, world), "get_playerMgr",
+            "Azur.Gameplay.PlayerModule.PlayerManager", {}, true)));
+        if (!manager.get()) return {};
+        auto id = static_cast<std::uint32_t>(player);
+        local = id == m.Value<std::uint32_t>(r, manager.get(), "get_myPlayerId", "System.UInt32");
+        if (!local) try {
+            // Combat player IDs can be scene-local. Match the controlled hero,
+            // never the first row of a damage ranking or the current team leader.
+            constexpr auto entityManager = "Lens.Gameplay.Modules.BigWorld.EntityManager";
+            Root handle(r, m.Invoke(r, m.Resolve(r, m.Find(r, entityManager), "get_ControllingHeroEntity",
+                "Lens.Gameplay.Modules.BigWorld.EntityHandle", {}, true)));
+            if (handle.get()) {
+                auto hero = Get(r, handle.get(), "get_entity", "Lens.Gameplay.Modules.BigWorld.Entity");
+                if (hero.get() && m.Name(r, hero.get()) == "Lens.Gameplay.Modules.BigWorld.HeroEntity")
+                    local = player == m.Value<int>(r, hero.get(),
+                        "Lens.Framework.Utility.ICombatNumericalUnit.get_playerId", "System.Int32");
+            }
+        } catch (const std::exception&) { /* Peer data remains independent. */ }
+        if (local) {
+            auto mine = Get(r, manager.get(), "get_myPlayerData", "Azur.Gameplay.PlayerModule.MyPlayerData");
+            if (!mine.get()) return {};
+            Root info(r,m.Field<Object*>(r,mine.get(),"baseInfoData","Azur.Gameplay.PlayerModule.PlayerInfoData"));
+            if (!info.get()) return {};
+            Root name(r,m.Field<Object*>(r,info.get(),"playerName","System.String"));
+            return name.get() ? r.ReadString(name.get(),256).value_or("") : "";
+        }
+        void* args[]{&id};
+        Root peer(r, m.Invoke(r, m.Member(r, manager.get(), "GetOtherPlayerData",
+            "Azur.Gameplay.PlayerModule.OtherPlayerData", {"System.UInt32"}), manager.get(), args));
+        if (!peer.get()) return {};
+        auto name = Get(r, peer.get(), "get_playerName", "System.String");
+        return r.ReadString(name.get(), 256).value_or("");
+    }
+    unsigned passTargets{}, passProps{}, passSlots{}, newHits{}, owned{};
+
+    Root Get(const Runtime& r, Object* obj, const char* method, const char* type) {
+        return Root(r, m.Invoke(r, m.Member(r, obj, method, type), obj));
+    }
+    struct ObservedUnit {
+        Participant participant;
+        Clock::time_point next{};
+        unsigned encounter{};
+        Clock::time_point lastSkill{};
+        bool described{};
+    };
+    // Keys are opaque snapshot identities. Re-read a current, valid row
+    // before each observation. No managed references leave the Game domain.
+    std::map<std::uint64_t, ObservedUnit> observed;
+    std::map<int, std::string> effectNames;
+    unsigned sampledEffects{}, sampleErrors{};
+    void ObserveUnit(const Runtime& r, Object* data, ObservedUnit& unit, Clock::time_point now,
+                     bool ownerConfirmed = false) {
+        if (unit.lastSkill == now || !meter.Active() || unit.encounter != meter.Number()) return;
+        const auto& who = unit.participant;
+        const auto player = m.Value<int>(r,data,"get_playerId","System.Int32");
+        if (player != who.player && !(player <= 0 && ownerConfirmed)) return;
+        unit.lastSkill = now;
+        if (!unit.described) try {
+            const auto config = m.Value<int>(r,data,"get_configId","System.Int32");
+            const auto level = m.Value<int>(r,data,"get_level","System.Int32");
+            if (config > 0 && level > 0) {
+                meter.Describe(now,who,level,config);
+                unit.described = true;
+            }
+        } catch (const std::exception&) { ++sampleErrors; }
+        int skill = -1, frame{};
+        try {
+            auto current = Get(r, data, "get_skillSyncInfo", "Lens.Gameplay.Modules.BigWorld.SkillSyncInfo");
+            if (current.get()) {
+                const auto state = m.Value<int>(r,current.get(),"get_skillState",
+                    "Lens.Gameplay.Modules.BigWorld.ESkillStateType");
+                if (!state) skill = 0;
+                else {
+                    frame = m.Value<int>(r,current.get(),"get_curFrame","System.Int32");
+                    skill = m.Value<int>(r,current.get(),"get_curSkillId","System.Int32");
+                }
+            }
+        } catch (const std::exception&) { ++sampleErrors; }
+        // Hit attribution needs this sample's skill. The heavier status list
+        // keeps its independent cadence even during multi-target bursts.
+        if (now < unit.next) {
+            meter.Observe(now,who,nullptr,skill,frame);
+            return;
+        }
+        unit.next = now + std::chrono::milliseconds(150);
+        ActiveEffects effects;
+        bool valid{};
+        try {
+            auto prop = Get(r,data,"get_elementProperty","Lens.Gameplay.Modules.BigWorld.ElementProperty");
+            if (prop.get()) {
+                auto list = Get(r,prop.get(),"get_existElements",
+                    "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.BaseElement>");
+                for (auto& item : m.List(r,list.get(),"Lens.Gameplay.Modules.BigWorld.BaseElement")) {
+                    auto* buff = item.get();
+                    if (!buff || m.Name(r,buff) != "Lens.Gameplay.Modules.BigWorld.BuffElement" ||
+                        m.Value<bool>(r,buff,"get_free","System.Boolean")) continue;
+                    const auto uid = m.Value<std::uint64_t>(r,buff,"get_uniqueId","System.UInt64");
+                    const auto id = m.Value<int>(r,buff,"get_elementConfigId","System.Int32");
+                    if (!uid || id <= 0) continue;
+                    auto& effect = effects[uid];
+                    effect.id = id;
+                    effect.stacks = (std::max)(1,m.Value<int>(r,buff,"get_numberLayers","System.Int32"));
+                    if (!effectNames.contains(id)) {
+                        auto name = Get(r,buff,"get_elementName","System.String");
+                        effectNames[id] = name.get() ? r.ReadString(name.get(),256).value_or("") : "";
+                    }
+                    effect.name = effectNames.at(id);
+                    try {
+                        auto src = Get(r,buff,"get_p_attackerData","Lens.Gameplay.Modules.BigWorld.AliveData");
+                        if (src.get()==data) effect.from=who;
+                        else if (src.get()) {
+                            const auto type=m.Name(r,src.get());
+                            const auto kind=type=="Lens.Gameplay.Modules.BigWorld.HeroData" ? SourceKind::Hero :
+                                type=="Lens.Gameplay.Modules.BigWorld.PetData" || type=="Lens.Gameplay.Modules.BigWorld.KiBoData"
+                                ? SourceKind::Pet : SourceKind::Unknown;
+                            const auto pid=m.Value<int>(r,src.get(),"get_playerId","System.Int32");
+                            auto name=Get(r,src.get(),"get_configName","System.String");
+                            if (pid>0 && name.get() && kind!=SourceKind::Unknown)
+                                effect.from={pid,r.ReadString(name.get(),256).value_or(""),kind};
+                        }
+                    } catch (const std::exception&) { /* The caster may have left the scene. */ }
+                }
+                valid = list.get()!=nullptr;
+                sampledEffects += static_cast<unsigned>(effects.size());
+            }
+        } catch (const std::exception&) { ++sampleErrors; }
+        meter.Observe(now,who,valid ? &effects : nullptr,skill,frame);
+    }
+    void Add(const Runtime& r, Object* rec, Clock::time_point now, const std::string& target,
+             std::uint64_t targetId) {
+        constexpr auto unit = "Lens.Framework.Utility.ICombatNumericalUnit";
+        constexpr auto playerId = "Lens.Framework.Utility.ICombatNumericalUnit.get_playerId";
+        auto actor = Get(r, rec, "Lens.Framework.Utility.IDamageRecord.get_attacker", unit);
+        if (!actor.get()) return;
+        const auto type = m.Name(r, actor.get());
+        const auto kind = type == "Lens.Gameplay.Modules.BigWorld.HeroEntity" ? SourceKind::Hero :
+            type == "Lens.Gameplay.Modules.BigWorld.PetEntity" || type == "Lens.Gameplay.Modules.BigWorld.KiBoEntity"
+            ? SourceKind::Pet : SourceKind::Unknown;
+        auto player = m.Value<int>(r, actor.get(), playerId, "System.Int32");
+        const bool viaOwner = player <= 0;
+        if (viaOwner) {
+            auto owner = Get(r, actor.get(), "Lens.Framework.Utility.ICombatNumericalUnit.get_owner", unit);
+            if (!owner.get()) return;
+            player = m.Value<int>(r, owner.get(), playerId, "System.Int32");
+            if (player <= 0) return;
+        }
+        auto name = Get(r, actor.get(), "Lens.Framework.Utility.ICombatNumericalUnit.get_configName", "System.String");
+        // The raw skill value can be positive while the applied amount is zero.
+        const auto damage = m.Field<float>(r, rec, "RealDamage", "System.Single");
+        if (!std::isfinite(damage) || damage < 0 || (!damage && !meter.Active())) return;
+        if (damage > 0) ++owned;
+        auto& label = names[player];
+        if (label.name.empty() && now >= label.nextLookup) {
+            // Peer information can arrive after the first hit. Do not query
+            // the same unavailable name on every hit in a burst.
+            label.nextLookup = now + std::chrono::seconds(1);
+            try { label.name = PlayerName(r, player, label.local); }
+            catch (const std::exception&) { ++sampleErrors; }
+        }
+        const auto actorName = name.get() ? r.ReadString(name.get()).value_or("") : "";
+        meter.Record(now, player, actorName, m.Field<int>(r, rec, "dmgSkillId", "System.Int32"),
+                     damage, target, kind, label.name, targetId, label.local);
+        if (!meter.Active() || kind == SourceKind::Unknown) return;
+        try {
+            const auto dataType = kind == SourceKind::Hero ? "Lens.Gameplay.Modules.BigWorld.HeroData" :
+                type == "Lens.Gameplay.Modules.BigWorld.KiBoEntity" ? "Lens.Gameplay.Modules.BigWorld.KiBoData" :
+                "Lens.Gameplay.Modules.BigWorld.PetData";
+            Root data(r,m.Field<Object*>(r,actor.get(),"data",dataType));
+            if (!data.get()) return;
+            auto& entry = observed[reinterpret_cast<std::uintptr_t>(data.get())];
+            if (entry.encounter != meter.Number() || entry.participant.player != player ||
+                entry.participant.name != actorName || entry.participant.kind != kind)
+                entry = {{player,actorName,kind},{},meter.Number()};
+            ObserveUnit(r,data.get(),entry,now,viaOwner);
+        } catch (const std::exception&) { ++sampleErrors; }
+    }
+    void ObserveBattle(const Runtime& r, Clock::time_point now) {
+        constexpr auto handle = "Lens.Gameplay.Modules.BigWorld.EntityHandle";
+        Root controlled(r,m.Invoke(r,m.Resolve(r,m.Find(r,"Lens.Gameplay.Modules.BigWorld.EntityManager"),
+            "get_ControllingEntity",handle,{},true)));
+        if (!controlled.get() || m.Name(r,controlled.get()) != handle ||
+            !m.Value<bool>(r,controlled.get(),"IsValid","System.Boolean")) return;
+        const auto* battle = m.Resolve(r,m.Find(r,"Lens.Gameplay.Modules.BigWorld.BattleManager"),
+            "IsInBattle","System.Boolean",{handle},true);
+        void* args[]{controlled.get()};
+        meter.Battle(m.Unbox<bool>(r,m.Invoke(r,battle,nullptr,args),"System.Boolean"),now);
+    }
+    void Inspect(const Runtime& r, const CabbirdUnityEntityV1& row, Clock::time_point now) {
+        ++passTargets;
+        Root data(r, reinterpret_cast<Object*>(static_cast<std::uintptr_t>(row.entity_data)));
+        auto prop = Get(r, data.get(), "get_damageRecordProperty", "Lens.Gameplay.Modules.BigWorld.DamageRecordProperty");
+        auto& target = targets[row.entity_id];
+        target.seen = now;
+        if (!prop.get()) { target.ring.Update({}); return; }
+        ++passProps;
+        const int frame = m.Value<int>(r, prop.get(), "get_latestDamagedFrame", "System.Int32");
+        const int tail = m.Value<int>(r, prop.get(), "get_recordsTail", "System.Int32");
+        if (target.frame == frame && target.tail == tail && target.initialized) return;
+        auto array = Get(r, prop.get(), "get_attackerRecords", "Lens.Gameplay.Modules.BigWorld.DamageRecord[]");
+        std::vector<HitKey> keys;
+        std::vector<Root> records;
+        if (array.get()) {
+            const auto length = r.Functions().il2cpp_array_length(array.get());
+            const auto* get = m.Resolve(r, m.Find(r, "System.Array"), "GetValue", "System.Object", {"System.Int32"});
+            for (int i = 0; static_cast<std::size_t>(i) < length; ++i) {
+                void* args[]{&i};
+                Root rec(r, m.Invoke(r, get, array.get(), args));
+                if (!rec.get()) continue;
+                managed::Require(m.Name(r, rec.get()) == "Lens.Gameplay.Modules.BigWorld.DamageRecord",
+                                 "Unexpected damage record type");
+                keys.push_back({m.Field<std::uint64_t>(r, rec.get(), "uniqueId", "System.UInt64"),
+                                m.Value<int>(r, rec.get(), "get_version", "System.Int32"),
+                                m.Value<std::uint32_t>(r, rec.get(), "get_objIndex", "System.UInt32")});
+                records.push_back(std::move(rec));
+            }
+        }
+        auto fresh = target.ring.Update(keys);
+        passSlots += static_cast<unsigned>(keys.size());
+        newHits += static_cast<unsigned>(fresh.size());
+        target.initialized = true;
+        target.frame = frame;
+        target.tail = tail;
+        if (!fresh.empty()) {
+            const auto label = row.label && row.label_size ? std::string(row.label, row.label_size) : std::string{};
+            for (auto i : fresh) Add(r, records[i].get(), now, label, row.entity_id);
+        }
+        dirty |= !fresh.empty();
+    }
+public:
+    std::string selfLabel;
+    struct Stats {
+        int world{};
+        unsigned entities{}, monsters{}, props{}, readSlots{}, hits{}, attributed{};
+    } stats;
+    Clock::time_point report{};
+    bool dirty{};
+    unsigned Effects() const { return sampledEffects; }
+    unsigned ReadErrors() const { return sampleErrors; }
+    unsigned Names() const {
+        return static_cast<unsigned>(std::count_if(names.begin(), names.end(), [](const auto& row){return !row.second.name.empty();}));
+    }
+    auto Snapshot() const { return meter.History(); }
+    bool DiscardExpired() { return meter.DiscardExpired(std::chrono::system_clock::now()); }
+    bool Forget(std::int64_t start) { return meter.Forget(start); }
+    auto Take() { return meter.Take(); }
+    void Close(const char* reason) { meter.Finish(reason); }
+    void Reset(bool clearHistory = true) {
+        passTargets = passProps = passSlots = newHits = owned = 0;
+        stats = {};
+        report = {};
+        targets.clear();
+        names.clear();
+        observed.clear();
+        sampledEffects = sampleErrors = 0;
+        if (clearHistory) {
+            meter = {};
+            scene = 0;
+        }
+        cursor = 0;
+        next = {};
+        dirty = true;
+    }
+    void Poll(const Runtime& r, const CabbirdUnityEntitiesServiceV1& entities) {
+        const auto now = Clock::now();
+        if (now < next) return;
+        meter.Expire(now);
+        if (!meter.Active()) observed.clear();
+        constexpr auto type = "Lens.Gameplay.Modules.Azur.AzurWorld";
+        Root world(r, m.Invoke(r, m.Resolve(r, m.Find(r, type), "get_Instance", type, {}, true)));
+        const auto id = world.get() && m.Value<bool>(r, world.get(), "get_inGame", "System.Boolean")
+            ? m.Value<int>(r, world.get(), "get_CurWorldId", "System.Int32") : 0;
+        if (id != scene) {
+            Reset(false);
+            scene = id;
+            meter.Scene(id);
+        }
+        if (!scene) { next = now + std::chrono::milliseconds(500); return; }
+        if (entities.set_want_labels) entities.set_want_labels(entities.user, 1);
+        const auto count = entities.entity_count(entities.user);
+        const auto deadline = now + std::chrono::microseconds(750);
+        while (cursor < count) {
+            CabbirdUnityEntityV1 row{sizeof(row)};
+            if (cabbird::sdk::Succeeded(entities.entity_at(entities.user, static_cast<std::uint32_t>(cursor++), &row))
+                && row.struct_size >= sizeof(row) && row.entity_data
+                && (row.flags & CABBIRD_UNITY_ENTITY_V1_VALID) && !(row.flags & CABBIRD_UNITY_ENTITY_V1_STALE)) {
+                if (row.kind == CABBIRD_UNITY_ENTITY_V1_KIND_MONSTER) Inspect(r, row, now);
+                if (const auto it = observed.find(row.entity_data); it != observed.end() && now >= it->second.next) {
+                    try {
+                        Root data(r,reinterpret_cast<Object*>(static_cast<std::uintptr_t>(row.entity_data)));
+                        ObserveUnit(r,data.get(),it->second,now);
+                    } catch (const std::exception&) { ++sampleErrors; }
+                }
+            }
+            if (Clock::now() >= deadline) break;
+        }
+        if (cursor >= count) {
+            if (meter.Active()) {
+                try { ObserveBattle(r,now); }
+                catch (const std::exception&) { ++sampleErrors; } // Keep the inactivity / map-change fallback.
+            }
+            if (meter.Active()) for (auto& [pid,label] : names) {
+                if (!label.name.empty() || now < label.nextLookup) continue;
+                label.nextLookup = now + std::chrono::seconds(1);
+                try {
+                    label.name = PlayerName(r,pid,label.local);
+                    if (!label.name.empty()) { meter.ResolveName(pid,label.name,label.local); dirty = true; }
+                } catch (const std::exception&) { ++sampleErrors; }
+            }
+            stats = {scene, count, passTargets, passProps, passSlots, newHits, owned};
+            passTargets = passProps = passSlots = 0;
+            cursor = 0;
+            next = now + std::chrono::milliseconds(80);
+            std::erase_if(targets, [&](const auto& item) { return now - item.second.seen > std::chrono::seconds(5); });
+        }
+    }
+};
+} // namespace damage_stats

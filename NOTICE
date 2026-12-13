@@ -65,3 +65,13 @@ tools/automation_requirements.txt.
 The bundled StatusBar plugin is ported from Anomaly's StatusBar by b1ank under
 AGPL-3.0-only. Its Material Symbols Rounded font subset is redistributed under
 Apache-2.0, with the full license in the plugin's assets/MaterialSymbols-LICENSE.
+
+Damage Replay Viewer is a native Cabbird implementation of the saved encounter
+archive from AzurPromiliaPlugins/AzurPromilia_Damage_Plugin by azurpromiliafan.
+Source format and behavior reference: https://github.com/AzurPromiliaPlugins/AzurPromilia_Damage_Plugin/tree/bdf250b4f818a2b91c5bd791425180ed3b917337aa8c082994105db989b75597
+License: AGPL-3.0-only. The viewer uses Chinese and Japanese game names,
+build labels, skill mappings and gear reference data derived from the upstream
+damage-names, build-labels and equipment-catalog files. The bundled DamageStats/assets/icons.zip is from the
+same upstream Damage Plugin. Game data remains the property of its developer and
+publisher. Source tables:
+https://github.com/X-Zero-L/AzurPromiliaData/tree/33c71b4ba89bba5be3de0723489f2b0fc0ae3e29

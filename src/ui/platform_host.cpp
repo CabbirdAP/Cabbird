@@ -342,7 +342,8 @@ LRESULT WINAPI WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
                 static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::max)())));
         }
     }
-    if (!cabbird::HostUiAllHidden() && ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
+    if ((!cabbird::HostUiAllHidden() || cabbird::HostUiHasPresentedWindow()) &&
+        ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) return TRUE;
     switch (message) {
     case WM_SIZE:
         if (g_window != nullptr && g_window->device != nullptr && wparam != SIZE_MINIMIZED) {
