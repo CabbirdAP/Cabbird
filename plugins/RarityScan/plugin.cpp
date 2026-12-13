@@ -206,16 +206,16 @@ constexpr ULONGLONG kEmptyHideMs = 10ull * 60ull * 1000ull;
 constexpr ULONGLONG kBossHideMs = 60ull * 1000ull;
 
 constexpr auto kSpecialType = "Lens.Gameplay.Modules.BigWorld.EMonsterSpecialType";
-constexpr WORD kSpawnResetHour = 4;
-
-// The spawn day starts at 04:00 local time, so earlier observations still
-// belong to the preceding calendar date.
-std::string SpawnDay() {
+std::string SpawnDay(std::uint32_t resetHour, std::uint32_t utcOffsetMinutes) {
     using namespace std::chrono;
     SYSTEMTIME time{};
-    ::GetLocalTime(&time);
-    auto date = year{time.wYear} / month{time.wMonth} / day{time.wDay};
-    if (time.wHour < kSpawnResetHour) date = sys_days{date} - days{1};
+    ::GetSystemTime(&time);
+    const auto utcDate = year{time.wYear} / month{time.wMonth} / day{time.wDay};
+    const auto serverTime = sys_days{utcDate} + hours{time.wHour} + minutes{time.wMinute} +
+        minutes{utcOffsetMinutes};
+    auto date = year_month_day{floor<days>(serverTime)};
+    const auto serverHour = duration_cast<hours>(serverTime - floor<days>(serverTime)).count();
+    if (static_cast<std::uint32_t>(serverHour) < resetHour) date = sys_days{date} - days{1};
     char buffer[16]{};
     std::snprintf(buffer, sizeof(buffer), "%04d-%02u-%02u",
         static_cast<int>(date.year()), static_cast<unsigned>(date.month()),
@@ -2327,6 +2327,7 @@ struct Context {
     // the other pets of the group.
     // The day the record of the walk was made.
     std::string cacheDay_;
+    std::uint32_t spawnResetHour_{4}, spawnResetUtcOffsetMinutes_{480};
     // The walk is asked to forget everything it has read, so that the map
     // can be read again from the beginning.
     std::atomic_bool clearMap_{};
@@ -6069,7 +6070,8 @@ std::string CompletionOf(Context& c, const Target& target, bool wasTaken) {
     bool cacheIsToday{};
     {
         std::scoped_lock lock(c.cacheDayMutex_);
-        cacheIsToday = c.cacheDay_ == SpawnDay();
+        cacheIsToday = c.cacheDay_ == SpawnDay(
+            c.spawnResetHour_, c.spawnResetUtcOffsetMinutes_);
     }
     if ((cacheIsToday && wasTaken) || c.takenIds_.count(target.objectId)) return caught;
     // The group of the pet stands near the player and the game does not have
@@ -7304,13 +7306,14 @@ void ScanStepBody(void* raw) {
             // the map, so the record of it is never read again, and the state
             // of the cache would stay the one it had.
             c.objectCompletion_.clear();
+            bool cacheIsToday{};
+            {
+                std::scoped_lock lock(c.cacheDayMutex_);
+                cacheIsToday = c.cacheDay_ == SpawnDay(
+                    c.spawnResetHour_, c.spawnResetUtcOffsetMinutes_);
+            }
             for (auto& entry : c.known_) {
                 auto& target = entry.second;
-                bool cacheIsToday{};
-                {
-                    std::scoped_lock lock(c.cacheDayMutex_);
-                    cacheIsToday = c.cacheDay_ == SpawnDay();
-                }
                 const auto wasTaken = cacheIsToday &&
                     target.completion == c.text.Text("state.caught", "Caught") &&
                     target.specialType != 0;
@@ -7924,6 +7927,11 @@ void DropCopiedGroups(Context& c) {
 void LoadKnown(Context& c) {
     if (c.knownLoaded_) return;
     c.knownLoaded_ = true;
+    const auto today = SpawnDay(c.spawnResetHour_, c.spawnResetUtcOffsetMinutes_);
+    {
+        std::scoped_lock lock(c.cacheDayMutex_);
+        c.cacheDay_ = today;
+    }
     if (!c.storage || !c.storage->read) return;
     // The record is a large document, so the size is asked for first.
     std::size_t size{};
@@ -7940,16 +7948,13 @@ void LoadKnown(Context& c) {
     try {
         Json cache = Json::parse(bytes.begin(), bytes.begin() + read);
         if (!cache.is_object()) return;
-        const auto today = SpawnDay();
         // Midnight-based caches retain their positions but cannot establish
         // which spawn day their dynamic observations belong to.
         const bool cacheIsToday = cache.contains("resetHour") &&
-            cache["resetHour"] == kSpawnResetHour &&
+            cache["resetHour"] == c.spawnResetHour_ &&
+            cache.contains("resetUtcOffsetMinutes") &&
+            cache["resetUtcOffsetMinutes"] == c.spawnResetUtcOffsetMinutes_ &&
             cache.contains("day") && cache["day"] == today;
-        {
-            std::scoped_lock lock(c.cacheDayMutex_);
-            c.cacheDay_ = today;
-        }
         // The members of the groups the walk has reached.
         //
         // The key of a group is the map and the object, with a colon between
@@ -8181,9 +8186,12 @@ std::string BuildCache(Context& c) {
     // day to the next, but which pets are there does.
     {
         std::scoped_lock lock(c.cacheDayMutex_);
-        cache["day"] = c.cacheDay_;
+        cache["day"] = c.cacheDay_.empty()
+            ? SpawnDay(c.spawnResetHour_, c.spawnResetUtcOffsetMinutes_)
+            : c.cacheDay_;
     }
-    cache["resetHour"] = kSpawnResetHour;
+    cache["resetHour"] = c.spawnResetHour_;
+    cache["resetUtcOffsetMinutes"] = c.spawnResetUtcOffsetMinutes_;
     Json pets = Json::object();
     const auto caughtText = c.text.Text("state.caught", "Caught");
     for (const auto& entry : c.known_) {
@@ -9089,6 +9097,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
                 {"ap", "GameAssembly.dll", "il2cpp", "rarity-scan-monster-create-data-v1"});
             if (profile) {
                 try {
+                    c->spawnResetHour_ = profile.value().Value("spawnResetHour", 23);
+                    c->spawnResetUtcOffsetMinutes_ = profile.value().Value(
+                        "spawnResetUtcOffsetMinutes", 840);
                     if (!ReadRecordLayout(profile.value(), c->record))
                         c->recordError_ = "the create monster data layout in the profile does not fit the record";
                 } catch (const std::exception& error) {
@@ -9331,7 +9342,7 @@ void CABBIRD_CALL Unload(void* raw) noexcept {
 }
 
 bool RefreshCacheDay(Context& c) {
-    const auto today = SpawnDay();
+    const auto today = SpawnDay(c.spawnResetHour_, c.spawnResetUtcOffsetMinutes_);
     bool changed{};
     {
         std::scoped_lock lock(c.cacheDayMutex_);
@@ -9345,9 +9356,11 @@ bool RefreshCacheDay(Context& c) {
     for (auto& [key, target] : c.known_) {
         target.specialType = target.specialValue = target.colorfulId = 0;
         target.rarity = RarityLabel(c.text, 0);
+        target.category = target.rarity;
         target.completion = c.text.Text("state.unknown", "Unknown");
     }
     c.groupRares_.clear(); c.visitedGroups_.clear(); c.takenIds_.clear();
+    c.liveGroupIds_.clear(); c.caughtGroupIds_.clear(); c.groupRareCount_ = 0;
     c.objectCompletion_.clear(); c.emptyUntil_.clear();
     c.wholeMapRolled_.clear(); c.wholeMapRolls_.clear(); c.sweepRolled_.clear();
     c.targets_.clear(); c.nodeTargets_.clear(); c.groupTargets_.clear();
@@ -9355,8 +9368,12 @@ bool RefreshCacheDay(Context& c) {
     c.liveFound_.clear();
     c.alive_.clear();
     c.aliveRead_ = false;
-    c.aliveTotal_ = 0;
+    c.aliveTotal_ = c.aliveRare_ = c.aliveCount_ = c.aliveCatchable_ = 0;
+    c.aliveMaxDistance_ = c.alivePetDistance_ = 0.0;
+    c.alivePetsNear20_ = c.alivePetsNear35_ = c.alivePetsNear50_ = c.alivePetsUnder100_ = 0;
+    c.aliveSummary_.clear(); c.aliveRareSummary_.clear();
     c.lastAliveRead_ = {};
+    c.liveScanned_ = false;
     c.wholeMapIndex_ = 0; c.wholeMapDone_ = false;
     c.publishRequested.store(true);
     return true;
@@ -9397,7 +9414,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.groupRares_.clear();
             {
                 std::scoped_lock lock(c.cacheDayMutex_);
-                c.cacheDay_.clear();
+                c.cacheDay_ = SpawnDay(c.spawnResetHour_, c.spawnResetUtcOffsetMinutes_);
             }
             c.targets_.clear();
             SaveKnown(c);
