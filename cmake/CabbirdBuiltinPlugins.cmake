@@ -296,6 +296,13 @@ cabbird_add_plugin(Collectibles
     PACKAGE_NAME Collectibles)
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(EggHud
+    SOURCES plugins/EggHud/plugin.cpp
+    MANIFEST plugins/EggHud/manifest.json
+    PACKAGE_NAME EggHud)
+target_link_libraries(EggHud PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(EggHud PRIVATE /utf-8)
+
 cabbird_add_plugin(KiboRelease
     SOURCES plugins/KiboRelease/plugin.cpp
             plugins/KiboRelease/release_assist.cpp

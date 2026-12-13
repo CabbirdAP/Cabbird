@@ -10,6 +10,7 @@
 | Lua Console | `cabbird.lua-console` | Cabbird | 运行本机 Lua 脚本，仅开发者模式显示 |
 | Player Coordinates | `cabbird.player-coords` | Cabbird | 读取玩家坐标、持续或手动刷新 |
 | 状态条（Status Bar） | `b1ank.status-bar` | b1ank | 玻璃状态条、帧率与 1% Low、时间及 CPU/GPU/内存指标 |
+| 野外奇波蛋（Wild Egg HUD） | `cabbird.egg-hud` | CarolBicsi | 标出当前地图的有效奇波蛋，区分地图记录与现场实物 |
 | 帧率解锁（FPS Unlock） | `uiharu.fps-unlock` | Uiharu | 解锁帧率上限并关闭垂直同步 |
 | Player Teleport | `cabbird.player-teleport` | Cabbird | 坐标、地图光标、任务追踪、标记点与自定义点位传送 |
 | FakeUID | `cabbird.fake-uid` | Cabbird | 替换本地 UID 水印文本 |
@@ -102,6 +103,7 @@
 | IL2CPP Dump | `config-unity-dump-settings.json` |
 | Player Coordinates | `config-player-coordinates-settings.json` |
 | 状态条（Status Bar） | `config-status-bar-settings.json` |
+| 野外奇波蛋（Wild Egg HUD） | `config-cabbird.egg-hud.json` |
 | 帧率解锁（FPS Unlock） | `config-fps-unlock-settings.json` |
 | Player Teleport | `config-player-teleport-settings.json` |
 | FakeUID | `config-fake-uid-settings-v1.json` |
@@ -186,6 +188,18 @@ Lua 清单列出 `Lua/<架构>/src/` 下的 `.lua.bytes` 模块及其模块名�
 默认输出为 `C:\AzurPromilia-dump.cs` 和 `C:\global-metadata.decrypted.dat`。
 保存项：字段、方法、属性与接口开关、metadata 恢复开关、方法程序集筛选、两个输出路径、清单目录及窗口尺寸。
 已有配置缺少属性、接口开关时，两项保持关闭。
+
+## 野外奇波蛋（Egg HUD）
+
+「标记字号」可以从 75% 调到 220%，默认 125%。调大后名称和距离一起放大，行间距会随字号变化。
+
+「当前地图」统计本图有效的野外蛋，包含远处尚未加载模型的地图记录。「现场可见」只统计附近确认到的实物。距离带「约」的是地图位置，靠近后改用实际位置。候选刷新点、解谜鸟窝和已取走的蛋不会算在有效数量里。
+
+「范围内」按设置的距离筛选，默认为 5000 米，可调至 50–50000 米。「已标记」是本轮画面上的标记数。箭头指向视野外的目标。插件无法完整读取地图时，会提示本次核实未完成。
+
+距离数字从品质 1 到 6 依次为白、绿、浅蓝、淡紫、金橙和珊瑚红。灰色表示无法确认品质。紫色描边表示名称带有特殊前缀，拾取前无法据此确认个体资质。图标优先显示能唯一匹配的头像，其次为属性蛋图标和通用蛋图标。
+
+需要排查漏标时，在「野外奇波蛋」勾选「记录扫描结果」。日志中的 `records` 是地图有效记录数，`loaded_eggs` 是现场可见数，`in_range` 是距离筛选后的数量，`displayed` 是本轮成功投影的数量，`previous_frame_icons` 是上一帧实际绘制成功的图标数。
 
 ## Player Coordinates
 

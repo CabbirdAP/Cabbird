@@ -57,6 +57,11 @@ authors are retained in their manifests. RouteCapture and automatic collection
 originate from Azur's AzurPlugins in LA-Sakuya/Cabbird; TrialKibo retains W//Z's
 original manifest.
 
+Wild Egg HUD is a native C++ implementation by CarolBicsi. The behavior reference
+is AhKiu69's Lua plugin. No Lua source is bundled. Its copyright notice and
+license are preserved in the plugin's assets/licenses directory.
+https://github.com/AhKiu69/azurpromilia-kibo-egg-hud
+
 The optional release/crafting helper sources derive from Kibo and remain under
 tools/. Python helpers and their dependencies are excluded from the default
 build and runtime distribution. Their standalone dependencies are pinned in
