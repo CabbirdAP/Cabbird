@@ -105,6 +105,13 @@ cabbird_add_plugin(DormOutfit
     PACKAGE_NAME DormOutfit)
 target_link_libraries(DormOutfit PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(DormOutfit PRIVATE /utf-8)
+
+cabbird_add_plugin(SpecialDormOutfit
+    SOURCES plugins/SpecialDormOutfit/plugin.cpp
+    MANIFEST plugins/SpecialDormOutfit/manifest.json
+    PACKAGE_NAME SpecialDormOutfit)
+target_link_libraries(SpecialDormOutfit PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(SpecialDormOutfit PRIVATE /utf-8)
 cabbird_add_plugin(WorldTools
     SOURCES plugins/WorldTools/plugin.cpp
     MANIFEST plugins/WorldTools/manifest.json

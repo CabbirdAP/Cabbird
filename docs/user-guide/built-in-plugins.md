@@ -36,6 +36,7 @@
 | Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
 | 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
+| 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 小玉与米砂专属宿舍造型、衣物贴合、原生骨骼动态及分部位不透明度 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生仓库奇波，并导出包裹、家园与奇波数据 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
@@ -120,6 +121,7 @@
 | 更好的动作（BetterPose） | `config-better-pose-settings.json` |
 | 相机工具（Camera Tools） | `config-camera-tools-settings.json` |
 | 第一人称视角（First Person） | `config-first-person-settings.json` |
+| 特殊宿舍服装（SpecialDormOutfit） | `config-special-dorm-outfit-settings.json` |
 | 家园奇波排班 | `config-home-kibo-planner-settings.json` |
 | 抓工作奇波 | `config-work-kibo-settings.json` |
 | 首领巡回 | `config-boss-kibo-settings.json` |
@@ -506,6 +508,17 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 保存项：视角开关、自动定位开关、手动眼高、前后偏移、FOV、隐藏自身模型与快捷键。升级到双眼定位时，旧配置的前后偏移重置为默认值一次；之后调整的偏移正常持久化。其余设置保留，旧配置默认开启自动定位。
 
+## 特殊宿舍服装（SpecialDormOutfit）
+
+只处理小玉与米砂的专属宿舍造型，普通宿舍睡衣不在选单中。展开角色条目并勾选是否应用后，点击窗口顶部“应用／重建已选造型”；重新加载插件后仍需手动应用。全局设置包括总开关、角色界面／PV 模型和衣物惯性，随应用按钮生效。
+
+已应用造型的衣物不透明度和本地肤色覆盖实时更新，不需要重新应用。小玉分为双层蕾丝袖子、外衣与装饰、内裤、丝袜四组；米砂分为外衣与装饰、内裤、丝袜三组，均为 0–100%，眼罩独立跟随头部且不参与透明度调整。设置由宿主保存，停用时恢复原模型。
+
+通过原生绑定姿势校正独立显示模型，保留世界动画及次级骨骼映射，并为贴身衣料、裙摆和袖料处理接触与有界惯性。按受控角色身份隐藏下场角色，不修改服务器数据。各造型分别维护骨骼、网格、UV 与肤色参考资料。
+
+> [!IMPORTANT]
+> 与 BetterPose、CharacterScale 的相机跟随共用 `RunAfterLateUpdate` Hook，不能保证同时运行；入口被占用时保留原模型并记录错误。不要让其他外观插件同时替换相同角色。详见 [SpecialDormOutfit](../../plugins/SpecialDormOutfit/README.md) 的兼容范围与验证限制。
+
 ## No Skill Cooldown
 
 清除当前角色与奇波的技能冷却与充能，默认加载即生效，可在插件窗口开关或配置快捷键。
@@ -524,6 +537,7 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 勾选“领奖时不弹窗”后，插件领取后的 6 秒内不弹出家园奖励窗口，奖励照常入包；采集建筑改为逐栋领取，货币快满上限的留给手动领取。石磨与工坊的领取不受此开关影响；客户端缺少逐栋领取所需的方法时，改回一次全部领取，弹窗同样不显示。
 石磨页读取石磨自己的配方，同品质作物做出同品质产物；可按每种作物的目标份数或黑白名单逐单下单，
 设置每种作物保留数量，整台石磨做完后一次领取，并列出背包中的家园物品及其 ID。
+孵蛋时缺少孵化用星结卡的蛋会跳过，并在开始按钮旁显示跳过的数量；孵蛋继续运行并领取孵出的奇波，补卡后下次检查自动放入。
 石磨与工坊页可勾选“重新上线后继续正在运行的任务”（默认开启）：关游戏时仍在运行的任务连同剩余目标一起保存，
 下次上线自动接续，已下的订单不会重复；重新登录期间家园尚未加载时等待而不是停止。
 世界工具提供钓鱼、时间天气、战斗镜头、伤害数字、游戏界面、星脉恢复、迷雾、轮廓与常用界面入口。
