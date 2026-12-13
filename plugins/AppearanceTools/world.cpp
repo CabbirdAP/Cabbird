@@ -5,6 +5,8 @@
 #include "runtime.hpp"
 #include "appearance_unlock_policy.hpp"
 #include "appearance_settings.hpp"
+#include "skin_cutin_mapping.hpp"
+#include <optional>
 #include <atomic>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -269,6 +271,7 @@ struct Change {
 std::vector<Change> skin_changes;
 std::unordered_map<std::uint64_t, std::uint32_t> chosen_hero_skins, chosen_pet_skins;
 std::unordered_map<std::uint32_t, std::uint32_t> chosen_hero_configs;
+#include "world_skin_cutin.hpp"
 struct PetIdentity { std::uint64_t guid{}, hero{}; std::uint32_t config{}; };
 std::unordered_map<std::uint64_t, PetIdentity> pet_identities;
 // Original 0x18002AF30 installs these clothing-sync and skill compatibility hooks.
@@ -452,6 +455,7 @@ bool ApplyHeroRecords(ManagedObject* player, ManagedObject* hero, std::uint32_t 
     auto* adapter = Adapter(error);
     if (!adapter || !CreateRecords(player, adapter, guid, config, skin, false, error, refresh_model)) return false;
     chosen_hero_configs[config] = skin;
+    local_cutin::Prepare(config, skin);
     if (changed && refresh_model)
         if (auto* hero_manager = ReadStatic(sb.hero_manager_field)) Call(sb.dispatch_refresh, hero_manager, nullptr, error);
     if (error.empty()) {
@@ -495,6 +499,7 @@ bool ResetHero(std::uint64_t guid, std::string& error) {
     const auto config = Read32(hero, sb.hero_config);
     if (!config) { error = "Hero configuration is unavailable"; return false; }
     chosen_hero_configs.erase(config);
+    local_cutin::mappings.erase(config);
     refreshed_hero_skins.erase(config);
     for (auto it = chosen_hero_skins.begin(); it != chosen_hero_skins.end();) {
         std::string detail;
@@ -2027,6 +2032,9 @@ std::string Reason(std::string_view key) {
     if (key == "unlockAllHeroes" || key == "heroLevel" || key == "heroRank" || key == "heroGrade") return virtual_heroes::reason;
     if (key == "heroMaxLevel" || key == "heroMaxRank") return Available(key) ? tuning_error : "Hero growth metadata is unavailable";
     if (key == "heroMaxTuning") return Available(key) ? visual_tuning::last_error : "Grade UI Lua metadata is unavailable";
+    if (key == "unlockHeroSkins" && hero_enabled.load()) {
+        if (auto detail = local_cutin::Reason(); !detail.empty()) return detail;
+    }
     if (key == "unlockHeroSkins" || key == "unlockPetSkins")
         return Available(key) ? skin_error : "Required local appearance metadata is unavailable";
     return "Required appearance metadata is unavailable";
@@ -2109,6 +2117,7 @@ bool Set(std::string_view key, double value, std::string& error) {
                 if (!hero_hook.Install(*api, sb.has_hero, reinterpret_cast<void*>(&HasHeroHook), reinterpret_cast<void**>(&original_has_hero), error)) return HookFailure(key, "HasHeroClothing", error);
             }
             if (!pet && !InstallSkillHooks(error)) return HookFailure(key, "Hero clothing/skill", error);
+            if (!pet) local_cutin::Install();
             if (pet && !InstallPetHooks(error)) return HookFailure(key, "Pet synchronization", error);
             if (pet && !ExpandPetSet(error)) {
                 std::string rollback; RestorePetSet(rollback);
@@ -2117,7 +2126,7 @@ bool Set(std::string_view key, double value, std::string& error) {
             }
         } else {
             if (pet) { pet_enabled.store(false); RestoreChanges(true); if (!RestorePetSet(error)) return false; }
-            else { hero_enabled.store(false); RestoreChanges(false); }
+            else { hero_enabled.store(false); RestoreChanges(false); local_cutin::Clear(); }
         }
         skin_error.clear();
         if (pet) {
@@ -2220,6 +2229,7 @@ bool Stop(std::string& error) {
     if ((virtual_heroes::store_root || !virtual_heroes::created.empty()) && (!virtual_heroes::RestoreFormations(error) || !virtual_heroes::Restore(error))) return false;
     hero_enabled.store(false, std::memory_order_release);
     pet_enabled.store(false, std::memory_order_release);
+    if (!local_cutin::Stop(error)) return false;
     if (!send_hook.Disable(error) || !hero_hook.Disable(error) || !pet_sync_hook.Disable(error) ||
         !pet_normal_hook.Disable(error) || !pet_trial_hook.Disable(error)) return false;
     for (auto& hook : skill_hooks) if (!hook.Disable(error)) return false;
