@@ -575,7 +575,8 @@ private:
         }
         if (closedCurrent_) { skippedGames_.insert(current_->target.id); Finish(a,false,now,text_->Text("runtime.43","Left unfinished minigame")); return; }
         if (now >= deadline_) {
-            Finish(a, false, now, "Target did not complete after bounded retries, skipped " + current_->target.kind);
+            const auto& kind = current_->target.kind;
+            Finish(a, false, now, "Target did not complete after bounded retries, skipped " + (kind.empty() ? "unknown" : kind));
             return;
         }
         if (now - holdAt_ >= 180 && Distance(origin,destination_) > .15*.15) {
