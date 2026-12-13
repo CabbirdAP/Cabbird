@@ -111,6 +111,7 @@ class Panel final {
         std::vector<Site> benches;
         std::map<int, int> cookLeft, goodsLeft;
         std::uint64_t hatched{}, cooked{}, crafted{}, collected{};
+        int cardSkipped{};  // wanted eggs skipped for lack of catch cards at the last check
         std::string error;
         std::deque<std::string> log;
         std::uint64_t version{};
@@ -171,6 +172,7 @@ public:
         cook_.Reset();
         goods_.Reset();
         local_.hatching = local_.cooking = local_.crafting = false;
+        local_.cardSkipped = 0;
         ++local_.version;
         std::scoped_lock guard(lock_);
         inbox_.clear();
@@ -304,11 +306,11 @@ private:
     std::string F(std::string_view key, std::string_view english, std::initializer_list<std::string_view> arguments) const {
         return text_->Format(key, english, std::span<const std::string_view>(arguments.begin(), arguments.size()));
     }
-    void Log(std::string_view message) const noexcept {
+    void Log(std::string_view message, CabbirdCoreLogLevelV1 level = CABBIRD_CORE_LOG_LEVEL_V1_WARNING) const noexcept {
         if (!core_ || !core_->log) return;
         try {
             const auto line = "HomeAutomation: " + std::string(message);
-            core_->log(core_->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(line));
+            core_->log(core_->user, level, StringView(line));
         } catch (...) {}
     }
     static std::string Label(int id, const std::string& name) { return name.empty() ? std::to_string(id) : name; }
@@ -405,8 +407,12 @@ private:
     }
 
     void TickHatch(Runtime& r) {
-        const auto [sent, collected, cancelled, missingCard] =
+        const auto [sent, collected, cancelled, skipped, missingCard, cardError] =
             hatchery_.Tick(r, hatchRun_.eggKinds, settingsSeen_.hatchCollect != 0, settingsSeen_.confirmWait);
+        if (!cardError.empty() && !hatchCardWarned_) {
+            hatchCardWarned_ = true;
+            Log("catch cards unreadable, hatching without the card check: " + cardError);
+        }
         local_.hatched += static_cast<std::uint64_t>(sent);
         local_.collected += static_cast<std::uint64_t>(collected);
         if (sent > 0) Note(F("workshop.log.hatch_sent", "Queued {0} eggs", {std::to_string(sent)}));
@@ -414,15 +420,16 @@ private:
         if (cancelled > 0)
             Note(F("workshop.log.hatch_cancelled", "Detected {0} manually canceled eggs. They will not be queued again this run",
                 {std::to_string(cancelled)}));
-        if (missingCard) {
-            hatching_ = false;
-            Note(missingCard->empty()
-                ? T("workshop.log.hatch_card_unset", "Hatching stopped. Select a default capture card and start again")
-                : F("workshop.log.hatch_card_short", "Hatching stopped. No {0} in the bag. Change the capture card and start again",
-                    {*missingCard}));
-            return;
-        }
+        // Eggs without cards are skipped and the run goes on collecting; they go out once cards are added.
+        // Counted only with the home loaded, and logged once each time skipping starts, not every check.
         if (!local_.stakes.empty()) {
+            if (skipped > 0 && local_.cardSkipped == 0) {
+                Note(F("workshop.hatch.card_skipped", "{0} eggs skipped for lack of catch cards. Change the default capture card",
+                    {std::to_string(skipped)}));
+                Log("skipping " + std::to_string(skipped) + " eggs: no catch card " + std::to_string(missingCard) + " left",
+                    CABBIRD_CORE_LOG_LEVEL_V1_INFO);
+            }
+            local_.cardSkipped = skipped;
             hatchHome_ = {true, false};
         } else if (!WaitForHome(hatchHome_)) {
             hatching_ = false;
@@ -519,6 +526,8 @@ private:
         case Kind::StartHatch:
             hatchRun_ = settingsSeen_ = command.settings;
             hatchery_.Begin(r);
+            local_.cardSkipped = 0;
+            hatchCardWarned_ = false;
             nextTick_ = {};
             hatching_ = true;
             hatchHome_ = {command.resumed, false};
@@ -528,6 +537,7 @@ private:
         case Kind::StopHatch:
             if (hatching_) Note(T("workshop.log.hatch_stop", "Hatching stopped"));
             hatching_ = false;
+            local_.cardSkipped = 0;
             break;
         case Kind::StartCook:
             cookRun_ = settingsSeen_ = command.settings;
@@ -701,6 +711,11 @@ private:
         if (running) {
             SameLine();
             Text(F("workshop.hatch.running", "Running, {0} eggs queued", {std::to_string(shown_.hatched)}));
+            if (shown_.cardSkipped > 0) {
+                SameLine();
+                Text(F("workshop.hatch.card_skipped", "{0} eggs skipped for lack of catch cards. Change the default capture card",
+                    {std::to_string(shown_.cardSkipped)}));
+            }
         }
         if (shown_.stakes.empty()) Text(T("workshop.hatch.no_stake", "No hatch stake in the home"));
         for (const auto& stake : shown_.stakes)
@@ -975,6 +990,7 @@ private:
     std::vector<Command> resumed_;          // Load fills, Game sends once: the last session's runs
     std::optional<std::pair<std::set<int>, std::map<int, int>>> risingResume_;  // Load fills, StartGoods takes
     Home hatchHome_, cookHome_, goodsHome_;
+    bool hatchCardWarned_{};  // the unreadable catch cards were logged for this hatching run
     Layout layout_;  // from the package Profile, immutable after Bind
     std::string layoutError_;
 
