@@ -32,7 +32,6 @@ using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 constexpr auto kConfig = "settings";
 constexpr std::string_view kPluginVersion = CABBIRD_COLLECTIBLES_VERSION;
-constexpr std::string_view kCompileTimestamp = __DATE__ " " __TIME__;
 constexpr std::int32_t kKiboEggCategoryId = std::numeric_limits<std::int32_t>::max();
 constexpr std::int32_t kBerryCategoryId = kKiboEggCategoryId - 1;
 constexpr std::int32_t kBerryFruitTreeCategoryId = kKiboEggCategoryId - 2;
@@ -52,7 +51,6 @@ constexpr std::int32_t kPaipaiTreeSpawnerId = 11596;
 // Lower the teleport destination under the tree canopy; only this spawner uses the offset.
 constexpr double kPaipaiTreeLandingOffset = 1.5;
 constexpr std::uint32_t kUnsortedColumn = 11;
-constexpr std::uint32_t kLegacyUnsortedColumn = 10;
 constexpr std::uint32_t kDistanceSortColumn = 7;
 constexpr std::uint32_t kSortableColumnCount = 11;
 constexpr auto kSchema = R"({"type":"object","required":["chests","collections","settleSeconds"],"additionalProperties":false,"properties":{"chests":{"type":"integer","minimum":0,"maximum":1},"collections":{"type":"integer","minimum":0,"maximum":1},"settleSeconds":{"type":"number","minimum":0.2,"maximum":3},"page":{"type":"integer","minimum":0,"maximum":1000000},"categories":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":64},"categoryLayoutVersion":{"type":"integer","minimum":0,"maximum":1},"readySeconds":{"type":"number","minimum":4,"maximum":30},"skipCompleteChests":{"type":"integer","minimum":0,"maximum":1},"startIndex":{"type":"integer","minimum":1,"maximum":1000000},"earlySkipEmpty":{"type":"integer","minimum":0,"maximum":1},"onlyUnknownNames":{"type":"integer","minimum":0,"maximum":1},"hideEagleBiteBean":{"type":"integer","minimum":0,"maximum":1},"hideDustStone":{"type":"integer","minimum":0,"maximum":1},"hideShrubs":{"type":"integer","minimum":0,"maximum":1},"nameFilter":{"type":"string","maxLength":127},"distanceFilter":{"type":"integer","minimum":0,"maximum":1},"distanceMeters":{"type":"number","minimum":10,"maximum":5000},"sortColumn":{"type":"integer","minimum":0,"maximum":11},"sortAscending":{"type":"integer","minimum":0,"maximum":1}}})";
@@ -94,9 +92,6 @@ void from_json(const Json& j, Settings& s) { j.at("chests").get_to(s.chests); j.
     s.nameFilter = j.value("nameFilter", std::string{}); s.distanceFilter = j.value("distanceFilter", 0);
     s.distanceMeters = j.value("distanceMeters", 300.f); s.page = j.value("page", 0u);
     s.sortColumn = j.value("sortColumn", kUnsortedColumn);
-    if (s.sortColumn == kLegacyUnsortedColumn) s.sortColumn = kUnsortedColumn;
-    else if (s.sortColumn >= kDistanceSortColumn && s.sortColumn < kSortableColumnCount - 1)
-        ++s.sortColumn;
     s.sortAscending = j.value("sortAscending", 1);
     s.categoryLayoutVersion = j.value("categoryLayoutVersion", 0);
     s.categories.clear();
@@ -268,8 +263,10 @@ constexpr bool EqualsAsciiInsensitive(std::string_view value, std::string_view e
     }
     return true;
 }
+// Game item-name data; preserve the exact text used for runtime matching.
+constexpr std::string_view kShrubName = "\u704c\u6728";
 constexpr bool IsShrubName(std::string_view name) {
-    return name == "灌木" || EqualsAsciiInsensitive(name, "shrub") ||
+    return name == kShrubName || EqualsAsciiInsensitive(name, "shrub") ||
         EqualsAsciiInsensitive(name, "bush");
 }
 bool IsShrubTarget(const Target& target) {
@@ -287,7 +284,7 @@ bool HiddenBySettings(int hideEagleBiteBean, int hideDustStone, int hideShrubs,
     return HiddenBySettings(hideEagleBiteBean, hideDustStone, hideShrubs, target.spawnerId) ||
         (hideShrubs && IsShrubTarget(target));
 }
-static_assert(IsShrubName("灌木"));
+static_assert(IsShrubName(kShrubName));
 static_assert(IsShrubName("Shrub"));
 static_assert(IsShrubName("BUSH"));
 static_assert(!IsShrubName("Shrub Tree"));
@@ -412,8 +409,6 @@ struct Context {
     bool runDistanceSort{};
     int runDistanceSortAscending{1};
     std::array<char, 128> nameFilterInput{};
-    std::string buildInfo;
-    std::string buildInfoLocale;
     std::array<double, 3> playerPosition{};
     bool playerPositionValid{};
     Clock::time_point playerPositionUpdated{};
@@ -1061,18 +1056,26 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
         const bool distanceSort = settings && settings->sortColumn == kDistanceSortColumn;
         const bool distanceSortChanged = c.runDistanceSort != distanceSort ||
             (distanceSort && c.runDistanceSortAscending != settings->sortAscending);
-        const bool fresh = (c.game.phase != Phase::Stopped && c.game.phase != Phase::Unavailable) ||
+        // A failed start can leave targets queued without a complete route or reverse index.
+        // Such state cannot be resumed safely, even if the remaining settings still match.
+        const bool routeOrderIncomplete = c.routeOrder.size() != c.queue.size() ||
+            c.routeIndex.size() != c.queue.size();
+        const bool fresh = routeOrderIncomplete ||
+            (c.game.phase != Phase::Stopped && c.game.phase != Phase::Unavailable) ||
             (settings && (c.runCategories != settings->categories ||
                 c.runDistanceFilter != (settings->distanceFilter != 0) ||
                 c.runDistanceMeters != settings->distanceMeters)) ||
             distanceSortChanged || c.runNameFilter != nameFilter;
         if (fresh) {
-            c.runDistanceFilter = settings && settings->distanceFilter != 0;
-            c.runDistanceMeters = settings ? settings->distanceMeters : 300.f;
-            c.runDistanceSort = distanceSort;
-            c.runDistanceSortAscending = settings ? settings->sortAscending : 1;
-            c.runDistanceOriginValid = false;
-            if (c.runDistanceFilter || c.runDistanceSort) {
+            const bool nextDistanceFilter = settings && settings->distanceFilter != 0;
+            const float nextDistanceMeters = settings ? settings->distanceMeters : 300.f;
+            const int nextDistanceSortAscending = settings ? settings->sortAscending : 1;
+            std::array<double, 3> nextDistanceOrigin{};
+            bool nextDistanceOriginValid{};
+            std::shared_ptr<const std::array<double, 3>> nextDistanceOriginSnapshot;
+            // Validate and allocate the new origin before changing the active run. A failed
+            // coordinate check must leave the old settings intact so retry is still a fresh start.
+            if (nextDistanceFilter || distanceSort) {
                 if (!PlayerValid(work.player) ||
                     !std::isfinite(work.player.position[0]) ||
                     !std::isfinite(work.player.position[1]) ||
@@ -1080,15 +1083,19 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
                     Fail(c, Failure::Player);
                     return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
                 }
-                std::copy_n(work.player.position, c.runDistanceOrigin.size(), c.runDistanceOrigin.begin());
-                c.runDistanceOriginValid = true;
-                c.distanceOrigin.store(
-                    std::make_shared<const std::array<double, 3>>(c.runDistanceOrigin),
-                    std::memory_order_release);
-            } else {
-                c.distanceOrigin.store(std::shared_ptr<const std::array<double, 3>>{},
-                    std::memory_order_release);
+                std::copy_n(work.player.position, nextDistanceOrigin.size(), nextDistanceOrigin.begin());
+                nextDistanceOriginValid = true;
+                nextDistanceOriginSnapshot =
+                    std::make_shared<const std::array<double, 3>>(nextDistanceOrigin);
             }
+            // Commit the run settings together only after all fallible preparation has succeeded.
+            c.runDistanceFilter = nextDistanceFilter;
+            c.runDistanceMeters = nextDistanceMeters;
+            c.runDistanceSort = distanceSort;
+            c.runDistanceSortAscending = nextDistanceSortAscending;
+            c.runDistanceOrigin = nextDistanceOrigin;
+            c.runDistanceOriginValid = nextDistanceOriginValid;
+            c.distanceOrigin.store(std::move(nextDistanceOriginSnapshot), std::memory_order_release);
             c.viewDirty.store(true, std::memory_order_release);
             if (ConsumeViewDirty(c)) RebuildView(c);
             BuildRouteOrder(c, c.runDistanceSort);
@@ -1345,6 +1352,11 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeEntry(void* raw, const CabbirdIl2CppApiV1* a
     __except (EXCEPTION_EXECUTE_HANDLER) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 void CABBIRD_CALL Update(void* raw, double) noexcept {
+    // Keep these outside the try so catch can remove only this update's incomplete queue suffix.
+    std::size_t firstNewTarget{};
+    bool hasAppendBoundary{};
+    // Publish and its view/filter code dereference every target's display cache.
+    bool displayRecordsComplete{};
     try {
         auto& c = *static_cast<Context*>(raw);
         if (!c.active.load()) return;
@@ -1440,13 +1452,15 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         }
         Work work{&c, player, command};
         // Keep the append boundary so existing targets retain their immutable display records.
-        const auto firstNewTarget = c.queue.size();
+        firstNewTarget = c.queue.size();
+        hasAppendBoundary = true;
         const auto runtimeStatus = c.il2cpp->with_runtime(c.il2cpp->user, RuntimeEntry, &work);
         // Build localized display records on the Game thread, after leaving the IL2CPP callback.
         for (auto index = firstNewTarget; index < c.queue.size(); ++index) {
             // Finish every new record before Publish can filter, sort, or copy its Target into a result page.
             c.queue[index].displayText = BuildTargetDisplayText(c, c.queue[index]);
         }
+        displayRecordsComplete = true;
         if (!Succeeded(runtimeStatus) && c.game.failure == Failure::None)
             Fail(c, Failure::Binding, StatusDetail("il2cpp.with_runtime", runtimeStatus));
         if (command == Command::Scan && c.game.phase == Phase::Scanning && c.core && c.core->log) {
@@ -1456,7 +1470,22 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (c.game.phase == Phase::Unavailable) c.collector.CancelScan(c.il2cpp);
         ScanLog(c); Publish(c);
     } catch (...) {
-        try { auto& c = *static_cast<Context*>(raw); c.collector.CancelScan(c.il2cpp); Fail(c, Failure::Binding); ScanLog(c); Publish(c); } catch (...) {}
+        try {
+            auto& c = *static_cast<Context*>(raw);
+            if (hasAppendBoundary && !displayRecordsComplete && c.queue.size() > firstNewTarget) {
+                // Discard this update's incomplete suffix; the collector has advanced past it,
+                // so that scan is invalid and must be repeated rather than resumed.
+                c.queue.resize(firstNewTarget);
+                ++c.queueRevision;
+                c.categoriesDirty = true;
+                c.viewDirty.store(true, std::memory_order_release);
+                c.game.scanValid = false;
+            }
+            c.collector.CancelScan(c.il2cpp);
+            Fail(c, Failure::Binding);
+            ScanLog(c);
+            Publish(c);
+        } catch (...) {}
     }
 }
 std::string CompletionText(Context& c, CompletionState state) {
@@ -1666,14 +1695,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         const bool busy = model && Executing(model->phase);
         if (const auto settings = c.options.load(); settings && c.settings != *settings)
             c.settings = *settings;
-        const auto locale = c.text.Locale();
-        if (c.buildInfo.empty() || c.buildInfoLocale != locale) {
-            const std::string_view buildArgs[]{kPluginVersion, kCompileTimestamp};
-            c.buildInfo = c.text.Format("plugin.build_info",
-                "Plugin version {0} | compiled {1}", buildArgs);
-            c.buildInfoLocale = locale;
-        }
-        c.ui->text(c.ui->user, StringView(c.buildInfo));
         const auto now = Clock::now();
         if (c.playerPositionUpdated == Clock::time_point{} ||
             now - c.playerPositionUpdated >= std::chrono::seconds(1)) {
@@ -1787,8 +1808,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             if (!busy)
                 c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.distance_radius",
                     "Horizontal radius (meters)")), &c.settings.distanceMeters, 10.f, 5000.f);
-            c.ui->text(c.ui->user, StringView(c.text.Text("settings.distance_filter_note",
-                "This narrows results and the route after category filtering; the full map scan is unchanged.")));
         }
         if (c.settings.sortColumn == kDistanceSortColumn)
             c.ui->text(c.ui->user, StringView(c.text.Text("settings.distance_route_order",
@@ -1831,6 +1850,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         }
         const auto results = c.results.load();
         if (results && results->total) {
+            const auto distanceOrigin = c.distanceOrigin.load(std::memory_order_acquire);
             const auto page = std::min<std::size_t>(c.settings.page, results->pages.size() - 1);
             c.settings.page = static_cast<std::uint32_t>(page);
             const std::string pageNumber = std::to_string(page + 1), pageCount = std::to_string(results->pages.size());
@@ -1899,7 +1919,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     cell(target.collectionId > 0 ? std::to_string(target.collectionId) : std::string{});
                     cell(target.spawnerId > 0 ? std::to_string(target.spawnerId) : std::string{});
                     cell(IdentityText(target)); cell(PositionText(target));
-                    cell(c.playerPositionValid ? DistanceText(c.playerPosition, target) : "--");
+                    cell(distanceOrigin ? DistanceText(*distanceOrigin, target) :
+                        c.playerPositionValid ? DistanceText(c.playerPosition, target) : "--");
                     cell(CompletionText(c, target.completion)); cell(RouteText(c, target.route));
                     cell(SourceText(c, target));
                     c.ui->table_next_column(c.ui->user);
@@ -2110,6 +2131,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor)) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         cabbird::sdk::StringView("cabbird.collectibles"), cabbird::sdk::StringView("Collectibles"),
-        cabbird::sdk::StringView("Cabbird"), cabbird::sdk::StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
+        cabbird::sdk::StringView("Cabbird"), cabbird::sdk::StringView(kPluginVersion), Load, Start, Stop, Unload, Update, Draw};
     return cabbird::sdk::Ok();
 }
