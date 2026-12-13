@@ -1138,6 +1138,8 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
             summary.source_id = caster;
             if (const auto name = result.buff_names.find(id); name != result.buff_names.end()) summary.name = name->second;
             summary.target_id = unit;
+            summary.source_player_id = sender;
+            summary.target_player_id = recipient;
             summary.player_id = sender.empty() ? recipient : sender;
             summary.player = player_name(summary.player_id);
             if (!sender.empty() && !recipient.empty() && sender != recipient) {
@@ -1154,6 +1156,10 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
         }
     }
 
+    if (result.local_observation && !manifest.contains("manual_export")) {
+        const auto local = Text(manifest, "local_player_id");
+        if (players.contains({true, local})) result.local_player_id = local;
+    }
     for (auto& [id, row] : players) {
         if (row.attributed) {
             auto& summary = settlements[row.id];
@@ -1174,6 +1180,7 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
     if (!result.official.empty()) {
         for (auto& [id, summary] : settlements) {
             summary.player = player_name(id);
+            summary.owner_id = id;
             result.settlements.push_back(std::move(summary));
         }
     }
@@ -1303,6 +1310,11 @@ Encounter Analyze(const Reader& reader, const Json& manifest, const std::string&
         auto& build=result.builds[i];
         for (std::size_t j=0;j<build.units.size();++j) {
             auto& unit=build.units[j];
+            if (build.observed_units && unit.PortraitId().empty() && !unit.id.empty()) {
+                const auto& actor=Field(actors,unit.id);
+                if (Text(actor,"kind")== (unit.companion ? "pet" : "hero") &&
+                    Owner(actors,unit.id)==build.player_id) unit.portrait_fallback=Text(actor,"config_id");
+            }
             const UnitKey key{build.player_id,unit.companion,unit.id,unit.config_id,unit.name};
             const auto [it, first] = latestUnit.try_emplace(key, result.roster_cards.size());
             if (first) result.roster_cards.emplace_back(i,j);
@@ -1665,11 +1677,14 @@ Json LoadNames(const std::filesystem::path& assets, std::string_view locale) {
         }
     }
     auto& kinds = names["local_actor_kind"] = Json::object();
+    auto& portraits = names["portrait_candidates"] = {{"hero", Json::object()}, {"pet", Json::object()}};
     const auto index_kinds = [&](const Json& catalog) {
         for (const auto kind : {"hero", "pet"}) {
-            for (const auto& item : Field(catalog, kind)) {
+            for (const auto& [config,item] : Field(catalog, kind).items()) {
                 const auto name = Text(item);
                 if (name.empty()) continue;
+                auto& ids=portraits[kind][name];
+                if (std::find(ids.begin(),ids.end(),config)==ids.end()) ids.push_back(config);
                 if (kinds.contains(name) && kinds.at(name) != kind) kinds[name] = nullptr;
                 else kinds[name] = kind;
             }
@@ -1764,6 +1779,7 @@ Error ExportEncounter(const std::filesystem::path& source, const std::filesystem
         if (Text(archive.manifest, "damage_policy") == "local_observation") {
             archive.manifest["manual_export"] = true;
             archive.manifest.erase("recorder");
+            archive.manifest.erase("local_player_id");
         }
         return WriteArchive(std::move(archive), output, reader);
     } catch (Error error) { return error; }
@@ -1862,6 +1878,8 @@ static Archive RecordingArchive(const Recording& recording) {
         {"actors", std::move(actors)}, {"damage_policy", "local_observation"},
         {"summary", {{"incomplete", true}, {"total_damage", total}}}};
     if (recording.map > 0) archive.manifest["map_id"] = std::to_string(recording.map);
+    if (recording.local_player_id > 0)
+        archive.manifest["local_player_id"] = std::to_string(recording.local_player_id);
     if (!recording.observations.empty()) archive.manifest["buff_ids_decoded"] = true;
     for (const auto& [player, name] : recording.names) names.insert_or_assign(player, name);
     for (const auto& [player, name] : names)

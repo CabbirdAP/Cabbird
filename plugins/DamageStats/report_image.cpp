@@ -701,9 +701,11 @@ void Dashboard(Graphics& g, const Encounter& e, const HistoryLabel& meta, const 
             const int row=y+60+44*i;
             dot(68,row+20,5,color);
             text(82,row-2,x0-92,24,17,name,kInk,true);
-            auto actor=band.target;
-            if (!band.source.empty() && band.source!=band.target)
-                actor=band.source+"  \u2192  "+actor;
+            auto actor=e.BuffActor(band,false);
+            const auto from=e.BuffActor(band,true);
+            const auto* effect=band.group<e.buffs.size() ? &e.buffs[band.group] : nullptr;
+            if (!from.empty() && (from!=actor || (effect && effect->source_id!=effect->target_id)))
+                actor=from+"  \u2192  "+actor;
             text(82,row+18,x0-92,22,14,actor,kMuted);
             const auto pos=[&](double t) { return x0+int((x1-x0)*std::clamp(t/e.duration,0.,1.)); };
             const int start=pos(band.from), end=pos(band.to);
@@ -848,6 +850,16 @@ void DrawBuildRow(Graphics& g, const Sheet& sheet, std::size_t i, const auto& te
     const int y = sheet.RowTop(i), width = sheet.Width(), height = sheet.RowHeight(i) - 8;
     const SheetInk accent = row.companion ? SheetInk{0xff007e72,0xff28bba7} : SheetInk{0xff1662c7,0xff559ef2};
     const ARGB tint = row.companion ? 0xffdbf6ef : 0xffdeecff;
+    if (const int h=sheet.PartyHeight(i)) {
+        const int top=y-h;
+        const ARGB ink=row.partySelf ? 0xff00606a : 0xff274da2;
+        Panel(g,16,top+3,width-32,h-10,18,row.partySelf ? 0xffd6f4ee : 0xffdfe9fc);
+        Panel(g,31,top+16,5,h-36,2,row.partySelf ? 0xff0a9e89 : 0xff3578fd);
+        const int nameWidth=sheet.compact ? width-330 : width-620;
+        text(49,top+(sheet.compact?8:10),nameWidth,36,22,row.partyTitle,ink,true);
+        text(sheet.compact?49:width-549,top+(sheet.compact?41:12),288,32,17,row.partyCounts,ink);
+        text(width-289,top+(sheet.compact?21:10),248,36,21,row.partyScore,ink,true,StringAlignmentFar,true);
+    }
     Panel(g,16,y+2,width-32,height,23);
     const auto state = g.Save();
     GraphicsPath card;

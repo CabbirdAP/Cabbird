@@ -22,6 +22,8 @@ struct SheetRow {
     std::string badge;
     bool companion{};
     std::vector<std::pair<std::size_t, std::string>> groups;
+    std::string partyTitle, partyCounts, partyScore;
+    bool partySelf{};
     bool operator==(const SheetRow&) const = default;
 };
 struct Sheet {
@@ -69,11 +71,14 @@ struct Sheet {
         for (const auto& row : rows) cells = std::max(cells, row.readouts.size());
         return (compact ? 112 : 90) + 60 * static_cast<int>((cells+3)/4);
     }
+    int PartyHeight(std::size_t i) const {
+        return i<rows.size() && !rows[i].partyTitle.empty() ? (compact ? 86 : 70) : 0;
+    }
     int RowTop(std::size_t i) const {
         if (!UnitSheet()) return Top() + int(i) * RowHeight();
         int top = Top();
-        for (std::size_t n=0; n<i; ++n) top += RowHeight(n);
-        return top;
+        for (std::size_t n=0; n<i; ++n) top += PartyHeight(n) + RowHeight(n);
+        return top + PartyHeight(i);
     }
     int Height() const { return RowTop(rows.size()) + 22; }
     int TrackLeft() const { return UnitSheet() ? (compact ? 135 : 506) : compact ? 74 : 448; }

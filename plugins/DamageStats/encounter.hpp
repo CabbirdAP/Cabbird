@@ -106,6 +106,7 @@ struct Settlement {
     std::string player;
     std::optional<std::uint64_t> observed, damage, boss, sequence;
     std::vector<std::size_t> units;
+    std::string owner_id;
 };
 
 struct BuildAttribute {
@@ -162,6 +163,10 @@ struct BuildUnit {
     std::vector<std::pair<std::string, std::int64_t>> observed_attributes;
     std::optional<double> observed_at;
     std::optional<BuildCombat> combat;
+    std::string portrait_fallback;
+    const std::string& PortraitId() const {
+        return config_id.empty() || config_id=="0" ? portrait_fallback : config_id;
+    }
 };
 
 struct Build {
@@ -217,6 +222,7 @@ struct Buff {
     std::string player_id, other_player, target_id, source_id;
     std::string name;
     bool start_unknown{}, end_unknown{};
+    std::string source_player_id, target_player_id;
 };
 
 struct Encounter : Total {
@@ -248,6 +254,16 @@ struct Encounter : Total {
     std::vector<std::uint64_t> damage_curve;
     std::map<std::string, std::string> targets, participant_names;
     bool interrupted{};
+    std::string local_player_id;
+
+    std::string BuffActor(const BuffRange& band, bool source) const {
+        const auto& unit = source ? band.source : (band.target.empty() ? band.target_id : band.target);
+        if (participant_names.size()<2 || band.group>=buffs.size()) return unit;
+        const auto& effect=buffs[band.group];
+        const auto it=participant_names.find(source ? effect.source_player_id : effect.target_player_id);
+        if (it==participant_names.end()) return unit;
+        return unit.empty() ? it->second : it->second + " / " + unit;
+    }
 };
 
 struct ComparisonRow {

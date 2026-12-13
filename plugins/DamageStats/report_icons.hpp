@@ -28,7 +28,6 @@ class ReportIcons {
     unsigned requested_{};
 
     static bool Named(std::string_view name) {
-        if (name.starts_with("kibo-element-")) name.remove_prefix(5);
         const auto dash = name.find('-');
         if (dash == name.npos || !name.ends_with(".png") || name.size() <= dash + 5) return false;
         const auto kind = name.substr(0, dash);
@@ -78,12 +77,11 @@ public:
     }
 
     // Immutable after Load. The timeline worker only reads the encoded bytes.
-    std::span<const std::uint8_t> Portrait(bool companion, const std::string& id,
-                                           std::span<const unsigned> elements) const {
-        auto it=images_.find((companion ? "kibo-" : "hero-") + id + ".png");
-        if (it==images_.end() && elements.size()==1)
-            it=images_.find("kibo-element-"+std::to_string(elements.front())+".png");
-        return it==images_.end() ? std::span<const std::uint8_t>{} : it->second.png;
+    std::span<const std::uint8_t> Portrait(bool companion, const std::string& id) const {
+        // Only a portrait for this unit can identify it on a report.
+        const auto it = images_.find((companion ? "kibo-" : "hero-") + id + ".png");
+        if (it == images_.end()) return {};
+        return it->second.png;
     }
     std::span<const std::uint8_t> Skill(const std::string& id) const {
         const auto it = images_.find("skill-" + id + ".png");

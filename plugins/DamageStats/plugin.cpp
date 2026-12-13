@@ -475,6 +475,119 @@ std::filesystem::path HistoryDefault() {
     return appdata / L"AzurPromilia" / L"DamageCounter" / L"History";
 }
 
+std::string PartyName(Context& c, const std::string& name, bool identified, bool self, unsigned index) {
+    std::string role;
+    if (self) role=T(c,"party.self","You");
+    else {
+        const auto number=std::to_string(index);
+        const std::array<std::string_view,1> args{number};
+        role=identified ? c.text.Format("party.teammate","Teammate {0}",args) :
+            c.text.Format("party.participant","P{0}",args);
+    }
+    return name.empty() ? role : role+" · "+name;
+}
+
+// Only the presentation copy gets participant labels. Never key damage or
+// compare two fights by an ordinal, localized role or display name.
+void LabelParty(Context& c, damage_stats::Encounter& e) {
+    // Pre-snapshot local histories have names, sometimes with no config IDs.
+    // Resolve only the picture. A nickname is never a unit or damage key.
+    if (const auto index=c.names.find("portrait_candidates");index!=c.names.end()) {
+        for (auto& build:e.builds) if (build.observed_units) for (auto& unit:build.units) {
+            if (!unit.PortraitId().empty() || unit.name.empty()) continue;
+            const auto& byName=index->at(unit.companion ? "pet" : "hero");
+            const auto group=byName.find(unit.name);
+            if (group==byName.end()) continue;
+            // Resolve a shared hero name only with an exclusive skill recorded
+            // for this exact player and actor. Buff and target IDs are not casts.
+            const auto rules=c.names.find("build_rules");
+            if (!unit.companion && group->size()>1 && !unit.id.empty() &&
+                rules!=c.names.end() && rules->contains("portrait_skills")) {
+                const auto& keys=rules->at("portrait_skills");
+                std::string matched;
+                for (const auto& event:e.timeline) {
+                    if (event.player!=build.player_id || event.source_id!=unit.id ||
+                        (event.kind!="hit" && event.kind!="action")) continue;
+                    const auto it=keys.find(event.skill_id);
+                    if (it==keys.end() || std::find(group->begin(),group->end(),*it)==group->end()) continue;
+                    if (!matched.empty() && matched!=it->get_ref<const std::string&>()) { matched.clear(); break; }
+                    matched=it->get<std::string>();
+                }
+                if (!matched.empty()) { unit.portrait_fallback=std::move(matched); continue; }
+            }
+            const auto& id=group->front().get_ref<const std::string&>();
+            const auto png=c.icons.Portrait(unit.companion,id);
+            if (!png.empty() && std::all_of(group->begin()+1,group->end(),[&](const auto& candidate) {
+                return std::ranges::equal(png,c.icons.Portrait(unit.companion,candidate.template get_ref<const std::string&>()));
+            })) unit.portrait_fallback=id;
+        }
+    }
+    auto& names=e.participant_names;
+    for (const auto& p:e.players) if (p.attributed && !p.id.empty()) names.try_emplace(p.id,p.name);
+    for (const auto& b:e.builds) if (!b.player_id.empty()) names.try_emplace(b.player_id,b.player);
+    // Observed lanes have no reliable equipped slot. Distinguish duplicate
+    // labels by a confirmed unit type and then by order within the formation.
+    for (auto& team:e.formations) {
+        std::array<std::string,6> labels;
+        for (std::size_t i=0;i<team.units.size();++i) {
+            const auto& track=team.units[i];
+            if (track.id.empty() || std::none_of(team.units.begin(),team.units.end(),[&](const auto& other) {
+                return other.id!=track.id && !other.id.empty() && other.name==track.name;
+            })) continue;
+            labels[i]=track.name;
+            for (const auto& [bi,ui]:e.roster_cards) {
+                const auto& build=e.builds[bi];
+                const auto& unit=build.units[ui];
+                if (build.player_id==team.player_id && unit.id==track.id) {
+                    labels[i]=(unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero"))+" · "+track.name;
+                    break;
+                }
+            }
+        }
+        for (std::size_t i=0;i<labels.size();++i) if (!labels[i].empty()) {
+            team.units[i].name=labels[i];
+            if (std::count(labels.begin(),labels.end(),labels[i])>1)
+                team.units[i].name+=" #"+std::to_string(1+std::count(labels.begin(),labels.begin()+i,labels[i]));
+        }
+    }
+    if (names.size()<2) return;
+    unsigned index{};
+    const bool identified=!e.local_player_id.empty() && names.contains(e.local_player_id);
+    // Keep the live damage ranking's ordinals when a replay also describes
+    // players who only appear in a status effect or a snapshot.
+    std::set<std::string_view> credited;
+    for (const auto& p:e.players) if (p.attributed && p.damage) credited.insert(p.id);
+    for (bool active:{true,false}) for (auto& [id,name] : names) {
+        if (active!=credited.contains(id)) continue;
+        const bool self=identified && id==e.local_player_id;
+        if (!self) ++index;
+        name=PartyName(c,name==id ? std::string{} : name,identified,self,index);
+    }
+    const auto assign=[&](std::string& display,const std::string& id) {
+        if (const auto it=names.find(id);it!=names.end()) display=it->second;
+    };
+    const auto pair=[&](std::string& display,const std::string& owner,const std::string& other) {
+        if (!names.contains(owner)) return;
+        display=names.at(owner);
+        if (other!=owner && names.contains(other)) display+=" \u2192 "+names.at(other);
+    };
+    for (auto& p:e.players) if (p.attributed) assign(p.name,p.id);
+    for (auto& b:e.builds) assign(b.player,b.player_id);
+    for (auto& f:e.formations) assign(f.name,f.player_id);
+    for (auto& d:e.details) if (d.attributed) assign(d.player_name,d.player);
+    for (auto& a:e.actions) assign(a.player_name,a.player);
+    for (auto* rows:{&e.timeline,&e.notices})
+        for (auto& v:*rows) pair(v.player_name,v.player,v.other_player);
+    for (auto& b:e.buffs) pair(b.player,b.player_id,b.other_player);
+    for (auto& o:e.settlements) {
+        assign(o.player,o.owner_id);
+        for (auto n:o.units) e.official[n].player=o.player;
+    }
+    if (identified) std::stable_partition(e.roster_cards.begin(),e.roster_cards.end(),[&](const auto& card){
+        return e.builds[card.first].player_id==e.local_player_id;
+    });
+}
+
 void CABBIRD_CALL Import(void* raw, CabbirdGenerationHandleV1) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
@@ -501,6 +614,7 @@ void CABBIRD_CALL Import(void* raw, CabbirdGenerationHandleV1) noexcept {
                 document->meta = damage_stats::DescribeHistory(path);
             }
             document->encounter = std::move(result.encounter);
+            LabelParty(c,document->encounter);
             if (c.textures) {
                 try {
                     document->overview = damage_stats::OverviewPng(document->encounter, document->meta, c.labels, c.icons, nullptr, &document->composition);
@@ -1291,10 +1405,11 @@ void DrawUnitLanes(Context& c, const std::shared_ptr<LaneJob>& current, float wi
         const auto* buff = art.BuffAt(int(surface.x * art.width / chartWidth), int(surface.y));
         if (!buff) return;
         const auto count = std::to_string(buff->stacks);
-        auto label = BuffName(c, buff->buff_id) + "  ·  " + (buff->target.empty() ? buff->target_id : buff->target)
+        const auto& encounter=job.selection->document->encounter;
+        auto label = BuffName(c, buff->buff_id) + "  ·  " + encounter.BuffActor(*buff,false)
             + "  ·  " + Number(buff->from) + " – " + Number(buff->to) + " s  ·  "
             + c.text.Format("buff.stack_count", "Stacks ×{0}", std::array<std::string_view, 1>{count});
-        if (!buff->source.empty()) label += "  ·  " + T(c, "column.source", "Source") + "  " + buff->source;
+        if (!buff->source.empty()) label += "  ·  " + T(c, "column.source", "Source") + "  " + encounter.BuffActor(*buff,true);
         if (buff->open_boundary || buff->start_unknown || buff->end_unknown) label += "  ·  " + BuffBoundary(c, *buff);
         c.ui->text_wrapped(c.ui->user, StringView(label));
     }
@@ -1672,7 +1787,8 @@ void Timeline(Context& c, const damage_stats::Encounter& e) {
             const auto& row = e.buff_ranges[track ? track->buff_ranges[i] : i];
             if (!belongs(row.target_id) || (!c.scope.target.empty() && row.target_id != c.scope.target)) continue;
             if (visible(row.from, row.to) && (!c.timeline_query[0] || match(BuffName(c, row.buff_id)) ||
-                match(CatalogLabel(c, "buff_descriptions", row.buff_id)) || match(row.target_id) || match(row.target) || match(row.source)))
+                match(CatalogLabel(c, "buff_descriptions", row.buff_id)) || match(row.target_id) || match(row.target) || match(row.source) ||
+                (row.group<e.buffs.size() && match(e.buffs[row.group].player))))
                 c.timeline_ranges.push_back(&row);
         }
         ReleaseTimelineGraph(c);
@@ -1763,7 +1879,7 @@ void Timeline(Context& c, const damage_stats::Encounter& e) {
     for (auto i = left; i < right; ++i) {
         const auto& row = *c.timeline_ranges[i];
         c.ui->table_next_row(c.ui->user);
-        Cell(c, BuffName(c, row.buff_id)); Cell(c, row.target); Cell(c, row.source);
+        Cell(c, BuffName(c, row.buff_id)); Cell(c, e.BuffActor(row,false)); Cell(c, e.BuffActor(row,true));
         Cell(c, Number(row.from)); Cell(c, Number(row.to)); Cell(c, std::to_string(row.stacks));
         Cell(c, BuffBoundary(c,row));
     }
@@ -2280,7 +2396,7 @@ void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage
                       const damage_stats::BuildUnit& unit, damage_stats::SheetRow& out) {
     out.companion=unit.companion;
     out.badge=unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero");
-    const auto portrait=c.icons.Portrait(unit.companion,unit.config_id,unit.elements);
+    const auto portrait=c.icons.Portrait(unit.companion,unit.PortraitId());
     out.portrait.assign(portrait.begin(),portrait.end());
     out.subtitle=CardOwner(e,b);
     if (!unit.elements.empty()) out.subtitle+="  ·  "+BuildElements(c,unit);
@@ -2364,7 +2480,12 @@ void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage
             for (auto i:combat.buff_indices) {
                 const auto& effect=e.buffs[i];
                 auto name=effect.name.empty()?BuffName(c,effect.id):effect.name;
-                if (!effect.source.empty() && effect.source_id!=effect.target_id) name+="  ·  "+effect.source;
+                if (!effect.source.empty() && effect.source_id!=effect.target_id) {
+                    const auto from=e.participant_names.find(effect.source_player_id);
+                    if (from!=e.participant_names.end() && from->first!=b.player_id)
+                        name+="  ·  "+from->second;
+                    name+="  ·  "+effect.source;
+                }
                 field(std::move(name),Number(effect.percent)+"%   ·   "+Number(effect.seconds)+" s");
             }
         });
@@ -2441,7 +2562,7 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
                 c.ui->table_next_row(c.ui->user);
                 Cell(c,unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero"));
                 c.ui->table_next_column(c.ui->user);
-                if (c.icons.Draw(c.textures,unit.companion ? "kibo" : "hero",unit.config_id,24))
+                if (c.icons.Draw(c.textures,unit.companion ? "kibo" : "hero",unit.PortraitId(),24))
                     c.ui->same_line(c.ui->user,0,6);
                 Text(c,unit.name.empty() ? "#" + unit.config_id : unit.name);
                 Cell(c,unit.level.empty() ? T(c,"build.not_captured","Not recorded") : unit.level);
@@ -2480,7 +2601,7 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
                 });
                 if (it == row.units.end()) continue;
                 if (!pet) hero = &*it;
-                if (c.icons.Draw(c.textures, pet ? "kibo" : "hero", it->config_id, 68)) {
+                if (c.icons.Draw(c.textures, pet ? "kibo" : "hero", it->PortraitId(), 68)) {
                     RarityMark(c, it->rarity, true);
                     c.ui->same_line(c.ui->user, 0, 8);
                 }
@@ -2733,6 +2854,20 @@ std::optional<std::size_t> AnimateSheet(Context& c, SheetView& view, float scale
     return clicked;
 }
 
+const damage_stats::Timeline* BuffStart(const damage_stats::Encounter& e, const damage_stats::BuffRange& band) {
+    if (band.group>=e.buffs.size()) return nullptr;
+    const auto& effect=e.buffs[band.group];
+    auto it=std::lower_bound(e.timeline.begin(),e.timeline.end(),band.from,
+        [](const auto& event,double time) { return event.seconds && *event.seconds<time; });
+    for (;it!=e.timeline.end() && it->seconds==band.from;++it) {
+        if ((it->kind=="buff" || it->kind=="buff_baseline") && it->skill_id==band.buff_id &&
+            it->target_id==band.target_id && it->source_id==effect.source_id &&
+            it->operation!=damage_stats::BuffOp::Remove &&
+            (!it->stacks || *it->stacks==band.stacks)) return &*it;
+    }
+    return nullptr;
+}
+
 bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview, unsigned chunk) {
     if (!c.textures || !c.scheduler || !c.scheduler->schedule) return false;
     using damage_stats::SheetChart;
@@ -2820,6 +2955,10 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
             model.title=T(c,"snapshot.roster","Full roster");
             model.context=c.text.Format("snapshot.counts","{0} heroes  ·  {1} Kibo",
                 std::array<std::string_view,2>{std::to_string(count-pets),std::to_string(pets)});
+            if (e.participant_names.size()>1) {
+                const auto players=std::to_string(e.participant_names.size());
+                model.context=c.text.Format("party.count","{0} players",std::array<std::string_view,1>{players})+"  ·  "+model.context;
+            }
             model.metricLabel=c.labels.damage;
             model.metric=amount;
             break;
@@ -2891,7 +3030,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
             }
             case 5: {
                 const auto& b=intervalAt(i);
-                out={BuffName(c,b.buff_id),ActorLine({},b.source,b.target),seconds(b.to-b.from),
+                out={BuffName(c,b.buff_id),ActorLine({},e.BuffActor(b,true),e.BuffActor(b,false)),seconds(b.to-b.from),
                     Number(b.from)+" – "+seconds(b.to),BuffBoundary(c,b),SheetChart::Interval,ratio(b.from),ratio(b.to),
                     b.start_unknown,b.end_unknown};
                 break;
@@ -2921,9 +3060,26 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                 if (index==10) {
                     out.companion=unit.companion;
                     out.badge=unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero");
-                    const auto portrait=c.icons.Portrait(unit.companion,unit.config_id,unit.elements);
+                    const auto portrait=c.icons.Portrait(unit.companion,unit.PortraitId());
                     out.portrait.assign(portrait.begin(),portrait.end());
                     out.subtitle=CardOwner(e,b);
+                    if (e.participant_names.size()>1 && (i==first ||
+                            e.builds[e.roster_cards[i-1].first].player_id!=b.player_id)) {
+                        out.partyTitle=out.subtitle;
+                        out.partySelf=!e.local_player_id.empty() && b.player_id==e.local_player_id;
+                        unsigned heroes{},pets{};
+                        for (const auto& [bi,ui]:e.roster_cards) {
+                            const auto& owner=e.builds[bi];
+                            if (owner.player_id==b.player_id) (owner.units[ui].companion ? pets : heroes)++;
+                        }
+                        out.partyCounts=c.text.Format("snapshot.counts","{0} heroes  ·  {1} Kibo",
+                            std::array<std::string_view,2>{std::to_string(heroes),std::to_string(pets)});
+                        const auto actor=std::find_if(e.players.begin(),e.players.end(),[&](const auto& p) {
+                            return p.attributed && p.id==b.player_id;
+                        });
+                        if (actor!=e.players.end())
+                            out.partyScore=Grouped(actor->damage)+"   ·   "+pct(actor->damage);
+                    }
                     out.note=when ? out.note+"  "+out.value : "";
                     if (unit.combat) out.note+=(out.note.empty() ? "" : "   ·   ")+hits(unit.combat->hits);
                     out.chart=SheetChart::Share;
@@ -2999,7 +3155,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                     c.unit=kAllUnits;
                     c.timeline_query.fill(0);
                     c.timeline_cache=nullptr;
-                    c.seekEvent=index==2 ? &eventAt(i) : nullptr;
+                    c.seekEvent=index==2 ? &eventAt(i) : BuffStart(e,intervalAt(i));
                 } else if (index==3) {
                     c.action_filter={};
                     c.actions_query.fill(0);
@@ -3051,7 +3207,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                 const auto when = index==5 ? std::optional<double>(intervalAt(i).from) : eventAt(i).seconds;
                 if (when && (index!=6 || std::any_of(e.timeline.begin(),e.timeline.end(),
                         [&](const auto& entry){ return &entry==&eventAt(i); }))) {
-                    if (index==6) c.seekEvent=&eventAt(i);
+                    c.seekEvent=index==6 ? &eventAt(i) : BuffStart(e,intervalAt(i));
                     c.timeline_seek=static_cast<float>(*when);
                     c.seekFromOverview=true;
                     c.selectedSection="tab.timeline";
@@ -3160,7 +3316,7 @@ void OverviewSections(Context& c, const damage_stats::Encounter& e) {
         {"column.buff","Buff"},{"column.source","Source"},{"column.target","Target"},{"column.start","Start (s)"},
         {"column.end","End (s)"},{"column.stacks","Peak stacks"},{"column.coverage","Coverage"}},[&](std::size_t i) {
         const auto& row=e.buff_ranges[i];
-        Cell(c,BuffName(c,row.buff_id)); Cell(c,row.source); Cell(c,row.target);
+        Cell(c,BuffName(c,row.buff_id)); Cell(c,e.BuffActor(row,true)); Cell(c,e.BuffActor(row,false));
         Cell(c,Number(row.from)); Cell(c,Number(row.to)); Cell(c,std::to_string(row.stacks));
         Cell(c,BuffBoundary(c,row));
     });
@@ -3351,21 +3507,39 @@ std::string Duration(double seconds) {
     return value;
 }
 
-const damage_stats::LiveRow* LocalRow(const damage_stats::Fight& fight, const std::string& label) {
-    const damage_stats::LiveRow* match{};
+const damage_stats::LiveRow* LocalRow(const damage_stats::Fight& fight, std::string_view label = {}) {
+    const damage_stats::LiveRow *explicitRow{}, *match{};
     bool duplicate{};
     for (const auto& row : fight.rows) {
-        if (row.local) return &row;
+        if (row.local) {
+            if (explicitRow) return nullptr;
+            explicitRow=&row;
+        }
         if (label.empty() || row.name!=label) continue;
         duplicate |= match!=nullptr;
         match=&row;
     }
-    return duplicate ? nullptr : match;
+    if (explicitRow) return explicitRow;
+    // Imported names are not evidence of who recorded a fight.
+    return fight.from_archive || duplicate ? nullptr : match;
 }
 
-std::string PlayerLabel(Context& c, const damage_stats::LiveRow& row) {
-    if (!row.name.empty()) return row.name;
-    return row.local ? c.live.selfLabel : T(c, "value.unknown", "Unknown");
+std::string PlayerLabel(Context& c, const damage_stats::Fight& fight, const damage_stats::LiveRow& row) {
+    if (fight.rows.size()<2) {
+        if (!row.name.empty()) return row.name;
+        return row.local ? c.live.selfLabel : T(c, "value.unknown", "Unknown");
+    }
+    const bool duplicate=row.name.empty() || std::any_of(fight.rows.begin(),fight.rows.end(),[&](const auto& other) {
+        return other.player!=row.player && other.name==row.name;
+    });
+    if (!duplicate) return row.name;
+    const auto* self=LocalRow(fight);
+    // Match LabelParty's archive-key order even as the damage ranking moves.
+    const auto id=std::to_string(row.player);
+    unsigned index=1;
+    for (const auto& peer:fight.rows)
+        if (&peer!=self && std::to_string(peer.player)<id) ++index;
+    return PartyName(c,row.name,self!=nullptr,self==&row,index);
 }
 
 void OpenFightReport(Context& c, const damage_stats::Fight* fight) {
@@ -3509,7 +3683,8 @@ void LiveOverlay(Context& c) {
             const float sheen = std::min(18.f, 354 * share);
             rect(13 + (354 * share - sheen) * phase, top + 22, sheen, 2, 0x78ffffff, 1);
         }
-        label(20, top + 4, PlayerLabel(c, row), 14, ink, false, 62);
+        if (recent==&row && row.local && count>1) rect(13,top+5,3,15,0xff438b0b,1);
+        label(20, top + 4, PlayerLabel(c, *fight, row), 14, ink, false, 62);
         const bool split = row.hero + row.pet == row.total;
         label(151, top + 4, split ? MeterRate(row.hero, fight->seconds) : "-", 14, ink, true, 64);
         label(226, top + 4, split ? MeterRate(row.pet, fight->seconds) : "-", 14, ink, true, 69);
@@ -3541,7 +3716,7 @@ void CABBIRD_CALL PaintLiveBoard(void* raw,CabbirdGenerationHandleV1) noexcept {
         for(const auto& row:f.rows){
             auto& player=e.players.emplace_back();
             player.id=std::to_string(row.player);
-            player.name=PlayerLabel(c,row);
+            player.name=row.name;
             player.hero=static_cast<std::uint64_t>(std::round(row.hero));
             player.pet=static_cast<std::uint64_t>(std::round(row.pet));
             player.attributed=true;
@@ -3567,6 +3742,8 @@ void CABBIRD_CALL PaintLiveBoard(void* raw,CabbirdGenerationHandleV1) noexcept {
             }
         }
         damage_stats::PrepareDetails(e.details);
+        if (const auto* self=LocalRow(f)) e.local_player_id=std::to_string(self->player);
+        LabelParty(c,e);
         damage_stats::HistoryLabel meta;
         if(f.number)meta.date="#"+std::to_string(f.number);
         job->png=damage_stats::OverviewPng(e,meta,c.labels,c.icons,&f,&job->composition,job->compact);
@@ -3675,7 +3852,7 @@ void DrawMeter(Context& c) {
         if (fight) for (const auto& row : fight->rows) {
             c.ui->table_next_row(c.ui->user);
             c.ui->table_next_column(c.ui->user);
-            const auto label = PlayerLabel(c, row) + "###live-person-" + std::to_string(row.player);
+            const auto label = PlayerLabel(c, *fight, row) + "###live-person-" + std::to_string(row.player);
             if (c.ui->button(c.ui->user, StringView(label), 0, 0)) c.livePlayer = row.player;
             Cell(c, MeterRate(row.total, fight->seconds));
             Cell(c, Whole(row.total)); Cell(c, Number(100 * row.total / fight->total)); Cell(c, std::to_string(row.hits));
@@ -3686,7 +3863,7 @@ void DrawMeter(Context& c) {
     auto selected = std::find_if(fight->rows.begin(), fight->rows.end(), [&](const auto& row) { return row.player == c.livePlayer; });
     const auto* person = selected == fight->rows.end() ? LocalRow(*fight,c.live.selfLabel) : &*selected;
     const auto& player = person ? *person : fight->rows.front();
-    Text(c, T(c, "tab.details", "Damage details") + "  ·  " + PlayerLabel(c, player));
+    Text(c, T(c, "tab.details", "Damage details") + "  ·  " + PlayerLabel(c, *fight, player));
     if (player.latestSkill) {
         c.ui->same_line(c.ui->user, 0, -1);
         Text(c, T(c, "live.recent", "Last skill") + "  " + CatalogLabel(c, "skill", std::to_string(player.latestSkill)));
@@ -4094,6 +4271,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
 
 std::shared_ptr<const damage_stats::Fight> RestoredFight(const damage_stats::Encounter& encounter) {
     auto fight = std::make_shared<damage_stats::Fight>();
+    fight->from_archive=true;
     fight->seconds = encounter.seconds.value_or(0);
     if (encounter.damage_curve.size()==fight->curve.size())
         std::copy(encounter.damage_curve.begin(),encounter.damage_curve.end(),fight->curve.begin());
@@ -4110,6 +4288,7 @@ std::shared_ptr<const damage_stats::Fight> RestoredFight(const damage_stats::Enc
         if (id <= 0) continue;
         auto& row = rows[id];
         row.player = id;
+        row.local = !encounter.local_player_id.empty() && event.player==encounter.local_player_id;
         const auto kind = event.actor_kind == "hero" ? damage_stats::SourceKind::Hero :
                           event.actor_kind == "pet" ? damage_stats::SourceKind::Pet : damage_stats::SourceKind::Unknown;
         const auto skill = integer(event.skill_id);
@@ -4221,7 +4400,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.2"),
+          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.4"),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

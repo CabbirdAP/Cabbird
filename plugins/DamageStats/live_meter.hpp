@@ -81,6 +81,7 @@ struct Fight {
     std::vector<LiveRow> rows;
     std::int64_t started{};
     std::array<std::uint64_t,kDamageBins> curve{};
+    bool from_archive{};
 };
 using Fights = std::vector<std::shared_ptr<const Fight>>;
 struct LiveHit {
@@ -127,6 +128,7 @@ struct Recording {
     std::vector<Observation> observations;
     std::map<int, std::string> names;
     std::vector<UnitDescription> units;
+    int local_player_id{};
 };
 
 class Meter {
@@ -279,6 +281,15 @@ private:
         if (targetCounts.at(label.name) == 1) return label.name;
         return label.name + " #" + std::to_string(label.ordinal);
     }
+    void CopyParticipants(Recording& recording) const {
+        int local{};
+        for (const auto& [id, row] : players) {
+            if (!row.name.empty()) recording.names.emplace(id, row.name);
+            // A conflicting local flag cannot identify the recording player.
+            if (row.local) local = local ? -1 : id;
+        }
+        if (local > 0) recording.local_player_id = local;
+    }
     std::shared_ptr<const Fight> Current() const {
         // Keep DPS and the curve aligned with the log's last hit. Battle
         // state updates govern the inactivity timeout, not the damage clock.
@@ -316,8 +327,7 @@ public:
         view->map = world;
         view->hits = hits;
         for (const auto& [id, _] : targets) view->targetLabels.emplace(id, TargetLabel(id));
-        for (const auto& [id, player] : players)
-            if (!player.name.empty()) view->names.emplace(id, player.name);
+        CopyParticipants(*view);
         for (const auto& event : observations)
             if (event.time <= hits.back().time) view->observations.push_back(event);
         for (const auto& unit : units)
@@ -343,8 +353,7 @@ public:
         curvePrefixes = {};
         for (const auto& entry : targets)
             recording.targetLabels.emplace(entry.first, TargetLabel(entry.first));
-        for (const auto& [id,row] : players)
-            if (!row.name.empty()) recording.names.emplace(id,row.name);
+        CopyParticipants(recording);
         for (auto& event : observations)
             if (event.time <= recording.hits.back().time) recording.observations.push_back(std::move(event));
         for (auto& unit : units)

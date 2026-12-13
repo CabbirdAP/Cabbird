@@ -71,7 +71,26 @@ archive from AzurPromiliaPlugins/AzurPromilia_Damage_Plugin by azurpromiliafan.
 Source format and behavior reference: https://github.com/AzurPromiliaPlugins/AzurPromilia_Damage_Plugin/tree/bdf250b4f818a2b91c5bd791425180ed3b917337aa8c082994105db989b75597
 License: AGPL-3.0-only. The viewer uses Chinese and Japanese game names,
 build labels, skill mappings and gear reference data derived from the upstream
-damage-names, build-labels and equipment-catalog files. The bundled DamageStats/assets/icons.zip is from the
-same upstream Damage Plugin. Game data remains the property of its developer and
-publisher. Source tables:
+damage-names, build-labels and equipment-catalog files. The base icon archive in
+DamageStats/assets/icons.zip comes from the same upstream Damage Plugin.
+Additional Kibo portraits are keyed by Japanese catalog IDs. The images include
+published enemy portraits and named Kibo screenshots when no icon exists.
+Artwork sources include the following public game catalogs.
+https://ap-cbt2.csxylic.com/pet/
+https://ap-cbt2.csxylic.com/enemy/
+https://ap-cbt3.csxylic.com/pet/
+https://ap-cbt3.csxylic.com/enemy/
+https://nod.wiki/zh-cn/azur-promilia/wiki?group=azur-kibo
+https://nod.wiki/zh-cn/azur-promilia/wiki?group=azur-archive-kibo
+https://trovebbs.com/enemy/400086/
+https://wiki.biligame.com/ap/奇波
+https://wiki.biligame.com/ap/游戏信息整理合集
+Additional character portraits and outfits use the following catalogs.
+https://ap-cbt3.csxylic.com/hero/
+https://promilia.ennead.cc/characters/symphoria
+https://promilia.ennead.cc/characters/abby
+https://wiki.biligame.com/ap/涂山小玉
+https://wiki.biligame.com/ap/源千代
+Game data and artwork remain the property of their respective rights holders.
+The source code license does not confer rights to this artwork. Source tables:
 https://github.com/X-Zero-L/AzurPromiliaData/tree/33c71b4ba89bba5be3de0723489f2b0fc0ae3e29
