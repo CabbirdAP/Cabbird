@@ -8,6 +8,7 @@
     "tab.aura": "採集光環",
     "error.automatic": "探索失敗，請查看記錄檔後再試",
     "error.overview": "無法讀取探索進度，請刷新後重試",
+    "error.player": "請先恢復角色控制，若正在變身挑戰中，請完成或退出挑戰",
     "error.scene": "請進入場景後再操作",
     "hotkeys.unavailable": "此快捷鍵無法使用，請改用其他組合",
     "runtime.1": "小遊戲頁面介面尚未就緒",

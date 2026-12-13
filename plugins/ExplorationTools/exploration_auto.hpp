@@ -150,9 +150,12 @@ private:
         if (manager) { auto* store = a.Call(manager, "GetMapStore"); if (store) a.Call(store, "setUnlockAllArea"); }
     }
     static bool AllDone(Access& a, Object* unit) {
-        // Replayable minigames reset their finish state once left, but every reward already taken means nothing is left to gain
         if (!a.Boolean(a.StaticCall(kUnits, "IsAllRewardClaimed", {unit}))) return false;
-        return a.Boolean(a.StaticCall(kUnits, "CanClaimAllReward", {unit})) || (a.Boolean(a.StaticCall(kUnits, "IsFinish", {unit})) && a.Boolean(a.Get(unit, "stateComplete")));
+        if (a.Boolean(a.StaticCall(kUnits, "CanClaimAllReward", {unit})) ||
+            (a.Boolean(a.StaticCall(kUnits, "IsFinish", {unit})) && a.Boolean(a.Get(unit, "stateComplete")))) return true;
+        // Replayable challenges can reset their finish flags after payout. An empty reward list proves nothing.
+        auto* config = a.Get(unit, "Config");
+        return config && !a.Ints(a.Get(config, "statusReward")).empty();
     }
     Object* Unit(Access& a, UnitRef ref) const {
         auto* manager = a.Static(kWorld, "PlayableUnitMgr");
@@ -317,7 +320,8 @@ private:
         return list;
     }
     void Drive(Access& a, Object* unit, bool allowStart, bool& acted) {
-        if (!a.Boolean(a.Get(unit,"initialized"))) return;
+        // Nearby challenges can settle independently while the rest of the group is still pending.
+        if (!a.Boolean(a.Get(unit,"initialized")) || AllDone(a, unit)) return;
         if (!a.Boolean(a.StaticCall(kUnits,"IsFinish",{unit}))) {
             if (!a.Boolean(a.Get(unit,"isRunning"))) { if (!allowStart) return; a.StaticCall(kUnits,"TryStartPlayable",{unit,nullptr}); }
             else a.StaticCall(kUnits,"SetPlayableUnitFinish",{unit,a.Box<std::int32_t>(0),nullptr,a.Box<std::uint32_t>(9999)});
@@ -570,7 +574,10 @@ private:
             Finish(a,true,now); return;
         }
         if (closedCurrent_) { skippedGames_.insert(current_->target.id); Finish(a,false,now,text_->Text("runtime.43","Left unfinished minigame")); return; }
-        if (now >= deadline_) { Finish(a,false,now,"Target did not complete after bounded retries"); return; }
+        if (now >= deadline_) {
+            Finish(a, false, now, "Target did not complete after bounded retries, skipped " + current_->target.kind);
+            return;
+        }
         if (now - holdAt_ >= 180 && Distance(origin,destination_) > .15*.15) {
             Move(player,destination_); stateBeforeMove_ = state_; state_ = State::Moving;
             // Arrival of a correction must preserve interaction state/deadline

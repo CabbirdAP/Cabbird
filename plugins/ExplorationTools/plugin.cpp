@@ -98,6 +98,7 @@ constexpr std::pair<const char*, const char*> kMetricLabels[]{
 static_assert(std::size(kMetricLabels) == static_cast<unsigned>(ProgressMetric::KiboEggs));
 using VisitedTargets = std::set<std::pair<ProgressMetric, std::int64_t>>;
 enum class Command { None, Start, Waypoints, Stop, Claim, Refresh, Teleport, NextTarget, ResetVisited, Radar };
+enum class SceneIssue { None, PlayerUnavailable, NotPrepared };
 struct Intent { Command command{}; double position[3]{}; std::uint64_t generation{}; int scene{}; };
 struct Model {
     Json report = Json::object();
@@ -144,7 +145,7 @@ struct Context {
     std::atomic_bool running{}, visible{};
     std::atomic_bool noNextTarget{};
     std::atomic_bool automaticFailed{};
-    std::atomic_bool sceneUnavailable{};
+    std::atomic<SceneIssue> sceneIssue{SceneIssue::None};
     std::atomic<std::shared_ptr<const Intent>> intent;
     std::atomic<std::shared_ptr<const Model>> model;
     std::array<char, 128> filter{};
@@ -322,14 +323,25 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
         const auto selection = settings->Selection();
         const auto player=ReadPlayer(c.player);
         const auto intent=c.intent.exchange(nullptr);
-        auto* map = PlayerValid(player) ? access.Map() : nullptr;
+        const bool playerReady = PlayerValid(player);
+        auto* map = playerReady ? access.Map() : nullptr;
         if (!map || !access.Boolean(access.Get(map, "IsScenePrepared"))) {
             // Either stop control counts here: the explorer intent, or the collection panel's Stop, which
             // Farm::Tick never sees while the scene is unavailable.
             const bool stop = (intent && intent->command == Command::Stop) || c.farm.StopRequested();
-            if (stop) c.sceneUnavailable.store(false);
-            else if (intent != nullptr || c.farm.StartRequested() || automaticWork) c.sceneUnavailable.store(true);
-            if (intent && (intent->command == Command::Start || intent->command == Command::Waypoints)) c.automaticFailed.store(true);
+            const auto previous = c.sceneIssue.load();
+            if (stop) c.sceneIssue.store(SceneIssue::None);
+            else if (intent || c.farm.StartRequested() || automaticWork || previous != SceneIssue::None) {
+                const auto issue = playerReady ? SceneIssue::NotPrepared : SceneIssue::PlayerUnavailable;
+                c.sceneIssue.store(issue);
+                if (intent && (intent->command == Command::Start || intent->command == Command::Waypoints)) {
+                    c.automaticFailed.store(false);
+                    Failure(c, playerReady ? "Cannot start exploration: scene is not prepared"
+                                           : "Cannot start exploration: controlled player is unavailable");
+                } else if (automaticWork && !playerReady && previous != issue) {
+                    Failure(c, "Exploration paused until control of the player is restored");
+                }
+            }
             // A kibo transformation or a short load leaves the player or map unreadable for a moment: the run
             // pauses itself and goes on once the scene is back, and still stops if the world changed meanwhile.
             const bool holdRun = c.explorer.Running() && !stop;
@@ -347,7 +359,7 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
             c.busy.Set(c.explorer.Busy() || c.farm.Busy());
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         }
-        c.sceneUnavailable.store(false);
+        c.sceneIssue.store(SceneIssue::None);
         std::string targetFailure;
         try { c.targets.Step(access); }
         catch(const std::exception& error) {
@@ -665,7 +677,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         const WindowFrame window(c.windows, c.window);
         if (!window) { c.visible.store(false); c.hotkeys.CancelCapture(); return; }
         c.visible.store(true);
-        if (c.sceneUnavailable.load()) ui->text(ui->user, StringView(c.text.Text("error.scene", "Enter a scene before using this action")));
+        const auto issue = c.sceneIssue.load();
+        if (issue == SceneIssue::PlayerUnavailable)
+            ui->text(ui->user, StringView(c.text.Text("error.player", "Regain control of your character. If transformed, finish or leave the challenge")));
+        else if (issue == SceneIssue::NotPrepared)
+            ui->text(ui->user, StringView(c.text.Text("error.scene", "Enter a scene before using this action")));
         bool hotkeys_drawn{};
         struct Capture {
             Context& c; bool& drawn;
