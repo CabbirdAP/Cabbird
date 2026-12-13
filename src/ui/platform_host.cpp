@@ -4715,7 +4715,8 @@ private:
             return;
         }
 
-        const float detail_height = (std::min)(Scaled(260.0f), ImGui::GetContentRegionAvail().y * 0.48f);
+        const float detail_height = (std::max)(0.0f,
+            (std::min)(Scaled(260.0f), ImGui::GetContentRegionAvail().y * 0.48f));
         BeginShellBodyChild("PlatformPerformanceTablePane", ImVec2(0.0f,
             -detail_height - 4.0f), true,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -4736,24 +4737,24 @@ private:
         ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonPlugin),
             ImGuiTableColumnFlags_WidthFixed, Scaled(150.0f));
         ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonCallback),
-            ImGuiTableColumnFlags_WidthFixed, 72.0f);
-        ImGui::TableSetupColumn("ms/s", ImGuiTableColumnFlags_WidthFixed, 74.0f);
+            ImGuiTableColumnFlags_WidthFixed, Scaled(72.0f));
+        ImGui::TableSetupColumn("ms/s", ImGuiTableColumnFlags_WidthFixed, Scaled(74.0f));
         ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonCalls),
-            ImGuiTableColumnFlags_WidthFixed, 64.0f);
+            ImGuiTableColumnFlags_WidthFixed, Scaled(64.0f));
         if (IsCompact()) {
-            ImGui::TableSetupColumn("p95", ImGuiTableColumnFlags_WidthFixed, 66.0f);
+            ImGui::TableSetupColumn("p95", ImGuiTableColumnFlags_WidthFixed, Scaled(66.0f));
             ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonState),
-                ImGuiTableColumnFlags_WidthFixed, 72.0f);
+                ImGuiTableColumnFlags_WidthFixed, Scaled(72.0f));
         } else {
             ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonFaults),
-                ImGuiTableColumnFlags_WidthFixed, 60.0f);
+                ImGuiTableColumnFlags_WidthFixed, Scaled(60.0f));
             ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonSlow),
-                ImGuiTableColumnFlags_WidthFixed, 58.0f);
-            ImGui::TableSetupColumn("p50", ImGuiTableColumnFlags_WidthFixed, 62.0f);
-            ImGui::TableSetupColumn("p95", ImGuiTableColumnFlags_WidthFixed, 62.0f);
-            ImGui::TableSetupColumn("p99", ImGuiTableColumnFlags_WidthFixed, 62.0f);
+                ImGuiTableColumnFlags_WidthFixed, Scaled(58.0f));
+            ImGui::TableSetupColumn("p50", ImGuiTableColumnFlags_WidthFixed, Scaled(62.0f));
+            ImGui::TableSetupColumn("p95", ImGuiTableColumnFlags_WidthFixed, Scaled(62.0f));
+            ImGui::TableSetupColumn("p99", ImGuiTableColumnFlags_WidthFixed, Scaled(62.0f));
             ImGui::TableSetupColumn(Text(cabbird::MessageId::CommonState),
-                ImGuiTableColumnFlags_WidthFixed, 82.0f);
+                ImGuiTableColumnFlags_WidthFixed, Scaled(82.0f));
         }
         ImGui::TableSetupScrollFreeze(1, 1);
         ImGui::TableHeadersRow();

@@ -372,21 +372,23 @@ std::int64_t MonitorSecond(MonitorClock::time_point time) {
 // Keep the current partial second separate from the 60 completed seconds.
 struct ActivityWindow {
     struct Bucket {
-        std::int64_t second{};
+        std::int64_t second{-1};
         std::uint64_t count{};
         double milliseconds{};
     };
     std::array<Bucket, 61> buckets{};
 
     void Record(std::int64_t second, double elapsed) {
-        auto& bucket = buckets[second % buckets.size()];
+        if (second < 0) return;
+        auto& bucket = buckets[static_cast<std::size_t>(second) % buckets.size()];
         if (bucket.second != second) bucket = {second};
         ++bucket.count;
         bucket.milliseconds += elapsed;
     }
 
     Bucket Read(std::int64_t second) const {
-        const auto& bucket = buckets[second % buckets.size()];
+        if (second < 0) return {};
+        const auto& bucket = buckets[static_cast<std::size_t>(second) % buckets.size()];
         return bucket.second == second ? bucket : Bucket{};
     }
 };
