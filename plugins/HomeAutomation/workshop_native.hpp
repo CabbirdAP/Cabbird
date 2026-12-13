@@ -151,11 +151,11 @@ public:
         observedQueued_.clear();
         cancelled_.clear();
         collecting_.clear();
+        baselinePending_ = false;
     }
-    void Begin(Runtime& r) {
+    void Begin() {
         Reset();
-        for (const auto& egg : Eggs(r))
-            if (egg.stake != 0) observedQueued_.insert(egg.guid);
+        baselinePending_ = true;
     }
 
     std::vector<Stake> Stakes(Runtime& r) {
@@ -209,34 +209,38 @@ public:
                     ++collected;
                 }
         }
-        if (kinds.empty()) return {sent, collected};
+        TickResult result{sent, collected};
+        if (kinds.empty() || stakes.empty()) return result;
         // Hatching uses the egg's catch card. With none left the game refuses the egg with a message, and
         // every following egg would show it again, so eggs whose card is used up are skipped. The bag is
         // read again every check, so they go out once the player adds cards.
-        TickResult result{sent, collected};
         std::vector<Egg> eggs;
         try {
             eggs = Eggs(r, &result.cardError);
         } catch (...) {
             // Collect requests already went out: report them, and the next check reads the eggs again.
             if (!collected) throw;
-            return {sent, collected};
+            return result;
         }
-        for (const auto& egg : eggs) {
-            if (egg.stake != 0) observedQueued_.insert(egg.guid);
-            else if (observedQueued_.erase(egg.guid) != 0) {
-                cancelled_.insert(egg.guid);
-                ++result.cancelled;
+        if (baselinePending_) {
+            for (const auto& egg : eggs)
+                if (egg.stake != 0) observedQueued_.insert(egg.guid);
+            baselinePending_ = false;
+        } else {
+            for (const auto& egg : eggs) {
+                if (egg.stake != 0) observedQueued_.insert(egg.guid);
+                else if (observedQueued_.erase(egg.guid) != 0) {
+                    cancelled_.insert(egg.guid);
+                    ++result.cancelled;
+                }
             }
         }
-        // No stake: the home is not loaded yet, so the bag is not read for cards either.
-        if (stakes.empty()) return result;
         Object* bag{};
         try {
             bag = Bag(r);
         } catch (...) {
             if (!collected) throw;
-            return {sent, collected};
+            return result;
         }
         std::map<int, int> cards;
         // TDPetEgg has no card count, and the hatch page shows 1 card per egg, so one in the bag is enough.
@@ -256,8 +260,8 @@ public:
             ++result.skipped;
             if (!result.missingCard) result.missingCard = egg.card;
         }
-        // One egg at a time, sent once the last one shows on its stake (in the egg list or the stake queue;
-        // the egg list syncs first). An egg still not on the stake after confirmWait was refused.
+        // Confirm the pending request only when this exact egg GUID appears on its target stake.
+        // If it is still absent after confirmWait, treat the request as refused.
         if (pending_) {
             const bool queued = std::any_of(eggs.begin(), eggs.end(), [&](const Egg& e) {
                 return e.guid == pending_->egg && e.stake == pending_->stake;
@@ -381,6 +385,7 @@ private:
     std::optional<Pending> pending_;
     std::set<std::uint32_t> refused_;
     std::set<std::uint32_t> observedQueued_, cancelled_;
+    bool baselinePending_{};
     std::map<std::uint64_t, Clock::time_point> collecting_;
 };
 

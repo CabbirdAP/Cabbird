@@ -525,7 +525,7 @@ private:
         switch (command.kind) {
         case Kind::StartHatch:
             hatchRun_ = settingsSeen_ = command.settings;
-            hatchery_.Begin(r);
+            hatchery_.Begin();
             local_.cardSkipped = 0;
             hatchCardWarned_ = false;
             nextTick_ = {};
