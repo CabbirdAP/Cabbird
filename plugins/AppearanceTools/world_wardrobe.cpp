@@ -349,7 +349,7 @@ Root Deserialize(std::string_view saved) {
     if (api->object_get_class(object->Get()) != b.clothes) Fail("Saved wardrobe selection is not ClothesInfo");
     return object;
 }
-void Apply(ManagedObject* clothes) {
+void Apply(ManagedObject* clothes, bool refresh_model = true) {
     auto clone = DeepClone(clothes);
     // Saved clothes may belong to the other avatar sex. The original 0x18003F6D0
     // adjusts the cloned request to current avatarData.sex before PopulateDecorate.
@@ -361,7 +361,7 @@ void Apply(ManagedObject* clothes) {
     try { Call(b.populate, snapshot->avatar->Get(), {clone->Get()}); }
     catch (...) { try { RecordAppliedFields(); } catch (...) { snapshot->applied_valid=false; } throw; }
     RecordAppliedFields();
-    Refresh();
+    if (refresh_model) Refresh();
 }
 void StartCurrent() {
     auto player = Hold(CurrentPlayer(), "PlayerManager.myPlayerData");
@@ -644,7 +644,9 @@ void Tick() {
         ApplyPendingLegacy();
         if(enabled) {
             StartCurrent();
-            if(reapply_pending&&!selection.empty()){auto clothes=Deserialize(selection);Apply(clothes->Get());reapply_pending=false;}
+            // Server sync replaces wardrobe data without requesting a model change.
+            // Reapply the local data without resetting the live formation's actions and buffs.
+            if(reapply_pending&&!selection.empty()){auto clothes=Deserialize(selection);Apply(clothes->Get(),false);reapply_pending=false;}
         }
         if(!snapshot||!snapshot->ownership_failed)operation_error.clear();
     } catch (const std::exception& e) {
