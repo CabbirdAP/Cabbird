@@ -527,11 +527,9 @@ private:
                 if (hero && a.Boolean(a.Call(hero,"IsValid"))) {
                     auto* data = a.Get(a.Get(hero,"entity"),"data"); const auto id = a.Int(a.Get(data,"entityId"));
                     bool needs = a.Boolean(a.StaticCall("Lens.Gameplay.Modules.BigWorld.EntityManager","IsEntityDead",{a.Box<std::int32_t>(id)}));
-                    auto* alive = a.Get(data,"aliveProperty");
-                    if (!needs && alive) {
-                        const auto hp = a.Number(a.Get(alive,"hp"));
-                        const auto maximum = a.Number(a.Get(alive,"TotalHp"));
-                        needs = maximum > 0 && hp / maximum < 0.38;
+                    if (!needs) {
+                        const auto percent = cabbird::plugins::native_aura::Aura::RemainingPercent(a.r,data);
+                        needs = percent && *percent > 0 && *percent < 38;
                     }
                     if (needs) { lastHeal_ = now; a.Call(a.Global("L_StarHealingStore"),"req_CSProtoWorldMapActiveBehavior"); }
                 }

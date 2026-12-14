@@ -61,6 +61,22 @@ class Aura final {
     struct SelectedTarget { std::int32_t id{};std::uint64_t uuid{}; };
     struct PendingReturn { CabbirdIl2CppGCHandleV1 handle{};std::int32_t version{};std::uint32_t index{}; };
 public:
+    // TotalHp is the current sum of all bars, not a maximum. Read both values
+    // on the same scale, including while a multi-bar target changes bars.
+    static std::optional<float> RemainingPercent(Runtime& r,Object* data) {
+        if (!data) return {};
+        try {
+            auto* property=HpProperty(r,data);
+            const bool multi=Get<std::int32_t>(r,property,"hpCount","System.Int32")>1;
+            const auto maximum=FloatProperty(r,property,multi?"totalMaxHp":"maxHp");
+            const auto current=FloatProperty(r,property,multi?"TotalHp":"hp");
+            if (maximum<=0 || current<0 || current>maximum) return {};
+            return 100.f*current/maximum;
+        } catch (const std::exception&) {
+            // A missing health property must not take down a nearby scan.
+            return {};
+        }
+    }
     void Configure(Compatibility value) {
         native::Require(value.elementId && value.elementId <= INT32_MAX && value.formulaId && value.formulaId <= INT32_MAX &&
             value.blockedPetId <= INT32_MAX && value.blockedConfigId <= INT32_MAX && value.rarePetRarity <= INT32_MAX,
