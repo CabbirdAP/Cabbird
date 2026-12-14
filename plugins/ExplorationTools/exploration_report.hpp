@@ -60,6 +60,23 @@ public:
     static int PrimaryArea(Access& a, int scene, int area) {
         auto* game = a.Global("L_GameTpl"); return game ? CatalogArea(a, a.Call(game,"getWorldAreaTpl"), scene, area) : 0;
     }
+    // A simple node can already be a valid destination before its first visit.
+    // Only look up a visit mission for an unlocked, unvisited world object.
+    static int WaypointVisit(Access& a, int scene, int id) {
+        if (Complete(a, id) || !Active(a, id)) return 0;
+        auto* explore = a.Call(a.Global("L_GameTpl"), "getExploreTpl");
+        for (auto* row : a.Items(a.Call(explore, "getExploreTplByMapId", {a.Box<std::int32_t>(scene)}))) {
+            if (a.Int(a.Get(row, "exploreType")) != 6) continue;
+            const auto parts = a.Ints(a.Get(row, "condition"));
+            if (parts.size() >= 4 && parts[0] == 2500 && parts[1] == 26009 && parts[2] == scene && parts[3] == id)
+                return a.Int(a.Call(explore, "getId", {row}));
+        }
+        return 0;
+    }
+    static bool VisitCredited(Access& a, int mission) {
+        Entry entry; entry.id = mission; entry.areaTotal = 1;
+        return ReadProgress(a, a.StaticCall(kStore, "GetStore"), entry).complete.value_or(false);
+    }
     Json Snapshot(Access& a, Targets& targets, int selectedScene, MetricMask selectedMetrics, int collectionGroup, unsigned revision) {
         const int current = a.Scene(); if (!selectedScene) selectedScene = current == 201 ? 200 : current;
         auto* store = a.StaticCall(kStore, "GetStore");
@@ -159,7 +176,7 @@ public:
 private:
     static constexpr auto kStore = "Lens.Gameplay.UI.worldExplore.WorldExploreStore";
     struct Entry { int id{}, area{}, category{}; std::string name; ProgressMetric metric{}; std::optional<int> total, areaTotal; };
-    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; };
+    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; bool simple{}; };
     struct Config { int scene{}, map{}; unsigned revision{}; std::vector<Entry> entries; std::vector<Detail> details; Json areas = Json::array(), groups = Json::array(); };
     struct Progress { std::optional<int> count; std::optional<bool> complete; };
     struct Stat { std::optional<int> count{0}, total{0}; };
@@ -299,7 +316,7 @@ private:
             if (entry.metric == ProgressMetric::Waypoints) {
                 const auto parts = a.Ints(a.Get(row, "condition"));
                 if (parts.size() >= 4 && parts[0] == 2500 && parts[2] == scene) add({parts[3], entry.area, entry.id, parts[3], 0, entry.name,
-                    parts[1] == 26009 ? T("runtime.69", "Simple node") : T("runtime.70", "Star-vein node"), "waypoint", entry.metric});
+                    parts[1] == 26009 ? T("runtime.69", "Simple node") : T("runtime.70", "Star-vein node"), "waypoint", entry.metric, parts[1] == 26009});
             } else if (entry.metric == ProgressMetric::Starlinks || entry.metric == ProgressMetric::PhotoSpots || entry.metric == ProgressMetric::StrongEnemies) {
                 const auto name = EntryName(a, game, row, entry.metric, entry.name); std::string tag; int teleport{};
                 if (entry.metric == ProgressMetric::StrongEnemies) {
@@ -374,7 +391,8 @@ private:
             const auto mission = missions.find(detail.entry); const Progress progress = mission == missions.end() ? Progress{} : mission->second;
             std::optional<bool> complete;
             if (detail.kind == "waypoint") {
-                if (const auto found = unlocks.find(detail.id); found != unlocks.end()) complete = found->second;
+                if (const auto found = unlocks.find(detail.id); found != unlocks.end())
+                    complete = found->second && (!detail.simple || progress.complete.value_or(true));
                 else if (progress.complete.value_or(false)) complete = true;
                 else complete = Complete(a, detail.id);
             } else if (detail.kind == "challenge") {

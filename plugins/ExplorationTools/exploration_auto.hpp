@@ -99,7 +99,7 @@ public:
 private:
     enum class State { Idle, Pick, Moving, Poll, Await, Puzzle, Cool };
     struct Spec { const char* kind; int phase; const char* key; const char* label; bool anchor{}, attack{}, playable{}, oculus{}; };
-    struct Node { Target target; const Spec* spec{}; };
+    struct Node { Target target; const Spec* spec{}; int visitMission{}; };
     struct UnitRef { int id{}, worldmap{}; };
     static constexpr Spec kSpecs[]{
         {"STP",1,"runtime.12","Main star-vein waypoint",true}, {"TransferPointSmall",1,"runtime.13","Waypoint",true},
@@ -215,6 +215,7 @@ private:
         return ChallengeProgress{}.Read(a, a.Int(a.Get(unit, "id"))).value_or(false);
     }
     std::optional<bool> Completed(Access& a, const Node& node) const {
+        if (node.visitMission) return Report::VisitCredited(a, node.visitMission);
         if (node.spec->anchor) {
             const auto unlocks = TransferUnlocks(a, scene_); const auto found = unlocks.find(node.target.id);
             return found == unlocks.end() ? std::optional<bool>{} : found->second;
@@ -248,14 +249,18 @@ private:
                 // so a puzzle or a later refresh can make them eligible again.
                 if (phase == 3 && !spec->playable && !row.active) continue;
                 if (spec->playable && challenges.Read(a, row.playable).value_or(false)) { seen_.insert(row.id); continue; }
+                Node node{row, spec};
                 if (spec->anchor) {
                     const auto found = unlocks.find(row.id);
                     if (found == unlocks.end()) { ready = false; continue; }
-                    if (found->second) { seen_.insert(row.id); continue; }
-                } else if (Completed(a, Node{row, spec}).value_or(false)) { seen_.insert(row.id); continue; }
+                    if (found->second) {
+                        if (row.kind == "TransferPointSecondary") node.visitMission = Report::WaypointVisit(a, scene_, row.id);
+                        if (node.visitMission <= 0 || Report::VisitCredited(a, node.visitMission)) { seen_.insert(row.id); continue; }
+                    }
+                } else if (Completed(a, node).value_or(false)) { seen_.insert(row.id); continue; }
                 Require(Finite(row.position) && std::abs(row.position.x) < 20000 && std::abs(row.position.z) < 20000 && row.position.y > -500 && row.position.y < 3000,
                     "World map target coordinates are invalid");
-                Node node{row, spec}; if (node.target.name.empty()) node.target.name = text_->Text(spec->key, spec->label);
+                if (node.target.name.empty()) node.target.name = text_->Text(spec->key, spec->label);
                 candidates.push_back(std::move(node)); seen_.insert(row.id);
             }
             while (!candidates.empty()) {
@@ -662,6 +667,8 @@ private:
             // Arrival of a correction must preserve interaction state/deadline
             correction_ = true; holdAt_ = now; return;
         }
+        // Proximity credits a visit. Never send an unlock interaction for an open node.
+        if (current_->visitMission) return;
         if (attackPending_) if (const auto reply = reply_.Poll(a.r)) {
             reply_.Reset(a.r); attackPending_ = false;
             Require(reply->code == 0,"Breakable state request was rejected by the game"); Interact(a,current_->target.id,true);
