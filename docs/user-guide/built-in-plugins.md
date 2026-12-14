@@ -24,7 +24,7 @@
 | 后台静音（Background Mute） | `cabbird.background-mute` | Cabbird | 后台静音本进程音频，回到前台或停用插件时恢复 |
 | 必定暴击（Always Crit） | `uiharu.always-crit` | Uiharu | 调整受控玩家伤害的暴击随机值 |
 | 反虚化（No Camera Fade） | `initcool.no-camera-fade` | initcool | 近距离相机下保持角色模型可见 |
-| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | Cabbird | 静默全图定位特殊奇波，切图自动重扫，显示原生引导图标 |
+| 特殊奇波标记（Special Kibo Markers） | `cabbird.special-kibo-markers` | Cabbird | 默认进图自动扫描，可关闭并保存设置；F9 或「扫描一次」手动扫描全图，窗口显示区域进度、原生目标数，支持停止和重试清理 |
 | Collectibles | `cabbird.collectibles` | Cabbird | 扫描当前大地图，逐个传送并交互收集 |
 | Auto Puzzle | `cabbird.auto-puzzle` | Cabbird | 原生解谜、玩法启动与结算、奖励领取及附近修理确认 |
 | Auto Loot | `cabbird.auto-loot` | Cabbird | 分类拾取、砍伐采矿、宝箱、书本与留声 |
@@ -153,7 +153,12 @@ Player Coordinates、Story Tools、FakeUID、IL2CPP Dump、Move Speed、Free Fli
 ## Special Kibo Markers
 
 在插件管理器中启用后，插件静默遍历当前地图的怪物刷新区域，陆续补齐特殊奇波的原生引导图标与距离，
-切换地图后自动重新扫描。一次扫描分批完成，不添加窗口、按钮或进度提示。
+默认在进图和切图时自动触发，可关闭并保存设置。关闭后仍可按 F9 或点击「扫描一次」手动扫描全图；
+手动与自动扫描共用同一流程，同一张地图可再次手动扫描。开关只控制自动触发，不会中断已开始的扫描。
+窗口显示区域进度和原生目标数，支持停止扫描与重试清理。
+启动时游戏元数据尚未就绪会间隔重试；手动扫描会立即重试，失败日志保留具体方法和宿主返回原因。
+无效配置会记录警告并回退为默认自动扫描；空闲期间的绑定失败不会覆盖扫描结果。
+扫描中 HUD 暂时不可用会暂停等待，恢复后继续；切图与手动停止分别显示对应状态。
 
 扫描通过游戏原生同步入口连续采样各刷新区域，临时调整发给服务端的位置报告，本地角色位置保持不变；整轮结束后恢复真实位置报告，
 停用或切图时清理扫描。远处目标使用游戏刷新坐标，不要求对应实体已加载，近处也保留同款引导图标。
@@ -624,7 +629,10 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 每页可设置该货币的保留额（默认 10000），购买不会使余额低于保留额。输入框旁显示货币名称与当前余额，
 余额只在窗口显示或购买运行中每秒刷新。
 
-保存项：当前页、勾选的商品与两种货币的保留额。
+「上线后自动购买」默认关闭。勾选后从下次上线起，插件会自动购买两个页面中已勾选的商品，窗口关闭时也会执行。
+玩家或商店数据尚未就绪时，每 5 秒重试。手动开始、停止或购买完成后，本次登录不再自动启动。
+
+保存项：当前页、勾选的商品、两种货币的保留额与上线后自动购买开关。
 
 ## 简化输出循环（Easy Rotation）
 
