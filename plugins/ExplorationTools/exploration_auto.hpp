@@ -26,7 +26,8 @@ public:
             "Exploration movement services are unavailable");
     }
     bool Running() const noexcept { return running_; }
-    bool WaitingForTip() const noexcept { return waitingForTip_; }
+    std::string_view TipName() const noexcept { return tipName_; }
+    bool WaitingForTip() const noexcept { return !tipName_.empty(); }
     std::string_view TargetKind() const noexcept {
         if (!current_ || current_->target.kind.empty()) return "unknown";
         return current_->target.kind;
@@ -60,7 +61,8 @@ public:
         try { UnlockFog(a); } catch (const std::exception& exception) { error_ = exception.what(); }
     }
     void Stop(Access& a, bool releasePages = false) {
-        running_ = pendingMove_ = waitingForTip_ = false; state_ = State::Idle; current_.reset();
+        running_ = pendingMove_ = false; state_ = State::Idle; current_.reset();
+        tipName_ = {}; submittedClaims_.clear();
         pauseAt_ = retryAt_ = 0; popupAt_.fill(0); resultAt_.fill(0); lootAt_ = 0; rescan_ = false; books_.clear(); skippedGames_.clear(); closedCurrent_ = false;
         std::exception_ptr first;
         try { Leave(a); } catch (...) {} // the scene may already be gone
@@ -184,6 +186,7 @@ private:
             if (result.size() >= 3) break;
             const int id = a.Int(a.Get(unit, "id")), map = a.Int(a.Get(unit, "worldmapId"));
             if (id <= 0 || skippedGames_.contains(map) || Manual(a,unit)) continue;
+            if (map != node.target.id && submittedClaims_.contains(id)) continue;
             bool match = map == node.target.id || a.Boolean(a.Get(unit, "isRunning"));
             if (!match) if (auto* point = a.Get(unit, "Pos")) match = Distance(a.Position(point), node.target.position) <= 26 * 26;
             if (match && !AllDone(a, unit)) result.push_back({id,map});
@@ -317,23 +320,30 @@ private:
         ++attempts_; nextInteract_ = now + 1000; state_ = State::Await;
         if (node.spec->attack) AttackState(a,node); else Interact(a,node.target.id,false);
     }
-    // The claim ignores a null or empty list: it takes the reward slot indices, one per entry of the playable's statusReward
+    // No configured rewards means there is no slot zero to claim.
     static Object* RewardSlots(Access& a, Object* unit) {
-        auto* list = a.r.NewGeneric("System.Collections.Generic.List`1, mscorlib",{"System.Int32"});
         const auto slots = a.Ints(a.Get(a.Get(unit,"Config"),"statusReward")).size();
-        for (std::size_t index{}; index < std::max<std::size_t>(slots,1); ++index) a.Call(list,"Add",{a.Box<std::int32_t>(static_cast<std::int32_t>(index))});
+        if (!slots) return nullptr;
+        auto* list = a.r.NewGeneric("System.Collections.Generic.List`1, mscorlib",{"System.Int32"});
+        for (std::size_t index{}; index < slots; ++index) a.Call(list,"Add",{a.Box<std::int32_t>(static_cast<std::int32_t>(index))});
         return list;
     }
     void Drive(Access& a, Object* unit, bool allowStart, bool& acted) {
         // Nearby challenges can settle independently while the rest of the group is still pending.
         if (!a.Boolean(a.Get(unit,"initialized")) || AllDone(a, unit)) return;
+        const int id = a.Int(a.Get(unit,"id"));
+        if (id <= 0 || submittedClaims_.contains(id)) return;
         if (!a.Boolean(a.StaticCall(kUnits,"IsFinish",{unit}))) {
             if (!a.Boolean(a.Get(unit,"isRunning"))) { if (!allowStart) return; a.StaticCall(kUnits,"TryStartPlayable",{unit,nullptr}); }
             else a.StaticCall(kUnits,"SetPlayableUnitFinish",{unit,a.Box<std::int32_t>(0),nullptr,a.Box<std::uint32_t>(9999)});
         } else if (!a.Boolean(a.Get(unit,"stateComplete"))) a.StaticCall(kUnits,"SetPlayableUnitComplete",{unit,a.Box<std::int32_t>(0),nullptr});
-        else if (a.Boolean(a.StaticCall(kUnits,"CanClaimAllReward",{unit})) && !a.Boolean(a.StaticCall(kUnits,"IsAllRewardClaimed",{unit})))
-            a.StaticCall(kUnits,"ClaimPlayableFinishRewards",{unit,RewardSlots(a,unit),a.Box<std::int32_t>(-1),nullptr});
-        else return;
+        else if (a.Boolean(a.StaticCall(kUnits,"CanClaimAllReward",{unit})) && !a.Boolean(a.StaticCall(kUnits,"IsAllRewardClaimed",{unit}))) {
+            auto* slots = RewardSlots(a,unit);
+            if (!slots) return;
+            // An accepted request can outlive the next 750 ms tick. Only the game can confirm completion.
+            if (!a.Boolean(a.StaticCall(kUnits,"ClaimPlayableFinishRewards",{unit,slots,a.Box<std::int32_t>(-1),nullptr}))) return;
+            submittedClaims_.insert(id);
+        } else return;
         acted = true;
     }
     bool FinishMinigame(Access& a, ULONGLONG now) {
@@ -351,16 +361,18 @@ private:
     static Object* Page(Access& a, const char* name) {
         return a.r.Invoke(a.r.Method(kUi,"GetPage","Azur.Gameplay.UI.Page",{"System.String"},true),nullptr,{a.String(name)});
     }
-    // Match the same top-level game dialog as MapMarkers. Only the player can
-    // decide what to do with a common tip, even if a reward page is behind it.
-    static bool CommonTipVisible(Access& a) {
+    // Network errors have a separate page. Leave both dialogs to the player.
+    static std::string_view CommonTip(Access& a) {
         const auto* top = a.r.TryMethod(kUi, "GetShowedTopPage", "Azur.Gameplay.UI.Page", {"Azur.Gameplay.EUIGroup"}, true);
-        if (!top) return false;
+        if (!top) return {};
         for (std::int32_t group = 0; group < 4; ++group) {
             auto* page = a.r.Invoke(top, nullptr, {&group});
-            if (page && a.Type(page) == "Lens.Gameplay.UI.PageCommonTip") return true;
+            if (!page) continue;
+            const auto type = a.Type(page);
+            if (type == "Lens.Gameplay.UI.PageNetCommonTip") return "PageNetCommonTip";
+            if (type == "Lens.Gameplay.UI.PageCommonTip") return "PageCommonTip";
         }
-        return false;
+        return {};
     }
     bool Popups(Access& a, ULONGLONG now) {
         auto* ui = a.Global("L_UI"); bool blocked{};
@@ -519,8 +531,8 @@ private:
             return;
         }
         otherWorld_ = 0; otherWorldAt_ = 0;
-        waitingForTip_ = CommonTipVisible(a);
-        if (waitingForTip_ || Popups(a,now)) { Pause(now); return; }
+        tipName_ = CommonTip(a);
+        if (WaitingForTip() || Popups(a,now)) { Pause(now); return; }
         auto* map = a.Map();
         if (!a.World() || !map || scene != scene_ || a.False(a.Get(map,"IsScenePrepared"))) { Pause(now); return; }
         const auto player = cabbird::plugins::ReadPlayer(player_);
@@ -639,7 +651,7 @@ private:
     ULONGLONG lootAt_{};
     std::vector<int> tips_;
     std::vector<UnitRef> units_;
-    std::set<int> ownedErrors_, seen_, books_, skippedGames_;
+    std::set<int> ownedErrors_, seen_, books_, skippedGames_, submittedClaims_;
     std::vector<Node> route_;
     std::optional<Node> current_;
     AutomaticOptions options_;
@@ -651,7 +663,7 @@ private:
     std::size_t index_{};
     int scene_{},otherWorld_{},phase_{},done_{},skipped_{},attempts_{},retries_{},emptyScans_{};
     State state_{},stateBeforeMove_{};
-    bool waitingForTip_{};
+    std::string_view tipName_{};
     bool rescan_{},running_{},pendingMove_{},moveObserved_{},attackPending_{},finished_{},closedCurrent_{},booksChecked_{},correction_{};
     std::string error_;
 };

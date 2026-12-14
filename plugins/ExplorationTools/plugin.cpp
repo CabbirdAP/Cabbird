@@ -431,12 +431,13 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                 c.explorer.Start(access,c.targets,options);
             }
         }
-        const bool wasWaitingForTip = c.explorer.WaitingForTip();
+        const auto previousTip = c.explorer.TipName();
         c.explorer.Tick(access,c.targets,c.report);
-        if (wasWaitingForTip != c.explorer.WaitingForTip()) {
+        if (previousTip != c.explorer.TipName()) {
             c.nextSnapshot = 0;
             if (c.explorer.WaitingForTip()) {
-                const auto line = "ExplorationTools: paused for PageCommonTip, target " + std::string(c.explorer.TargetKind());
+                const auto line = "ExplorationTools: paused for " + std::string(c.explorer.TipName()) +
+                    ", target " + std::string(c.explorer.TargetKind()) + " " + std::to_string(c.explorer.TargetId());
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
             }
         }
