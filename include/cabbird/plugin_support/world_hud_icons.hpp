@@ -38,6 +38,7 @@ class HudIcons {
     static constexpr auto kRender = "UnityEngine.RenderTexture";
     static constexpr auto kTexture = "UnityEngine.Texture";
     static constexpr int kIconSize = 48;
+    int outputWidth_{kIconSize}, outputHeight_{kIconSize}, sourceLimit_{512};
     static constexpr auto kRequest = "UnityEngine.Rendering.AsyncGPUReadbackRequest";
     static constexpr auto kFormat = "UnityEngine.TextureFormat";
     static constexpr auto kInt = "System.Int32";
@@ -54,9 +55,18 @@ class HudIcons {
         std::optional<native::Root> object, image, readback;
         float aspect{1};
         int retries{};
+        int width{},height{};
     };
 
 public:
+    HudIcons() = default;
+    // Report canvases are larger than a 48 px world marker. Keep the default
+    // HUD surface untouched. Only report consumers use these larger sizes.
+    enum class Surface { Panorama, Card, Emblem };
+    explicit HudIcons(Surface surface)
+        : outputWidth_(surface==Surface::Panorama ? 1280 : surface==Surface::Card ? 768 : 256),
+          outputHeight_(surface==Surface::Panorama ? 720 : outputWidth_), sourceLimit_(4096) {}
+
     void OnSceneChange() {
         next_.clear();
         failures_ = 0;
@@ -90,7 +100,11 @@ public:
         try {
             if (now >= pending_->deadline)
                 Failed(pending_->readback ? "gpu_timeout" : "sprite_timeout");
-            else if (!Advance(r, textures, icon)) return;
+            else if (!Advance(r, [&](const CabbirdTextureRequestV1& upload, float aspect) {
+                if (!sdk::Succeeded(textures.request(textures.user, &upload, &icon.handle))) return Failed("texture_upload");
+                icon.aspect = aspect;
+                return true;
+            })) return;
         } catch (const std::exception&) {
             Failed("exception");
             Finish(r, textures, {}, now);
@@ -99,6 +113,28 @@ public:
         Finish(r, textures, icon, now);
     }
 
+    // A report may go minutes (and a scene unload) between two reads.
+    // Keep this target only until its asynchronous copy has completed. A
+    // managed reference alone does not retain the Unity render resource.
+    const char* LastFailure() const { return lastFailure_; }
+    template<class Receive>
+    bool ReadOnce(Runtime& r, std::string_view path, Time now, Receive receive) {
+        if (!pending_) {
+            lastFailure_="none";
+            pending_.emplace(Pending{std::string(path),now + std::chrono::milliseconds(1200)});
+        }
+        try {
+            if (now>=pending_->deadline) Failed(pending_->readback ? "gpu_timeout" : "sprite_timeout");
+            else if (!Advance(r,receive)) return false;
+        } catch (...) {
+            Stop(r);
+            throw;
+        }
+        Stop(r);
+        return true;
+    }
+
+    [[nodiscard]] bool ReadingPixels() const { return pending_ && pending_->readback; }
     [[nodiscard]] bool NeedsCleanup() const { return surface_ || (pending_ && pending_->object); }
     void Stop(Runtime& r) {
         ReleaseAsset(r);
@@ -125,7 +161,7 @@ private:
         native::Require(image, "World HUD image loader is unavailable");
         pending_->image.emplace(r, image);
         auto loadType = r.Enum(kLoadType, "ForceAsync");
-        bool atlas = true;
+        bool atlas = outputWidth_==kIconSize || !pending_->path.starts_with("UI/Texture/");
         r.Invoke(r.Method(kImage, "LoadSprite", "System.Void", {"System.String", "System.Boolean", kLoadType, "System.Action"}),
             image, {r.String(pending_->path), &atlas, &loadType, nullptr});
     }
@@ -139,19 +175,26 @@ private:
             "UnityEngine.Rect");
         auto* texture = r.Invoke(r.Method("UnityEngine.Sprite", "get_texture", "UnityEngine.Texture2D"), sprite);
         if (!texture || !(rect.x >= 0 && rect.x <= 16384 && rect.y >= 0 && rect.y <= 16384 &&
-            rect.width >= 1 && rect.width <= 512 && rect.height >= 1 && rect.height <= 512)) return nullptr;
+            rect.width >= 1 && rect.width <= sourceLimit_ && rect.height >= 1 && rect.height <= sourceLimit_)) return nullptr;
         const auto width = r.Value<int>(r.Invoke(r.Method(kTexture, "get_width", kInt), texture));
         const auto height = r.Value<int>(r.Invoke(r.Method(kTexture, "get_height", kInt), texture));
         if (rect.x + rect.width > width || rect.y + rect.height > height) return nullptr;
 
-        // JP's BC3 atlases cannot be read back directly. Sample just this sprite
-        // into a small, reusable RGBA surface; only one request runs at a time.
+        // Fixed square for the HUD. Reports keep the sprite's original pixels
+        // up to their display budget; do not rescale a small source twice.
+        pending_->width=outputWidth_;
+        pending_->height=outputHeight_;
+        if (outputWidth_!=kIconSize) {
+            const float scale=std::min({1.f,outputWidth_/rect.width,outputHeight_/rect.height});
+            pending_->width=std::max(1,int(rect.width*scale+.5f));
+            pending_->height=std::max(1,int(rect.height*scale+.5f));
+        }
         if (!surface_) {
             auto* target = r.New(kRender, false);
-            int side = kIconSize, depth = 0;
+            int w=pending_->width, h=pending_->height, depth=0;
             auto format = r.Enum("UnityEngine.RenderTextureFormat", "ARGB32");
             r.Invoke(r.Method(kRender, ".ctor", "System.Void",
-                {kInt, kInt, kInt, "UnityEngine.RenderTextureFormat"}), target, {&side, &side, &depth, &format});
+                {kInt, kInt, kInt, "UnityEngine.RenderTextureFormat"}), target, {&w, &h, &depth, &format});
             surface_.emplace(r, target);
         }
         auto* target = surface_->Get();
@@ -170,6 +213,7 @@ private:
         return RequestPixels(r, target);
     }
 
+public:
     static Object* RequestPixels(Runtime& r, Object* target) {
         std::int32_t mip{};
         auto format = r.Enum(kFormat, "RGBA32");
@@ -177,7 +221,30 @@ private:
             {kTexture, kInt, kFormat, kCallback}, true), nullptr, {target, &mip, &format, nullptr});
     }
 
-    bool Advance(Runtime& r, const CabbirdTextureServiceV1& textures, HudIcon& icon) {
+    // Game-domain only. The caller owns the RenderTexture and verifies
+    // completion before visiting. The span is valid only during receive.
+    template<class Receive,class Fail>
+    static bool VisitPixels(Runtime& r,Object* request,int expectedWidth,int expectedHeight,
+                            float aspect,Receive receive,Fail fail) {
+        const auto width = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_width", kInt), request));
+        const auto height = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_height", kInt), request));
+        const auto size = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_layerDataSize", kInt), request));
+        if (width != expectedWidth || height != expectedHeight || size != width * height * 4) return fail("pixel_format");
+        std::int32_t layer{};
+        const auto pointer = r.Value<std::uintptr_t>(r.Invoke(r.Method(kRequest, "GetDataRaw", "System.IntPtr", {kInt}),
+            request, {&layer}), "System.IntPtr");
+        if (!pointer) return fail("empty_pixels");
+        CabbirdTextureRequestV1 upload{sizeof(upload)};
+        upload.format = CABBIRD_TEXTURE_FORMAT_V1_RGBA8;
+        upload.width = static_cast<std::uint32_t>(width);
+        upload.height = static_cast<std::uint32_t>(height);
+        upload.encoded_bytes = {reinterpret_cast<const std::uint8_t*>(pointer), static_cast<std::size_t>(size)};
+        return receive(upload, aspect);
+    }
+
+private:
+    template<class Receive>
+    bool Advance(Runtime& r, Receive receive) {
         if (!pending_->image) {
             Load(r);
             return false;
@@ -194,7 +261,7 @@ private:
         if (!r.Value<bool>(r.Invoke(r.Method(kRequest, "get_done", "System.Boolean"), request))) return false;
         if (r.Value<bool>(r.Invoke(r.Method(kRequest, "get_hasError", "System.Boolean"), request))) {
             // Unity also reports hasError when Game missed the one-frame result.
-            // Retry the existing 48px surface only, within the original deadline.
+            // Retry the existing surface only, within the original deadline.
             if (pending_->retries >= 2) return Failed("gpu_readback");
             auto* retry = RequestPixels(r, surface_->Get());
             if (!retry) return Failed("gpu_readback");
@@ -202,23 +269,8 @@ private:
             pending_->readback->Reset(retry);
             return false;
         }
-        const auto width = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_width", kInt), request));
-        const auto height = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_height", kInt), request));
-        const auto size = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_layerDataSize", kInt), request));
-        if (width != kIconSize || height != kIconSize || size != width * height * 4) return Failed("pixel_format");
-        std::int32_t layer{};
-        const auto pointer = r.Value<std::uintptr_t>(r.Invoke(r.Method(kRequest, "GetDataRaw", "System.IntPtr", {kInt}),
-            request, {&layer}), "System.IntPtr");
-        if (!pointer) return Failed("empty_pixels");
-        CabbirdTextureRequestV1 upload{sizeof(upload)};
-        upload.format = CABBIRD_TEXTURE_FORMAT_V1_RGBA8;
-        upload.width = static_cast<std::uint32_t>(width);
-        upload.height = static_cast<std::uint32_t>(height);
-        upload.encoded_bytes = {reinterpret_cast<const std::uint8_t*>(pointer), static_cast<std::size_t>(size)};
-        // The texture service copies the bytes before Unity disposes this frame's readback.
-        if (!sdk::Succeeded(textures.request(textures.user, &upload, &icon.handle))) return Failed("texture_upload");
-        icon.aspect = pending_->aspect;
-        return true;
+        return VisitPixels(r,request,pending_->width,pending_->height,pending_->aspect,receive,
+            [&](const char* why) { return Failed(why); });
     }
 
     void ReleaseAsset(Runtime& r) {
