@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
+#include "kibo_appearance.hpp"
 
 #include <array>
 #include <chrono>
@@ -31,6 +32,10 @@ struct Player : Total {
     std::optional<std::uint64_t> official_damage;
     std::optional<std::uint64_t> official_boss_damage;
     std::uint64_t hero{}, pet{};
+    bool HasBreakdown() const {
+        return attributed && (hero || pet) && hero<=damage && pet<=damage-hero;
+    }
+    std::uint64_t OtherDamage() const { return HasBreakdown() ? damage-hero-pet : 0; }
 };
 
 struct Detail : Total {
@@ -88,10 +93,13 @@ struct Timeline {
     std::optional<std::uint64_t> stacks;
     bool sampled{};
     std::optional<double> cast_end;
+    // Preserve the raw event ID for execution pairing and archive searches.
+    std::string skill_group;
+    const std::string& DisplaySkill() const { return skill_group.empty() ? skill_id : skill_group; }
 };
 
-enum class TimeAnchor { Start, FirstBreak, Clear };
-double AnchorOffset(std::span<const Timeline> events, TimeAnchor anchor) noexcept;
+enum class TimeAnchor { Start, FirstBreak, Clear, End };
+double AnchorOffset(std::span<const Timeline> events, TimeAnchor anchor, double duration=0) noexcept;
 
 struct Official {
     std::string player;
@@ -146,6 +154,11 @@ struct BuildCombat {
 };
 
 struct BuildUnit {
+    struct Aptitude {
+        std::uint32_t attribute{};
+        std::string level, initial, value;
+        bool operator==(const Aptitude&) const = default;
+    };
     std::size_t slot{};
     bool companion{};
     std::string id, name, config_id, level, rank, attunement;
@@ -164,6 +177,12 @@ struct BuildUnit {
     std::optional<double> observed_at;
     std::optional<BuildCombat> combat;
     std::string portrait_fallback;
+    std::string pairedHero; // canonical actor ID, scoped to the same player
+    std::vector<Aptitude> aptitudes;
+    std::string grade, species;
+    std::optional<unsigned> special;
+    KiboColors colors;
+    bool unique_form{};
     const std::string& PortraitId() const {
         return config_id.empty() || config_id=="0" ? portrait_fallback : config_id;
     }
@@ -226,7 +245,9 @@ struct Buff {
 };
 
 struct Encounter : Total {
+    std::string map_id;
     bool local_observation{};
+    bool manual_export{};
     double duration{};
     std::optional<double> seconds;
     std::size_t gaps{};
@@ -256,6 +277,13 @@ struct Encounter : Total {
     bool interrupted{};
     std::string local_player_id;
 
+    const BuildUnit* Unit(const std::string& player, const std::string& actor) const {
+        if (actor.empty() || player.empty()) return nullptr;
+        for (const auto& [b,u] : roster_cards)
+            if (builds[b].player_id==player && builds[b].units[u].id==actor) return &builds[b].units[u];
+        return nullptr;
+    }
+
     std::string BuffActor(const BuffRange& band, bool source) const {
         const auto& unit = source ? band.source : (band.target.empty() ? band.target_id : band.target);
         if (participant_names.size()<2 || band.group>=buffs.size()) return unit;
@@ -269,6 +297,7 @@ struct Encounter : Total {
 struct ComparisonRow {
     std::string name;
     std::optional<std::uint64_t> current, other;
+    std::string player_id;
 };
 
 struct ComparisonData {
@@ -322,6 +351,9 @@ struct HistoryResult {
 HistoryResult ListHistory(const std::filesystem::path& root, Cancelled cancelled = nullptr,
                           const void* user = nullptr);
 nlohmann::json LoadNames(const std::filesystem::path& assets, std::string_view locale);
+std::string MapLabel(const nlohmann::json& names, const std::string& id);
+std::string GameName(const nlohmann::json& names, std::string_view kind, const std::string& recorded,
+                     const std::string& config = {});
 Result ReadEncounter(const std::filesystem::path& path, Cancelled cancelled = nullptr,
                      const void* user = nullptr, const nlohmann::json* names = nullptr);
 struct Recording;

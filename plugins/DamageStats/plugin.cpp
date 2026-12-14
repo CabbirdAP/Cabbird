@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "encounter.hpp"
 #include "report_image.hpp"
+#include "report_motion.hpp"
 #include "report_icons.hpp"
+#include "report_movie.hpp"
 #include "cabbird/plugin_support/chart_surface.hpp"
+#include "cabbird/plugin_support/world_hud_icons.hpp"
+#include "cabbird/sdk/services/game_lifecycle.h"
 #include "live_reader.hpp"
 #include "timeline_graph.hpp"
 #include "cabbird/sdk/config_save_queue.hpp"
@@ -10,6 +14,8 @@
 #include "cabbird/sdk/services/ui_resources.h"
 
 #include <nlohmann/json.hpp>
+#include <shlobj.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
@@ -35,13 +41,32 @@ constexpr std::size_t kRowsPerPage = 100;
 constexpr std::size_t kAllUnits = 6;
 
 struct Document {
-    damage_stats::ReportComposition composition;
+    damage_stats::ReportArt::View background{};
+    unsigned artwork{},images{},portraits{};
+    damage_stats::ReportComposition composition,narrowComposition;
     std::vector<std::uint8_t> overview, narrowOverview;
     std::string name;
     damage_stats::HistoryLabel meta;
     std::filesystem::path path;
     damage_stats::Encounter encounter;
     std::int64_t previewStart{};
+    std::size_t backgroundSeed{};
+    std::shared_ptr<const damage_stats::Recording> preview;
+    bool japanese{};
+    std::optional<damage_stats::AccountHero> portraitAccount;
+};
+
+// Imports can finish before the game publishes its asynchronous sprites.
+// Repaint only the requested size from the retained encounter, never re-import.
+struct OverviewWork {
+    damage_stats::ReportArt::View background{};
+    std::shared_ptr<const Document> document;
+    damage_stats::ReportLabels labels;
+    const damage_stats::ReportIcons* icons{};
+    bool compact{};
+    unsigned artwork{},images{},portraits{};
+    std::vector<std::uint8_t> png;
+    std::atomic_bool ready{};
 };
 
 struct PlayerFilter {
@@ -60,11 +85,12 @@ struct LaneSelection {
 struct LaneJob {
     std::shared_ptr<const LaneSelection> selection;
     std::size_t player{};
-    int page{}, requestedPage{};
+    int page{}, requestedPage{}, density{1};
+    unsigned images{};
     damage_stats::TimelineArt art;
     std::atomic_bool ready{};
     bool uploaded{};
-    std::array<CabbirdGenerationHandleV1, 6> tracks{};
+    std::array<CabbirdGenerationHandleV1, 6> tracks{}, labels{};
     CabbirdGenerationHandleV1 bands{};
 
     const damage_stats::Formation& Formation() const {
@@ -74,7 +100,9 @@ struct LaneJob {
 using LaneList = std::vector<std::shared_ptr<LaneJob>>;
 
 struct LiveBoard {
+    damage_stats::ReportArt::View background{};
     bool compact{};
+    unsigned pictures{},artwork{};
     damage_stats::ReportComposition composition;
     std::shared_ptr<const damage_stats::Fight> fight;
     damage_stats::Encounter encounter;
@@ -94,9 +122,9 @@ struct EventSelection {
                 row.target_id != detail->target_id) return false;
             if (detail->attributed ? row.player != detail->player : row.unowned_source != detail->player) return false;
             return detail->skill_id.empty() ? (row.skill_id.empty() || row.skill_id == "0") && row.label == detail->skill
-                                            : row.skill_id == detail->skill_id;
+                                            : row.DisplaySkill() == detail->skill_id;
         }
-        if (source != row.source_id || id != row.skill_id) return false;
+        if (source != row.source_id || id != row.DisplaySkill()) return false;
         const bool buff = row.kind == "buff" || row.kind == "buff_baseline";
         return buff_target ? buff && *buff_target == row.target_id : !buff;
     }
@@ -141,7 +169,11 @@ struct BuildWindow {
 };
 
 struct SheetWork {
+    damage_stats::ReportArt::View background{};
     damage_stats::Sheet sheet;
+    const damage_stats::ReportIcons* icons{};
+    unsigned artMask{}, artLoaded{}, imagesLoaded{}, portraits{};
+    bool hasImages{},animated{};
     std::vector<std::uint8_t> png;
     std::atomic_bool ready{};
 };
@@ -156,13 +188,77 @@ struct SheetView {
     bool raw{}, failed{}, overview{}, presented{};
 };
 
-// Each team has three heroes and up to three companions. Keep worker
-// addresses stable and render the lineup without a single giant texture.
 constexpr unsigned kPartyUnits=18, kCardsPerSheet=2;
+// Zero is the native preference, not a snapshot of the previous monitor.
+constexpr std::array movieHeights{0u,540u,720u,1080u,1440u,2160u};
+constexpr std::array movieRates{0u,24u,30u,60u,90u,120u};
+constexpr std::array imageWidths{960u,1280u,1920u,2560u,3840u,5120u,6144u,7680u,0u};
+// Only pointers into the retained immutable Document can cross to Worker.
+// Action and coverage filters may own recalculated rows, so snapshot those.
+using damage_stats::ExportScope;
+// Sheet IDs share the report's existing numbering. Two additional views
+// have no sheet: the dashboard and the graphical formation timeline.
+constexpr unsigned kBoardClip=11, kLaneClip=12;
+struct MotionChoice {
+    unsigned section{kBoardClip};
+    std::size_t page{}, team{};
+};
+struct PrintSelection {
+    struct Part { unsigned index; bool overview; std::size_t count; };
+    std::vector<Part> parts;
+    bool dashboard{}, playerOnly{}, filteredBuffs{};
+    bool animated{};
+    unsigned pixelWidth{2560};
+    ExportScope scope{ExportScope::Current};
+    std::optional<damage_stats::Sheet> clip;
+    std::size_t build{},formation{};
+    bool timeline{};
+    double from{}, to{};
+    std::vector<const damage_stats::Timeline*> events, orderedLog;
+    std::vector<const damage_stats::BuffRange*> ranges;
+    std::vector<const damage_stats::Detail*> details;
+    std::vector<damage_stats::Action> actions;
+    std::vector<damage_stats::Buff> buffs;
+    damage_stats::ComparisonData comparison;
+    std::shared_ptr<const damage_stats::DuelPanel> duel;
+};
+
+struct FilmJob {
+    const damage_stats::Backdrop* owner{};
+    std::string path;
+    std::shared_ptr<const damage_stats::ReportFilm> film;
+    bool cancelled{};
+    std::atomic_bool ready{};
+};
+
 struct Context {
+    struct FilmSlot {
+        std::vector<std::uint32_t> pixels;
+        CabbirdGenerationHandleV1 current{},next{};
+        std::size_t frame{};
+        int w{},h{};
+        damage_stats::GlassStyle style;
+    };
+    damage_stats::ReportMovie movie;
+    unsigned coverSlot{},coverTypes{};
+    std::uint64_t coversWarmed{};
+    std::chrono::steady_clock::time_point coverStart{};
+    std::chrono::steady_clock::time_point coverDeadline{};
+    std::size_t coverRevision{};
+    unsigned coverSamples{},coverChanges{},coverContrast{},coverLit{},coverColor{};
+    std::uint64_t coverFingerprint{};
+    damage_stats::ReportStream stream;
+    std::array<FilmSlot,12> filmSlots;
+    std::atomic<std::shared_ptr<FilmJob>> filmJob;
+    std::chrono::steady_clock::time_point filmStart{};
+    std::string filmPath;
+    std::map<std::string,std::string> essenceFilms;
+    bool filmError{},restoreFilm{};
+    damage_stats::GlassStyle glassControl;
+    std::chrono::steady_clock::time_point glassDue{};
     std::array<SheetView, 11> sheets;
-    std::array<SheetView, kPartyUnits/kCardsPerSheet-1> moreUnits;
-    bool snapshotHistory{};
+    std::optional<std::size_t> expandedUnit;
+    bool snapshotHistory{}, overviewDetails{};
     std::vector<const damage_stats::Timeline*> orderedLog;
     std::string activeTab;
     std::optional<EventSelection> event_selection;
@@ -179,6 +275,20 @@ struct Context {
     cabbird::sdk::Localizer text;
     const CabbirdUnityEntitiesServiceV1* entities{};
     const CabbirdIl2CppServiceV1* il2cpp{};
+    const CabbirdIl2CppServiceV2* artRuntime{};
+    const CabbirdGameLifecycleServiceV1* lifecycle{};
+    CabbirdGenerationHandleV1 artCleanup{};
+    std::chrono::steady_clock::time_point nextArt{};
+    struct ArtStream {
+        using Reader=cabbird::plugins::world_hud::HudIcons;
+        Reader emblem{Reader::Surface::Emblem},card{Reader::Surface::Card},wide{Reader::Surface::Panorama};
+        bool Readback() const {return emblem.ReadingPixels() || card.ReadingPixels() || wide.ReadingPixels();}
+        bool Pending() const {return emblem.NeedsCleanup() || card.NeedsCleanup() || wide.NeedsCleanup();}
+        void Stop(auto& runtime) {emblem.Stop(runtime); card.Stop(runtime); wide.Stop(runtime);}
+    };
+    std::array<ArtStream,damage_stats::ReportArt::lanes> artStreams;
+    unsigned artTurn{};
+    cabbird::plugins::native::Cache artMetadata;
     damage_stats::LiveReader live;
     std::mutex recordingsMutex;
     std::vector<damage_stats::Recording> recordings;
@@ -204,7 +314,30 @@ struct Context {
     int overlay{1}, livePlayer{};
     unsigned fightNumber{};
     float x{3}, y{45}, zoom{1};
-    Json names;
+    Json names, japaneseNames;
+    std::string hostLocale;
+    std::string language{"auto"};
+    std::atomic_bool gameJapanese{}, japanese{};
+    bool UseJapanese() const { return language=="auto" ? gameJapanese.load() : language=="ja-JP"; }
+    std::atomic<damage_stats::AccountHero> accountHero{};
+    std::chrono::steady_clock::time_point nextGameInfo{};
+    const Json& Names() const { return japanese ? japaneseNames : names; }
+    std::string Format(std::string_view key, std::string_view english,
+                       std::span<const std::string_view> args={}) const {
+        // The host locale is fixed for this process. For a different in-game
+        // locale use the matching package template and the same SDK formatter.
+        const std::string_view locale=japanese ? "ja-JP" : "zh-CN";
+        if (!hostLocale.empty() && hostLocale!=locale) {
+            const auto& active=Names();
+            if (const auto messages=active.find("messages"); messages!=active.end()) {
+                const auto it=messages->find(key);
+                if (it!=messages->end() && it->is_string())
+                    return text.Format("game."+std::string(locale)+"."+std::string(key),
+                        it->get_ref<const std::string&>(),args);
+            }
+        }
+        return text.Format(key,english,args);
+    }
     cabbird::sdk::ConfigSaveQueue save;
     const CabbirdCoreServiceV1* core{};
     const CabbirdUiServiceV1* ui{};
@@ -212,15 +345,18 @@ struct Context {
     const CabbirdSchedulerServiceV1* scheduler{};
     const CabbirdTextureServiceV1* textures{};
     damage_stats::ReportIcons icons;
+    CabbirdGenerationHandleV1 meterIcon{};
     CabbirdGenerationHandleV1 window{};
     std::atomic_bool stopping{false};
     std::mutex mutex;
     std::string pending_path;
     std::filesystem::path export_path;
     std::shared_ptr<const Document> pngReport;
-    std::vector<damage_stats::Sheet> pngSections;
+    PrintSelection print;
     damage_stats::ReportLabels labels;
     CabbirdGenerationHandleV1 overviewTexture{};
+    std::atomic<std::shared_ptr<OverviewWork>> pendingOverview;
+    std::shared_ptr<OverviewWork> refreshed;
     bool overviewRequested{}, overviewCompact{};
     bool showOverview{};
     std::array<std::size_t, 6> overviewPages{};
@@ -230,6 +366,20 @@ struct Context {
     std::shared_ptr<LiveBoard> liveBoard, nextLive;
     std::atomic<std::shared_ptr<LiveBoard>> boardJob;
     std::string pngSaved;
+    std::string imageFolder, pickedFolder;
+    unsigned imageWidth{},nativeWidth{2560};
+    HMONITOR outputDisplay{};
+    std::chrono::steady_clock::time_point nextDisplayCheck{};
+    unsigned ExportWidth() const {
+        return imageWidth && imageWidth<nativeWidth ? imageWidth : nativeWidth;
+    }
+    bool precisionMenu{}, quickMenu{}, motionMenu{}, backgroundMenu{};
+    damage_stats::Gallery gallery{damage_stats::Gallery::Travel};
+    std::size_t galleryPage{},essencePage{},storyPage{};
+    bool movieMenu{},essenceStill{};
+    bool shufflePerFight{};
+    MotionChoice motion;
+    bool chooseFolderOnly{}, imageError{};
     std::vector<std::filesystem::path> expired;
     std::atomic_bool hasExpired{};
     std::shared_ptr<const Document> imported;
@@ -284,7 +434,8 @@ struct Context {
     bool select_details{};
     int compare{1};
     damage_stats::TimeAnchor compare_anchor{};
-    std::array<CabbirdGenerationHandleV1, 2> compare_graphs{};
+    bool compareRangeOpen{}, compareCanBreak{}, compareCanClear{};
+    std::shared_ptr<const damage_stats::DuelPanel> duel;
     const damage_stats::Encounter* compare_current{};
     const damage_stats::Encounter* compare_other{};
     double compare_start{}, compare_end{};
@@ -303,7 +454,7 @@ const T* Query(const CabbirdHostApiV1* host, std::string_view id) {
 }
 
 std::string T(Context& c, std::string_view key, std::string_view english) {
-    return c.text.Text(key, english);
+    return c.Format(key, english);
 }
 
 void Text(Context& c, std::string_view value) { c.ui->text(c.ui->user, StringView(value)); }
@@ -349,6 +500,8 @@ void Log(Context& c, std::string_view value) noexcept {
 
 void ReleaseLaneTextures(Context& c, LaneJob& job) {
     if (job.bands.id) c.textures->release(c.textures->user, std::exchange(job.bands, {}));
+    for (auto& label : job.labels)
+        if (label.id) c.textures->release(c.textures->user, std::exchange(label, {}));
     for (auto& lane : job.tracks)
         if (lane.id) c.textures->release(c.textures->user, std::exchange(lane, {}));
 }
@@ -365,8 +518,7 @@ void ReleaseTimelineGraph(Context& c) {
 }
 
 void ReleaseComparison(Context& c) {
-    for (auto& graph : c.compare_graphs)
-        if (graph.id) c.textures->release(c.textures->user, std::exchange(graph, {}));
+    c.duel.reset();
     c.compare_current = c.compare_other = nullptr;
 }
 
@@ -381,7 +533,11 @@ void DiscardSheet(Context& c, SheetView& view) {
 
 void ResetSelection(Context& c) {
     c.snapshotHistory = false;
-    for (auto& view : c.moreUnits) DiscardSheet(c,view);
+    c.overviewDetails=false;
+    c.quickMenu=c.precisionMenu=c.motionMenu=false;
+    c.motion={};
+    c.expandedUnit.reset();
+    c.activeTab.clear();
     for (auto& view : c.sheets) {
         DiscardSheet(c, view);
         view.page = view.overviewPage = 0;
@@ -391,6 +547,8 @@ void ResetSelection(Context& c) {
     if (c.overviewTexture.id)
         c.textures->release(c.textures->user, std::exchange(c.overviewTexture, {}));
     c.overviewRequested = false;
+    c.pendingOverview.store({});
+    c.refreshed.reset();
     c.overviewStart = {};
     c.historySkill.reset();
     c.showOverview = true;
@@ -481,28 +639,43 @@ std::string PartyName(Context& c, const std::string& name, bool identified, bool
     else {
         const auto number=std::to_string(index);
         const std::array<std::string_view,1> args{number};
-        role=identified ? c.text.Format("party.teammate","Teammate {0}",args) :
-            c.text.Format("party.participant","P{0}",args);
+        role=identified ? c.Format("party.teammate","Teammate {0}",args) :
+            c.Format("party.participant","P{0}",args);
     }
     return name.empty() ? role : role+" · "+name;
 }
 
-// Only the presentation copy gets participant labels. Never key damage or
-// compare two fights by an ordinal, localized role or display name.
-void LabelParty(Context& c, damage_stats::Encounter& e) {
+// Only reports with unresolved hero names need redrawing on account changes.
+std::optional<damage_stats::AccountHero> ResolvePortraits(Context& c, damage_stats::Encounter& e) {
+    std::optional<damage_stats::AccountHero> account;
     // Pre-snapshot local histories have names, sometimes with no config IDs.
     // Resolve only the picture. A nickname is never a unit or damage key.
-    if (const auto index=c.names.find("portrait_candidates");index!=c.names.end()) {
+    if (const auto index=c.Names().find("portrait_candidates");index!=c.Names().end()) {
         for (auto& build:e.builds) if (build.observed_units) for (auto& unit:build.units) {
-            if (!unit.PortraitId().empty() || unit.name.empty()) continue;
+            if (c.icons.HasPortrait(unit.companion,unit.PortraitId()) || unit.name.empty()) continue;
+            if (!unit.config_id.empty() && unit.config_id!="0") continue;
             const auto& byName=index->at(unit.companion ? "pet" : "hero");
             const auto group=byName.find(unit.name);
             if (group==byName.end()) continue;
-            // Resolve a shared hero name only with an exclusive skill recorded
-            // for this exact player and actor. Buff and target IDs are not casts.
-            const auto rules=c.names.find("build_rules");
+            // Name-only buff sources can cover several forms of the same
+            // Kibo catalog entry. Use its base portrait without assigning a form,
+            // an owner, or the base form's stats to the observed unit.
+            if (unit.companion && group->size()>1 && c.Names().contains("species_portraits")) {
+                const auto& forms=c.Names().at("species_portraits");
+                const auto base=[&](const Json& candidate) {
+                    const auto& id=candidate.get_ref<const std::string&>();
+                    return forms.value(id,id);
+                };
+                const auto id=base(group->front());
+                if (c.icons.HasPortrait(true,id) && std::ranges::all_of(*group,[&](const auto& item){
+                    return base(item)==id;
+                })) {unit.portrait_fallback=id; continue;}
+            }
+            // A cast from this exact player and actor is better evidence of
+            // their appearance at the time than a later account selection.
+            const auto rules=c.Names().find("build_rules");
             if (!unit.companion && group->size()>1 && !unit.id.empty() &&
-                rules!=c.names.end() && rules->contains("portrait_skills")) {
+                rules!=c.Names().end() && rules->contains("portrait_skills")) {
                 const auto& keys=rules->at("portrait_skills");
                 std::string matched;
                 for (const auto& event:e.timeline) {
@@ -515,13 +688,38 @@ void LabelParty(Context& c, damage_stats::Encounter& e) {
                 }
                 if (!matched.empty()) { unit.portrait_fallback=std::move(matched); continue; }
             }
+            // Old local archives predate local_player_id but still record the
+            // owner's ID. Neither a nickname nor a single-player roster proves
+            // ownership. Do not apply the current account to a shared export.
+            if (!unit.companion && group->size()>1 && e.local_observation && !e.manual_export &&
+                (e.local_player_id.empty() || e.local_player_id==build.player_id)) {
+                if (!account) account=c.accountHero.load();
+                if (account->player && build.player_id==std::to_string(account->player)) {
+                    auto id=std::to_string(account->config);
+                    if (std::find(group->begin(),group->end(),id)!=group->end() &&
+                        c.icons.HasPortrait(false,id)) {
+                        unit.portrait_fallback=std::move(id);
+                        continue;
+                    }
+                }
+            }
             const auto& id=group->front().get_ref<const std::string&>();
+            if (group->size()==1 && c.icons.HasPortrait(unit.companion,id)) {
+                unit.portrait_fallback=id;
+                continue;
+            }
             const auto png=c.icons.Portrait(unit.companion,id);
             if (!png.empty() && std::all_of(group->begin()+1,group->end(),[&](const auto& candidate) {
                 return std::ranges::equal(png,c.icons.Portrait(unit.companion,candidate.template get_ref<const std::string&>()));
             })) unit.portrait_fallback=id;
         }
     }
+    return account;
+}
+
+// Only the presentation copy gets participant labels. Never key damage or
+// compare two fights by an ordinal, localized role or display name.
+void LabelParty(Context& c, damage_stats::Encounter& e) {
     auto& names=e.participant_names;
     for (const auto& p:e.players) if (p.attributed && !p.id.empty()) names.try_emplace(p.id,p.name);
     for (const auto& b:e.builds) if (!b.player_id.empty()) names.try_emplace(b.player_id,b.player);
@@ -583,9 +781,24 @@ void LabelParty(Context& c, damage_stats::Encounter& e) {
         assign(o.player,o.owner_id);
         for (auto n:o.units) e.official[n].player=o.player;
     }
+    if (identified) std::stable_partition(e.formations.begin(),e.formations.end(),[&](const auto& f){
+        return f.player_id==e.local_player_id;
+    });
     if (identified) std::stable_partition(e.roster_cards.begin(),e.roster_cards.end(),[&](const auto& card){
         return e.builds[card.first].player_id==e.local_player_id;
     });
+}
+
+// Only queue references here. The Game service owns every sprite request.
+void RequestPortrait(damage_stats::ReportIcons& icons,const damage_stats::BuildUnit& unit,const std::string& scene) {
+    const auto key=icons.CardId(unit.companion,unit.PortraitId(),unit.special.value_or(0),unit.colors);
+    if (key.empty()) return;
+    icons.Head(key);
+    icons.art.Picture(key);
+    icons.art.CardBack(scene,key,unit.companion);
+    // Some JP back effects never resolve as sprites. Do not put their
+    // timeouts ahead of the actual Kibo, team heads or the export button.
+    if (unit.companion) for (const auto layer:{"fg/","frontfx/"}) icons.art.Picture(layer+key);
 }
 
 void CABBIRD_CALL Import(void* raw, CabbirdGenerationHandleV1) noexcept {
@@ -599,12 +812,14 @@ void CABBIRD_CALL Import(void* raw, CabbirdGenerationHandleV1) noexcept {
             preview = std::move(c.pendingPreview);
         }
         const auto path = Utf8Path(pending);
-        auto result = preview ? damage_stats::AnalyzeRecording(*preview, &c.names)
-                              : damage_stats::ReadEncounter(path, Cancelled, &c, &c.names);
+        auto result = preview ? damage_stats::AnalyzeRecording(*preview, &c.Names())
+                              : damage_stats::ReadEncounter(path, Cancelled, &c, &c.Names());
         std::shared_ptr<Document> document;
         if (result.error == damage_stats::Error::None) {
             document = std::make_shared<Document>();
             document->path = path;
+            document->japanese = c.japanese;
+            document->preview = preview;
             if (preview) {
                 document->previewStart = preview->hits.front().time;
                 document->name = T(c, "report.preview", "Battle snapshot");
@@ -613,12 +828,46 @@ void CABBIRD_CALL Import(void* raw, CabbirdGenerationHandleV1) noexcept {
                 document->name = PathUtf8(path.filename());
                 document->meta = damage_stats::DescribeHistory(path);
             }
+            document->backgroundSeed=document->previewStart ? std::size_t(document->previewStart) :
+                std::filesystem::hash_value(document->path);
             document->encounter = std::move(result.encounter);
+            document->meta.map=damage_stats::MapLabel(c.Names(),document->encounter.map_id);
+            document->portraitAccount=ResolvePortraits(c,document->encounter);
             LabelParty(c,document->encounter);
             if (c.textures) {
                 try {
-                    document->overview = damage_stats::OverviewPng(document->encounter, document->meta, c.labels, c.icons, nullptr, &document->composition);
-                    document->narrowOverview = damage_stats::OverviewPng(document->encounter, document->meta, c.labels, c.icons, nullptr, nullptr, true);
+                    document->background=c.icons.art.Appearance();
+                    if (c.artCleanup.id) {
+                        auto& art=c.icons.art;
+                        const auto mask=damage_stats::ReportArt::OverviewMask(document->encounter.map_id);
+                        art.Request(mask);
+                        document->artwork=art.Ready(mask);
+                        document->images=art.ImageVersion();
+                        document->portraits=art.PortraitVersion();
+                        // Snapshot export includes collapsed pages. Start their artwork
+                        // with the import instead of requesting it inside the PNG writer.
+                        const auto& fight=document->encounter;
+                        for (const auto& buff:fight.buffs) art.Buff(buff.id);
+                        for (const auto& row:fight.details) c.icons.NativeSkill(row.skill_id);
+                        for (const auto& row:fight.actions) c.icons.NativeSkill(row.skill_id);
+                        for (const auto& [bi,ui]:fight.roster_cards) {
+                            const auto& unit=fight.builds[bi].units[ui];
+                            RequestPortrait(c.icons,unit,fight.map_id);
+                            for (const auto& skill:unit.skills) c.icons.NativeSkill(skill.id);
+                            for (const auto& skill:unit.genes) c.icons.NativeSkill(skill.id);
+                            for (const auto& item:unit.equipment) {
+                                if (!item.slot) c.icons.NativeEssence(item.id);
+                                for (const auto& skill:item.skills) c.icons.NativeSkill(skill.id);
+                            }
+                            for (const auto& a:unit.attributes)
+                                if (a.id>=51 && a.id<=60) c.icons.NativeElement(unit.companion,a.id-51);
+                        }
+                    }
+                    const auto* layer=document->background.PlayerStyle();
+                    document->overview=damage_stats::OverviewPng(document->encounter,document->meta,c.labels,c.icons,
+                        nullptr,&document->composition,false,1.5f,layer);
+                    document->narrowOverview=damage_stats::OverviewPng(document->encounter,document->meta,c.labels,c.icons,
+                        nullptr,&document->narrowComposition,true,1.f,layer);
                 }
                 catch (...) { Log(c, "DamageStats: overview unavailable, using summary table"); }
             }
@@ -747,34 +996,100 @@ void RequestHistory(Context& c, std::string_view folder, std::filesystem::path r
     }
 }
 
+// Shell UI is modal only on the export worker. No Render/Game callback waits
+// for a selection, owns COM objects or performs filesystem I/O.
+HRESULT ChooseMedia(const std::filesystem::path& initial,std::string& output,bool video=false) {
+    using Microsoft::WRL::ComPtr;
+    struct Apartment {
+        HRESULT result=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+        ~Apartment(){ if (SUCCEEDED(result)) CoUninitialize(); }
+    } apartment;
+    if (FAILED(apartment.result) && apartment.result!=RPC_E_CHANGED_MODE) return apartment.result;
+    ComPtr<IFileOpenDialog> picker;
+    HRESULT hr=CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&picker));
+    if (FAILED(hr)) return hr;
+    DWORD flags{};
+    if (FAILED(hr=picker->GetOptions(&flags)) ||
+        FAILED(hr=picker->SetOptions(flags|(video ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS)|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR)))
+        return hr;
+    if (video) {
+        const COMDLG_FILTERSPEC filter{L"MP4",L"*.mp4"};
+        if (FAILED(hr=picker->SetFileTypes(1,&filter))) return hr;
+    }
+    ComPtr<IShellItem> start;
+    if (!initial.empty() && SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(),nullptr,IID_PPV_ARGS(&start))))
+        picker->SetFolder(start.Get());
+    else if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Pictures,KF_FLAG_DEFAULT,nullptr,IID_PPV_ARGS(&start))))
+        picker->SetDefaultFolder(start.Get());
+    if (FAILED(hr=picker->Show(nullptr))) return hr;
+    ComPtr<IShellItem> selected;
+    if (FAILED(hr=picker->GetResult(&selected))) return hr;
+    PWSTR raw{};
+    if (FAILED(hr=selected->GetDisplayName(SIGDN_FILESYSPATH,&raw))) return hr;
+    std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> path(raw,CoTaskMemFree);
+    output=PathUtf8(path.get());
+    return S_OK;
+}
+
+void MergeNotices(const damage_stats::Encounter& e,std::vector<const damage_stats::Timeline*>& result) {
+    if (!e.notices.empty() && result.empty()) {
+        result.reserve(e.timeline.size()+e.notices.size());
+        auto notice=e.notices.begin();
+        for (const auto& event:e.timeline) {
+            while (notice!=e.notices.end() && damage_stats::Timeline::Earlier(*notice,event))
+                result.push_back(&*notice++);
+            result.push_back(&event);
+        }
+        while (notice!=e.notices.end()) result.push_back(&*notice++);
+    }
+}
+
+damage_stats::Error PrintReport(Context&,const Document&,const PrintSelection&,const std::filesystem::path&);
+
 void CABBIRD_CALL Export(void* raw, CabbirdGenerationHandleV1) noexcept {
     auto& c = *static_cast<Context*>(raw);
     auto error = damage_stats::Error::File;
-    std::string pngSaved;
+    std::string pngSaved,picked;
+    bool image{},chooseOnly{},cancelled{};
     try {
         std::filesystem::path source;
         std::string output;
         std::shared_ptr<const Document> report;
-        std::vector<damage_stats::Sheet> sections;
+        PrintSelection selection;
         {
             std::scoped_lock lock(c.mutex);
             source = std::move(c.export_path);
             output = std::move(c.pending_path);
             report = std::move(c.pngReport);
-            sections = std::move(c.pngSections);
+            selection=std::move(c.print);
+            chooseOnly=std::exchange(c.chooseFolderOnly,false);
+            image=chooseOnly || report!=nullptr;
         }
-        if (report) {
-            auto folder = output.empty() ? source.parent_path() : Utf8Path(output);
-            const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            const auto path = folder / L"Images" / (L"Cabbird-" + std::to_wstring(stamp) + L".png");
-            error = damage_stats::SavePng(report->encounter, report->meta, c.labels, path, c.names, c.icons, sections);
-            if (error == damage_stats::Error::None) pngSaved = PathUtf8(path);
+        if (image) {
+            auto folder=Utf8Path(output);
+            std::error_code ec;
+            if (chooseOnly || folder.empty() || !std::filesystem::is_directory(folder,ec)) {
+                const auto result=ChooseMedia(folder,picked);
+                cancelled=result==HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                if (FAILED(result) || picked.empty() || picked.size()>=c.destination.size()) picked.clear();
+                folder=Utf8Path(picked);
+            }
+            if (cancelled || (chooseOnly && !folder.empty())) error=damage_stats::Error::None;
+            else if (report && !folder.empty() && !c.stopping) {
+                const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                const auto path = folder / (L"Cabbird-" + std::to_wstring(stamp) + (selection.animated ? L".apng" : L".png"));
+                if (selection.dashboard && selection.scope==ExportScope::Current) MergeNotices(report->encounter,selection.orderedLog);
+                error=PrintReport(c,*report,selection,path);
+                if (error == damage_stats::Error::None) pngSaved = PathUtf8(path);
+            }
         } else error = damage_stats::ExportEncounter(source, Utf8Path(output), Cancelled, &c);
     } catch (...) { Log(c, "DamageStats archive export failed"); }
     std::scoped_lock lock(c.mutex);
     c.exporting = false;
-    c.exported = error == damage_stats::Error::None;
+    c.exported = !cancelled && !chooseOnly && error == damage_stats::Error::None;
+    c.imageError=image && error!=damage_stats::Error::None;
+    if (!picked.empty() && error==damage_stats::Error::None) c.pickedFolder=std::move(picked);
     c.pngSaved = std::move(pngSaved);
     c.export_error = error;
 }
@@ -792,33 +1107,95 @@ damage_stats::ReportLabels ReportText(Context& c) {
         T(c,"report.cumulative","Cumulative"),
         T(c,"tab.actions","Actions"), T(c,"report.units","Combat units"),
         T(c,"timeline.ranges","Buff intervals"), T(c,"tab.timeline","Timeline"),
-        T(c,"report.snapshot","First observation"), T(c,"record.local","Local observation")};
+        T(c,"report.snapshot","First observation"), T(c,"record.local","Local observation"),
+        T(c,"report.hero_damage","Hero damage"), T(c,"report.pet_damage","Kibo damage")};
 }
 
-void RequestExport(Context& c, const Document& document, bool png = false) {
-    const auto path = PathText(png ? c.history_folder.data() : c.destination.data());
-    if (!png && path.empty()) return;
-    // Freeze the displayed pages, including filters and pagination. A subsequent
-    // tab change or an expired recording may release their UI textures immediately.
-    std::vector<damage_stats::Sheet> sections;
-    const auto append = [&](const SheetView& view) {
-        if (!view.presented || !view.work) return;
-        sections.push_back(view.work->sheet);
-        sections.back().compact = false;
-    };
-    if (png) {
-        append(c.sheets[10]);
-        append(c.sheets[8]);
-        for (const auto& view : c.moreUnits) append(view);
-        for (unsigned i=0; i<10; ++i) if (i!=8) append(c.sheets[i]);
+// This is the unfiltered report, independent of what has been expanded or
+// paged on screen. Keep the on-screen sections and full export in sync.
+constexpr unsigned kOverviewPages[]{4,5,0,1,2,3,6,7};
+std::size_t OverviewCount(const damage_stats::Encounter& e,unsigned index) {
+    const std::array counts{e.players.size(),e.details.size(),e.timeline.size(),e.actions.size(),
+        e.buffs.size(),e.buff_ranges.size(),e.timeline.size()+e.notices.size(),e.settlements.size()};
+    return counts[index];
+}
+
+enum class ExportMode { Archive, Image, Folder, Motion };
+bool SelectMotion(Context&,const damage_stats::Encounter&,PrintSelection&);
+void RequestExport(Context& c, const Document& document, ExportMode mode=ExportMode::Archive,
+                   ExportScope scope=ExportScope::Current) {
+    const bool png=mode==ExportMode::Image || mode==ExportMode::Motion;
+    const auto path = mode==ExportMode::Archive ? PathText(c.destination.data()) : std::string_view(c.imageFolder);
+    if (mode==ExportMode::Archive && path.empty()) return;
+    PrintSelection selection;
+    selection.pixelWidth=c.ExportWidth();
+    selection.animated=mode==ExportMode::Motion;
+    selection.scope=scope;
+    // Scope selects the content. Format changes only the encoder and accents.
+    if (scope==ExportScope::Summary) {
+        selection.dashboard=true;
+    } else if (scope==ExportScope::Roster) {
+        if (document.encounter.roster_cards.empty()) return;
+        selection.parts.push_back({10,true,document.encounter.roster_cards.size()});
+    } else if (selection.animated) {
+        if (!SelectMotion(c,document.encounter,selection)) return;
+    } else if (png) {
+        selection.dashboard=c.activeTab=="tab.overview";
+        selection.timeline=c.activeTab=="tab.timeline";
+        selection.formation=c.formation;
+        selection.from=c.timeline_from;
+        selection.to=c.timeline_to;
+        if (selection.dashboard) {
+            const auto& e=document.encounter;
+            if (!e.roster_cards.empty()) selection.parts.push_back({10,true,e.roster_cards.size()});
+            // The graphical timeline is already above the roster. Its text
+            // rows are identical to the event log, which also includes notices.
+            for (auto index:kOverviewPages) {
+                if (index==2) continue;
+                if (const auto count=OverviewCount(e,index)) selection.parts.push_back({index,true,count});
+            }
+        }
+        for (unsigned index:{10u,8u,4u,5u,0u,1u,2u,3u,6u,7u,9u}) {
+            if (selection.dashboard && index!=9) continue;
+            const auto& view=c.sheets[index];
+            if (!view.presented || !view.work) continue;
+            selection.parts.push_back({index,view.overview,view.work->sheet.total});
+            if (index==9) {
+                selection.comparison=c.compare_results;
+                selection.duel=view.work->sheet.duel;
+            }
+            if (view.overview) continue;
+            switch(index) {
+            case 1:
+                selection.playerOnly=c.player.has_value();
+                if (selection.playerOnly) selection.details=c.filtered_details;
+                break;
+            case 2: selection.events=c.timeline_events; break;
+            case 3: for (const auto* a:c.filtered_actions) selection.actions.push_back(*a); break;
+            case 4:
+                selection.filteredBuffs=c.timeline_from>0 || (c.timeline_to && c.timeline_to<document.encounter.duration) ||
+                    !c.scope.target.empty() || c.buff_filter.selected.has_value();
+                if (selection.filteredBuffs) selection.buffs=c.selected_buffs;
+                break;
+            case 5: selection.ranges=c.timeline_ranges; break;
+            case 6: selection.events=c.events; break;
+            case 8: selection.build=c.buildWindow.Current(); break;
+            }
+        }
+        if (!selection.dashboard && selection.parts.empty()) return;
     }
     {
         std::scoped_lock lock(c.mutex);
         if (c.importing || c.exporting) return;
         c.export_path = document.path;
         c.pngReport = png ? c.history[c.selected] : nullptr;
-        c.pngSections = std::move(sections);
+        c.chooseFolderOnly=mode==ExportMode::Folder;
+        c.imageError=false;
+        c.print=std::move(selection);
         c.pending_path = path;
+        // A click immediately after dragging must export the last slider value.
+        c.icons.art.glass.store(c.glassControl);
+        c.glassDue={};
         c.exporting = true;
         c.exported = false;
         c.export_error = {};
@@ -830,8 +1207,9 @@ void RequestExport(Context& c, const Document& document, bool png = false) {
         c.pending_path.clear();
         c.export_path.clear();
         c.pngReport.reset();
-        c.pngSections.clear();
+        c.print={};
         c.exporting = false;
+        c.imageError=mode!=ExportMode::Archive;
         c.export_error = damage_stats::Error::File;
     }
 }
@@ -864,7 +1242,7 @@ std::pair<std::size_t, std::size_t> Page(Context& c, std::size_t& page, std::siz
         if (scoped_button("page.next", "Next page", page < last)) ++page;
         c.ui->same_line(c.ui->user, 0, -1);
         const auto current = std::to_string(page + 1), total = std::to_string(last + 1);
-        Text(c, c.text.Format("page.count", "{0} / {1}", std::array<std::string_view, 2>{current, total}));
+        Text(c, c.Format("page.count", "{0} / {1}", std::array<std::string_view, 2>{current, total}));
     }
     return {page * per_page, (std::min)(count, (page + 1) * per_page)};
 }
@@ -875,47 +1253,77 @@ struct Probe {
     std::uint64_t cumulative{};
 };
 
-std::optional<Probe> ReportMotion(ChartSurface& canvas, const damage_stats::Encounter& e, float progress, float phase,
+namespace fx=damage_stats::motion;
+
+std::optional<Probe> ReportMotion(auto& canvas, const damage_stats::Encounter& e, float progress, float phase,
                                   const damage_stats::ReportLayout& layout) {
     const auto& bins=e.damage_curve;
     if (!canvas.Available() || !e.damage || bins.empty())return {};
     const auto dy=static_cast<float>(layout.trendY);
     const bool hover=canvas.hover && canvas.x>=74 && canvas.x<=713 && canvas.y>=283+dy && canvas.y<=449+dy;
+    if (!hover && progress>=1) return {};
     const float u=hover?(canvas.x-74)/639:progress;
-    const float at=u*static_cast<float>(bins.size());
-    const auto j=std::min(static_cast<std::size_t>(at),bins.size()-1);
-    std::uint64_t cumulative=0;
-    for(std::size_t k=0;k<j;++k)cumulative+=bins[k];
-    const float t=at-static_cast<float>(j);
-    const auto amount=hover?double(cumulative+bins[j]):double(cumulative)+double(bins[j])*t*t*(3-2*t);
-    const float x=74+639*(hover?float(j+1)/float(bins.size()):u);
-    const float y=434+dy-static_cast<float>(140.0*amount/double(e.damage));
+    const auto j=std::min(std::size_t(u*bins.size()),bins.size()-1);
+    const auto location=[&](float fraction){
+        const double at=double(fraction)*bins.size();
+        const auto i=std::min(static_cast<std::size_t>(at),bins.size()-1);
+        std::uint64_t before=0;
+        for (std::size_t k=0;k<i;++k) before+=bins[k];
+        const auto [a,b]=damage_stats::TrendSegment(bins,i,before);
+        const double t=at-i,s=1-t;
+        const double value=before*s*s*s+3*a*t*s*s+3*b*t*t*s+(before+bins[i])*t*t*t;
+        return std::pair{74+639*fraction,434+dy-static_cast<float>(140.*value/e.damage)};
+    };
+    const auto [x,y]=location(hover ? float(j+1)/float(bins.size()) : u);
+    if (!hover) {
+        // Feather the time lens over nearby columns. Each cap sits on
+        // its actual interval value, including after a long flat stretch.
+        const auto peak=*std::max_element(bins.begin(),bins.end());
+        const float step=639.f/bins.size();
+        const float radius=std::max(step,43.f);
+        for (std::size_t k=0;k<bins.size();++k) {
+            const float bx=74+step*(k+.5f);
+            const float intensity=fx::Ease(1-std::abs(bx-x)/radius);
+            if (!bins[k] || intensity<=0) continue;
+            const float by=434+dy-122.f*float(double(bins[k])/peak);
+            const auto ink=bins[k]==peak ? fx::gold : fx::ice;
+            canvas.Line(bx,434+dy,bx,by,fx::Tint(ink,intensity*.40f),std::clamp(step*.58f,2.f,11.f));
+            fx::Beacon(canvas,bx,by,2+3*intensity,ink,intensity);
+            if (intensity>.57f) fx::Flare(canvas,bx,by,11,ink,intensity);
+        }
+        canvas.Line(x,294+dy,x,434+dy,0x20fff3b1,1);
+        canvas.Line(x,434+dy,x,y,0x3ffff3b1,1.4f);
+        canvas.Dot(x,434+dy,3,0xff98edff);
+        // Follow the actual curve instead of sweeping a vertical line over it.
+        auto last=std::pair{x,y};
+        for (int k=1;k<=12 && u>(k-1)*.009f;++k) {
+            const auto tail=location(std::max(0.f,u-.009f*k));
+            canvas.Line(last.first,last.second,tail.first,tail.second,
+                        (unsigned(13-k)*16u<<24)|0x0099f5ffu,4.5f-k*.25f);
+            last=tail;
+        }
+    }
     if (hover) {
         const float width=639.f/static_cast<float>(bins.size());
-        canvas.Line(x-width/2,294+dy,x-width/2,434+dy,0x1aff8100,width);
+        canvas.Line(x-width/2,294+dy,x-width/2,434+dy,0x22ffffbf,width);
         const auto peak=*std::max_element(bins.begin(),bins.end());
         if (bins[j]) {
             const float peakY=434+dy-122.f*static_cast<float>(double(bins[j])/peak);
             canvas.Dot(x-width/2,peakY,6,0xfffcfaff);
-            canvas.Dot(x-width/2,peakY,3.8f,0xff6527d9);
+            canvas.Dot(x-width/2,peakY,3.8f,0xffffdb40);
         }
     }
-    if(hover||progress<1) {
-        canvas.Line(x,290+dy,x,435+dy,0x84ff8200,1.5f);
-        canvas.Dot(x,y,12,0x30ff8200);
-        canvas.Dot(x,y,5,0xfffaffff);
-        canvas.Dot(x,y,3,0xffdc7100);
-    }
-    canvas.Ring(x,y,5+phase*11,(static_cast<unsigned>(150*(1-phase))<<24)|0x00ff8200u,1.6f);
-    if (progress<1) {
-        const float a=progress*6.283185307f-1.57079633f;
-        const float rx=868.f+layout.ringX+69*std::cos(a), ry=371.f+layout.ringY+69*std::sin(a);
-        canvas.Dot(rx,ry,9,0x58ffffff);
-        canvas.Dot(rx,ry,4,0xffffffff);
-    }
-    canvas.Paint();
+    if (hover) canvas.Line(x,290+dy,x,435+dy,0x9affeec4,1.2f);
+    canvas.Dot(x,y,17,0x177bd8ff);
+    canvas.Dot(x,y,10,0x467bd8ff);
+    canvas.Line(x-8,y,x+8,y,0xddadf6ff,1.8f);
+    canvas.Line(x,y-10,x,y+10,0xddadf6ff,1.8f);
+    canvas.Dot(x,y,4,0xfffaffff);
+    canvas.Ring(x,y,6+phase*10,(static_cast<unsigned>(150*(1-phase))<<24)|0x0096dbffu,1.4f);
     if(!hover)return {};
-    return Probe{j,cumulative+bins[j]};
+    std::uint64_t cumulative=0;
+    for (std::size_t k=0;k<=j;++k) cumulative+=bins[k];
+    return Probe{j,cumulative};
 }
 
 // The texture and its slices are published together by the worker. Keep
@@ -928,7 +1336,7 @@ const damage_stats::ReportSlice* FocusSkill(ChartSurface& canvas, const damage_s
     const float legend = static_cast<float>(data.LegendTop());
     const float legendStep = static_cast<float>(data.LegendStep());
     const int step = (layout.detailSize - 68) / layout.skills;
-    const float detailLeft = layout.players && !layout.compact ? 536.f : 40.f;
+    constexpr float detailLeft = 40.f;
     const float detailTop = static_cast<float>(layout.detailTop + 59);
     const auto sliceFor = [&](int row) { return data.detailSlices[row]; };
     std::optional<std::size_t> hover;
@@ -960,17 +1368,19 @@ const damage_stats::ReportSlice* FocusSkill(ChartSurface& canvas, const damage_s
     }
     if (!hover) return nullptr;
     const auto& active = skills[*hover];
-    constexpr unsigned colors[]{0xffe37100, 0xffd65168, 0xff6527d9, 0xff005ebf, 0xff6b8600};
+    constexpr unsigned colors[]{0xff9a7516, 0xff6b800f, 0xff6253bf, 0xff2b6090, 0xff965975};
+    constexpr unsigned lights[]{0xffffe76c, 0xffc0f57b, 0xff9a8fff, 0xff85d5ff, 0xffffb1cc};
     const unsigned color = colors[*hover];
     const auto tint = (color & 0x00ffffffu) | 0x16000000u;
     const float y = legend + layout.ringY + legendStep * (0.5f + static_cast<float>(*hover));
-    canvas.Line(957.f+layout.ringX, y, 1220.f+layout.ringX, y, tint, legendStep-3);
+    canvas.Line(957.f+layout.ringX, y, 1220.f+layout.ringX, y, 0x22ffffff, legendStep-3);
     for (int row = 0; row < layout.skills; ++row) {
         if (sliceFor(row) != *hover) continue;
         const auto top = detailTop + step * row;
         canvas.Line(detailLeft + 10, top + 12, detailLeft + 10, top + step - 12, color, 3);
         canvas.Line(detailLeft + 86, top + step / 2, 1196.f+layout.detailX, top + step / 2, tint, 42);
     }
+    const auto light=lights[*hover];
     double offset{};
     for (std::size_t i = 0; i < *hover; ++i) offset += skills[i].damage;
     const auto angle = [&](double damage) { return 6.283185307179586 * damage / e.damage; };
@@ -982,14 +1392,160 @@ const damage_stats::ReportSlice* FocusSkill(ChartSurface& canvas, const damage_s
     auto [x0, y0] = point(angle(offset));
     for (int i = 1; i <= steps; ++i) {
         const auto [x1, y1] = point(angle(offset + double(active.damage) * i / steps));
-        canvas.Line(x0,y0,x1,y1,color,2.5f);
+        canvas.Line(x0,y0,x1,y1,light,2.5f);
         x0 = x1;
         y0 = y1;
     }
     const auto [x1, y1] = point(angle(offset + double(active.damage) * .5));
-    canvas.Ring(x1,y1,4 + phase*6,(color & 0xffffffu) | (static_cast<unsigned>(145*(1-phase)) << 24),1.8f);
-    canvas.Dot(x1,y1,3,color);
+    if (canvas.hover) canvas.Ring(x1,y1,4 + phase*6,(light & 0xffffffu) | (static_cast<unsigned>(145*(1-phase)) << 24),1.8f);
+    canvas.Dot(x1,y1,3,light);
     return &active;
+}
+
+void KiboGlimmer(auto& layer,float cx,float cy,float radius,unsigned form,float phase=ChartSurface::Phase(4.2)) {
+    const auto rgba=[](unsigned argb) {
+        return (argb&0xff00ff00u) | ((argb>>16)&255u) | ((argb&255u)<<16);
+    };
+    damage_stats::KiboOrbit(cx,cy,radius,form,phase,
+        [&](float x,float y,float x2,float y2,unsigned color,float width) {
+            layer.Line(x,y,x2,y2,rgba(color),width);
+        },
+        [&](float x,float y,float d,unsigned color) {
+            // 28 ribbon segments + 6 stars at 11 primitives each fit the
+            // interactive batch. The APNG pass consumes the same geometry.
+            const auto glow=rgba(color);
+            layer.Dot(x,y,d*1.52f,(glow&0xffffff)|0x19000000);
+            layer.Dot(x,y,d*.97f,(glow&0xffffff)|0x38000000);
+            layer.Dot(x,y,d*.62f,(glow&0xffffff)|0x79000000);
+            const auto cross=[&](float span,float pen,unsigned ink) {
+                layer.Line(x-span,y,x+span,y,ink,pen);
+                layer.Line(x,y-span*1.13f,x,y+span*1.13f,ink,pen);
+            };
+            cross(d*1.08f,d*.23f,glow);
+            cross(d*.39f,d*.53f,0xfaffffff);
+            cross(d*.65f,d*.25f,0xffffffff);
+            cross(d,d*.12f,0xffffffff);
+        });
+}
+
+// All report surfaces share the same side gutters and scrollbar allowance.
+// Raster sizes are discrete so dragging the border never repaints every pixel step.
+float ReportWidth(float window) { return std::max(1.f,std::floor(window)-32.f); }
+
+std::string Grouped(std::uint64_t n);
+
+// The old readout was placed below the entire dashboard, often outside
+// the scroll window. Anchor it to the cursor without changing layout.
+bool TrendTooltip(Context& c,const std::string& begin,const std::string& end,
+                  const std::string& damage,const std::string& total) {
+    const auto& ui=*c.ui;
+    if (!c.input || !c.input->snapshot || !ui.overlay_viewport_size || !ui.overlay_rect_filled ||
+        !ui.overlay_measure_text || !ui.overlay_text) return false;
+    CabbirdInputSnapshotV1 pointer{sizeof(pointer)};
+    if (!Succeeded(c.input->snapshot(c.input->user,&pointer))) return false;
+    float vw{},vh{};
+    ui.overlay_viewport_size(ui.user,&vw,&vh);
+    const std::array lines{
+        c.Format("report.range","{0} – {1} s",std::array<std::string_view,2>{begin,end}),
+        T(c,"motion.damage","Interval damage")+"    "+damage,
+        c.labels.cumulative+"    "+total};
+    constexpr std::array<float,3> font{14,18,15};
+    constexpr std::array<unsigned,3> colors{0xffe9d4ae,0xffb4f8ff,0xfff2ece6};
+    float width=0,height=18;
+    std::array<float,3> lineHeight{};
+    for (std::size_t i=0;i<lines.size();++i) {
+        float w{},h{};
+        ui.overlay_measure_text(ui.user,StringView(lines[i]),font[i],&w,&h);
+        width=std::max(width,w+28);
+        lineHeight[i]=h+5;
+        height+=lineHeight[i];
+    }
+    if (vw<width+8 || vh<height+8) return false;
+    const float x=std::clamp(pointer.mouse_x+width+22>vw ? pointer.mouse_x-width-16.f : pointer.mouse_x+16.f,4.f,vw-width-4);
+    const float y=std::clamp(pointer.mouse_y-height*.5f,4.f,vh-height-4);
+    ui.overlay_rect_filled(ui.user,x,y+3,width,height,0x381e140b,12);
+    ui.overlay_rect_filled(ui.user,x,y,width,height,0xf5443020,12);
+    ui.overlay_rect_filled(ui.user,x+5,y+12,3,height-24,0xff77d8ff,1.5f);
+    float top=y+10;
+    for (std::size_t i=0;i<lines.size();++i) {
+        ui.overlay_text(ui.user,x+15,top,StringView(lines[i]),colors[i],font[i]);
+        top+=lineHeight[i];
+    }
+    return true;
+}
+
+// Keep the current frame visible until the host has uploaded its successor.
+// No file access, decoding, or report rerasterization on the render callback.
+void ReleaseFilm(Context& c) {
+    for (auto& slot:c.filmSlots) {
+        for (auto h:{slot.current,slot.next}) if (h.id) c.textures->release(c.textures->user,h);
+        slot={};
+    }
+}
+
+// Both textures belong to the host. Borrow them for this draw only. The
+// player is a regular item underneath the report, never a screen overlay.
+bool DrawReportLayers(Context& c,CabbirdGenerationHandleV1 player,CabbirdGenerationHandleV1 report,
+                      float width,float height,unsigned tint) {
+    const auto* api=c.textures;
+    if (!report.id || width<=0 || height<=0) return false;
+    if (player.id && c.ui->same_line && c.ui->set_cursor_pos_x &&
+        Succeeded(api->draw(api->user,player,width,height,0xffffffff))) {
+        // The report body has zero horizontal padding. Its foreground must
+        // be the last item for hover, clicks and chart mark clipping.
+        c.ui->same_line(c.ui->user,0,0);
+        c.ui->set_cursor_pos_x(c.ui->user,0);
+    }
+    return Succeeded(api->draw(api->user,report,width,height,tint));
+}
+
+CabbirdGenerationHandleV1 FilmTexture(Context& c,unsigned index,float width,float height) {
+    const auto* api=c.textures;
+    const auto& live=c.stream.current;
+    const auto film=live ? live : c.icons.art.film.load();
+    const auto style=c.icons.art.glass.load();
+    if (!film || style.transparency==100 || !api->state) return {};
+    auto& slot=c.filmSlots[index];
+    const auto elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-c.filmStart).count();
+    const auto frame=live ? 0u : std::size_t(elapsed*film->fps)%film->rgba.size();
+    const auto revision=live ? c.stream.revision : frame;
+    if (slot.next.id) {
+        CabbirdTextureStateV1 info{sizeof(info)};
+        if (!Succeeded(api->state(api->user,slot.next,&info)) ||
+            info.flags&(CABBIRD_TEXTURE_STATE_V1_FAILED|CABBIRD_TEXTURE_STATE_V1_STALE_DEVICE)) {
+            api->release(api->user,std::exchange(slot.next,{}));
+        } else if (info.flags&CABBIRD_TEXTURE_STATE_V1_READY) {
+            if (slot.current.id) api->release(api->user,slot.current);
+            slot.current=std::exchange(slot.next,{});
+        }
+    }
+    const int w=std::max(1,int(width+.5f)),h=std::max(1,int(height+.5f));
+    if (!slot.next.id && (!slot.current.id || revision!=slot.frame ||
+                          w!=slot.w || h!=slot.h || style!=slot.style)) {
+        damage_stats::ReportFilm::Size box{film->width,film->height};
+        const std::uint32_t* pixels=film->rgba[frame].data();
+        if (style.Blur() || std::abs(double(w)*box.h-double(h)*box.w)>std::max(box.w,box.h)) {
+            box=film->Sample(frame,w,h,style,slot.pixels);
+            pixels=slot.pixels.data();
+        }
+        CabbirdTextureRequestV1 request{sizeof(request)};
+        request.format=CABBIRD_TEXTURE_FORMAT_V1_RGBA8;
+        request.width=box.w;
+        request.height=box.h;
+        request.encoded_bytes={reinterpret_cast<const std::uint8_t*>(pixels),std::size_t(box.w)*box.h*4};
+        if (Succeeded(api->request(api->user,&request,&slot.next))) {
+            slot.frame=revision;
+            slot.w=w;
+            slot.h=h;
+            slot.style=style;
+        }
+    }
+    return slot.current;
+}
+
+bool DrawReportTexture(Context& c,unsigned index,CabbirdGenerationHandleV1 texture,
+                       float width,float height,unsigned tint) {
+    return DrawReportLayers(c,FilmTexture(c,index,width,height),texture,width,height,tint);
 }
 
 bool DisplayBoard(Context& c, const damage_stats::Encounter& e, CabbirdGenerationHandleV1 texture, float width,
@@ -1000,12 +1556,12 @@ bool DisplayBoard(Context& c, const damage_stats::Encounter& e, CabbirdGeneratio
     const auto elapsed=start==std::chrono::steady_clock::time_point{}?0.f:std::chrono::duration<float>(now-start).count();
     const auto alpha=static_cast<std::uint32_t>(145+110*std::min(elapsed*4,1.f));
     const damage_stats::ReportLayout layout(e,false,compact);
-    const float scale=std::min((width-42)/layout.Width(),1.f);
-    if(scale<=0 || !Succeeded(c.textures->draw(c.textures->user,texture,layout.Width()*scale,layout.Height()*scale,
-                                    0x00ffffffu|(alpha<<24))))return false;
+    const float scale=ReportWidth(width)/layout.Width();
+    if(scale<=0 || !DrawReportTexture(c,11,texture,ReportWidth(width),layout.Height()*scale,
+                                    0x00ffffffu|(alpha<<24)))return false;
     if(start==std::chrono::steady_clock::time_point{})start=now;
     ChartSurface surface(*c.ui,scale);
-    const float progress=std::min(1.f,elapsed/1.05f);
+    const float progress=std::min(1.f,elapsed/.94f);
     const auto phase = ChartSurface::Phase(1.8);
     if (layout.statusHeight && surface.Available() && surface.hover &&
         surface.y >= layout.StatusTop() && surface.y < layout.StatusTop()+76) {
@@ -1013,7 +1569,9 @@ bool DisplayBoard(Context& c, const damage_stats::Encounter& e, CabbirdGeneratio
         for (int i=0; i<4; ++i) {
             const auto x=40.f+i*(layout.StatusWidth()+12.f);
             if (surface.x < x || surface.x >= x+layout.StatusWidth()) continue;
-            surface.Ring(x+layout.StatusWidth()-26,layout.StatusTop()+40.f,13+phase*4,0x84de791d,1.4f);
+            surface.Line(x+28,layout.StatusTop()+38.f,x+layout.StatusWidth()-28,layout.StatusTop()+38.f,
+                         0x29ffffff,54);
+            surface.Line(x+30,layout.StatusTop()+63.f,x+layout.StatusWidth()-30,layout.StatusTop()+63.f,0xffadf6ff,2);
             if (surface.pressed) {
                 c.selectedSection=links[i];
                 c.timeline_from=c.timeline_to=0;
@@ -1029,37 +1587,74 @@ bool DisplayBoard(Context& c, const damage_stats::Encounter& e, CabbirdGeneratio
             }
         }
     }
+    const float clock=ChartSurface::Phase(6.4);
+    float time=progress<1 ? progress*(2-progress) : clock;
+    if (surface.hover && surface.x>=74 && surface.x<=713 &&
+        surface.y>=283+layout.trendY && surface.y<=449+layout.trendY)
+        time=(surface.x-74)/639;
     if (layout.buffRows && surface.Available()) {
         const float left=static_cast<float>(layout.BuffLeft()), right=static_cast<float>(layout.BuffRight());
         const float top=static_cast<float>(layout.BuffTop()+52), bottom=static_cast<float>(layout.Height()-34);
         const bool inspect = surface.hover && surface.x>=left && surface.x<=right && surface.y>=top && surface.y<=bottom;
-        if (inspect || progress < 1) {
-            const float x=inspect ? surface.x : left+(right-left)*progress;
-            surface.Line(x,top,x,bottom,0x9adc7100,1.5f);
-            surface.Dot(x,top,3,0xffdc7100);
-        }
+        if (inspect) time=(surface.x-left)/(right-left);
+        ChartSurface buffs(*c.ui,scale);
+        fx::BuffScan(buffs,e,layout,time);
+        buffs.Paint();
         if (inspect && surface.pressed) {
             c.timeline_seek=static_cast<float>(e.duration*(surface.x-left)/(right-left));
             c.seekFromOverview=true;
             c.selectedSection="tab.timeline";
         }
     }
+    if (surface.Available()) {
+        // Separate batches keep the SDK's 96-primitive limit from dropping
+        // the hover cursor or the final rows on a fully populated board.
+        ChartSurface sky(*c.ui,scale),bars(*c.ui,scale);
+        if (c.icons.art.ambient) fx::Sky(sky,float(layout.Width()),compact ? 172.f : 205.f,clock);
+        sky.Paint();
+        fx::Totals(bars,e,layout,clock);
+        bars.Paint();
+    }
+    if (surface.Available()) for (const auto& spot:data.sparkles) {
+        const auto [x,y,d]=spot.bounds;
+        ChartSurface stars(*c.ui,scale);
+        KiboGlimmer(stars,x+d*.5f,y+d*.5f,d*.45f,spot.form);
+        stars.Paint();
+    }
     const auto* skill = FocusSkill(surface,e,data,pinned,phase,layout);
-    const auto point=ReportMotion(surface,e,progress*(2-progress),phase,layout);
-    if (e.damage_curve.empty()) surface.Paint();
+    if (!skill && surface.Available()) {
+        ChartSurface orbit(*c.ui,scale);
+        fx::SkillOrbit(orbit,data,layout,e.damage,clock);
+        orbit.Paint();
+    }
+    const auto point=ReportMotion(surface,e,time,phase,layout);
+    surface.Paint();
     if(point) {
         const auto scaleTime=e.duration/double(e.damage_curve.size());
         const auto begin=Number(scaleTime*point->bin), end=Number(scaleTime*(point->bin+1));
-        const auto total=std::to_string(point->cumulative), dmg=std::to_string(e.damage_curve[point->bin]);
-        Text(c,c.text.Format("report.probe","{0} - {1} s     Damage {2}     Cumulative {3}",
+        const auto total=Grouped(point->cumulative), dmg=Grouped(e.damage_curve[point->bin]);
+        if (!TrendTooltip(c,begin,end,dmg,total)) Text(c,c.Format("report.probe","{0} - {1} s     Damage {2}     Cumulative {3}",
             std::array<std::string_view,4>{begin,end,dmg,total}));
     } else if (skill) {
         const auto damage = std::to_string(skill->damage), hits = std::to_string(skill->hits);
         const auto percent = Number(100.0 * skill->damage / e.damage);
-        Text(c,c.text.Format("report.skill_focus", "{0}     Damage {1}     {2}%     Hits {3}",
+        Text(c,c.Format("report.skill_focus", "{0}     Damage {1}     {2}%     Hits {3}",
              std::array<std::string_view,4>{skill->name,damage,percent,hits}));
     }
     return true;
+}
+
+void CABBIRD_CALL RefreshOverview(void* raw,CabbirdGenerationHandleV1) noexcept {
+    auto work=static_cast<Context*>(raw)->pendingOverview.exchange({});
+    if (!work) return;
+    try {
+        const auto& doc=*work->document;
+        // Leave glints to the live overlay, as on the initial overview.
+        damage_stats::ReportComposition overlay;
+        work->png=damage_stats::OverviewPng(doc.encounter,doc.meta,work->labels,*work->icons,
+            nullptr,&overlay,work->compact,work->compact ? 1.f : 1.5f,work->background.PlayerStyle());
+    } catch (...) { work->png.clear(); }
+    work->ready=true;
 }
 
 bool DrawOverview(Context& c, const Document& document) {
@@ -1068,10 +1663,53 @@ bool DrawOverview(Context& c, const Document& document) {
     if (c.ui->get_window_size) c.ui->get_window_size(c.ui->user, &width, &height);
     const bool compact = width < 760 && !document.narrowOverview.empty();
     if (compact != c.overviewCompact) {
+        c.pendingOverview.store({});
+        c.refreshed.reset();
         if (c.overviewTexture.id)
             c.textures->release(c.textures->user, std::exchange(c.overviewTexture, {}));
         c.overviewCompact = compact;
         c.overviewRequested = false;
+    }
+    if (!c.refreshed || (c.refreshed->ready && c.refreshed->png.empty())) {
+        const auto& art=c.icons.art;
+        const auto mask=damage_stats::ReportArt::OverviewMask(document.encounter.map_id);
+        // Publish the full team without waiting for the last equipment glyph.
+        // Compare against the last submitted revision, not the initial PNG.
+        const auto ready=art.Ready(mask),images=art.ImageVersion(),portraits=art.PortraitVersion();
+        const bool lineup=!art.PortraitsPending() &&
+            portraits!=(c.refreshed ? c.refreshed->portraits : document.portraits);
+        const bool complete=art.Finished(mask) && !art.ImagesPending() &&
+            (ready!=(c.refreshed ? c.refreshed->artwork : document.artwork) ||
+             images!=(c.refreshed ? c.refreshed->images : document.images));
+        const auto background=art.Appearance();
+        if (lineup || complete || background!=(c.refreshed ? c.refreshed->background : document.background)) {
+            auto work=std::make_shared<OverviewWork>();
+            work->compact=compact;
+            work->background=background;
+            work->artwork=ready;
+            work->images=images;
+            work->portraits=portraits;
+            work->document=c.history.at(c.selected);
+            work->labels=c.labels;
+            work->icons=&c.icons;
+            c.refreshed=work;
+            c.pendingOverview.store(work);
+            CabbirdGenerationHandleV1 task{};
+            if (!Succeeded(c.scheduler->schedule(c.scheduler->user,0,RefreshOverview,&c,&task)) || !task.id)
+                c.pendingOverview.store({});
+        }
+    }
+    if (c.refreshed && c.refreshed->ready && !c.refreshed->png.empty()) {
+        CabbirdTextureRequestV1 request{sizeof(request)};
+        request.format=CABBIRD_TEXTURE_FORMAT_V1_AUTO;
+        request.encoded_bytes={c.refreshed->png.data(),c.refreshed->png.size()};
+        CabbirdGenerationHandleV1 replacement{};
+        if (Succeeded(c.textures->request(c.textures->user,&request,&replacement))) {
+            if (c.overviewTexture.id) c.textures->release(c.textures->user,c.overviewTexture);
+            c.overviewTexture=replacement;
+            c.overviewRequested=true;
+        }
+        c.refreshed->png.clear();
     }
     if (!c.overviewRequested) {
         c.overviewRequested = true;
@@ -1082,7 +1720,8 @@ bool DrawOverview(Context& c, const Document& document) {
         if (!Succeeded(c.textures->request(c.textures->user, &request, &c.overviewTexture)))
             Log(c, "DamageStats: overview upload failed");
     }
-    return DisplayBoard(c,document.encounter,c.overviewTexture,width,c.overviewStart,document.composition,c.historySkill,compact);
+    return DisplayBoard(c,document.encounter,c.overviewTexture,width,c.overviewStart,
+                        compact ? document.narrowComposition : document.composition,c.historySkill,compact);
 }
 
 void Summary(Context& c, const damage_stats::Encounter& e) {
@@ -1110,11 +1749,11 @@ void CoverageWarnings(Context& c, const damage_stats::Encounter& e) {
     if (e.legacy_mixed_damage) Text(c, T(c, "warning.mixed", "Legacy archive mixes damage sources"));
     if (e.gaps) {
         const auto count = std::to_string(e.gaps);
-        Text(c, c.text.Format("warning.gaps", "Data gaps: {0}", std::array<std::string_view, 1>{count}));
+        Text(c, c.Format("warning.gaps", "Data gaps: {0}", std::array<std::string_view, 1>{count}));
     }
     if (e.estimated_hits) {
         const auto count = std::to_string(e.estimated_hits);
-        Text(c, c.text.Format("warning.estimates", "Estimated hits: {0}", std::array<std::string_view, 1>{count}));
+        Text(c, c.Format("warning.estimates", "Estimated hits: {0}", std::array<std::string_view, 1>{count}));
     }
 }
 
@@ -1136,13 +1775,13 @@ void ShareCell(Context& c, std::string_view label, double fraction, unsigned col
 }
 
 void PlayerSources(Context& c, const damage_stats::Player& p) {
-    const bool known = p.attributed && p.hero+p.pet == p.damage && p.damage;
+    const bool known = p.HasBreakdown();
     if (!known) { Cell(c,"-"); Cell(c,"-"); return; }
     ShareCell(c,std::to_string(p.hero),double(p.hero)/p.damage,0xffff9a32);
     ShareCell(c,std::to_string(p.pet),double(p.pet)/p.damage,0xff9cb827);
 }
 
-bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview = false, unsigned chunk = 0);
+bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview = false);
 
 void Players(Context& c, const damage_stats::Encounter& e) {
     if (Button(c, "filter.all", "All players")) {
@@ -1191,7 +1830,7 @@ void Details(Context& c, const damage_stats::Encounter& e) {
     if (c.player) {
         const auto& p = e.players[*c.player];
         const auto name = p.name.empty() ? T(c, "value.unknown", "Unknown") : p.name;
-        Text(c, c.text.Format("filter.player", "Showing: {0}", std::array<std::string_view, 1>{name}));
+        Text(c, c.Format("filter.player", "Showing: {0}", std::array<std::string_view, 1>{name}));
         c.ui->same_line(c.ui->user, 0, -1);
         if (Button(c, "filter.all", "All players")) {
             c.player.reset(); c.filtered_details.clear(); c.details_page = c.sheets[1].page = 0;
@@ -1238,8 +1877,8 @@ std::string Kind(Context& c, std::string_view kind) {
 std::string UnitSlot(Context& c, std::size_t slot, bool companion) {
     const auto number = std::to_string(slot + 1);
     const std::array<std::string_view, 1> args{number};
-    return companion ? c.text.Format("timeline.kibo_slot", "Kibo {0}", args) :
-        c.text.Format("timeline.character_slot", "Character {0}", args);
+    return companion ? c.Format("timeline.kibo_slot", "Kibo {0}", args) :
+        c.Format("timeline.character_slot", "Character {0}", args);
 }
 
 void RequestTimelineTexture(Context& c, const std::vector<std::uint32_t>& pixels, std::uint32_t height,
@@ -1259,8 +1898,8 @@ void CABBIRD_CALL PaintLanes(void* raw, CabbirdGenerationHandleV1) noexcept {
     if (job && !c.stopping) {
         try {
             const auto& data = *job->selection;
-            job->art = damage_stats::PaintTimeline(data.document->encounter, job->Formation(), c.names, c.icons,
-                data.events, data.ranges, data.from, data.to, job->page);
+            job->art = damage_stats::PaintTimeline(data.document->encounter, job->Formation(), c.Names(), c.icons,
+                data.events, data.ranges, data.from, data.to, job->page,job->density);
         } catch (...) { Log(c, "DamageStats: could not paint timeline lanes"); }
         job->ready.store(true);
     }
@@ -1279,9 +1918,11 @@ void PrepareLanes(LaneList& lanes, std::shared_ptr<const LaneSelection> selectio
     }
 }
 
-void PresentLanes(Context& c, const std::shared_ptr<LaneJob>& current) {
+void PresentLanes(Context& c, const std::shared_ptr<LaneJob>& current, float width) {
     auto& job = *current;
-    if (job.page != job.requestedPage) {
+    const int density=width>damage_stats::TimelineArt::bandWidth ? 2 : 1;
+    if ((job.uploaded && job.density!=density) || job.page != job.requestedPage || (job.uploaded && c.artCleanup.id &&
+        !c.icons.art.ImagesPending() && job.images!=c.icons.art.ImageVersion())) {
         ReleaseLaneTextures(c, job);
         job.page = job.requestedPage;
         job.art = {};
@@ -1292,6 +1933,8 @@ void PresentLanes(Context& c, const std::shared_ptr<LaneJob>& current) {
     if (c.painting.load()) return;
     if (!job.ready.load()) {
         c.painting.store(true);
+        job.density=density;
+        job.images=c.icons.art.ImageVersion();
         c.queuedLanes.store(current);
         CabbirdGenerationHandleV1 task{};
         if (Succeeded(c.scheduler->schedule(c.scheduler->user, 0, PaintLanes, &c, &task)) && task.id) return;
@@ -1302,8 +1945,12 @@ void PresentLanes(Context& c, const std::shared_ptr<LaneJob>& current) {
     auto& art = job.art;
     const auto& data = *job.selection;
     for (std::size_t i = 0; i < art.lanes.size(); ++i) {
+        auto& label = art.labels[i];
+        if (!label.empty() && c.ui->struct_size>=offsetof(CabbirdUiServiceV1,item_pointer)+sizeof(c.ui->item_pointer) &&
+            c.ui->item_pointer) RequestTimelineTexture(c,label,art.laneHeight*job.density,job.labels[i]);
+        std::vector<std::uint32_t>().swap(label);
         auto& lane = art.lanes[i];
-        if (!lane.empty()) RequestTimelineTexture(c, lane, art.laneHeight, job.tracks[i]);
+        if (!lane.empty()) RequestTimelineTexture(c, lane, art.laneHeight*job.density, job.tracks[i]);
         else if (!job.Formation().units[i].id.empty()) {
             const auto fallback = damage_stats::MakeUnitLane(data.document->encounter, job.Formation().units[i],
                 data.from, data.to, damage_stats::LaneFilter{data.events, data.ranges});
@@ -1312,7 +1959,7 @@ void PresentLanes(Context& c, const std::shared_ptr<LaneJob>& current) {
         std::vector<std::uint32_t>().swap(lane);
     }
     if (!art.bands.empty()) {
-        RequestTimelineTexture(c, art.bands, art.buffHeight * art.rows, job.bands);
+        RequestTimelineTexture(c, art.bands, art.buffHeight * art.rows * job.density, job.bands);
         std::vector<std::uint32_t>().swap(art.bands);
     }
     job.uploaded = true;
@@ -1355,22 +2002,43 @@ struct ChartPointer {
 };
 
 void DrawUnitLanes(Context& c, const std::shared_ptr<LaneJob>& current, float width, ChartPointer& pointer, bool overview) {
-    PresentLanes(c, current);
+    PresentLanes(c, current,width);
     auto& job = *current;
     if (!job.uploaded) return;
     const auto& formation = job.Formation();
     const auto& art = job.art;
     const auto player = std::to_string(job.player);
     if (overview || !c.formation) Text(c, formation.name);
-    const float heading = std::clamp(width * 0.16f, 90.f, 168.f);
-    const float chartWidth = width - heading - 6;
+    const auto& encounter=job.selection->document->encounter;
+    const float scale=width/art.bandWidth;
+    const float heading=std::floor(scale*art.keyWidth)-6;
+    const float chartWidth=width-heading-6;
+    const float laneHeight=art.laneHeight*scale;
+    const float cursor=art.width*ChartSurface::Phase(6.4);
     for (std::size_t i = 0; i < formation.units.size(); ++i) {
         const auto& unit = formation.units[i];
-        if (formation.observed && unit.id.empty()) continue;
-        auto label = formation.observed ? unit.name : UnitSlot(c, i / 2, i % 2 != 0);
-        if (!formation.observed && !unit.name.empty()) label += " · " + unit.name;
-        label += "###damage-timeline-unit-" + player + "-" + std::to_string(i);
-        if (c.ui->button_enabled(c.ui->user, StringView(label), heading, 34, !unit.id.empty())) {
+        if (unit.id.empty()) continue;
+        const auto* actor=encounter.Unit(formation.player_id,unit.id);
+        const bool linked=actor && actor->companion && !actor->pairedHero.empty();
+        const bool selected=!overview && c.formation==job.player+1 && c.unit==i;
+        bool pressed{};
+        if (const auto tag=job.labels[i];tag.id && !unit.name.empty() &&
+            Succeeded(c.textures->draw(c.textures->user,tag,heading,laneHeight,0xffffffff))) {
+            ChartSurface hit(*c.ui,scale);
+            pressed=hit.hover && hit.pressed;
+            if (selected || hit.hover)
+                hit.Line(3,6,3,art.laneHeight-6,selected ? 0xff5998e8 : 0xffb99b62,4.f);
+            hit.Paint();
+        } else {
+            auto label=unit.name;
+            if (label.empty() && !formation.observed) label=UnitSlot(c,i/2,i%2!=0);
+            if (actor && actor->companion && !linked)
+                label+="  ·  "+T(c,"snapshot.unlinked","Pair unknown");
+            label+="###damage-timeline-unit-"+player+"-"+std::to_string(i);
+            pressed=c.ui->button_selected ? c.ui->button_selected(c.ui->user,StringView(label),heading,laneHeight,selected,1)
+                                          : c.ui->button_enabled(c.ui->user,StringView(label),heading,laneHeight,1);
+        }
+        if (pressed) {
             if (overview) {
                 c.selectedSection = "tab.timeline";
                 c.timeline_query.fill(0);
@@ -1384,8 +2052,15 @@ void DrawUnitLanes(Context& c, const std::shared_ptr<LaneJob>& current, float wi
         }
         c.ui->same_line(c.ui->user, 0, 6);
         if (const auto texture = job.tracks[i]; texture.id &&
-            Succeeded(c.textures->draw(c.textures->user, texture, chartWidth, art.laneHeight, 0xffffffff)))
+            Succeeded(c.textures->draw(c.textures->user, texture, chartWidth, laneHeight, 0xffffffff))) {
+            ChartSurface scan(*c.ui,scale);
+            if (scan.Available() && !scan.hover) {
+                fx::Playhead(scan,cursor,3,art.laneHeight-3.f);
+                for (int x:art.centers[i]) fx::Hit(scan,float(x),22,cursor-x);
+                scan.Paint();
+            }
             pointer.Read(c, job.selection->document->encounter, art.actions[i], true);
+        }
     }
     if (art.totalRows > art.pageRows) {
         const auto prev = T(c, "timeline.previous_bands", "Previous buffs") + "###damage-prev-buffs-" + player;
@@ -1397,44 +2072,60 @@ void DrawUnitLanes(Context& c, const std::shared_ptr<LaneJob>& current, float wi
     }
     if (job.bands.id) {
         Text(c, T(c, "timeline.ranges", "Buff intervals"));
-        c.ui->same_line(c.ui->user, heading + 14, 0);
-        if (!Succeeded(c.textures->draw(c.textures->user, job.bands, chartWidth, float(art.rows * art.buffHeight), 0xffffffff)))
+        if (!Succeeded(c.textures->draw(c.textures->user, job.bands, width, scale*art.rows*art.buffHeight, 0xffffffff)))
             return;
-        const cabbird::plugins::ChartSurface surface(*c.ui, 1.f);
-        if (!surface.hover) return;
-        const auto* buff = art.BuffAt(int(surface.x * art.width / chartWidth), int(surface.y));
+        ChartSurface surface(*c.ui, scale);
+        if (!surface.hover) {
+            if (surface.Available()) {
+                const float x=art.keyWidth+cursor;
+                fx::Playhead(surface,x,3,float(art.rows*art.buffHeight-3));
+                for (int i=0;i<art.rows;++i) for (const auto& band:art.bandRows[i]) {
+                    if (cursor<band.left || cursor>band.right) continue;
+                    fx::Beacon(surface,x,(i+.5f)*art.buffHeight,5,fx::mint);
+                    break;
+                }
+                surface.Paint();
+            }
+            return;
+        }
+        const int x=int(surface.x)-art.keyWidth;
+        const auto* buff = art.BuffAt(x,int(surface.y));
         if (!buff) return;
         const auto count = std::to_string(buff->stacks);
-        const auto& encounter=job.selection->document->encounter;
         auto label = BuffName(c, buff->buff_id) + "  ·  " + encounter.BuffActor(*buff,false)
             + "  ·  " + Number(buff->from) + " – " + Number(buff->to) + " s  ·  "
-            + c.text.Format("buff.stack_count", "Stacks ×{0}", std::array<std::string_view, 1>{count});
+            + c.Format("buff.stack_count", "Stacks ×{0}", std::array<std::string_view, 1>{count});
         if (!buff->source.empty()) label += "  ·  " + T(c, "column.source", "Source") + "  " + encounter.BuffActor(*buff,true);
         if (buff->open_boundary || buff->start_unknown || buff->end_unknown) label += "  ·  " + BuffBoundary(c, *buff);
         c.ui->text_wrapped(c.ui->user, StringView(label));
     }
 }
 
-std::string CatalogLabel(const Context& c, const char* category, const std::string& id, bool showId = true) {
-    const auto group = c.names.find(category);
-    if (group == c.names.end()) return id;
-    const auto name = group->find(id);
-    if (name == group->end() || !name->is_string()) return id;
-    const auto& label = name->get_ref<const std::string&>();
-    return showId ? label + " [" + id + "]" : label;
-}
-
-std::string BuffName(const Context& c, const std::string& id) {
-    if (c.selected < c.history.size()) {
-        const auto& names = c.history[c.selected]->encounter.buff_names;
-        if (const auto it = names.find(id); it != names.end() && !it->second.empty()) return it->second;
+std::string CatalogLabel(const Context& c, const char* category, const std::string& id) {
+    const auto& names=c.Names();
+    if (const auto group=names.find(category); group!=names.end()) {
+        const auto it=group->find(id);
+        if (it!=group->end() && it->is_string() && !it->get_ref<const std::string&>().empty())
+            return it->get<std::string>();
     }
-    return CatalogLabel(c, "buffs", id, false);
+    return c.Format("value.unknown","Unknown");
 }
 
-std::string EventTitle(Context& c, const damage_stats::Timeline& row) {
+std::string BuffName(const Context& c,const std::string& id,const damage_stats::Encounter* source) {
+    if (source) {
+        const auto it=source->buff_names.find(id);
+        if (it!=source->buff_names.end() && !it->second.empty()) return it->second;
+    }
+    return CatalogLabel(c,"buffs",id);
+}
+
+std::string BuffName(const Context& c,const std::string& id) {
+    return BuffName(c,id,c.selected<c.history.size() ? &c.history[c.selected]->encounter : nullptr);
+}
+
+std::string EventTitle(Context& c,const damage_stats::Timeline& row,const damage_stats::Encounter* source=nullptr) {
     if (row.kind == "buff" || row.kind == "buff_baseline") {
-        auto text = row.label.empty() || row.label == row.skill_id ? BuffName(c, row.skill_id) : row.label;
+        auto text = row.label.empty() || row.label == row.skill_id ? (source ? BuffName(c,row.skill_id,source) : BuffName(c,row.skill_id)) : row.label;
         using damage_stats::BuffOp;
         switch (row.operation) {
         case BuffOp::Add: text += " / " + T(c, "buff.apply", "Applied"); break;
@@ -1444,7 +2135,7 @@ std::string EventTitle(Context& c, const damage_stats::Timeline& row) {
         }
         if (row.stacks) {
             const auto count = std::to_string(*row.stacks);
-            text += " / " + c.text.Format("buff.stack_count", "Stacks ×{0}", std::array<std::string_view,1>{count});
+            text += " / " + c.Format("buff.stack_count", "Stacks ×{0}", std::array<std::string_view,1>{count});
         }
         return text;
     }
@@ -1635,9 +2326,9 @@ void EventLog(Context& c, const damage_stats::Encounter& e) {
 }
 
 float TimelineWidth(Context& c) {
-    float width = 640, height{};
+    float width = 1140, height{};
     if (c.ui->get_window_size) c.ui->get_window_size(c.ui->user, &width, &height);
-    return std::clamp(width - 40, 300.0f, 1280.0f);
+    return ReportWidth(width);
 }
 
 void OverviewTimeline(Context& c, const damage_stats::Encounter& e) {
@@ -1679,7 +2370,7 @@ void Timeline(Context& c, const damage_stats::Encounter& e) {
                 curve += bars[level];
             }
             const auto seconds = Time(e.seconds);
-            Text(c, c.text.Format("timeline.span", "Damage · 0–{0} s", std::array<std::string_view, 1>{seconds}));
+            Text(c, c.Format("timeline.span", "Damage · 0–{0} s", std::array<std::string_view, 1>{seconds}));
             Text(c, curve);
         }
     }
@@ -1889,7 +2580,7 @@ void Timeline(Context& c, const damage_stats::Encounter& e) {
 std::string ExecutionCount(Context& c, const damage_stats::Action& action) {
     if (!action.executions) return "-";
     const auto count = std::to_string(action.executions);
-    return action.sampled ? c.text.Format("actions.sampled","{0} observed",
+    return action.sampled ? c.Format("actions.sampled","{0} observed",
         std::array<std::string_view,1>{count}) : count;
 }
 
@@ -1933,14 +2624,14 @@ void Actions(Context& c, const damage_stats::Encounter& e) {
         Cell(c, row.player_name); Cell(c, row.source);
         c.ui->table_next_column(c.ui->user);
         if (c.icons.Draw(c.textures, "skill", row.skill_id, 22)) c.ui->same_line(c.ui->user, 0, 4);
-        const auto& name = row.skill.empty() ? row.skill_id : row.skill;
+        const auto& name = row.skill.empty() ? T(c,"value.unknown","Unknown") : row.skill;
         const auto label = (name.empty() ? "-" : name) + "###action-events-" + std::to_string(i);
         if (c.ui->button(c.ui->user, StringView(label), 0, 0))
             OpenEvents(c, {row.source_id, row.skill_id, row.source + " / " + name, std::nullopt});
         Cell(c, ExecutionCount(c,row));
         Cell(c, std::to_string(row.hits));
         ShareCell(c, std::to_string(row.damage), e.damage ? double(row.damage)/e.damage : 0, 0xffdc60ba);
-        Cell(c, row.sampled && row.damage_per_execution ? c.text.Format("actions.sampled_average",
+        Cell(c, row.sampled && row.damage_per_execution ? c.Format("actions.sampled_average",
             "{0} (same sample)",std::array<std::string_view,1>{Time(row.damage_per_execution)}) :
             Time(row.damage_per_execution));
         Cell(c, Time(row.mean_interval));
@@ -2067,6 +2758,11 @@ std::string BuildElements(Context& c, const damage_stats::BuildUnit& unit) {
 }
 
 std::string AttributeName(Context& c, std::uint32_t id) {
+    const auto& names=c.Names();
+    if (const auto stats=names.find("attribute"); stats!=names.end()) {
+        const auto it=stats->find(std::to_string(id));
+        if (it!=stats->end() && it->is_string()) return it->get<std::string>();
+    }
     switch (id) {
         case 1: case 1001: case 2001: return T(c, "build.attack", "Attack");
         case 3: case 1003: case 2003: return T(c, "build.defense", "Defense");
@@ -2092,10 +2788,10 @@ std::string AttributeName(Context& c, std::uint32_t id) {
     }
     if (id >= 51 && id <= 60) {
         const auto element = BuildElement(c, id - 51);
-        return c.text.Format("build.element_bonus", "{0} damage bonus", std::array<std::string_view, 1>{element});
+        return c.Format("build.element_bonus", "{0} damage bonus", std::array<std::string_view, 1>{element});
     }
     const auto value = std::to_string(id);
-    return c.text.Format("build.attribute_id", "Attribute #{0}", std::array<std::string_view, 1>{value});
+    return c.Format("build.attribute_id", "Attribute #{0}", std::array<std::string_view, 1>{value});
 }
 
 std::string GearSlot(Context& c, std::uint32_t slot) {
@@ -2121,7 +2817,7 @@ std::string GearSource(Context& c, const damage_stats::BuildGear& item) {
 }
 
 std::string GearValue(Context& c, const std::string& value, bool inferred) {
-    return inferred ? c.text.Format("build.matched", "{0} (matched)", std::array<std::string_view, 1>{value}) : value;
+    return inferred ? c.Format("build.matched", "{0} (matched)", std::array<std::string_view, 1>{value}) : value;
 }
 
 std::string GearGrade(Context& c, std::uint32_t slot) {
@@ -2140,7 +2836,7 @@ void RarityMark(Context& c, std::uint64_t rarity, bool portrait = false) {
 }
 
 std::string SkillName(const damage_stats::BuildSkill& skill) {
-    return !skill.name.empty() ? skill.name : skill.id.empty() ? "-" : "#" + skill.id;
+    return skill.name.empty() ? "–" : skill.name;
 }
 
 void BuildAttributes(Context& c, const std::vector<damage_stats::BuildAttribute>& rows) {
@@ -2149,7 +2845,7 @@ void BuildAttributes(Context& c, const std::vector<damage_stats::BuildAttribute>
         if (row.percent) value += '%';
         c.ui->table_next_row(c.ui->user);
         Cell(c, AttributeName(c, row.id));
-        Cell(c, row.raw ? c.text.Format("build.raw_value", "{0} (raw)", std::array<std::string_view, 1>{value}) : value);
+        Cell(c, row.raw ? c.Format("build.raw_value", "{0} (raw)", std::array<std::string_view, 1>{value}) : value);
     }
 }
 
@@ -2166,7 +2862,9 @@ void BuildSkills(Context& c, std::string_view heading, const std::vector<damage_
     Cell(c, heading); Cell(c, T(c, "build.level", "Level")); Cell(c, T(c, "build.position", "Slot"));
     for (const auto& skill : skills) {
         c.ui->table_next_row(c.ui->user);
-        Cell(c, skill.rarity ? "   " + SkillName(skill) : SkillName(skill));
+        c.ui->table_next_column(c.ui->user);
+        if (c.icons.Draw(c.textures,"skill",skill.id,24)) c.ui->same_line(c.ui->user,0,5);
+        Text(c,skill.rarity ? "   " + SkillName(skill) : SkillName(skill));
         RarityMark(c, skill.rarity);
         Cell(c, skill.level.empty() ? "-" : skill.level);
         Cell(c, skill.position ? std::to_string(skill.position) : "-");
@@ -2177,6 +2875,10 @@ void BuildSkills(Context& c, std::string_view heading, const std::vector<damage_
 std::string UnfilledGear(Context& c, bool empty) {
     return empty ? T(c, "build.empty_slot", "Empty slot") : T(c, "build.not_captured", "Not recorded");
 }
+
+std::string FormName(Context& c,const damage_stats::BuildUnit& unit);
+std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::BuildUnit& unit,
+        std::vector<std::pair<std::size_t,std::string>>* groups);
 
 void BuildCard(Context& c, const damage_stats::BuildUnit& unit) {
     const auto field = [&](std::string label, std::string_view value) {
@@ -2189,7 +2891,6 @@ void BuildCard(Context& c, const damage_stats::BuildUnit& unit) {
         for (const auto& id : ids) {
             if (id == "0") continue;
             if (!value.empty()) value += ", ";
-            if (id.find_first_not_of("0123456789") == std::string::npos) value += "#";
             value += id;
         }
         return value;
@@ -2199,6 +2900,17 @@ void BuildCard(Context& c, const damage_stats::BuildUnit& unit) {
         if (unit.rarity) field(T(c, "build.rarity", "Rarity"), std::to_string(unit.rarity));
         field(T(c, "build.level", "Level"), unit.level);
         field(T(c, "build.rank", "Ascension rank"), unit.rank);
+        if (unit.companion) {
+            field(T(c,"build.pet_grade","Kibo grade"),unit.grade);
+            field(T(c,"build.form","Form"),FormName(c,unit));
+            field(T(c,"form.species","Species"),unit.species);
+            if (!unit.aptitudes.empty()) {
+                field(T(c,"build.aptitudes","Six aptitudes")," ");
+                const auto entries=UnitReadouts(c,unit,nullptr);
+                for (auto i=entries.size()-unit.aptitudes.size(); i<entries.size(); ++i)
+                    field(entries[i].label,entries[i].value);
+            }
+        }
         field(T(c, "build.attunement", "Attunement"), unit.attunement);
         field(T(c, "build.gifts", "Star Gifts"), joined(unit.gifts));
         field(T(c, "build.talents", "Innate talents"), joined(unit.talents));
@@ -2215,7 +2927,7 @@ void BuildCard(Context& c, const damage_stats::BuildUnit& unit) {
         Header(c, {{"build.contributions", "Attribute contributions"}, {"build.value", "Value"}});
         for (const auto& group : unit.contributions) {
             const auto number = std::to_string(group.module);
-            const auto label = c.text.Format("build.module", "Attribute source #{0}", std::array<std::string_view, 1>{number});
+            const auto label = c.Format("build.module", "Attribute source #{0}", std::array<std::string_view, 1>{number});
             field(label, " ");
             BuildAttributes(c, group.attributes);
         }
@@ -2313,7 +3025,7 @@ void EquipmentStrip(Context& c, const std::string& table, const damage_stats::Bu
     if (!c.selectedGear || c.selectedGear->first != hero.slot) return;
     // A later column can close or change the selection during the same frame.
     if (!selected || selected->slot != c.selectedGear->second) return;
-    Text(c, GearSlot(c, selected->slot) + "  " + selected->name + "  " + selected->id);
+    Text(c, GearSlot(c, selected->slot) + "  " + selected->name);
     if (!selected->rank.empty()) Text(c, T(c, "build.rank", "Ascension rank") + " " + selected->rank);
     if (!selected->grade.empty())
         Text(c, GearGrade(c, selected->slot) + " " + GearValue(c, selected->grade, selected->inferred_grade));
@@ -2330,8 +3042,8 @@ void EquipmentStrip(Context& c, const std::string& table, const damage_stats::Bu
     c.ui->end_table(c.ui->user);
 }
 
-std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::BuildUnit& unit,
-        std::vector<std::pair<std::size_t,std::string>>* groups=nullptr) {
+std::vector<damage_stats::Readout> CombatReadouts(Context& c, const damage_stats::BuildUnit& unit,
+        std::vector<std::pair<std::size_t,std::string>>* groups) {
     std::vector<damage_stats::Readout> fields;
     if (!unit.observed_attributes.empty()) {
         const auto value = [&](std::string_view key) -> std::optional<std::int64_t> {
@@ -2344,7 +3056,7 @@ std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::
             auto text=n ? std::to_string(*n) : std::string("–");
             if (limit) text+=" / "+std::to_string(*limit);
             fields.push_back({std::move(label),std::move(text),n && limit && *limit>0 ?
-                              std::clamp(double(*n)/double(*limit),0.,1.) : -1.});
+                              std::clamp(double(*n)/double(*limit),0.,1.) : -1.,std::string_view(current)=="hp"?5u:6u});
         };
         gauge(AttributeName(c,5),"hp","max_hp");
         gauge(T(c,"report.sp","Energy"),"sp","max_sp");
@@ -2366,7 +3078,7 @@ std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::
             // Version 0.3.0 stored CRI with an extra factor of 10,000.
             auto formatted=old ? Number(double(*old)/1000000.)+"%" :
                 stat.ratio ? Number(double(*n)/100.)+"%" : std::to_string(*n);
-            fields.push_back({AttributeName(c,stat.labelId),std::move(formatted)});
+            fields.push_back({AttributeName(c,stat.labelId),std::move(formatted),-1.,stat.labelId});
         }
         if (groups && fields.empty()) groups->clear();
     } else {
@@ -2374,7 +3086,22 @@ std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::
             if (a.raw) continue;
             if (groups && fields.empty()) groups->emplace_back(0,unit.combined_attributes ?
                 T(c,"build.combined","Combined attributes") : T(c,"build.total_attributes","Total attributes"));
-            fields.push_back({AttributeName(c,a.id),Number(a.percent ? a.value*100 : a.value)+(a.percent?"%":"")});
+            fields.push_back({AttributeName(c,a.id),Number(a.percent ? a.value*100 : a.value)+(a.percent?"%":""),-1.,a.id});
+        }
+    }
+    return fields;
+}
+
+std::vector<damage_stats::Readout> UnitReadouts(Context& c, const damage_stats::BuildUnit& unit,
+        std::vector<std::pair<std::size_t,std::string>>* groups=nullptr) {
+    auto fields=CombatReadouts(c,unit,groups);
+    if (!unit.aptitudes.empty()) {
+        if (groups) groups->emplace_back(fields.size(),T(c,"build.aptitudes","Six aptitudes"));
+        for (const auto& axis:unit.aptitudes) {
+            auto grade=axis.level;
+            if (!axis.initial.empty() && axis.initial!=axis.level) grade=axis.initial+" → "+grade;
+            if (!axis.value.empty()) grade+=(grade.empty() ? "" : "  ·  ")+axis.value;
+            fields.push_back({AttributeName(c,axis.attribute),grade.empty()?"–":grade,-1.,axis.attribute});
         }
     }
     return fields;
@@ -2392,12 +3119,50 @@ std::string CardOwner(const damage_stats::Encounter& e, const damage_stats::Buil
     return matches>1 && ordinal ? b.player+"  ·  "+std::to_string(ordinal) : b.player;
 }
 
-void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage_stats::Build& b,
-                      const damage_stats::BuildUnit& unit, damage_stats::SheetRow& out) {
+std::string FormName(Context& c,const damage_stats::BuildUnit& unit) {
+    if (!unit.companion) return {};
+    std::string color;
+    if (unit.special && unit.colors.Combined(*unit.special)) {
+        color=damage_stats::IsShiny(*unit.special)
+            ? T(c,"form.star_color_flash","Shiny starlit alternate")
+            : T(c,"form.star_color","Starlit alternate");
+    } else if (unit.special) switch (*unit.special) {
+    case 0: color=T(c,"form.normal","Normal"); break;
+    case 1: color=T(c,"form.color","Alternate color"); break;
+    case 2: color=T(c,"form.flash","Shiny"); break;
+    case 3: color=T(c,"form.flash_color","Shiny alternate color"); break;
+    case 4: color=T(c,"form.star","Starlit"); break;
+    case 5: color=T(c,"form.star_flash","Shiny starlit"); break;
+    }
+    if (!unit.unique_form) return color;
+    auto variant=T(c,"form.unique","Special variant");
+    return color.empty() ? variant : variant+" · "+color;
+}
+
+void SetPortrait(Context& c,const damage_stats::BuildUnit& unit,damage_stats::SheetRow& out) {
     out.companion=unit.companion;
+    out.illustration=c.icons.CardId(unit.companion,unit.PortraitId(),unit.special.value_or(0),unit.colors);
     out.badge=unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero");
     const auto portrait=c.icons.Portrait(unit.companion,unit.PortraitId());
     out.portrait.assign(portrait.begin(),portrait.end());
+    const auto form=unit.special.value_or(0);
+    out.form=unit.companion ? unit.colors.Effects(form) : 0;
+    out.alternate=unit.companion && unit.colors.Alternate(form);
+    // Use the original IHDR size before the head-only viewport is applied.
+    // A small badge belongs in the heading, never in an empty full-art slot.
+    auto dimension=[&](int offset) {
+        unsigned value{};
+        for (int j=0;j<4;++j) value=(value<<8)|portrait[offset+j];
+        return value;
+    };
+    out.portraitPanel=c.icons.art.Picture(out.illustration) || c.icons.art.Head(out.illustration) ||
+        (portrait.size()>=24 && dimension(16)>=240 && dimension(20)>=240);
+    if (!unit.companion) out.viewport=c.icons.HeroViewport(unit.PortraitId());
+}
+
+void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage_stats::Build& b,
+                      const damage_stats::BuildUnit& unit, damage_stats::SheetRow& out) {
+    SetPortrait(c,unit,out);
     out.subtitle=CardOwner(e,b);
     if (!unit.elements.empty()) out.subtitle+="  ·  "+BuildElements(c,unit);
     if (unit.rarity) out.subtitle+="  ·  "+std::to_string(unit.rarity)+"★";
@@ -2411,25 +3176,33 @@ void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage
         fill();
         if (cells.size()!=start) out.groups.emplace_back(start,std::move(name));
     };
-    const auto field=[&](std::string name,std::string value) {
-        if (!value.empty()) cells.push_back({std::move(name),std::move(value)});
+    const auto field=[&](std::string name,std::string value,std::string skill={}) {
+        if (!value.empty()) cells.push_back({std::move(name),std::move(value),-1.,0,std::move(skill)});
     };
     const auto attributes=[&](const auto& stats) {
         for (const auto& a:stats) {
             if (a.raw) continue;
-            field(AttributeName(c,a.id),Number(a.percent ? a.value*100 : a.value)+(a.percent?"%":""));
+            cells.push_back({AttributeName(c,a.id),Number(a.percent ? a.value*100 : a.value)+(a.percent?"%":""),-1.,a.id});
         }
     };
     const auto skills=[&](const auto& entries) {
         for (const auto& item:entries) {
+            // Hidden Kibo passives have no player-facing name or illustration.
+            // Keep the recorded data, but don't fill a report with "– / Level 1".
+            if (unit.companion && !item.rarity && item.name.empty() && !c.icons.HasSkill(item.id)) continue;
             auto value=item.level.empty() ? std::string{} : T(c,"build.level","Level")+" "+item.level;
             if (item.rarity) value+="  "+std::to_string(item.rarity)+"★";
-            if (value.empty()) field(T(c,"column.skill","Skill"),SkillName(item));
-            else field(SkillName(item),std::move(value));
+            if (value.empty()) field(T(c,"column.skill","Skill"),SkillName(item),item.id);
+            else field(SkillName(item),std::move(value),item.id);
         }
     };
     section(T(c,"snapshot.progress","Progression"),[&] {
         field(T(c,"build.rank","Ascension rank"),unit.rank);
+        if (unit.companion) {
+            field(T(c,"build.pet_grade","Kibo grade"),unit.grade);
+            field(T(c,"build.form","Form"),FormName(c,unit));
+            field(T(c,"form.species","Species"),unit.species);
+        }
         field(T(c,"build.attunement","Attunement"),unit.attunement);
         for (const auto& gift:unit.gifts) if (gift!="0") field(T(c,"build.gifts","Star Gifts"),gift);
         for (const auto& talent:unit.talents) if (talent!="0") field(T(c,"build.talents","Innate talents"),talent);
@@ -2441,10 +3214,12 @@ void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage
         if (!item.name.empty()) name+="  ·  "+item.name;
         if (!item.main.empty()) name+="  ·  "+GearSource(c,item);
         section(std::move(name),[&] {
+            const auto first=cells.size();
             field(T(c,"build.level","Level"),GearValue(c,item.level,item.inferred_level));
             field(T(c,"build.rank","Ascension rank"),item.rank);
             field(GearGrade(c,item.slot),GearValue(c,item.grade,item.inferred_grade));
             if (item.rarity) field(T(c,"build.rarity","Rarity"),std::to_string(item.rarity)+"★");
+            if (!item.slot && first<cells.size()) cells[first].essence=item.id;
             attributes(item.main);
             skills(item.skills);
         });
@@ -2464,22 +3239,16 @@ void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage
             if (e.seconds && *e.seconds>0) field(c.labels.dps,Number(combat.damage / *e.seconds));
         });
         section(T(c,"snapshot.skills","Combat skills and damage"),[&] {
-            std::map<std::string_view,std::size_t> byName;
-            for (auto i:combat.action_indices) ++byName[e.actions[i].skill];
             for (auto i:combat.action_indices) {
                 const auto& a=e.actions[i];
-                auto label=a.skill.empty()?a.skill_id:a.skill;
-                if (!a.skill.empty() && byName[a.skill]>1) {
-                    if (a.first_cast) label+="  ·  "+Number(*a.first_cast)+" s";
-                    else label+="  ·  #"+a.skill_id;
-                }
-                field(std::move(label),Grouped(a.damage)+"   ·   "+c.labels.hits+" "+Grouped(a.hits));
+                auto label=a.skill.empty()?T(c,"value.unknown","Unknown"):a.skill;
+                field(std::move(label),Grouped(a.damage)+" · "+c.labels.hits+" "+Grouped(a.hits),a.skill_id);
             }
         });
         section(T(c,"snapshot.effects","Effects received and uptime"),[&] {
             for (auto i:combat.buff_indices) {
                 const auto& effect=e.buffs[i];
-                auto name=effect.name.empty()?BuffName(c,effect.id):effect.name;
+                auto name=effect.name.empty()?BuffName(c,effect.id,&e):effect.name;
                 if (!effect.source.empty() && effect.source_id!=effect.target_id) {
                     const auto from=e.participant_names.find(effect.source_player_id);
                     if (from!=e.participant_names.end() && from->first!=b.player_id)
@@ -2487,6 +3256,7 @@ void PopulateUnitCard(Context& c, const damage_stats::Encounter& e, const damage
                     name+="  ·  "+effect.source;
                 }
                 field(std::move(name),Number(effect.percent)+"%   ·   "+Number(effect.seconds)+" s");
+                cells.back().buff=effect.id;
             }
         });
     }
@@ -2515,14 +3285,7 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
         return;
     }
     const auto previousBuild = view.Current();
-    if (roster && ReportSection(c,e,10,true)) {
-        const auto start=c.sheets[10].work->sheet.offset;
-        const auto count=std::min<std::size_t>(kPartyUnits,e.roster_cards.size()-start);
-        bool drawn=true;
-        for (unsigned chunk=0; chunk*kCardsPerSheet<count; ++chunk)
-            if (!ReportSection(c,e,8,true,chunk)) drawn=false;
-        if (drawn) return;
-    }
+    if (roster && ReportSection(c,e,10,true)) return;
     if (view.players.size() > 1 && Table(c, "build-players", static_cast<int>((std::min)(view.players.size(), std::size_t{3})))) {
         for (std::size_t i = 0; i < view.players.size(); ++i) {
             if (i % 3 == 0) c.ui->table_next_row(c.ui->user);
@@ -2562,15 +3325,18 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
                 c.ui->table_next_row(c.ui->user);
                 Cell(c,unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero"));
                 c.ui->table_next_column(c.ui->user);
-                if (c.icons.Draw(c.textures,unit.companion ? "kibo" : "hero",unit.PortraitId(),24))
+                if (c.icons.Draw(c.textures,unit.companion ? "kibo" : "hero",unit.PortraitId(),24,
+                                 0,0,false,unit.special.value_or(0),unit.colors))
                     c.ui->same_line(c.ui->user,0,6);
-                Text(c,unit.name.empty() ? "#" + unit.config_id : unit.name);
+                Text(c,unit.name.empty() ? T(c,"value.unknown","Unknown") : unit.name);
                 Cell(c,unit.level.empty() ? T(c,"build.not_captured","Not recorded") : unit.level);
             }
             c.ui->end_table(c.ui->user);
         }
         for (const auto& unit:row.units) {
-            const auto fields=UnitReadouts(c,unit);
+            damage_stats::SheetRow card;
+            PopulateUnitCard(c,e,row,unit,card);
+            const auto& fields=card.readouts;
             if (fields.empty()) continue;
             Text(c,unit.name);
             if (!Table(c,"observed-attributes-"+std::to_string(&unit-row.units.data()),2)) continue;
@@ -2601,7 +3367,8 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
                 });
                 if (it == row.units.end()) continue;
                 if (!pet) hero = &*it;
-                if (c.icons.Draw(c.textures, pet ? "kibo" : "hero", it->PortraitId(), 68)) {
+                if (c.icons.Draw(c.textures,pet ? "kibo" : "hero",it->PortraitId(),68,
+                                 0,0,false,it->special.value_or(0),it->colors)) {
                     RarityMark(c, it->rarity, true);
                     c.ui->same_line(c.ui->user, 0, 8);
                 }
@@ -2648,10 +3415,35 @@ void Builds(Context& c, const damage_stats::Encounter& e, bool overview = false)
     c.ui->end_tab_bar(c.ui->user);
 }
 
+std::string Grouped(std::uint64_t n);
+
+std::string DamageDifference(std::uint64_t a,std::uint64_t b) {
+    return a==b ? "0" : a>b ? "+"+Grouped(a-b) : "−"+Grouped(b-a);
+}
+
+std::string DpsDifference(std::uint64_t a,std::uint64_t b,const damage_stats::ComparisonData& data) {
+    if (data.current_seconds<=0 || data.other_seconds<=0) return "–";
+    const double delta=double(a)/data.current_seconds-double(b)/data.other_seconds;
+    return (delta>=.005 ? "+" : delta<=-.005 ? "−" : "")+Number(std::abs(delta));
+}
+
 void CompareTimeline(Context& c, const damage_stats::Encounter& current, const Document& document) {
     const auto& other = document.encounter;
     const bool timed = current.seconds && other.seconds && !current.damage_curve.empty() && !other.damage_curve.empty();
     using damage_stats::TimeAnchor;
+    if (c.compare_current!=&current || c.compare_other!=&other) {
+        const auto present=[&](const auto& e,std::string_view kind) {
+            return std::any_of(e.timeline.begin(),e.timeline.end(),[&](const auto& hit){
+                return hit.kind==kind && hit.seconds.has_value();
+            });
+        };
+        c.compareCanBreak=timed && present(current,"break") && present(other,"break");
+        c.compareCanClear=timed && present(current,"clear") && present(other,"clear");
+        if (!timed || (c.compare_anchor==TimeAnchor::FirstBreak && !c.compareCanBreak))
+            c.compare_anchor=TimeAnchor::Start;
+        if (c.compare_anchor==TimeAnchor::Clear || c.compare_anchor==TimeAnchor::End)
+            c.compare_anchor=c.compareCanClear ? TimeAnchor::Clear : TimeAnchor::End;
+    }
     const auto button = [&](TimeAnchor anchor, std::string_view key, std::string_view label) {
         if (Button(c, key, label, c.compare_anchor != anchor)) {
             c.compare_anchor = anchor;
@@ -2661,21 +3453,26 @@ void CompareTimeline(Context& c, const damage_stats::Encounter& current, const D
     if (timed) {
         button(TimeAnchor::Start, "compare.anchor_start", "Align at start");
         c.ui->same_line(c.ui->user, 0, -1);
-        button(TimeAnchor::FirstBreak, "compare.anchor_break", "Align at first break");
-        c.ui->same_line(c.ui->user, 0, -1);
-        button(TimeAnchor::Clear, "compare.anchor_clear", "Align at clear");
+        if (c.compareCanBreak) {
+            button(TimeAnchor::FirstBreak, "compare.anchor_break", "Align at first break");
+            c.ui->same_line(c.ui->user, 0, -1);
+        }
+        if (c.compareCanClear) button(TimeAnchor::Clear, "compare.anchor_clear", "Align at clear");
+        else button(TimeAnchor::End, "compare.anchor_end", "Align at end");
+        c.ui->same_line(c.ui->user,0,-1);
+        if (Button(c,"compare.range","Time range")) c.compareRangeOpen=!c.compareRangeOpen;
     }
     const bool initial = c.compare_current != &current || c.compare_other != &other;
     if (initial) {
-        c.compare_offsets = {damage_stats::AnchorOffset(current.timeline, c.compare_anchor),
-                             damage_stats::AnchorOffset(other.timeline, c.compare_anchor)};
+        c.compare_offsets = {damage_stats::AnchorOffset(current.timeline,c.compare_anchor,current.duration),
+                             damage_stats::AnchorOffset(other.timeline,c.compare_anchor,other.duration)};
     }
     const auto [left, right] = c.compare_offsets;
     const auto first = -std::max(left, right);
     const auto last = std::max(current.duration - left, other.duration - right);
     double begin = initial ? first : c.compare_start;
     double end = initial ? last : c.compare_end;
-    if (timed) {
+    if (timed && c.compareRangeOpen) {
         c.ui->input_double(c.ui->user, StringView(T(c,"compare.begin","From anchor (s)")), &begin, 1, 10);
         c.ui->input_double(c.ui->user, StringView(T(c,"compare.end","Until anchor (s)")), &end, 1, 10);
         if (Button(c, "timeline.reset", "Full range", begin != first || end != last)) {
@@ -2707,34 +3504,49 @@ void CompareTimeline(Context& c, const damage_stats::Encounter& current, const D
         std::optional<std::pair<double,double>> range;
         if (timed && (begin != first || end != last)) range.emplace(begin, end);
         c.compare_results = damage_stats::Compare(current, other, c.compare_anchor, range);
-        if (timed && c.textures) {
-            damage_stats::HitBins a{begin + left, end + left}, b{begin + right, end + right};
-            for (const auto& hit : current.timeline) a.Add(hit);
-            for (const auto& hit : other.timeline) b.Add(hit);
-            const auto peak = std::max(*std::max_element(a.damage.begin(), a.damage.end()),
-                                       *std::max_element(b.damage.begin(), b.damage.end()));
-            const auto request = [&](const damage_stats::HitBins& bins, auto& graph) {
-                auto pixels = damage_stats::MakeTimelineGraph(bins.damage, {}, {}, end - begin,
-                    0, end - begin, -begin, peak);
-                RequestTimelineTexture(c, pixels, damage_stats::kTimelineHeight, graph);
-            };
-            request(a, c.compare_graphs[0]);
-            request(b, c.compare_graphs[1]);
+        const auto& result=c.compare_results;
+        auto board=std::make_shared<damage_stats::DuelPanel>();
+        board->begin=begin;
+        board->end=end;
+        board->chartLabel=T(c,"compare.cumulative","Cumulative damage");
+        board->damageLabel=T(c,"compare.change","Damage change");
+        board->dpsLabel=T(c,"compare.dps_short","DPS difference");
+        if (timed) {
+            const auto anchor=c.compare_anchor==TimeAnchor::Start ? T(c,"compare.anchor_start","Align at start") :
+                c.compare_anchor==TimeAnchor::End ? T(c,"compare.anchor_end","Align at end") :
+                c.compare_anchor==TimeAnchor::Clear ? T(c,"compare.anchor_clear","Align at clear") :
+                T(c,"compare.anchor_break","Align at first break");
+            board->context=anchor+"  ·  "+c.Format("compare.time_range","{0} to {1} s",
+                std::array<std::string_view,2>{Number(begin==0 ? 0 : begin),Number(end)});
         }
+        std::array<std::uint64_t,2> totals{};
+        for (const auto& row:result.rows) {
+            totals[0]+=row.current.value_or(0);
+            totals[1]+=row.other.value_or(0);
+        }
+        board->damageDelta=DamageDifference(totals[0],totals[1]);
+        board->dpsDelta=DpsDifference(totals[0],totals[1],result);
+        for (unsigned j=0;j<2;++j) {
+            auto& side=board->sides[j];
+            const auto& history=j ? document.meta : c.history[c.selected]->meta;
+            side.label=j ? T(c,"compare.other","Compared damage") : T(c,"compare.current","Current damage");
+            side.map=history.map;
+            side.date=history.date;
+            const double duration=j ? result.other_seconds : result.current_seconds;
+            side.duration=duration>0 ? Number(duration)+" s" : "–";
+            side.dps=duration>0 ? Number(double(totals[j])/duration) : "–";
+            side.score=Grouped(totals[j]);
+            if (!timed || end<=begin) continue;
+            const double offset=c.compare_offsets[j];
+            damage_stats::HitBins bins{begin+offset,end+offset};
+            for (const auto& hit:(j?other:current).timeline) bins.Add(hit);
+            side.cumulative.push_back(0);
+            for (const auto amount:bins.damage)
+                side.cumulative.push_back(side.cumulative.back()+amount);
+            board->peak=std::max(board->peak,side.cumulative.back());
+        }
+        c.duel=std::move(board);
     }
-    float width = 640, height{};
-    if (c.ui->get_window_size) c.ui->get_window_size(c.ui->user, &width, &height);
-    width = std::clamp(width - 40, 150.0f, 960.0f);
-    if (timed) {
-        const auto a = Number(begin), b = Number(end);
-        Text(c, c.text.Format("compare.time_range", "{0} to {1} s", std::array<std::string_view, 2>{a, b}));
-    }
-    Text(c, c.history[c.selected]->name);
-    if (c.compare_graphs[0].id)
-        c.textures->draw(c.textures->user, c.compare_graphs[0], width, damage_stats::kTimelineHeight, 0xffffffff);
-    Text(c, document.name);
-    if (c.compare_graphs[1].id)
-        c.textures->draw(c.textures->user, c.compare_graphs[1], width, damage_stats::kTimelineHeight, 0xffffffff);
 }
 
 void Comparison(Context& c, const damage_stats::Encounter& current) {
@@ -2742,9 +3554,10 @@ void Comparison(Context& c, const damage_stats::Encounter& current) {
         Text(c, T(c, "compare.need_two", "Open a second encounter from history to compare"));
         return;
     }
-    if (c.ui->checkbox(c.ui->user, StringView(T(c, "compare.enable", "Compare encounter")), &c.compare) && !c.compare)
+    if (c.activeTab!="tab.compare" && c.ui->checkbox(c.ui->user,
+        StringView(T(c, "compare.enable", "Compare encounter")), &c.compare) && !c.compare)
         ReleaseComparison(c);
-    if (!c.compare) return;
+    if (c.activeTab!="tab.compare" && !c.compare) return;
     if (c.comparison == c.selected || c.comparison >= c.history.size())
         c.comparison = c.selected ? c.selected - 1 : 1;
     const auto previous = c.comparison == c.selected + 1 ? 2u : 1u;
@@ -2779,7 +3592,7 @@ void Comparison(Context& c, const damage_stats::Encounter& current) {
 void CABBIRD_CALL PaintSheet(void* raw, CabbirdGenerationHandleV1) noexcept {
     auto job = static_cast<SheetView*>(raw)->pending.exchange({});
     if (!job) return;
-    try { job->png = damage_stats::SheetPng(job->sheet); }
+    try { job->png = damage_stats::SheetPng(job->sheet,job->icons,job->animated,job->background.PlayerStyle()); }
     catch (...) { job->png.clear(); }
     job->ready.store(true);
 }
@@ -2797,13 +3610,55 @@ std::string ActorLine(const std::string& player, const std::string& source, cons
     return text;
 }
 
+// Keep the orbit anchored to the same artwork in the window and the APNG.
+void UnitGlints(const damage_stats::Sheet& model,std::size_t i,const auto& draw) {
+    const auto& row=model.rows[i];
+    if (!model.UnitSheet() || !(damage_stats::IsShiny(row.form) || damage_stats::IsStarlit(row.form))) return;
+    const float top=float(model.RowTop(i));
+    const bool indented=row.companion && row.linked && row.readouts.empty();
+    const float start=indented ? (model.compact?37.f:53.f) : 16.f;
+    const float cx=model.Duo(i) ? model.RowRight(i)+69.f :
+        model.section==8 ? 78.f : start+(model.compact ? 46.f : 66.f);
+    const float cy=top+(model.Duo(i) ? 21.f : model.section==8 ? 54.f : 44.f);
+    draw(cx,cy,model.Duo(i) ? 56.f : 36.f);
+    if (const auto count=model.BesideCard(i)) {
+        const auto box=model.Artwork(i,count);
+        if (box.h>=68) draw(box.x+box.w*.5f,top+box.y+box.h*.5f,std::min(box.w,box.h)*.5f-10);
+    }
+}
+
 std::optional<std::size_t> AnimateSheet(Context& c, SheetView& view, float scale) {
     const auto& model = view.work->sheet;
     const auto now = std::chrono::steady_clock::now();
     if (view.started == std::chrono::steady_clock::time_point{}) view.started = now;
     const auto elapsed = std::chrono::duration<float>(now - view.started).count();
     ChartSurface layer(*c.ui,scale);
-    if (!layer.Available()) return {};
+    if (!layer.Available() && !model.collapsible) return {};
+    const float clock=ChartSurface::Phase(6.4);
+    if (layer.Available()) {
+        ChartSurface sky(*c.ui,scale);
+        if (c.icons.art.ambient) fx::Sky(sky,float(model.Width()),102.f,clock);
+        sky.Paint();
+        if (model.Chronology() && !model.rows.empty() && !layer.hover)
+            fx::Journal(layer,model,clock);
+        if (model.duel && !layer.hover) fx::Duel(layer,model,clock);
+    }
+    if (model.duel && model.duel->peak && layer.hover) {
+        using D=damage_stats::DuelPanel;
+        const auto& board=*model.duel;
+        const float span=float(model.Width()-D::right-D::left);
+        if (layer.x>=D::left && layer.x<=D::left+span && layer.y>=D::top && layer.y<=D::baseline) {
+            const auto count=board.sides[0].cumulative.size()-1;
+            const auto bin=std::min(count,std::size_t(std::lround((layer.x-D::left)/span*count)));
+            const float x=D::left+span*bin/count;
+            layer.Line(x,D::top,x,D::baseline,0xadf8f8ff,1.6f);
+            for (unsigned j=0;j<2;++j) {
+                const float y=board.CurveY(board.sides[j].cumulative[bin]);
+                layer.Dot(x,y,6.f,0xffffffff);
+                layer.Dot(x,y,4.f,j?0xff8adaff:0xffe9e76e);
+            }
+        }
+    }
     const float left = float(model.TrackLeft()), right = float(model.TrackRight());
     std::optional<std::size_t> clicked;
     using damage_stats::SheetChart;
@@ -2812,12 +3667,32 @@ std::optional<std::size_t> AnimateSheet(Context& c, SheetView& view, float scale
         const float top = float(model.RowTop(i));
         const float y = top + float(model.TrackY());
         const bool hover = layer.hover && layer.y >= top && layer.y < top + model.RowHeight(i) &&
-                           layer.x >= 22 && layer.x < model.Width() - 22;
+                           layer.x >= 22 && layer.x < model.RowRight(i)-6;
         if (hover) {
             layer.Line(26,top+12,26,top+model.RowHeight(i)-12,0xffe37100,4);
             if (layer.pressed) clicked = model.offset + i;
         }
-        const float pace = std::clamp((elapsed - .043f*float(i)) / .68f, 0.f, 1.f);
+        if (model.Chronology()) {
+            if (hover) layer.Ring(model.compact ? 103.f : 125.f,top+model.RowHeight(i)/2.f,9,0x997da438,1.5f);
+            continue;
+        }
+        if (layer.Available()) UnitGlints(model,i,[&](float x,float y,float r) {
+            ChartSurface stars(*c.ui,scale);
+            KiboGlimmer(stars,x,y,r,row.form);
+            stars.Paint();
+        });
+        if (layer.Available() && !hover && (model.collapsible || elapsed>=.42f+.03f*i) &&
+            (model.rows.size()<=8 || std::size_t(clock*model.rows.size())==i)) {
+            ChartSurface accents(*c.ui,scale);
+            fx::Row(accents,model,i,clock);
+            accents.Paint();
+        }
+        if (model.collapsible) {
+            if (hover && layer.y>=top+84) clicked.reset();
+            if (hover && layer.y<top+84) layer.Ring(model.RowRight(i)-35.f,top+40,16,0x9084a642,1.6f);
+            continue;
+        }
+        const float pace = std::clamp((elapsed - .03f*float(i)) / .42f, 0.f, 1.f);
         const float t = 1 - (1-pace)*(1-pace)*(1-pace);
         if (t == 1 && !hover) continue;
         const float pitch=float(model.ReadoutPitch());
@@ -2841,12 +3716,12 @@ std::optional<std::size_t> AnimateSheet(Context& c, SheetView& view, float scale
         if (row.chart == SheetChart::Moment) {
             if (row.first >= 0) layer.Ring(at(row.first),y,6.f+9.f*(hover?ChartSurface::Phase(1.5):t),0x96d65168,1.6f);
         } else if (row.chart == SheetChart::Compare) {
-            if (row.first>0) highlight(left,at(row.first),y-7,0xffe37100);
-            if (row.second>0) highlight(left,at(row.second),y+7,0xffd65168);
+            if (row.first>0) highlight(left,at(row.first),y-14,0xffc5b849);
+            if (row.second>0) highlight(left,at(row.second),y+14,0xff6abaef);
         } else if (row.chart == SheetChart::Interval) {
             if (row.second > row.first) highlight(at(row.first),at(row.second),y,0xff6b8600);
         } else {
-            const auto end = row.chart == SheetChart::Split ? row.second : row.first;
+            const auto end = row.chart == SheetChart::Split ? std::max(row.second,row.splitTotal) : row.first;
             if (end>0) highlight(left,at(end),y,0xffe37100);
         }
     }
@@ -2868,12 +3743,436 @@ const damage_stats::Timeline* BuffStart(const damage_stats::Encounter& e, const 
     return nullptr;
 }
 
-bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview, unsigned chunk) {
-    if (!c.textures || !c.scheduler || !c.scheduler->schedule) return false;
-    using damage_stats::SheetChart;
-    static constexpr std::array tabs{"tab.players","tab.details","tab.timeline","tab.actions","tab.buffs",
+constexpr std::array sheetTabs{"tab.players","tab.details","tab.timeline","tab.actions","tab.buffs",
         "timeline.ranges","tab.log","tab.official","tab.builds","tab.compare","snapshot.roster"};
-    auto& view = chunk ? c.moreUnits[chunk-1] : c.sheets[index];
+
+damage_stats::Sheet BuildPage(Context& c,const damage_stats::Encounter& e,unsigned index,bool overview,
+    std::size_t first,std::size_t last,std::size_t count,bool compact,const PrintSelection* print) {
+    using damage_stats::SheetChart;
+    const auto& key=sheetTabs[index];
+    const double from=print?print->from:c.timeline_from, to=print?print->to:c.timeline_to;
+    const bool playerOnly=!overview && (print?print->playerOnly:c.player.has_value());
+    const bool scopedBuffs=!overview && (print?print->filteredBuffs:(from>0 || (to && to<e.duration) ||
+        !c.scope.target.empty() || c.buff_filter.selected));
+    const auto& buffs=scopedBuffs ? (print?print->buffs:c.selected_buffs) : e.buffs;
+    const auto eventAt=[&](std::size_t i)->const damage_stats::Timeline& {
+        if (overview) return index==6 && !e.notices.empty() ? *(print?print->orderedLog:c.orderedLog)[i] : e.timeline[i];
+        if (print) return *print->events[i];
+        return *(index==6?c.events:c.timeline_events)[i];
+    };
+    const auto actionAt=[&](std::size_t i)->const damage_stats::Action& {
+        return overview?e.actions[i]:print?print->actions[i]:*c.filtered_actions[i];
+    };
+    const auto intervalAt=[&](std::size_t i)->const damage_stats::BuffRange& {
+        return overview?e.buff_ranges[i]:*(print?print->ranges:c.timeline_ranges)[i];
+    };
+    damage_stats::Sheet model;
+    model.compact=compact;
+    if (index==10 && !print) {
+        model.collapsible=true;
+        model.expanded=c.expandedUnit;
+    }
+    model.offset = first;
+    model.total = count;
+    model.section = index;
+    model.scene=e.map_id;
+    const auto metric = [&](std::string_view title, const std::string& context,
+                            const std::string& label, const std::string& value) {
+        model.title=T(c,key,title); model.context=context; model.metricLabel=label; model.metric=value;
+    };
+    const auto seconds = [&](double t){return Number(t)+" s";};
+    const auto share = [&](std::uint64_t n){return e.damage ? double(n)/e.damage : 0.;};
+    const auto ratio = [&](double time){return e.duration > 0 ? std::clamp(time/e.duration,0.,1.) : 0.;};
+    const auto pct = [&](std::uint64_t n){return e.damage ? Number(100*share(n))+"%" : std::string("–");};
+    const auto opt = [](std::optional<std::uint64_t> n){return n ? Grouped(*n) : std::string("–");};
+    const auto amount = Grouped(e.damage);
+    const auto hits = [&](std::uint64_t n){return c.labels.hits+"  "+Grouped(n);};
+    const bool scoped = !overview && ((index>=2 && index<=6) || index==8);
+    const auto begin=Number(scoped ? from : 0.);
+    const auto end=Number(scoped && to ? std::min(to,e.duration) : e.duration);
+    const auto period = c.Format("report.range", "{0} – {1} s",std::array<std::string_view,2>{begin,end});
+    switch (index) {
+    case 0: metric("Players",c.labels.team,c.labels.damage,amount); break;
+    case 1: metric("Damage details",c.labels.breakdown,c.labels.damage,amount); break;
+    case 2: metric("Timeline",T(c,"timeline.legend","Damage / events / buff coverage"),c.labels.time,Number(e.duration)); break;
+    case 3: metric("Actions",period,c.labels.skill,Grouped(count)); break;
+    case 4: metric("Buff coverage",period,T(c,"column.buff","Buff"),Grouped(count)); break;
+    case 5: metric("Buff intervals",period,c.labels.buffs,Grouped(count)); break;
+    case 6: metric("Event log",period,T(c,"column.event","Event"),Grouped(count)); break;
+    case 7: metric("Official totals",T(c,"official.observed","Observed damage"),c.labels.damage,amount); break;
+    case 10: {
+        const auto pets=std::count_if(e.roster_cards.begin(),e.roster_cards.end(),[&](auto pos) {
+            return e.builds[pos.first].units[pos.second].companion;
+        });
+        model.title=T(c,"snapshot.roster","Full roster");
+        model.context=c.Format("snapshot.counts","{0} heroes  ·  {1} Kibo",
+            std::array<std::string_view,2>{std::to_string(count-pets),std::to_string(pets)});
+        if (e.participant_names.size()>1) {
+            const auto players=std::to_string(e.participant_names.size());
+            model.context=c.Format("party.count","{0} players",std::array<std::string_view,1>{players})+"  ·  "+model.context;
+        }
+        model.metricLabel=c.labels.damage;
+        model.metric=amount;
+        break;
+    }
+    case 8: metric("Build snapshots",period,T(c,"report.units","Combat units"),Grouped(count)); break;
+    case 9:
+        model.duel=print ? print->duel : c.duel;
+        if (model.duel) metric("Comparison",model.duel->context,model.duel->damageLabel,model.duel->damageDelta);
+        else metric("Comparison",T(c,"sheet.other","Reference encounter"),{}, {});
+        break;
+    }
+    model.rows.reserve(last-first);
+    for (auto i=first;i<last;++i) {
+        auto& out = model.rows.emplace_back();
+        const auto artwork=[&](const auto& event,bool useSkill) {
+            if (useSkill) out.skill=event.skill_id;
+            if (!out.skill.empty() && c.icons.NativeSkill(out.skill)) return;
+            if (auto* unit=e.Unit(event.player,event.source_id)) {
+                SetPortrait(c,*unit,out);
+            }
+        };
+        switch (index) {
+        case 0: {
+            const auto& p = e.players[i];
+            const bool known = p.HasBreakdown();
+            out={p.name.empty()?T(c,"value.unknown","Unknown"):p.name,hits(p.hits)+"   ·   "+Dps(p,e)+" DPS",
+                 Grouped(p.damage),pct(p.damage),known ? T(c,"report.hero_damage","Hero damage")+" "+Grouped(p.hero)+
+                 "  ·  "+T(c,"report.pet_damage","Kibo damage")+" "+Grouped(p.pet) : c.labels.damage,
+                 known?SheetChart::Split:SheetChart::Share,share(known?p.hero:p.damage),share(p.damage)};
+            if (const auto other=p.OtherDamage()) {
+                out.note+="  ·  "+c.labels.other+" "+Grouped(other);
+                out.second=share(p.hero+p.pet);
+                out.splitTotal=share(p.damage);
+            }
+            if (p.attributed) for (const auto& [bi,ui]:e.roster_cards) {
+                const auto& build=e.builds[bi];
+                if (build.player_id!=p.id) continue;
+                const auto& u=build.units[ui];
+                if (out.portrait.empty() && out.illustration.empty()) SetPortrait(c,u,out);
+                else if (out.party.size()<5) out.party.emplace_back(u.companion,u.PortraitId(),u.special.value_or(0),u.colors);
+            }
+            break;
+        }
+        case 1: {
+            const auto& r = playerOnly ? *(print?print->details:c.filtered_details)[i] : e.details[i];
+            out={r.skill.empty()?T(c,"value.unknown","Unknown"):r.skill,ActorLine(r.player_name,r.source,r.target),Grouped(r.damage),
+                pct(r.damage),hits(r.hits)+"  ·  "+Dps(r,e)+" DPS",SheetChart::Share,share(r.damage)};
+            artwork(r,true);
+            break;
+        }
+        case 2: case 6: {
+            const auto& r=eventAt(i);
+            auto label = EventTitle(c,r,&e);
+            out={label.empty()?Kind(c,r.kind):label,ActorLine(r.player_name,r.source,r.target),opt(r.amount),
+                r.seconds?seconds(*r.seconds):"–",Kind(c,r.kind),SheetChart::Moment,r.seconds?ratio(*r.seconds):-1.};
+            artwork(r,r.kind=="action" || r.kind=="hit" || r.kind=="action_stop" || r.kind=="release" || r.kind=="zero_hit");
+            if (r.kind=="buff" || r.kind=="buff_baseline") out.buff=r.skill_id;
+            if (r.cast_end && r.seconds) {
+                out.chart=SheetChart::Interval;
+                out.second=ratio(*r.cast_end);
+                out.value=seconds(*r.cast_end-*r.seconds);
+                out.secondary=Number(*r.seconds)+" – "+seconds(*r.cast_end);
+                if (r.sampled) out.note=T(c,"actions.observed_span","Observed cast duration");
+            }
+            break;
+        }
+        case 3: {
+            const auto& a=actionAt(i);
+            auto stats = T(c,"actions.executions","Executions")+" "+ExecutionCount(c,a);
+            out={a.skill.empty()?T(c,"value.unknown","Unknown"):a.skill,ActorLine(a.player_name,a.source,{}),Grouped(a.damage),pct(a.damage),
+                std::move(stats),
+                SheetChart::Share,share(a.damage)};
+            artwork(a,true);
+            out.readouts={{T(c,"actions.first_cast","First cast"),a.first_cast?seconds(*a.first_cast):"–"},
+                {T(c,"actions.last_cast","Last cast"),a.last_cast?seconds(*a.last_cast):"–"},
+                {T(c,"actions.mean_interval","Mean interval (s)"),Time(a.mean_interval)},
+                {a.sampled?T(c,"actions.sample_damage","Damage per sampled cast"):T(c,"actions.per_execution","Damage per linked execution"),
+                    Time(a.damage_per_execution)},
+                {T(c,"actions.on_field","On-field damage"),Grouped(a.on_field)},
+                {T(c,"actions.off_field","Off-field damage"),Grouped(a.off_field)},
+                {T(c,"actions.unknown_field","Unknown field status"),Grouped(a.unknown_field)},
+                {c.labels.hits,Grouped(a.hits)}};
+            break;
+        }
+        case 4: {
+            const auto& b=buffs[i];
+            out={b.name.empty()?BuffName(c,b.id,&e):b.name,ActorLine(b.player,b.source,b.target),Number(b.percent)+"%",
+                seconds(b.seconds),T(c,"column.stacks","Peak stacks")+" "+Grouped(b.stacks)+"  ·  "+BuffBoundary(c,b),
+                SheetChart::Share,std::clamp(b.percent/100,0.,1.)};
+            out.buff=b.id;
+            if (auto* caster=e.Unit(b.source_player_id,b.source_id)) {
+                SetPortrait(c,*caster,out);
+            }
+            out.readouts={{T(c,"column.damage","Damage"),Grouped(b.dealt)},
+                {T(c,"column.damage_taken","Damage taken"),Grouped(b.taken)},
+                {T(c,"column.target","Target"),b.target},
+                {T(c,"column.source","Source"),b.source}};
+            break;
+        }
+        case 5: {
+            const auto& b=intervalAt(i);
+            out={BuffName(c,b.buff_id,&e),ActorLine({},e.BuffActor(b,true),e.BuffActor(b,false)),seconds(b.to-b.from),
+                Number(b.from)+" – "+seconds(b.to),BuffBoundary(c,b),SheetChart::Interval,ratio(b.from),ratio(b.to),
+                b.start_unknown,b.end_unknown};
+            out.buff=b.buff_id;
+            if (b.group<e.buffs.size()) if (auto* receiver=e.Unit(e.buffs[b.group].target_player_id,b.target_id)) {
+                SetPortrait(c,*receiver,out);
+            }
+            break;
+        }
+        case 7: {
+            const auto& r=e.settlements[i];
+            const double max=double(std::max({r.damage.value_or(0),r.observed.value_or(0),std::uint64_t{1}}));
+            out={r.player,T(c,"column.boss","Boss damage")+" "+opt(r.boss),opt(r.damage),opt(r.observed),
+                T(c,"column.official","Official damage")+"  /  "+T(c,"official.observed","Observed damage"),
+                SheetChart::Compare,r.damage.value_or(0)/max,r.observed.value_or(0)/max};
+            for (const auto& [bi,ui]:e.roster_cards) {
+                const auto& build=e.builds[bi];
+                if (build.player_id==r.owner_id) { SetPortrait(c,build.units[ui],out);break; }
+            }
+            break;
+        }
+        case 10:
+        case 8: {
+            const auto [build,at]=overview ? e.roster_cards[i] : std::pair{print?print->build:c.buildWindow.Current(),i};
+            const auto& b=e.builds[build];
+            if (b.units.empty()) {
+                out.title=b.player;
+                out.note=T(c,"report.no_stats","No unit attributes recorded for this fight");
+                break;
+            }
+            const auto& unit=b.units[at];
+            const auto when=b.observed_units ? unit.observed_at : b.seconds;
+            out={unit.name.empty()?b.player:unit.name,{},when?seconds(*when):"–",{},
+                b.observed_units ? T(c,"report.snapshot","First observation") : T(c,"tab.builds","Build snapshots"),
+                SheetChart::Moment,when?ratio(*when):-1.};
+            if (index==10) {
+                if ((print && print->scope!=ExportScope::Roster) || model.expanded==i) PopulateUnitCard(c,e,b,unit,out);
+                else SetPortrait(c,unit,out);
+                if (out.subtitle.empty()) out.subtitle=CardOwner(e,b);
+                if (!unit.level.empty()) out.level=T(c,"build.level","Level")+" "+unit.level;
+                if (unit.companion) {
+                    const auto* hero=e.Unit(b.player_id,unit.pairedHero);
+                    out.linked=hero!=nullptr;
+                    if (hero && i>first) {
+                        const auto [prior,indexInBuild]=e.roster_cards[i-1];
+                        const auto& owner=e.builds[prior];
+                        const auto& lead=owner.units[indexInBuild];
+                        out.duo=!lead.companion && owner.player_id==b.player_id && lead.id==unit.pairedHero;
+                    }
+                    out.partner=hero ? c.Format("snapshot.partner","With {0}",
+                        std::array<std::string_view,1>{hero->name}) :
+                        T(c,"snapshot.unlinked","Pair unknown");
+                }
+                if (e.participant_names.size()>1 && (i==first ||
+                        e.builds[e.roster_cards[i-1].first].player_id!=b.player_id)) {
+                    out.partyTitle=CardOwner(e,b);
+                    out.partySelf=!e.local_player_id.empty() && b.player_id==e.local_player_id;
+                    unsigned heroes{},pets{};
+                    for (const auto& [bi,ui]:e.roster_cards) {
+                        const auto& owner=e.builds[bi];
+                        if (owner.player_id==b.player_id) (owner.units[ui].companion ? pets : heroes)++;
+                    }
+                    out.partyCounts=c.Format("snapshot.counts","{0} heroes  ·  {1} Kibo",
+                        std::array<std::string_view,2>{std::to_string(heroes),std::to_string(pets)});
+                    const auto actor=std::find_if(e.players.begin(),e.players.end(),[&](const auto& p) {
+                        return p.attributed && p.id==b.player_id;
+                    });
+                    if (actor!=e.players.end())
+                        out.partyScore=Grouped(actor->damage)+"   ·   "+pct(actor->damage);
+                }
+                // Shiny is an independent badge. Keep the name and partner line short.
+                if (unit.companion) {
+                    if (out.alternate && damage_stats::IsStarlit(out.form))
+                        out.partner+="  ·  "+T(c,"form.star_color","Starlit alternate");
+                    else if (out.alternate) out.partner+="  ·  "+T(c,"form.color","Alternate color");
+                    else if (damage_stats::IsStarlit(out.form)) out.partner+="  ·  "+T(c,"form.star","Starlit");
+                    else if (unit.unique_form) out.partner+="  ·  "+T(c,"form.unique","Special variant");
+                }
+                if ((!print || print->scope==ExportScope::Roster) && model.expanded!=i) {
+                    out.note.clear();
+                    const auto fields=CombatReadouts(c,unit,nullptr);
+                    // Export can be requested without ever opening the detail card.
+                    if (!print && c.artCleanup.id) {
+                        using Art=damage_stats::ReportArt;
+                        unsigned stats{};
+                        for (const auto& field:fields) stats|=Art::Bit(Art::Stat(field.attribute));
+                        for (const auto& axis:unit.aptitudes) stats|=Art::Bit(Art::Stat(axis.attribute));
+                        c.icons.art.Request(stats);
+                    }
+                    for (const auto& stat:fields) {
+                        if (stat.attribute!=5 && stat.attribute!=1 && stat.attribute!=7) continue;
+                        if (!out.note.empty()) out.note+="   ·   ";
+                        out.note+=stat.label+" "+stat.value;
+                        if (compact && stat.attribute!=5) break;
+                    }
+                } else out.note=when ? T(c,"report.snapshot","First observation")+"  "+seconds(*when) : "";
+                if (out.note.empty() && unit.combat) out.note=hits(unit.combat->hits);
+                out.chart=SheetChart::Share;
+                out.value=unit.combat ? Grouped(unit.combat->damage) : "–";
+                out.secondary=unit.combat ? pct(unit.combat->damage) : "";
+                out.first=unit.combat ? share(unit.combat->damage) : 0.;
+            } else PopulateUnitCard(c,e,b,unit,out);
+            if (!print && out.companion && out.portraitPanel && !out.readouts.empty()) {
+                auto& art=c.icons.art;
+                const auto& id=unit.PortraitId();
+                if (index==10 && art.HasHead(id+"_s1")) {
+                    // Use only the same species' actual PetBox art. No recolouring
+                    // and no fallback to a parent species for a unique variant.
+                    const bool multiple=art.HasHead(id+"_s2");
+                    if (art.Picture(id)) out.variants.emplace_back(id,T(c,"form.normal","Normal"));
+                    for (unsigned n=1;n<=3;++n) {
+                        const auto alt=id+"_s"+std::to_string(n);
+                        if (!art.HasHead(alt) || !art.Picture(alt)) continue;
+                        const auto label=multiple ? c.Format("form.variant","Alternate {0}",
+                            std::array<std::string_view,1>{std::to_string(n)}) : T(c,"form.color","Alternate color");
+                        out.variants.emplace_back(alt,label);
+                    }
+                }
+                art.Picture("backfx/"+out.illustration);
+            }
+            break;
+        }
+        case 9: {
+            const auto& r=(print?print->comparison:c.compare_results).rows[i];
+            auto a=r.current.value_or(0), b=r.other.value_or(0);
+            const double max=double(std::max({a,b,std::uint64_t{1}}));
+            const auto& result=print?print->comparison:c.compare_results;
+            const bool both=r.current && r.other;
+            out={r.name,opt(r.other),opt(r.current),both ? DamageDifference(a,b) : "–",
+                both ? DpsDifference(a,b,result) : "–",SheetChart::Compare,a/max,b/max};
+            if (!r.player_id.empty()) for (const auto& [bi,ui]:e.roster_cards) {
+                const auto& build=e.builds[bi];
+                if (build.player_id==r.player_id) { SetPortrait(c,build.units[ui],out);break; }
+            }
+            break;
+        }
+        }
+        if (out.title.empty()) out.title=T(c,"value.unknown","Unknown");
+    }
+    return model;
+}
+
+// Short clips are independent of the PNG's full-report pagination. A
+// visible drill-down keeps its filters; a collapsed overview still offers
+// every populated section directly from the encounter.
+struct MotionRange {
+    std::size_t count{}, step{};
+    bool filtered{};
+};
+constexpr double kClipSeconds=15.;
+MotionRange ClipRange(const Context& c,const damage_stats::Encounter& e,unsigned section) {
+    if (section==kBoardClip) return {1,1};
+    if (section==kLaneClip) {
+        const auto seconds=e.seconds.value_or(e.duration);
+        return {e.formations.empty() || seconds<=0 ? 0u : std::size_t(std::ceil(seconds/kClipSeconds)),1};
+    }
+    constexpr std::array<unsigned,11> rows{6,6,10,4,5,6,10,5,1,5,6};
+    if (section>=rows.size()) return {};
+    const auto& view=c.sheets[section];
+    if (section==9)
+        return {c.compare_current==&e && c.duel ? c.compare_results.rows.size() : 0,rows[section]};
+    if (view.presented && !view.overview && view.work)
+        return {view.work->sheet.total,rows[section],true};
+    const auto total=section<8 ? OverviewCount(e,section) : e.roster_cards.size();
+    return {total,rows[section]};
+}
+
+bool SelectMotion(Context& c,const damage_stats::Encounter& e,PrintSelection& selection) {
+    const auto& choice=c.motion;
+    const auto id=choice.section;
+    const auto range=ClipRange(c,e,id);
+    if (!range.count || choice.page>(range.count-1)/range.step) return false;
+    if (id==kBoardClip) {
+        selection.scope=ExportScope::Summary;
+        selection.dashboard=true;
+        return true;
+    }
+    selection.scope=ExportScope::Clip;
+    if (id==kLaneClip) {
+        if (choice.team>=e.formations.size()) return false;
+        selection.timeline=true;
+        selection.formation=choice.team+1;
+        selection.from=choice.page*kClipSeconds;
+        selection.to=std::min(selection.from+kClipSeconds,e.seconds.value_or(e.duration));
+        return true;
+    }
+    // Snapshot only this slice, never pointers into mutable filtered rows.
+    const auto first=choice.page*range.step;
+    const auto last=std::min(first+range.step,range.count);
+    if (id==6 && !range.filtered) MergeNotices(e,c.orderedLog);
+    PrintSelection compact;
+    compact.scope=ExportScope::Roster;
+    selection.clip=BuildPage(c,e,id,!range.filtered,first,last,range.count,false,id==10 ? &compact : nullptr);
+    return !selection.clip->rows.empty();
+}
+
+void MotionFrame(damage_stats::MotionLayer& layer,const damage_stats::Encounter& e,
+                 const damage_stats::ReportComposition& data,const damage_stats::Sheet* sheet,float phase,bool ambient=true) {
+    using namespace damage_stats;
+    if (!sheet) {
+        const ReportLayout layout(e);
+        if (ambient) fx::Sky(layer,float(layout.Width()),205.f,phase);
+        fx::Totals(layer,e,layout,phase);
+        fx::SkillOrbit(layer,data,layout,e.damage,phase);
+        if (layout.buffRows) fx::BuffScan(layer,e,layout,phase);
+        if (layout.charts) ReportMotion(layer,e,phase,std::fmod(phase*3,1.f),layout);
+        for (const auto& spot:data.sparkles) {
+            const auto [x,y,d]=spot.bounds;
+            KiboGlimmer(layer,x+d*.5f,y+d*.5f,d*.45f,spot.form,phase);
+        }
+        return;
+    }
+    const auto& s=*sheet;
+    if (ambient) fx::Sky(layer,float(s.Width()),102.f,phase);
+    if (s.Chronology()) {
+        fx::Journal(layer,s,phase);
+        return;
+    }
+    fx::Duel(layer,s,phase);
+    for (std::size_t i=0;i<s.rows.size();++i) {
+        if (s.UnitSheet())
+            UnitGlints(s,i,[&](float x,float y,float radius) {KiboGlimmer(layer,x,y,radius,s.rows[i].form,phase);});
+        fx::Row(layer,s,i,phase);
+    }
+}
+
+damage_stats::Error PrintReport(Context& c,const Document& doc,const PrintSelection& selection,
+                                 const std::filesystem::path& path) {
+    using namespace damage_stats;
+    std::size_t index{}, first{};
+    ImageExport options{selection.scope,{},Cancelled,&c};
+    if (selection.animated) {
+        options.ambient=c.icons.art.ambient.load();
+        options.motion=[&](MotionLayer& layer,float phase,const ReportComposition& data,const Sheet* block) {
+            MotionFrame(layer,doc.encounter,data,block,phase,options.ambient);
+        };
+    }
+    const TimelineView lanes{selection.events,selection.ranges,selection.formation,selection.from,selection.to};
+    const auto next=[&](Sheet& sheet) {
+        if (c.stopping) return Error::Cancelled;
+        if (selection.clip) {
+            if (!index++) sheet=*selection.clip;
+            return Error::None;
+        }
+        if (index==selection.parts.size()) return Error::None;
+        const auto& item=selection.parts[index];
+        const std::size_t step=selection.scope==ExportScope::Roster ? item.count :
+            item.index==10 || item.index==8 ? 6 : item.index==3 ? 64 : 96;
+        const auto last=std::min(first+step,item.count);
+        sheet=BuildPage(c,doc.encounter,item.index,item.overview,first,last,item.count,false,&selection);
+        if (last==item.count) { ++index; first=0; }
+        else first=last;
+        return Error::None;
+    };
+    return SavePng(doc.encounter,doc.meta,c.labels,path,c.Names(),c.icons,next,
+                   selection.dashboard,selection.timeline ? &lanes : nullptr,selection.pixelWidth,options);
+}
+
+bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index, bool overview) {
+    if (!c.textures || !c.scheduler || !c.scheduler->schedule) return false;
+    auto& view = c.sheets[index];
     const auto& buffs = !overview && (c.timeline_from>0 || (c.timeline_to && c.timeline_to<e.duration) ||
         !c.scope.target.empty() || c.buff_filter.selected) ? c.selected_buffs : e.buffs;
     const bool playerOnly = !overview && c.player.has_value();
@@ -2883,23 +4182,19 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
         else unitCount=std::max<std::size_t>(1,e.builds[c.buildWindow.Current()].units.size());
     }
     const std::array counts{e.players.size(),playerOnly ? c.filtered_details.size() : e.details.size(),
-        overview ? e.timeline.size() : c.timeline_events.size(),
-        overview ? e.actions.size() : c.filtered_actions.size(),buffs.size(),
-        overview ? e.buff_ranges.size() : c.timeline_ranges.size(),
-        overview ? e.timeline.size()+e.notices.size() : c.events.size(),
+        c.timeline_events.size(),c.filtered_actions.size(),buffs.size(),c.timeline_ranges.size(),c.events.size(),
         e.settlements.size(),unitCount,c.compare_results.rows.size(),e.roster_cards.size()};
-    const auto count = counts[index];
+    const auto count = overview && index<8 ? OverviewCount(e,index) : counts[index];
     if (!count) return false;
     const auto eventAt = [&](std::size_t i) -> const damage_stats::Timeline& {
         if (overview) return index==6 && !e.notices.empty() ? *c.orderedLog[i] : e.timeline[i];
         return *(index == 6 ? c.events : c.timeline_events)[i];
     };
-    const auto& key = tabs[index];
+    const auto& key = sheetTabs[index];
     const auto actionAt = [&](std::size_t i) -> const damage_stats::Action& { return overview ? e.actions[i] : *c.filtered_actions[i]; };
     const auto intervalAt = [&](std::size_t i) -> const damage_stats::BuffRange& {
         return overview ? e.buff_ranges[i] : *c.timeline_ranges[i];
     };
-    const bool continuous=index==8 && overview;
     const auto perPage = index==10 ? kPartyUnits : index==8 ? kCardsPerSheet : overview ? 5u : 8u;
     if (view.overview != overview) {
         DiscardSheet(c,view);
@@ -2910,200 +4205,47 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
         view.page = *view.jumpRow / perPage;
         view.jumpRow.reset();
     }
-    if (continuous) view.page=c.sheets[10].work->sheet.offset/kCardsPerSheet+chunk;
     view.page = (std::min)(view.page, (count-1)/perPage);
     const auto first = view.page*perPage, last = (std::min)(count, first+perPage);
     float width = 1140, height{};
     if (c.ui->get_window_size) c.ui->get_window_size(c.ui->user,&width,&height);
+    const float usable=ReportWidth(width);
+    const int extra=usable>=1984 ? 960 : usable>=1632 ? 640 : usable>=1296 ? 320 : 0;
     // A selected document is immutable. Filter changes invalidate just the
     // affected section, so a static overview formats no rows on the next frame.
     if (!view.work || view.work->sheet.offset != first || view.work->sheet.total != count ||
-        view.work->sheet.compact != (width < 800)) {
-        damage_stats::Sheet model;
-        model.compact = width < 800;
-        model.offset = first;
-        model.total = count;
-        model.section = index;
-        const auto metric = [&](std::string_view title, const std::string& context,
-                                const std::string& label, const std::string& value) {
-            model.title=T(c,key,title); model.context=context; model.metricLabel=label; model.metric=value;
-        };
-        const auto seconds = [&](double t){return Number(t)+" s";};
-        const auto share = [&](std::uint64_t n){return e.damage ? double(n)/e.damage : 0.;};
-        const auto ratio = [&](double time){return e.duration > 0 ? std::clamp(time/e.duration,0.,1.) : 0.;};
-        const auto pct = [&](std::uint64_t n){return e.damage ? Number(100*share(n))+"%" : std::string("–");};
-        const auto opt = [](std::optional<std::uint64_t> n){return n ? Grouped(*n) : std::string("–");};
-        const auto amount = Grouped(e.damage);
-        const auto hits = [&](std::uint64_t n){return c.labels.hits+"  "+Grouped(n);};
-        const bool scoped = !overview && ((index>=2 && index<=6) || index==8);
-        const auto begin=Number(scoped ? c.timeline_from : 0.);
-        const auto end=Number(scoped && c.timeline_to ? std::min(c.timeline_to,e.duration) : e.duration);
-        const auto period = c.text.Format("report.range", "{0} – {1} s",std::array<std::string_view,2>{begin,end});
-        switch (index) {
-        case 0: metric("Players",c.labels.team,c.labels.damage,amount); break;
-        case 1: metric("Damage details",c.labels.breakdown,c.labels.damage,amount); break;
-        case 2: metric("Timeline",T(c,"timeline.legend","Damage / events / buff coverage"),c.labels.time,Number(e.duration)); break;
-        case 3: metric("Actions",period,c.labels.skill,Grouped(count)); break;
-        case 4: metric("Buff coverage",period,T(c,"column.buff","Buff"),Grouped(count)); break;
-        case 5: metric("Buff intervals",period,c.labels.buffs,Grouped(count)); break;
-        case 6: metric("Event log",period,T(c,"column.event","Event"),Grouped(count)); break;
-        case 7: metric("Official totals",T(c,"official.observed","Observed damage"),c.labels.damage,amount); break;
-        case 10: {
-            const auto pets=std::count_if(e.roster_cards.begin(),e.roster_cards.end(),[&](auto pos) {
-                return e.builds[pos.first].units[pos.second].companion;
-            });
-            model.title=T(c,"snapshot.roster","Full roster");
-            model.context=c.text.Format("snapshot.counts","{0} heroes  ·  {1} Kibo",
-                std::array<std::string_view,2>{std::to_string(count-pets),std::to_string(pets)});
-            if (e.participant_names.size()>1) {
-                const auto players=std::to_string(e.participant_names.size());
-                model.context=c.text.Format("party.count","{0} players",std::array<std::string_view,1>{players})+"  ·  "+model.context;
-            }
-            model.metricLabel=c.labels.damage;
-            model.metric=amount;
-            break;
-        }
-        case 8: metric("Build snapshots",period,T(c,"report.units","Combat units"),Grouped(count)); break;
-        case 9: metric("Comparison",T(c,"compare.current","Current damage")+"  /  "+T(c,"compare.other","Compared damage"),
-            T(c,"sheet.other","Reference encounter"),c.comparison < c.history.size()?c.history[c.comparison]->meta.date:""); break;
-        }
-        model.rows.reserve(last-first);
-        for (auto i=first;i<last;++i) {
-            auto& out = model.rows.emplace_back();
-            switch (index) {
-            case 0: {
-                const auto& p = e.players[i];
-                const bool known = p.attributed && p.hero+p.pet==p.damage && p.damage;
-                out={p.name.empty()?T(c,"value.unknown","Unknown"):p.name,hits(p.hits)+"   ·   "+Dps(p,e)+" DPS",
-                     Grouped(p.damage),pct(p.damage),known ? T(c,"report.hero_damage","Hero damage")+" "+Grouped(p.hero)+
-                     "  ·  "+T(c,"report.pet_damage","Kibo damage")+" "+Grouped(p.pet) : c.labels.damage,
-                     known?SheetChart::Split:SheetChart::Share,share(known?p.hero:p.damage),share(p.damage)};
-                break;
-            }
-            case 1: {
-                const auto& r = playerOnly ? *c.filtered_details[i] : e.details[i];
-                out={r.skill.empty()?r.skill_id:r.skill,ActorLine(r.player_name,r.source,r.target),Grouped(r.damage),
-                    pct(r.damage),hits(r.hits)+"  ·  "+Dps(r,e)+" DPS",SheetChart::Share,share(r.damage)};
-                break;
-            }
-            case 2: case 6: {
-                const auto& r=eventAt(i);
-                auto label = EventTitle(c,r);
-                out={label.empty()?Kind(c,r.kind):label,ActorLine(r.player_name,r.source,r.target),opt(r.amount),
-                    r.seconds?seconds(*r.seconds):"–",Kind(c,r.kind),SheetChart::Moment,r.seconds?ratio(*r.seconds):-1.};
-                if (r.cast_end && r.seconds) {
-                    out.chart=SheetChart::Interval;
-                    out.second=ratio(*r.cast_end);
-                    out.value=seconds(*r.cast_end-*r.seconds);
-                    out.secondary=Number(*r.seconds)+" – "+seconds(*r.cast_end);
-                    if (r.sampled) out.note=T(c,"actions.observed_span","Observed cast duration");
-                }
-                break;
-            }
-            case 3: {
-                const auto& a=actionAt(i);
-                auto stats = T(c,"actions.executions","Executions")+" "+ExecutionCount(c,a);
-                out={a.skill.empty()?a.skill_id:a.skill,ActorLine(a.player_name,a.source,{}),Grouped(a.damage),pct(a.damage),
-                    std::move(stats),
-                    SheetChart::Share,share(a.damage)};
-                out.readouts={{T(c,"actions.first_cast","First cast"),a.first_cast?seconds(*a.first_cast):"–"},
-                    {T(c,"actions.last_cast","Last cast"),a.last_cast?seconds(*a.last_cast):"–"},
-                    {T(c,"actions.mean_interval","Mean interval (s)"),Time(a.mean_interval)},
-                    {a.sampled?T(c,"actions.sample_damage","Damage per sampled cast"):T(c,"actions.per_execution","Damage per linked execution"),
-                        Time(a.damage_per_execution)},
-                    {T(c,"actions.on_field","On-field damage"),Grouped(a.on_field)},
-                    {T(c,"actions.off_field","Off-field damage"),Grouped(a.off_field)},
-                    {T(c,"actions.unknown_field","Unknown field status"),Grouped(a.unknown_field)},
-                    {c.labels.hits,Grouped(a.hits)}};
-                break;
-            }
-            case 4: {
-                const auto& b=buffs[i];
-                out={b.name.empty()?BuffName(c,b.id):b.name,ActorLine(b.player,b.source,b.target),Number(b.percent)+"%",
-                    seconds(b.seconds),T(c,"column.stacks","Peak stacks")+" "+Grouped(b.stacks)+"  ·  "+BuffBoundary(c,b),
-                    SheetChart::Share,std::clamp(b.percent/100,0.,1.)};
-                out.readouts={{T(c,"column.damage","Damage"),Grouped(b.dealt)},
-                    {T(c,"column.damage_taken","Damage taken"),Grouped(b.taken)},
-                    {T(c,"column.target","Target"),b.target},
-                    {T(c,"column.source","Source"),b.source}};
-                break;
-            }
-            case 5: {
-                const auto& b=intervalAt(i);
-                out={BuffName(c,b.buff_id),ActorLine({},e.BuffActor(b,true),e.BuffActor(b,false)),seconds(b.to-b.from),
-                    Number(b.from)+" – "+seconds(b.to),BuffBoundary(c,b),SheetChart::Interval,ratio(b.from),ratio(b.to),
-                    b.start_unknown,b.end_unknown};
-                break;
-            }
-            case 7: {
-                const auto& r=e.settlements[i];
-                const double max=double(std::max({r.damage.value_or(0),r.observed.value_or(0),std::uint64_t{1}}));
-                out={r.player,T(c,"column.boss","Boss damage")+" "+opt(r.boss),opt(r.damage),opt(r.observed),
-                    T(c,"column.official","Official damage")+"  /  "+T(c,"official.observed","Observed damage"),
-                    SheetChart::Compare,r.damage.value_or(0)/max,r.observed.value_or(0)/max};
-                break;
-            }
-            case 10:
-            case 8: {
-                const auto [build,at]=overview ? e.roster_cards[i] : std::pair{c.buildWindow.Current(),i};
-                const auto& b=e.builds[build];
-                if (b.units.empty()) {
-                    out.title=b.player;
-                    out.note=T(c,"report.no_stats","No unit attributes recorded for this fight");
-                    break;
-                }
-                const auto& unit=b.units[at];
-                const auto when=b.observed_units ? unit.observed_at : b.seconds;
-                out={unit.name.empty()?b.player:unit.name,{},when?seconds(*when):"–",{},
-                    b.observed_units ? T(c,"report.snapshot","First observation") : T(c,"tab.builds","Build snapshots"),
-                    SheetChart::Moment,when?ratio(*when):-1.};
-                if (index==10) {
-                    out.companion=unit.companion;
-                    out.badge=unit.companion ? T(c,"build.companion","Kibo") : T(c,"build.hero","Hero");
-                    const auto portrait=c.icons.Portrait(unit.companion,unit.PortraitId());
-                    out.portrait.assign(portrait.begin(),portrait.end());
-                    out.subtitle=CardOwner(e,b);
-                    if (e.participant_names.size()>1 && (i==first ||
-                            e.builds[e.roster_cards[i-1].first].player_id!=b.player_id)) {
-                        out.partyTitle=out.subtitle;
-                        out.partySelf=!e.local_player_id.empty() && b.player_id==e.local_player_id;
-                        unsigned heroes{},pets{};
-                        for (const auto& [bi,ui]:e.roster_cards) {
-                            const auto& owner=e.builds[bi];
-                            if (owner.player_id==b.player_id) (owner.units[ui].companion ? pets : heroes)++;
-                        }
-                        out.partyCounts=c.text.Format("snapshot.counts","{0} heroes  ·  {1} Kibo",
-                            std::array<std::string_view,2>{std::to_string(heroes),std::to_string(pets)});
-                        const auto actor=std::find_if(e.players.begin(),e.players.end(),[&](const auto& p) {
-                            return p.attributed && p.id==b.player_id;
-                        });
-                        if (actor!=e.players.end())
-                            out.partyScore=Grouped(actor->damage)+"   ·   "+pct(actor->damage);
-                    }
-                    out.note=when ? out.note+"  "+out.value : "";
-                    if (unit.combat) out.note+=(out.note.empty() ? "" : "   ·   ")+hits(unit.combat->hits);
-                    out.chart=SheetChart::Share;
-                    out.value=unit.combat ? Grouped(unit.combat->damage) : "–";
-                    out.secondary=unit.combat ? pct(unit.combat->damage) : "";
-                    out.first=unit.combat ? share(unit.combat->damage) : 0.;
-                } else PopulateUnitCard(c,e,b,unit,out);
-                break;
-            }
-            case 9: {
-                const auto& r=c.compare_results.rows[i];
-                auto a=r.current.value_or(0), b=r.other.value_or(0);
-                const double max=double(std::max({a,b,std::uint64_t{1}}));
-                const auto delta = !r.current || !r.other ? std::string("–") :
-                    a==b ? "0" : a>b ? "+"+Grouped(a-b) : "−"+Grouped(b-a);
-                out={r.name,T(c,"sheet.other","Reference encounter")+" "+opt(r.other),opt(r.current),delta,
-                    opt(r.current)+"   /   "+opt(r.other),SheetChart::Compare,a/max,b/max};
-                break;
-            }
-            }
-            if (out.title.empty()) out.title=T(c,"value.unknown","Unknown");
-        }
+        view.work->sheet.compact != (width < 800) || view.work->sheet.extraWidth!=extra ||
+        view.work->background!=c.icons.art.Appearance() ||
+        (view.work->sheet.UnitSheet() && !c.icons.art.PortraitsPending() &&
+            view.work->portraits!=c.icons.art.PortraitVersion()) ||
+        (view.work->hasImages && !c.icons.art.ImagesPending() &&
+            view.work->imagesLoaded!=c.icons.art.ImageVersion()) ||
+        (view.work->artMask && c.icons.art.Finished(view.work->artMask) &&
+            c.icons.art.Ready(view.work->artMask)!=view.work->artLoaded) ||
+        (index==10 && view.work->sheet.expanded!=c.expandedUnit)) {
+        auto model=BuildPage(c,e,index,overview,first,last,count,width<800,nullptr);
+        model.extraWidth=extra;
         DiscardSheet(c,view);
         view.work = std::make_shared<SheetWork>();
+        view.work->icons=&c.icons;
+        view.work->background=c.icons.art.Appearance();
+        view.work->animated=c.ui->struct_size>=offsetof(CabbirdUiServiceV1,item_pointer) && c.ui->draw_item_primitives;
+        if (c.artCleanup.id) {
+            using Art=damage_stats::ReportArt;
+            auto mask=Art::Bit(Art::Header(index)) | Art::Bit(Art::panorama);
+            if (model.UnitSheet()) for (const auto& row:model.rows)
+                for (const auto& field:row.readouts) mask|=Art::Bit(Art::Stat(field.attribute));
+            view.work->hasImages=model.UnitSheet() || std::any_of(model.rows.begin(),model.rows.end(),[](const auto& row){
+                return !row.illustration.empty() || !row.skill.empty() || !row.buff.empty() ||
+                    std::any_of(row.readouts.begin(),row.readouts.end(),
+                    [](const auto& field){return !field.buff.empty() || !field.skill.empty();});
+            });
+            view.work->imagesLoaded=c.icons.art.ImageVersion();
+            view.work->portraits=c.icons.art.PortraitVersion();
+            view.work->artMask=mask;
+            view.work->artLoaded=c.icons.art.Ready(mask);
+            c.icons.art.Request(mask);
+        }
         view.work->sheet = std::move(model);
         view.pending.store(view.work);
         CabbirdGenerationHandleV1 task{};
@@ -3125,7 +4267,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
         }
     }
     if (view.failed) return false;
-    const auto scale = std::min(1.f,std::max(0.f,width-42.f)/work.sheet.Width());
+    const auto scale = usable/work.sheet.Width();
     if (view.texture.id && c.textures->state) {
         CabbirdTextureStateV1 state{sizeof(state)};
         if (!Succeeded(c.textures->state(c.textures->user,view.texture,&state)) ||
@@ -3135,12 +4277,15 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
             return false;
         }
     }
-    const bool shown = view.texture.id && scale>0 && Succeeded(c.textures->draw(c.textures->user,
-        view.texture,work.sheet.Width()*scale,work.sheet.Height()*scale,0xffffffff));
+    const bool shown = view.texture.id && scale>0 && DrawReportTexture(c,index,
+        view.texture,usable,work.sheet.Height()*scale,0xffffffff);
     if (shown) {
         if (const auto selected = AnimateSheet(c,view,scale)) {
             const auto i=*selected;
-            if (overview) {
+            if (index==10) {
+                if (c.expandedUnit==i) c.expandedUnit.reset();
+                else c.expandedUnit=i;
+            } else if (overview) {
                 c.selectedSection = index==5 ? "tab.timeline" : key;
                 if (index==2 || index==3 || index==4 || index==5 || index==6) {
                     c.focus_target.clear();
@@ -3169,7 +4314,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
                     c.settlement=i;
                     c.official_page=i/kRowsPerPage;
                     c.units_page=0;
-                } else if (index==8 || index==10) {
+                } else if (index==8) {
                     c.selectedSection="tab.builds";
                     c.snapshotHistory=false;
                     c.selectedGear.reset();
@@ -3220,7 +4365,7 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
     } else {
         Text(c,work.sheet.title);
     }
-    if (!continuous && count>perPage) Page(c,view.page,count,std::string("sheet-")+key,perPage);
+    if (count>perPage) Page(c,view.page,count,std::string("sheet-")+key,perPage);
     if (overview) view.overviewPage=view.page;
     if (!overview && index!=7 && index!=8) {
         if (count>perPage) c.ui->same_line(c.ui->user,0,-1);
@@ -3236,20 +4381,17 @@ bool ReportSection(Context& c, const damage_stats::Encounter& e, unsigned index,
 // independent of each drill-down's player, time-range and target filters.
 void OverviewSections(Context& c, const damage_stats::Encounter& e) {
     if (c.textures && c.scheduler) {
-        if (!e.notices.empty() && c.orderedLog.empty()) {
-            c.orderedLog.reserve(e.timeline.size()+e.notices.size());
-            auto notice=e.notices.begin();
-            for (const auto& event:e.timeline) {
-                while (notice!=e.notices.end() && damage_stats::Timeline::Earlier(*notice,event))
-                    c.orderedLog.push_back(&*notice++);
-                c.orderedLog.push_back(&event);
-            }
-            while (notice!=e.notices.end()) c.orderedLog.push_back(&*notice++);
-        }
         Builds(c,e,true);
+        if (c.overviewDetails ? Button(c,"report.less","Collapse details") :
+                                Button(c,"report.more","Show all details"))
+            c.overviewDetails=!c.overviewDetails;
+        if (!c.overviewDetails) {
+            if (c.history.size()>=2) Comparison(c,e);
+            return;
+        }
+        MergeNotices(e,c.orderedLog);
         OverviewTimeline(c,e);
-        if (e.buffs.empty()) Text(c,T(c,"report.no_effects","No status effects recorded for this fight"));
-        for (unsigned i : {4U,5U,0U,1U,2U,3U,6U,7U}) ReportSection(c,e,i,true);
+        for (unsigned i : kOverviewPages) ReportSection(c,e,i,true);
         if (std::none_of(c.sheets.begin(),c.sheets.begin()+9,[](const auto& view){return view.failed;})) {
             if (c.history.size() >= 2) Comparison(c,e);
             return;
@@ -3300,7 +4442,7 @@ void OverviewSections(Context& c, const damage_stats::Encounter& e) {
         {"column.player","Player"},{"column.source","Source"},{"column.action","Action"},
         {"actions.executions","Executions"},{"column.hits","Hits"},{"column.damage","Damage"}},[&](std::size_t i) {
         const auto& row=e.actions[i];
-        Cell(c,row.player_name); Cell(c,row.source); Cell(c,row.skill.empty()?row.skill_id:row.skill);
+        Cell(c,row.player_name); Cell(c,row.source); Cell(c,row.skill.empty()?T(c,"value.unknown","Unknown"):row.skill);
         Cell(c,ExecutionCount(c,row)); Cell(c,std::to_string(row.hits));
         ShareCell(c,std::to_string(row.damage),e.damage?double(row.damage)/e.damage:0,0xffdc60ba);
     });
@@ -3332,8 +4474,27 @@ void SavePaths(Context& c) {
         c.recordFolder = PathText(c.history_folder.data());
     }
     c.save.Queue(Json{{"path", c.path.data()}, {"destination", c.destination.data()}, {"recorder", c.recorder},
-                      {"history_folder", c.history_folder.data()}, {"live", c.enabled.load()},
+                      {"history_folder", c.history_folder.data()}, {"image_folder",c.imageFolder}, {"film",c.filmPath},
+                      {"scene_slot",c.stream.selected},{"scene_shuffle",c.stream.shuffle},
+                      {"movie_height",c.stream.heightLimit.load()},{"movie_fps",c.stream.fpsLimit.load()},
+                      {"essence_still",c.essenceStill},
+                      {"glass_material",c.glassControl.material},{"glass_transparency",c.glassControl.transparency},
+                      {"glass_blur",c.glassControl.blur},{"glass_focus",c.glassControl.focus},
+                      {"glass_cards",c.glassControl.cards},
+                      {"essence_films",c.essenceFilms}, {"image_width",c.imageWidth},
+                      {"background",c.icons.art.Selected() ? c.icons.art.Selected()->Key() : ""},
+                      {"ambient",c.icons.art.ambient.load()}, {"shuffle",c.shufflePerFight},
+                      {"live", c.enabled.load()}, {"language", c.language},
                       {"overlay", c.overlay != 0}, {"x", c.x}, {"y", c.y}, {"zoom", c.zoom}}.dump());
+}
+
+void ApplyFolderChoice(Context& c) {
+    {
+        std::scoped_lock lock(c.mutex);
+        if (c.pickedFolder.empty()) return;
+        c.imageFolder=std::exchange(c.pickedFolder,{});
+    }
+    SavePaths(c);
 }
 
 void CABBIRD_CALL WriteFights(void* raw, CabbirdGenerationHandleV1) noexcept {
@@ -3363,8 +4524,18 @@ void CABBIRD_CALL WriteFights(void* raw, CabbirdGenerationHandleV1) noexcept {
                         while (c.savedReports.size() > 32) c.savedReports.erase(c.savedReports.begin());
                     }
                     c.refreshHistory = true;
-                    if (c.core && c.core->log)
+                    if (c.core && c.core->log) {
                         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView("DamageStats: live encounter saved"));
+                        for (const auto& unit:recording.units) {
+                            if (!unit.pet.identified || unit.actor.player!=recording.local_player_id) continue;
+                            const auto form=unit.pet.special.value_or(-1);
+                            if (!form) continue;
+                            char info[128]{};
+                            std::snprintf(info,sizeof(info),"DamageStats Kibo config=%d form=%d color=%u material=%u",
+                                          unit.config,form,unit.pet.colors.alternate,unit.pet.colors.material);
+                            c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,StringView(info));
+                        }
+                    }
                 }
             }
         }
@@ -3438,6 +4609,131 @@ void CABBIRD_CALL Cleanup(void* raw, CabbirdGenerationHandleV1) noexcept {
     } catch (...) { Log(c, "DamageStats: could not prune expired recordings"); }
 }
 
+void SetGameLanguage(Context& c,std::string tag) {
+    for (auto& ch:tag) {
+        if (ch=='_') ch='-';
+        if (ch>='A' && ch<='Z') ch=static_cast<char>(ch+'a'-'A');
+    }
+    if (tag=="ja" || tag=="jajp" || tag.starts_with("ja-") || tag=="jp" || tag=="japanese") c.gameJapanese=true;
+    else if (tag=="zh" || tag=="zhcn" || tag=="zhhans" || tag.starts_with("zh-") || tag=="cn" || tag=="chinese") c.gameJapanese=false;
+}
+
+CabbirdStatusV1 CABBIRD_CALL ReadGameInfo(void* raw,const CabbirdIl2CppApiV1* api) noexcept {
+    auto& c=*static_cast<Context*>(raw);
+    try {
+        using namespace cabbird::plugins::automation;
+        if (!ApiAvailable(api)) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        const Runtime runtime(*api);
+        try { SetGameLanguage(c,c.live.Language(runtime)); }
+        catch (const std::exception&) { /* Account lookup is independent of localization. */ }
+        c.accountHero.store(c.live.Protagonist(runtime));
+        return Ok();
+    } catch (...) { return Status(CABBIRD_STATUS_V1_UNAVAILABLE); }
+}
+
+CabbirdStatusV1 CABBIRD_CALL ReadReportArt(void* raw,const CabbirdIl2CppApiV2* api) noexcept {
+    auto& c=*static_cast<Context*>(raw);
+    if (!api) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+    auto& art=c.icons.art;
+    // Advance independent asynchronous requests on Game, not threads.
+    // Never spin on a readback or start another step after the frame slice.
+    const auto until=std::chrono::steady_clock::now()+std::chrono::microseconds(1800);
+    // Completed GPU requests live for one frame. Drain those first; a slow
+    // frame can defer new loads, never the outstanding pixel reads.
+    const auto start=c.artTurn;
+    const bool cooling=std::chrono::steady_clock::now()<c.nextArt;
+    std::array<unsigned,damage_stats::ReportArt::lanes> order{};
+    unsigned count{};
+    for (bool readback:{true,false}) {
+        if (cooling && !readback) break;
+        for (unsigned i=0;i<art.lanes;++i) {
+            const auto lane=(start+i)%art.lanes;
+            if (c.artStreams[lane].Readback()==readback) order[count++]=lane;
+        }
+    }
+    for (unsigned step=0;step<count && std::chrono::steady_clock::now()<until;++step) {
+        const unsigned lane=order[step];
+        c.artTurn=(lane+1)%art.lanes;
+        const auto path=art.Next(lane);
+        if (path.empty()) continue;
+        auto& stream=c.artStreams[lane];
+        try {
+            cabbird::plugins::native::Runtime runtime(*api,&c.artMetadata);
+            const bool wide=art.ReadingScene(lane) || path.starts_with("UI/Texture/MainCity/") || path.starts_with("UI/Texture/KiboArea/");
+            auto& reader=wide ? stream.wide :
+                path.starts_with("UI/Texture/") ? stream.card : stream.emblem;
+            bool received{},transparent{};
+            unsigned width{},height{};
+            if (!reader.ReadOnce(runtime,path,std::chrono::steady_clock::now(),
+                [&](const auto& image,float aspect){
+                    width=image.width;
+                    height=image.height;
+                    received=art.Publish(image,aspect,lane);
+                    transparent=!received;
+                    return true;
+                })) continue;
+            if (!received || path.starts_with("UI/Texture/") || path.starts_with("UI/Icon/Hero") ||
+                path.starts_with("UI/Icon/Pet/")) {
+                char info[192]{};
+                if (received) std::snprintf(info,sizeof(info),"DamageStats art %.112s: loaded %ux%u",path.data(),width,height);
+                else std::snprintf(info,sizeof(info),"DamageStats art %.112s: %s",path.data(),
+                    transparent ? "transparent" : reader.LastFailure());
+                if (c.core && c.core->log) c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,StringView(info));
+            }
+        } catch (const std::exception& ex) {
+            char detail[320]{};
+            std::snprintf(detail,sizeof(detail),"DamageStats: %.112s: %.180s",path.data(),ex.what());
+            Log(c,detail);
+        } catch (...) { Log(c,"DamageStats: game sprite unavailable"); }
+        art.Complete(lane);
+    }
+    if (!art.Pending() && c.core && c.core->log) {
+        using Art=damage_stats::ReportArt;
+        char info[144]{};
+        std::snprintf(info,sizeof(info),"DamageStats game artwork: team=%d panorama=%d sky=%d sprites=%d cardLayers=%u icons=%u",
+            art.Get(Art::Header(10))!=nullptr,art.Get(Art::panorama)!=nullptr,!c.icons.Sky().empty(),std::popcount(art.Ready(~0u)),
+            art.CardsReady(),art.ImageVersion()-art.CardsReady());
+        c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,StringView(info));
+    }
+    return Ok();
+}
+
+CabbirdStatusV1 CABBIRD_CALL UpdateReportMovie(void* raw,const CabbirdIl2CppApiV2* api) noexcept {
+    auto& c=*static_cast<Context*>(raw);
+    if (!api) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+    try {
+        cabbird::plugins::native::Runtime runtime(*api,&c.artMetadata);
+        if (c.live.stats.world || c.accountHero.load().player) c.movie.Tick(runtime,c.stream);
+        else c.movie.Stop(runtime,c.stream);
+        if (auto detail=c.movie.TakeDetail(); !detail.empty() && c.core && c.core->log) {
+            auto text="DamageStats movie "+std::to_string(c.stream.Requested().slot)+": "+detail;
+            c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,StringView(text));
+        }
+        return Ok();
+    } catch (const std::exception& ex) {
+        char detail[260]{};
+        std::snprintf(detail,sizeof(detail),"DamageStats movie %u: %.190s",c.stream.Requested().slot,ex.what());
+        Log(c,detail);
+    } catch (...) { Log(c,"DamageStats movie: unavailable"); }
+    return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+}
+
+CabbirdStatusV1 CABBIRD_CALL CleanupReportArt(void* raw) noexcept {
+    auto& c=*static_cast<Context*>(raw);
+    if (!c.movie.Pending() &&
+        std::none_of(c.artStreams.begin(),c.artStreams.end(),[](const auto& a){return a.Pending();})) return Ok();
+    return c.artRuntime->with_runtime_v2(c.artRuntime->user,[](void* data,const CabbirdIl2CppApiV2* api) noexcept {
+        try {
+            if (!api) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+            auto& context=*static_cast<Context*>(data);
+            cabbird::plugins::native::Runtime runtime(*api,&context.artMetadata);
+            context.movie.Stop(runtime,context.stream);
+            for (auto& stream:context.artStreams) stream.Stop(runtime);
+            return Ok();
+        } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
+    },raw);
+}
+
 void CABBIRD_CALL Update(void* raw, double) noexcept {
     auto& c = *static_cast<Context*>(raw);
     if (c.stopping.load()) return;
@@ -3461,6 +4757,30 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             if (clear) c.ranking.store(nullptr);
             c.unavailable = false;
             c.nextSampleAttempt = {};
+        }
+        if (c.artCleanup.id && (c.movie.Pending() || c.stream.Needed()))
+            c.artRuntime->with_runtime_v2(c.artRuntime->user,UpdateReportMovie,&c);
+        if (c.artCleanup.id && c.icons.art.Pending() &&
+            (now>=c.nextArt || std::any_of(c.artStreams.begin(),c.artStreams.end(),[](const auto& s){return s.Readback();})) &&
+            (c.live.stats.world || c.accountHero.load().player)) {
+            // A costly readback yields the next frames to combat.
+            const auto started=std::chrono::steady_clock::now();
+            c.artRuntime->with_runtime_v2(c.artRuntime->user,ReadReportArt,&c);
+            const auto finished=std::chrono::steady_clock::now();
+            if (finished-started>=std::chrono::milliseconds(6)) {
+                c.nextArt=finished+std::chrono::milliseconds(100);
+                if (c.core && c.core->log) {
+                    char msg[96]{};
+                    std::snprintf(msg,sizeof(msg),"DamageStats artwork step %.1f ms",
+                                  std::chrono::duration<double,std::milli>(finished-started).count());
+                    c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,StringView(msg));
+                }
+            }
+        }
+        if (now>=c.nextGameInfo && c.il2cpp && c.il2cpp->with_runtime) {
+            c.nextGameInfo=now+std::chrono::seconds(1);
+            if (!Succeeded(c.il2cpp->with_runtime(c.il2cpp->user,ReadGameInfo,&c)))
+                c.accountHero.store({});
         }
         if (!c.enabled || now < c.nextSampleAttempt) return;
         if (!c.entities || !c.il2cpp || !c.il2cpp->with_runtime) {
@@ -3579,10 +4899,34 @@ void ResolveFightReport(Context& c) {
     c.openReport = true;
 }
 
+bool MeterEmblem(Context& c,float x,float y,float size) {
+    const auto* textures=c.textures;
+    if (!textures || !textures->draw_overlay) return false;
+    if (!c.meterIcon.id) {
+        using Art=damage_stats::ReportArt;
+        const auto* image=c.icons.art.Get(Art::journey);
+        if (!image) {
+            if (c.artCleanup.id && !c.icons.art.Finished(Art::Bit(Art::journey)))
+                c.icons.art.Request(Art::Bit(Art::journey));
+            return false;
+        }
+        auto rgba=image->pixels;
+        for (auto& pixel:rgba) pixel=(pixel&0xff00ff00u)|((pixel>>16)&255u)|((pixel&255u)<<16);
+        CabbirdTextureRequestV1 request{sizeof(request)};
+        request.format=CABBIRD_TEXTURE_FORMAT_V1_RGBA8;
+        request.width=image->width;
+        request.height=image->height;
+        request.encoded_bytes={reinterpret_cast<const std::uint8_t*>(rgba.data()),rgba.size()*4};
+        if (!Succeeded(textures->request(textures->user,&request,&c.meterIcon))) return false;
+    }
+    return Succeeded(textures->draw_overlay(textures->user,c.meterIcon,x,y,size,size,0xffffffff));
+}
+
 void LiveOverlay(Context& c) {
     if (!c.enabled || !c.overlay) return;
     const auto history = c.ranking.load();
-    const auto* fight = history && !history->empty() ? history->back().get() : nullptr;
+    const auto* latest = history && !history->empty() ? history->back().get() : nullptr;
+    const auto* fight = latest && latest->VisibleOnMeter(std::chrono::steady_clock::now()) ? latest : nullptr;
     const auto& ui = *c.ui;
     if (!ui.overlay_viewport_size || !ui.overlay_rect_filled || !ui.overlay_text || !ui.overlay_measure_text) return;
     float width{}, height{};
@@ -3626,11 +4970,14 @@ void LiveOverlay(Context& c) {
         rect(0, 1, 380, h, 0x33231e14, 18);
         rect(0, 0, 380, h, 0xf1fbf9f7, 18);
     }
-    rect(13, 7, 21, 21, 0xffec7908, 6);
-    constexpr float bars[]{5,10,7,13};
-    for (int n = 0; n < 4; ++n)
-        rect(16.5f + n * 4, 24 - bars[n], 2.5f, bars[n], 0xffffffff, 1.2f);
-    label(40, 8, T(c, "live.title", "Damage meter"), 17, ink);
+    const bool emblem=c.icons.art.Get(damage_stats::ReportArt::journey) || (fight && fight->lineup.front().config);
+    if (emblem) rect(10, 4, 27, 27, 0xff78421b, 13.5f);
+    if (!MeterEmblem(c,x+scale*12,y+scale*6,scale*23) && fight) {
+        const auto& lead=fight->lineup.front();
+        if (lead.config) c.icons.Draw(c.textures,lead.kind==damage_stats::SourceKind::Pet?"kibo":"hero",
+            std::to_string(lead.config),24*scale,x+scale*11.5f,y+scale*5.5f,true,lead.form,lead.colors);
+    }
+    label(emblem?40.f:16.f, 8, T(c, "live.title", "Damage meter"), 17, ink);
     if (fight) label(285, 10, fight->number ? "#" + std::to_string(fight->number) :
         T(c, "live.last", "Last fight"), 14, accent, true);
     CabbirdInputSnapshotV1 input{sizeof(input)};
@@ -3649,7 +4996,7 @@ void LiveOverlay(Context& c) {
         if (c.core && c.core->log) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
             StringView("DamageStats: report requested from meter"));
         c.fightNumber = 0;
-        OpenFightReport(c, fight);
+        OpenFightReport(c, latest);
     }
     c.mouseDown = down;
     rect(295, 4, 75, 26, hover ? 0xffe17002 : 0xffffeedd, 13);
@@ -3664,7 +5011,7 @@ void LiveOverlay(Context& c) {
     label(134, 38, T(c, "live.dps", "Total DPS"), 12, muted);
     label(250, 38, T(c, "live.total", "Total damage"), 12, muted);
     label(18, 55, Duration(fight ? fight->seconds : 0), 18, colors[3]);
-    label(134, 55, fight ? MeterRate(fight->total, fight->seconds) : "-", 18, colors[1], false, 98);
+    label(134, 55, fight ? MeterRate(fight->total, fight->seconds) : "0", 18, colors[1], false, 98);
     label(250, 55, fight ? Whole(fight->total) : "0", 18, accent, false, 114);
     label(16, 92, T(c, "column.player", "Player"), 13, muted);
     label(151, 92, T(c, "live.hero", "Hero DPS"), 13, muted, true);
@@ -3685,20 +5032,43 @@ void LiveOverlay(Context& c) {
         }
         if (recent==&row && row.local && count>1) rect(13,top+5,3,15,0xff438b0b,1);
         label(20, top + 4, PlayerLabel(c, *fight, row), 14, ink, false, 62);
-        const bool split = row.hero + row.pet == row.total;
+        const bool split = row.hero>0 || row.pet>0 || row.total==0;
         label(151, top + 4, split ? MeterRate(row.hero, fight->seconds) : "-", 14, ink, true, 64);
         label(226, top + 4, split ? MeterRate(row.pet, fight->seconds) : "-", 14, ink, true, 69);
         label(298, top + 4, Whole(row.total), 14, ink, true, 66);
         label(364, top + 4, Number(100.0 * row.total / fight->total), 14, colors[i], true, 60);
     }
     if (hasRecent) {
-        auto skill = CatalogLabel(c, "skill", std::to_string(recent->latestSkill));
-        float w{}, heightPx{};
-        ui.overlay_measure_text(ui.user, StringView(skill), 13 * scale, &w, &heightPx);
-        if (w > 257 * scale) skill = std::to_string(recent->latestSkill);
+        const auto id=std::to_string(recent->latestSkill);
+        auto skill=CatalogLabel(c,"skill",id);
+        c.icons.Draw(c.textures,"skill",id,20*scale,x+79*scale,y+(h-27)*scale,true);
         label(16, h - 24, T(c, "live.recent", "Last skill"), 13, muted);
-        label(364, h - 24, skill, 13, colors[1], true);
+        label(364, h - 24, skill, 13, colors[1], true, 257);
     }
+}
+
+// Keep the raw hit keys in the meter; combine only the display rows, by
+// player, actor, skill family and target (including same-named targets).
+std::map<damage_stats::LiveSource,damage_stats::LiveDetail> LiveDetails(
+        const Context& c,const damage_stats::LiveRow& player) {
+    std::map<damage_stats::LiveSource,damage_stats::LiveDetail> rows;
+    const auto& names=c.Names();
+    const auto groups=names.find("skill_groups");
+    for (const auto& [raw,hit]:player.sources) {
+        auto key=raw;
+        if (groups!=names.end()) {
+            const auto it=groups->find(std::to_string(key.skill));
+            if (it!=groups->end()) {
+                const auto& id=it->get_ref<const std::string&>();
+                std::from_chars(id.data(),id.data()+id.size(),key.skill);
+            }
+        }
+        auto& total=rows[key];
+        total.damage+=hit.damage;
+        total.hits+=hit.hits;
+        total.target=damage_stats::GameName(names,"enemy",hit.target);
+    }
+    return rows;
 }
 
 void CABBIRD_CALL PaintLiveBoard(void* raw,CabbirdGenerationHandleV1) noexcept {
@@ -3708,6 +5078,7 @@ void CABBIRD_CALL PaintLiveBoard(void* raw,CabbirdGenerationHandleV1) noexcept {
     try {
         const auto& f=*job->fight;
         auto& e=job->encounter;
+        e.map_id=std::to_string(f.map);
         e.duration=f.seconds;
         if(f.seconds>0)e.seconds=f.seconds;
         e.damage=static_cast<std::uint64_t>(std::round(f.total));
@@ -3723,7 +5094,7 @@ void CABBIRD_CALL PaintLiveBoard(void* raw,CabbirdGenerationHandleV1) noexcept {
             player.damage=static_cast<std::uint64_t>(std::round(row.total));
             player.hits=row.hits;
             e.hits+=row.hits;
-            for(const auto& [key,d]:row.sources){
+            for(const auto& [key,d]:LiveDetails(c,row)){
                 const auto skill=key.skill;
                 auto& detail=e.details.emplace_back();
                 detail.player=player.id;
@@ -3731,13 +5102,13 @@ void CABBIRD_CALL PaintLiveBoard(void* raw,CabbirdGenerationHandleV1) noexcept {
                 if (key.kind == damage_stats::SourceKind::Hero) detail.actor_kind="hero";
                 if (key.kind == damage_stats::SourceKind::Pet) detail.actor_kind="pet";
                 detail.attributed=true;
-                detail.source=key.actor;
+                detail.source=damage_stats::GameName(c.Names(),detail.actor_kind,key.actor);
                 detail.target=d.target;
                 detail.damage=static_cast<std::uint64_t>(std::round(d.damage));
                 detail.hits=d.hits;
                 if (skill > 0) {
                     detail.skill_id=std::to_string(skill);
-                    detail.skill=CatalogLabel(c,"skill",detail.skill_id,false);
+                    detail.skill=CatalogLabel(c,"skill",detail.skill_id);
                 }
             }
         }
@@ -3745,8 +5116,13 @@ void CABBIRD_CALL PaintLiveBoard(void* raw,CabbirdGenerationHandleV1) noexcept {
         if (const auto* self=LocalRow(f)) e.local_player_id=std::to_string(self->player);
         LabelParty(c,e);
         damage_stats::HistoryLabel meta;
+        if (f.map>0) meta.map=damage_stats::MapLabel(c.Names(),e.map_id);
         if(f.number)meta.date="#"+std::to_string(f.number);
-        job->png=damage_stats::OverviewPng(e,meta,c.labels,c.icons,&f,&job->composition,job->compact);
+        job->background=c.icons.art.Appearance();
+        job->pictures=c.icons.art.ImageVersion();
+        job->artwork=c.icons.art.Ready(damage_stats::ReportArt::OverviewMask(e.map_id));
+        job->png=damage_stats::OverviewPng(e,meta,c.labels,c.icons,&f,&job->composition,
+            job->compact,1.f,job->background.PlayerStyle());
     } catch (...) {Log(c,"DamageStats: live overview failed");}
     job->ready.store(true);
 }
@@ -3762,6 +5138,10 @@ bool DrawLiveBoard(Context& c,const std::shared_ptr<const damage_stats::Fight>& 
     if(c.ui->get_window_size)c.ui->get_window_size(c.ui->user,&width,&height);
     const bool compact=width<760;
     const auto now=std::chrono::steady_clock::now();
+    if (c.artCleanup.id) {
+        const auto mask=damage_stats::ReportArt::OverviewMask(std::to_string(fight->map));
+        if (!c.icons.art.Finished(mask)) c.icons.art.Request(mask);
+    }
     if(c.nextLive && c.nextLive->ready.load()){
         auto& next=*c.nextLive;
         if(next.fight->started!=fight->started || (!next.texture.id && next.png.empty()))ReleaseBoard(c,c.nextLive);
@@ -3786,7 +5166,10 @@ bool DrawLiveBoard(Context& c,const std::shared_ptr<const damage_stats::Fight>& 
     }
     const bool same=c.liveBoard && c.liveBoard->fight->started==fight->started;
     const bool resized=same && c.liveBoard->compact!=compact;
-    if(!c.nextLive && (resized || ((!same || c.liveBoard->fight!=fight) && now>=c.nextBoard))){
+    const bool newArt=same && c.artCleanup.id && !c.icons.art.PortraitsPending() &&
+        (c.liveBoard->background!=c.icons.art.Appearance() || c.liveBoard->pictures!=c.icons.art.ImageVersion() ||
+         c.liveBoard->artwork!=c.icons.art.Ready(damage_stats::ReportArt::OverviewMask(c.liveBoard->encounter.map_id)));
+    if(!c.nextLive && (resized || ((!same || c.liveBoard->fight!=fight || newArt) && now>=c.nextBoard))){
         c.nextBoard=now+std::chrono::milliseconds(800);
         c.nextLive=std::make_shared<LiveBoard>();
         c.nextLive->compact=compact;
@@ -3800,6 +5183,25 @@ bool DrawLiveBoard(Context& c,const std::shared_ptr<const damage_stats::Fight>& 
     }
     return same && DisplayBoard(c,c.liveBoard->encounter,c.liveBoard->texture,width,c.liveStart,
                                 c.liveBoard->composition,c.liveSkill,c.liveBoard->compact);
+}
+
+// Hash the encounter once rather than rolling on every tab, layout
+// invalidation or export frame. The resulting choice stays in this group.
+void SelectForFight(Context& c,std::size_t seed) {
+    auto& art=c.icons.art;
+    const auto* choice=art.Selected();
+    if (!c.shufflePerFight || !choice) return;
+    const auto group=art.Group(choice->group);
+    // Whiten timestamps whose low bits are multiples of the timer resolution.
+    seed^=seed>>30;
+    seed*=0xbf58476d1ce4e5b9ull;
+    seed^=seed>>27;
+    seed*=0x94d049bb133111ebull;
+    const auto* next=&group[(seed^(seed>>31))%group.size()];
+    if (choice!=next) {
+        std::scoped_lock lock(c.mutex);
+        if (!c.exporting) art.Select(next);
+    }
 }
 
 void DrawMeter(Context& c) {
@@ -3835,6 +5237,7 @@ void DrawMeter(Context& c) {
         c.ui->same_line(c.ui->user, 0, -1);
         if (Button(c, "report.open", "Full report")) OpenFightReport(c, fight);
     }
+    if (fight && c.shufflePerFight) SelectForFight(c,fight->started);
     const bool chart = fight && DrawLiveBoard(c, (*history)[index]);
     // While a new texture is pending, show its predecessor's numbers alongside it.
     if (chart) fight = c.liveBoard->fight.get();
@@ -3871,10 +5274,16 @@ void DrawMeter(Context& c) {
     if (!Table(c, "live-damage", 5)) return;
     Header(c, {{"column.source", "Source"}, {"column.action", "Action"}, {"column.target", "Target"},
                {"column.damage", "Damage"}, {"column.hits", "Hits"}});
-    for (const auto& [key, detail] : player.sources) {
+    for (const auto& [key, detail] : LiveDetails(c,player)) {
         c.ui->table_next_row(c.ui->user);
-        Cell(c, key.actor); Cell(c, CatalogLabel(c, "skill", std::to_string(key.skill)));
-        Cell(c, detail.target.empty() ? "-" : detail.target); Cell(c, Whole(detail.damage)); Cell(c, std::to_string(detail.hits));
+        const auto kind=key.kind==damage_stats::SourceKind::Pet ? "pet" :
+            key.kind==damage_stats::SourceKind::Hero ? "hero" : "";
+        Cell(c,damage_stats::GameName(c.Names(),kind,key.actor));
+        c.ui->table_next_column(c.ui->user);
+        const auto skill=std::to_string(key.skill);
+        if (c.icons.Draw(c.textures,"skill",skill,22)) c.ui->same_line(c.ui->user,0,4);
+        Text(c,CatalogLabel(c,"skill",skill));
+        Cell(c,detail.target.empty() ? "-" : detail.target); Cell(c, Whole(detail.damage)); Cell(c, std::to_string(detail.hits));
     }
     c.ui->end_table(c.ui->user);
 }
@@ -3925,7 +5334,8 @@ void DrawHistory(Context& c, bool busy) {
         c.history_page = 0;
         for (std::size_t i = 0; i < entries.size(); ++i) {
             const auto& item = c.disk_history->labels.at(i);
-            const auto key = item.date + " " + item.map + " " + item.players + " " + PathUtf8(entries[i].filename());
+            const auto key = item.date + " " + item.map + " " + damage_stats::MapLabel(c.Names(),item.map) +
+                " " + item.players + " " + PathUtf8(entries[i].filename());
             if (!c.historyQuery[0] || c.ui->filter_match(c.ui->user, StringView(c.historyQuery.data()), StringView(key)))
                 c.matches.push_back(i);
         }
@@ -3935,7 +5345,7 @@ void DrawHistory(Context& c, bool busy) {
         if (item == entries.end()) c.pendingRemoval.clear();
         else {
             const auto& info = c.disk_history->labels.at(item - entries.begin());
-            Text(c, c.text.Format("history.remove_question","Delete the recording from {0} ({1})?",
+            Text(c, c.Format("history.remove_question","Delete the recording from {0} ({1})?",
                 std::array<std::string_view,2>{info.date,info.players}));
             if (Button(c,"history.cancel","Cancel")) c.pendingRemoval.clear();
             c.ui->same_line(c.ui->user,0,8);
@@ -3958,7 +5368,7 @@ void DrawHistory(Context& c, bool busy) {
         const auto& info = c.disk_history->labels.at(i);
         c.ui->table_next_row(c.ui->user);
         Cell(c, info.date.empty() ? PathUtf8(file.filename()) : info.date);
-        Cell(c, info.map.empty() ? "-" : info.map);
+        Cell(c, info.map.empty() ? "-" : damage_stats::MapLabel(c.Names(),info.map));
         Cell(c, info.damage ? Grouped(*info.damage) : "-");
         Cell(c, info.interrupted || (info.partial && !info.local_observation)
             ? info.players + "  " + T(c, "warning.partial", "Incomplete encounter") : info.players);
@@ -4001,9 +5411,661 @@ void RemoveExpiredDocuments(Context& c, const std::vector<std::filesystem::path>
         static_cast<std::size_t>(comparison - c.history.begin());
 }
 
+void ApplyGameLanguage(Context& c) {
+    const bool requested=c.UseJapanese();
+    if (requested==c.japanese || (requested ? c.japaneseNames : c.names).empty()) return;
+    // Render is the sole writer of the active labels. Worker jobs that
+    // consume them must finish before old textures and sections are retired.
+    if (c.painting || (c.nextLive && !c.nextLive->ready)) return;
+    {
+        std::scoped_lock lock(c.mutex);
+        if (c.importing || c.exporting) return;
+    }
+    ReleaseBoard(c,c.nextLive);
+    ReleaseBoard(c,c.liveBoard);
+    ResetSelection(c);
+    c.japanese=requested;
+    c.labels=ReportText(c);
+    c.live.selfLabel=T(c,"live.self","You");
+    c.refreshMatches=true;
+}
+
+// Current physical mode, not DPI-virtualized desktop coordinates, the width
+// of the report window, or the largest mode advertised by a GPU driver.
+unsigned DisplayPixels(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize=sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize=sizeof(mode);
+    if (GetMonitorInfoW(monitor,&info) && EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode))
+        return mode.dmPelsWidth;
+    return 0;
+}
+
+void RefreshDisplay(Context& c) {
+    const auto now=std::chrono::steady_clock::now();
+    if (now<c.nextDisplayCheck) return;
+    c.nextDisplayCheck=now+std::chrono::seconds(1);
+    const auto window=GetForegroundWindow();
+    DWORD owner{};
+    GetWindowThreadProcessId(window,&owner);
+    if (owner!=GetCurrentProcessId() && c.outputDisplay) return;
+    const auto monitor=MonitorFromWindow(owner==GetCurrentProcessId()?window:nullptr,MONITOR_DEFAULTTOPRIMARY);
+    // A mode switch can keep the same HMONITOR even with the menu closed.
+    if (auto width=DisplayPixels(monitor)) c.nativeWidth=width;
+    else if (c.ui->overlay_viewport_size) {
+        float w{},h{};
+        c.ui->overlay_viewport_size(c.ui->user,&w,&h);
+        if (w>=1) c.nativeWidth=unsigned(w);
+    }
+    c.outputDisplay=monitor;
+}
+
+std::string PrecisionName(Context& c,unsigned width) {
+    const auto number=std::to_string(width?width:c.nativeWidth);
+    const std::array<std::string_view,1> pixels{number};
+    switch (width) {
+    case 0: return c.Format("report.original","Native {0} px",pixels);
+    case 7680: return c.Format("report.8k","8K {0} px",pixels);
+    case 6144: return c.Format("report.6k","6K {0} px",pixels);
+    case 5120: return c.Format("report.5k","5K {0} px",pixels);
+    case 3840: return c.Format("report.uhd","4K {0} px",pixels);
+    case 2560: return c.Format("report.qhd","2K {0} px",pixels);
+    case 1920: return c.Format("report.hd","HD {0} px",pixels);
+    case 1280: return c.Format("report.share","Share {0} px",pixels);
+    default: return c.Format("report.small","Small {0} px",pixels);
+    }
+}
+
+void OpenMotionMenu(Context& c,const damage_stats::Encounter& e) {
+    c.quickMenu=c.precisionMenu=false;
+    c.motionMenu=true;
+    c.motion={};
+    if (c.activeTab=="tab.overview") return;
+    if (c.activeTab=="tab.timeline" && ClipRange(c,e,kLaneClip).count) {
+        c.motion.section=kLaneClip;
+        c.motion.team=c.formation ? c.formation-1 : 0;
+        c.motion.page=static_cast<std::size_t>(std::max(0.,c.timeline_from)/kClipSeconds);
+        return;
+    }
+    for (unsigned i=0;i<c.sheets.size();++i) {
+        const auto& view=c.sheets[i];
+        if (!view.presented || !view.work) continue;
+        const auto range=ClipRange(c,e,i);
+        if (range.count) {
+            c.motion.section=i;
+            c.motion.page=view.work->sheet.offset/range.step;
+            return;
+        }
+    }
+}
+
+bool MotionPanel(Context& c,const damage_stats::Encounter& e,bool enabled,const auto& option) {
+    auto& choice=c.motion;
+    float width=1140,height{};
+    if (c.ui->get_window_size) c.ui->get_window_size(c.ui->user,&width,&height);
+    const unsigned columns=width>=1040 ? 5 : width>=680 ? 3 : 2;
+    if (c.ui->separator) c.ui->separator(c.ui->user);
+    const std::array names{
+        T(c,"tab.players","Players"),T(c,"tab.details","Damage details"),T(c,"motion.entries","Timeline entries"),
+        T(c,"tab.actions","Actions"),T(c,"tab.buffs","Buff coverage"),T(c,"timeline.ranges","Buff intervals"),
+        T(c,"tab.log","Event log"),T(c,"tab.official","Official totals"),T(c,"tab.builds","Build snapshots"),
+        T(c,"tab.compare","Comparison"),T(c,"snapshot.roster","Full roster"),T(c,"report.title","Combat report"),
+        T(c,"tab.timeline","Timeline")};
+    unsigned n=0;
+    for (unsigned id:{kBoardClip,10u,kLaneClip,8u,9u,0u,1u,3u,4u,5u,2u,6u,7u}) {
+        const bool available=ClipRange(c,e,id).count!=0;
+        if (!available && (id!=9 || c.history.size()<2)) continue;
+        if (n++%columns) c.ui->same_line(c.ui->user,0,-1);
+        if (option(names[id]+"###clip-"+std::to_string(id),choice.section==id,enabled)) {
+            choice={id};
+            if (!available && id==9) c.selectedSection="tab.compare";
+        }
+    }
+    const auto range=ClipRange(c,e,choice.section);
+    if (!range.count) return false;
+    const auto pages=1+(range.count-1)/range.step;
+    choice.page=std::min(choice.page,pages-1);
+    if (choice.section==kLaneClip) {
+        choice.team=std::min(choice.team,e.formations.size()-1);
+        if (e.formations.size()>1) {
+            for (std::size_t i=0;i<e.formations.size();++i) {
+                if (i && i%3) c.ui->same_line(c.ui->user,0,-1);
+                const auto& team=e.formations[i];
+                const auto tag=team.name.empty() || team.name==team.player_id
+                    ? c.Format("motion.team","Team {0}",std::array<std::string_view,1>{std::to_string(i+1)}) : team.name;
+                if (option(tag+"###clip-team-"+std::to_string(i),i==choice.team,enabled)) choice.team=i;
+            }
+        }
+    }
+    if (pages>1) {
+        Page(c,choice.page,range.count,"motion",range.step);
+        if (pages>6 && c.ui->slider_float) {
+            float page=float(choice.page+1);
+            if (c.ui->slider_float(c.ui->user,StringView("##motion-page"),&page,1.f,float(pages)))
+                choice.page=std::min(pages-1,std::size_t(std::lround(page))-1);
+        }
+    }
+    std::string part=names[choice.section];
+    const auto first=choice.page*range.step;
+    if (choice.section==kLaneClip) {
+        const auto start=choice.page*kClipSeconds;
+        part+="   "+c.Format("report.range","{0} – {1} s",std::array<std::string_view,2>{
+            Number(start),Number(std::min(start+kClipSeconds,e.seconds.value_or(e.duration)))});
+    } else if (choice.section==8 && !range.filtered) {
+        const auto [bi,ui]=e.roster_cards[first];
+        part+="   "+e.builds[bi].units[ui].name;
+    } else if (pages>1) {
+        part+="   "+c.Format("motion.rows","Rows {0}–{1}",std::array<std::string_view,2>{
+            std::to_string(first+1),std::to_string(std::min(first+range.step,range.count))});
+    }
+    Text(c,part);
+    c.ui->same_line(c.ui->user,0,-1);
+    const bool save=option(T(c,"motion.save","Export clip"),true,enabled);
+    if (c.ui->separator) c.ui->separator(c.ui->user);
+    return save;
+}
+
+bool ExportChoices(Context& c,const Document& current,bool enabled) {
+    const auto option=[&](const std::string& title,bool selected,bool ready) {
+        return c.ui->button_selected ?
+            c.ui->button_selected(c.ui->user,StringView(title),0,0,selected,ready)!=0 :
+            c.ui->button_enabled(c.ui->user,StringView(title),0,0,ready)!=0;
+    };
+    if (option(T(c,"report.animate","Export animation · APNG"),c.motionMenu,enabled)) {
+        if (c.motionMenu) c.motionMenu=false;
+        else OpenMotionMenu(c,current.encounter);
+    }
+    c.ui->same_line(c.ui->user,0,-1);
+    if (option(T(c,"report.quick","Quick export"),c.quickMenu,enabled)) {
+        c.precisionMenu=c.motionMenu=false;
+        c.quickMenu=!c.quickMenu;
+    }
+    c.ui->same_line(c.ui->user,0,-1);
+    const auto active=c.imageWidth<c.nativeWidth ? c.imageWidth : 0u;
+    const auto precision=PrecisionName(c,active);
+    if (option(c.Format("report.precision","Resolution · {0}",std::array<std::string_view,1>{precision}),c.precisionMenu,true)) {
+        c.precisionMenu=!c.precisionMenu;
+        c.nextDisplayCheck={};
+        c.quickMenu=c.motionMenu=false;
+    }
+    if (c.precisionMenu) {
+        unsigned count=0;
+        for (auto width:imageWidths) {
+            if (width>=c.nativeWidth) continue;
+            if (count++%3) c.ui->same_line(c.ui->user,0,-1);
+            if (option(PrecisionName(c,width),width==active,true)) {
+                c.precisionMenu=false;
+                if (width!=c.imageWidth) { c.imageWidth=width; SavePaths(c); }
+            }
+        }
+    } else if (c.quickMenu) {
+        const auto quick=[&](const std::string& label,ExportMode mode,ExportScope scope) {
+            if (option(label,false,enabled)) {
+                c.quickMenu=false;
+                RequestExport(c,current,mode,scope);
+            }
+        };
+        quick(T(c,"report.summary_png","Overview PNG"),ExportMode::Image,ExportScope::Summary);
+        c.ui->same_line(c.ui->user,0,-1);
+        quick(T(c,"report.summary_apng","Overview APNG"),ExportMode::Motion,ExportScope::Summary);
+        if (!current.encounter.roster_cards.empty()) {
+            c.ui->same_line(c.ui->user,0,-1);
+            quick(T(c,"report.roster_png","Roster PNG"),ExportMode::Image,ExportScope::Roster);
+            c.ui->same_line(c.ui->user,0,-1);
+            quick(T(c,"report.roster_apng","Roster APNG"),ExportMode::Motion,ExportScope::Roster);
+        }
+    }
+    return c.motionMenu && MotionPanel(c,current.encounter,enabled,option);
+}
+
+std::string BackgroundName(Context& c,const damage_stats::Backdrop& entry) {
+    using damage_stats::Gallery;
+    const auto id=std::to_string(entry.label);
+    if (entry.group==Gallery::Travel && entry.label<1000) {
+        const auto area=damage_stats::MapLabel(c.Names(),id);
+        return entry.variant ? c.Format("background.variant","{0} · {1}",
+            std::array<std::string_view,2>{area,std::to_string(entry.variant)}) : area;
+    }
+    if (entry.label==199001) return T(c,"background.female","Protagonist · Female");
+    if (entry.label==199002) return T(c,"background.male","Protagonist · Male");
+    return CatalogLabel(c,entry.group==Gallery::Essence ? "essence" : "hero",id);
+}
+
+void CABBIRD_CALL LoadFilm(void* raw,CabbirdGenerationHandleV1) noexcept {
+    auto& c=*static_cast<Context*>(raw);
+    const auto job=c.filmJob.load();
+    if (!job) return;
+    try {
+        if (job->path.empty()) {
+            const HRESULT result=ChooseMedia({},job->path,true);
+            job->cancelled=result==HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        }
+        if (!job->path.empty() && job->path.size()<c.path.size())
+            job->film=damage_stats::ReadReportFilm(Utf8Path(job->path),c.stopping);
+    } catch (...) { Log(c,"DamageStats: cannot decode local background clip"); }
+    job->ready=true;
+}
+
+void QueueFilm(Context& c,std::string path={},const damage_stats::Backdrop* owner=nullptr) {
+    if (c.filmJob.load()) return;
+    auto job=std::make_shared<FilmJob>();
+    job->owner=owner;
+    job->path=std::move(path);
+    c.filmJob.store(job);
+    CabbirdGenerationHandleV1 task{};
+    if (!Succeeded(c.scheduler->schedule(c.scheduler->user,0,LoadFilm,&c,&task)) || !task.id)
+        job->ready=true;
+}
+
+void ApplyFilm(Context& c) {
+    const auto job=c.filmJob.load();
+    if (!job || !job->ready) return;
+    {
+        std::scoped_lock lock(c.mutex);
+        if (c.exporting) return;
+    }
+    c.filmJob.store({});
+    if (job->cancelled) return;
+    c.filmError=!job->film;
+    if (!job->film) return;
+    c.stream.Select(0);
+    c.icons.art.streamed=false;
+    ReleaseFilm(c);
+    c.shufflePerFight=false;
+    if (job->owner) c.essenceFilms[job->owner->Key()]=job->path;
+    c.icons.art.Select(job->owner);
+    c.icons.art.film.store(job->film);
+    c.filmStart=std::chrono::steady_clock::now();
+    c.filmPath=job->path;
+    SavePaths(c);
+}
+
+// One player at a time. Keep a full cover for each gallery and a
+// bounded number of small transition covers, all in memory. Opening the
+// report cancels the queue without changing the selection or shuffle.
+void PrepareCover(Context& c) {
+    auto& stream=c.stream;
+    const auto now=std::chrono::steady_clock::now();
+    if (c.coverDeadline==std::chrono::steady_clock::time_point{}) {
+        if (!c.accountHero.load().player) return;
+        c.coverDeadline=now+std::chrono::seconds(9);
+    }
+    const auto& scene=*damage_stats::FindScene(c.coverSlot);
+    const bool previewOnly=scene.slot!=stream.selected;
+    stream.Tick(false,true,c.coverSlot,previewOnly);
+    if (stream.current && c.coverRevision!=stream.revision) {
+        c.coverRevision=stream.revision;
+        const auto& rgba=stream.current->rgba.front();
+        std::uint64_t signature=0;
+        unsigned lo=255,hi=0,colored=0,lit=0;
+        for (std::size_t i=0;i<rgba.size();i+=509) {
+            const auto p=rgba[i];
+            const unsigned y=((p&255)+2*((p>>8)&255)+((p>>16)&255))/4;
+            lit+=y>=16;
+            colored+=std::abs(int(p&255)-int((p>>16)&255))>20;
+            hi=std::max(hi,y);
+            lo=std::min(lo,y);
+            signature=signature*131+(p&0xffffffu);
+        }
+        if (hi-lo>16) {
+            c.coverLit=unsigned(100.*lit/((rgba.size()+508)/509));
+            c.coverColor=unsigned(100.*colored/((rgba.size()+508)/509));
+            c.coverContrast=std::max(c.coverContrast,hi-lo);
+            if (c.coverSamples && signature!=c.coverFingerprint) ++c.coverChanges;
+            c.coverFingerprint=signature;
+            if (!c.coverSamples) c.coverStart=now;
+            ++c.coverSamples;
+            stream.RememberPoster();
+        }
+    }
+    if (c.coverChanges<(previewOnly ? 5u : 30u) && !stream.error && now<c.coverDeadline) return;
+    if (c.core && c.core->log) {
+        char msg[180]{};
+        const auto elapsed=std::chrono::duration<double>(now-c.coverStart).count();
+        std::snprintf(msg,sizeof(msg),"DamageStats movie %u: cover %u lit frames, %u changes, %.1f changes/s, range %u, light %u%%, color %u%%, %dx%d, available %u",
+                      c.coverSlot,c.coverSamples,c.coverChanges,elapsed>0 ? c.coverChanges/elapsed : 0.,c.coverContrast,c.coverLit,c.coverColor,
+                      stream.current ? stream.current->width : 0,stream.current ? stream.current->height : 0,
+                      unsigned(std::popcount(stream.Available())));
+        c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,StringView(msg));
+    }
+    unsigned next{};
+    c.coversWarmed|=scene.bit();
+    c.coverTypes|=1u<<scene.Kind();
+    const auto remaining=stream.Available()&~c.coversWarmed;
+    if (std::popcount(c.coversWarmed)<12) {
+        for (const auto& entry:damage_stats::menuScenes)
+            if ((remaining&entry.bit()) && (!next || !(c.coverTypes&(1u<<entry.Kind()))))
+                next=entry.slot;
+    }
+    c.coverSlot=next;
+    c.coverDeadline={};
+    c.coverSamples=c.coverChanges=c.coverContrast=c.coverLit=c.coverColor=0;
+    stream.Suspend();
+    // A prefetch failure is not a failure of the user's next request.
+    stream.error=false;
+}
+
+void RefreshStream(Context& c,bool visible) {
+    if (visible && c.coverSlot) {
+        c.stream.Suspend();
+        c.stream.error=false;
+        c.coverSlot=0;
+    }
+    if (c.coverSlot && c.artCleanup.id) { PrepareCover(c); return; }
+    if (visible && c.artCleanup.id && c.textures && c.textures->state && c.ui->set_cursor_pos_x) {
+        const auto* choice=c.icons.art.Selected();
+        const auto* linked=choice && choice->group==damage_stats::Gallery::Essence &&
+            !c.essenceStill && !c.stream.selected && !c.shufflePerFight &&
+            !c.icons.art.film.load() && !c.filmJob.load() ? damage_stats::EssenceScene(choice->id) : nullptr;
+        if (linked && (c.stream.Available()&linked->bit())) c.stream.Select(linked->slot);
+        c.stream.Tick(linked || (c.backgroundMenu && (c.movieMenu || c.gallery==damage_stats::Gallery::Essence)),
+                      c.icons.art.glass.load().transparency<100);
+    }
+    else {
+        c.stream.Suspend();
+        if (!visible) c.stream.error=false;
+    }
+    const bool active=bool(c.stream.current);
+    if (c.icons.art.streamed.exchange(active)!=active) {
+        ReleaseFilm(c);
+        if (active && c.core && c.core->log) {
+            char info[110]{};
+            std::snprintf(info,sizeof(info),"DamageStats movie %u: first frame %dx%d",
+                          c.stream.selected,c.stream.current->width,c.stream.current->height);
+            c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,StringView(info));
+        }
+    }
+}
+
+std::string SceneName(Context& c,const damage_stats::MenuScene& scene) {
+    if (scene.essence) return CatalogLabel(c,"essence",std::to_string(scene.essence));
+    switch (scene.slot) {
+        case 2000: return T(c,"background.story_0","Starry Night and Evening Breeze");
+        case 2001: return T(c,"background.story_1","A Wish Revisited");
+        case 2002: return T(c,"background.story_2","Rock Tunnel");
+        case 2003: return T(c,"background.story_3","Hour of Pure Feathers");
+        case 2004: return T(c,"background.story_4","Sylphia's Thoughts");
+        case 2005: return T(c,"background.story_5","When Stars Fell");
+        case 2006: return T(c,"background.story_6","Song of the Gardener");
+        default: return {};
+    }
+}
+
+void BackgroundMenu(Context& c) {
+    using namespace damage_stats;
+    auto& art=c.icons.art;
+    const auto option=[&](const std::string& title,bool selected,bool enabled=true) {
+        return c.ui->button_selected ?
+            c.ui->button_selected(c.ui->user,StringView(title),0,0,selected,enabled)!=0 :
+            c.ui->button_enabled(c.ui->user,StringView(title),0,0,enabled)!=0;
+    };
+    const auto same=[&]{c.ui->same_line(c.ui->user,0,-1);};
+    same();
+    if (std::exchange(c.restoreFilm,false)) QueueFilm(c,c.filmPath,art.Selected());
+    ApplyFilm(c);
+    RefreshStream(c,true);
+    // A continuous slider drag must not queue a redraw of every section per frame.
+    if (c.glassDue!=std::chrono::steady_clock::time_point{} &&
+        std::chrono::steady_clock::now()>=c.glassDue) {
+        art.glass.store(c.glassControl);
+        c.glassDue={};
+    }
+    if (option(T(c,"background.title","Background"),c.backgroundMenu)) c.backgroundMenu=!c.backgroundMenu;
+    if (!c.backgroundMenu) return;
+
+    bool enabled;
+    {
+        std::scoped_lock lock(c.mutex);
+        enabled=!c.exporting && !c.filmJob.load();
+    }
+    if (c.ui->separator) c.ui->separator(c.ui->user);
+    const std::string titles[]{
+        T(c,"background.travel","Travel"),T(c,"background.grade","Final resonance"),
+        T(c,"background.summon","Summon stills"),T(c,"background.essence","Essence gallery")};
+    for (unsigned i=0;i<std::size(titles);++i) {
+        if (i) same();
+        if (option(titles[i],!c.movieMenu && c.gallery==Gallery(i))) {
+            c.movieMenu=false;
+            c.gallery=Gallery(i);
+            c.galleryPage=0;
+        }
+    }
+    float width=1140,height{};
+    if (c.ui->get_window_size) c.ui->get_window_size(c.ui->user,&width,&height);
+    const unsigned columns=width>=1000 ? 5 : width>=740 ? 4 : width>=570 ? 3 : 2;
+    if (width>=730) same();
+    if (option(T(c,"background.movies","Game movies"),c.movieMenu)) c.movieMenu=true;
+    const auto group=art.Group(c.movieMenu ? Gallery::Essence : c.gallery);
+    const auto* first=group.data();
+    const auto count=group.size();
+    const auto choose=[&](const Backdrop* entry,bool automatic=false,unsigned scene=0,bool shuffle=false,bool still=false) {
+        if (entry && entry->group==Gallery::Essence) {
+            still=!scene && (still || c.essenceStill);
+            c.essenceStill=still;
+        }
+        if (entry && entry->group==Gallery::Essence && !automatic && !scene && !still) {
+            if (auto* link=EssenceScene(entry->id); link && (c.stream.Available()&link->bit())) scene=link->slot;
+        }
+        c.stream.Select(scene,shuffle);
+        art.streamed=false;
+        ReleaseFilm(c);
+        art.film.store({});
+        c.filmPath.clear();
+        c.filmError=false;
+        c.shufflePerFight=automatic;
+        art.Select(entry);
+        SavePaths(c);
+    };
+    if (!c.movieMenu) {
+        const auto [begin,end]=Page(c,c.galleryPage,count,"background",columns*2);
+        const bool available=enabled && c.artCleanup.id;
+        for (auto i=begin;i<end;++i) {
+            if ((i-begin)%columns) same();
+            const auto& entry=first[i];
+            auto title=BackgroundName(c,entry);
+            if (entry.group==Gallery::Essence) {
+                const auto* movie=EssenceScene(entry.id);
+                if (movie && (c.stream.Available()&movie->bit()))
+                    title=c.Format("background.with_motion","{0} · Animated",std::array<std::string_view,1>{title});
+            }
+            if (option(title+"###bg-"+entry.Key(),art.Selected()==&entry,available)) choose(&entry);
+        }
+        if (option(T(c,"background.random","Shuffle"),false,available && count>1)) {
+            const auto* previous=art.Selected();
+            std::size_t index=std::chrono::steady_clock::now().time_since_epoch().count()%
+                (previous && previous->group==c.gallery ? count-1 : count);
+            if (previous && previous->group==c.gallery && index>=std::size_t(previous-first)) ++index;
+            c.galleryPage=index/(columns*2);
+            choose(&first[index]);
+        }
+        same();
+        const bool rotating=c.shufflePerFight && art.Selected() && art.Selected()->group==c.gallery;
+        if (option(T(c,"background.rotate","Shuffle per fight"),rotating,available && count>1)) {
+            choose(rotating ? art.Selected() : first,!rotating);
+        }
+        if (width>=640) same();
+    }
+    if (option(T(c,"background.reset","Restore default"),!art.Selected() && !c.stream.selected && c.filmPath.empty(),
+               enabled && (art.Selected() || c.stream.selected || !c.filmPath.empty())))
+        choose(nullptr);
+    same();
+    if (option(T(c,"background.ambient","Sky effects"),art.ambient,enabled)) {
+        art.ambient=!art.ambient.load();
+        SavePaths(c);
+    }
+    const auto playable=c.stream.Available();
+    if (c.movieMenu && !playable && !c.stream.selected)
+        Text(c,T(c,"background.no_movies","No playable backgrounds available"));
+    if (playable && c.movieMenu) {
+        const auto clips=[&](bool items,const std::string& title) {
+            std::array<const MenuScene*,std::size(menuScenes)> entries{};
+            std::size_t n{};
+            for (const auto& scene:menuScenes)
+                if (bool(scene.essence)==items && (playable & scene.bit())) entries[n++]=&scene;
+            if (!n) return;
+            Text(c,title);
+            if (n>1) {
+                same();
+                if (option(T(c,"background.cycle","Shuffle playback")+
+                           (items ? "###essence-cycle" : "###story-cycle"),
+                           c.stream.shuffle && (c.stream.selected<2000)==items,enabled))
+                    choose(nullptr,false,entries.front()->slot,true);
+            }
+            const unsigned across=items ? columns : std::max(1u,columns-1);
+            const auto [start,stop]=Page(c,items ? c.essencePage : c.storyPage,n,
+                                         items ? "essence-stream" : "story-stream",across*2);
+            for (auto i=start;i<stop;++i) {
+                if ((i-start)%across) same();
+                const auto& scene=*entries[i];
+                if (option(SceneName(c,scene)+"###scene-"+std::to_string(scene.slot),
+                           c.stream.selected==scene.slot && !c.stream.shuffle,enabled)) {
+                    const Backdrop* still{};
+                    if (items) for (const auto& entry:group) if (entry.id==scene.essence) {
+                        still=&entry;
+                        break;
+                    }
+                    choose(still,false,scene.slot);
+                }
+            }
+        };
+        clips(true,T(c,"background.native","Essence animation"));
+        clips(false,T(c,"background.stories","Story loops"));
+    }
+    const auto* selected=art.Selected();
+    const auto* essence=selected && selected->group==Gallery::Essence ? selected : nullptr;
+    const bool playing=bool(art.film.load());
+    if (!c.movieMenu && essence && c.gallery==Gallery::Essence) {
+        const auto linked=c.essenceFilms.find(essence->Key());
+        if (option(T(c,"background.still","Still"),!playing && !c.stream.selected,enabled && (playing || c.stream.selected))) choose(essence,false,0,false,true);
+        same();
+        for (const auto& movie:menuScenes) if (movie.essence==essence->id && (playable&movie.bit())) {
+            if (option(T(c,"background.native","Essence animation")+"###native-"+std::to_string(movie.slot),
+                       c.stream.selected==movie.slot && !c.stream.shuffle,enabled))
+                choose(essence,false,movie.slot);
+            same();
+            break;
+        }
+        if (option(T(c,"background.motion","Local MP4"),playing,enabled && !playing))
+            QueueFilm(c,linked==c.essenceFilms.end()?std::string{}:linked->second,essence);
+        if (linked!=c.essenceFilms.end()) {
+            same();
+            if (option(T(c,"background.replace","Replace video"),false,enabled)) QueueFilm(c,{},essence);
+        }
+    } else if (!c.movieMenu && option(T(c,"background.clip","Video background (MP4)"),playing && !essence,enabled)) {
+        QueueFilm(c);
+    }
+    if (enabled && (c.movieMenu || c.stream.selected)) {
+        const auto quality=[&](const std::string& title,const auto& choices,
+                               std::atomic<unsigned>& setting,bool rate) {
+            Text(c,title);
+            unsigned n=0;
+            for (const unsigned value:choices) {
+                if (++n>1 && (width>=610 || (n-1)%3)) same();
+                const auto number=std::to_string(value);
+                auto label=value ? (rate ?
+                    c.Format("background.fps_value","{0} fps",std::array<std::string_view,1>{number}) :
+                    c.Format("background.height_value","{0}p",std::array<std::string_view,1>{number})) :
+                    T(c,"background.source","Native");
+                label+=(rate ? "###rate-" : "###height-")+number;
+                if (option(label,setting.load()==value,enabled) && setting.load()!=value) {
+                    setting=value;
+                    c.stream.Restart();
+                    ReleaseFilm(c);
+                    SavePaths(c);
+                }
+            }
+        };
+        quality(T(c,"background.resolution","Resolution"),movieHeights,c.stream.heightLimit,false);
+        quality(T(c,"background.rate","Frame rate"),movieRates,c.stream.fpsLimit,true);
+    }
+    if (enabled && (art.Selected() || playing || c.stream.selected)) {
+        auto& glass=c.glassControl;
+        const auto before=glass;
+        const std::array modes{T(c,"background.original","Original"),T(c,"background.frost","Frosted"),
+                               T(c,"background.acrylic","Acrylic")};
+        for (std::uint8_t i=0;i<modes.size();++i) {
+            if (i) same();
+            if (option(modes[i],i==glass.material)) glass.material=i;
+        }
+        same();
+        const bool reset=option(T(c,"background.defaults","Reset style"),false);
+        if (reset) glass={};
+        const auto slider=[&](const std::string& label,std::uint8_t& value,int limit=100) {
+            if (!c.ui->slider_float) return;
+            float v=value;
+            if (c.ui->set_next_item_width) c.ui->set_next_item_width(c.ui->user,std::clamp(width-210.f,110.f,355.f));
+            if (c.ui->slider_float(c.ui->user,StringView(label),&v,0,float(limit)))
+                value=std::uint8_t(std::clamp(int(v+.5f),0,limit));
+        };
+        slider(T(c,"background.transparency","Background transparency %"),glass.transparency);
+        slider(T(c,"background.cards","Card transparency %"),glass.cards,65);
+        if (glass.material!=GlassStyle::Original)
+            slider(T(c,"background.blur","Blur %"),glass.blur);
+        slider(T(c,"background.focus","Image position %"),glass.focus);
+        if (glass!=before) {
+            if (reset || glass.material!=before.material) {
+                art.glass.store(glass);
+                c.glassDue={};
+            } else c.glassDue=std::chrono::steady_clock::now()+std::chrono::milliseconds(130);
+            SavePaths(c);
+        }
+    }
+    if (c.filmJob.load()) {
+        same();
+        Text(c,T(c,"background.preparing","Preparing video"));
+    } else if (c.filmError) {
+        Text(c,T(c,"background.clip_error","Choose a playable local MP4 up to 90 seconds"));
+    } else if (art.film.load()) {
+        same();
+        Text(c,PathUtf8(Utf8Path(c.filmPath).filename()));
+    }
+    if (const auto* scene=FindScene(c.stream.selected)) {
+        const auto name=SceneName(c,*scene);
+        if (c.stream.error || !(playable & scene->bit()))
+            Text(c,T(c,"background.offline","Animation unavailable"));
+        else if (!c.stream.current && art.glass.load().transparency<100)
+            Text(c,c.Format("background.loading","Loading {0}",std::array<std::string_view,1>{name}));
+        else {
+            const auto caption=scene->essence ? T(c,"background.native","Essence animation") :
+                                               T(c,"background.stories","Story loops");
+            Text(c,c.Format("background.current","{0}  /  {1}",std::array<std::string_view,2>{caption,name}));
+        }
+    } else if (const auto* choice=art.Selected()) {
+        const auto name=BackgroundName(c,*choice);
+        const auto caption=playing ? T(c,"background.motion","Local MP4") : titles[static_cast<unsigned>(choice->group)];
+        if (!playing && art.ScenePending() && c.artCleanup.id)
+            Text(c,c.Format("background.loading","Loading {0}",std::array<std::string_view,1>{name}));
+        else if (!playing && !art.Visible())
+            Text(c,c.Format("background.missing","{0} unavailable · showing default",std::array<std::string_view,1>{name}));
+        else Text(c,c.Format("background.current","{0}  /  {1}",std::array<std::string_view,2>{caption,name}));
+    }
+    if (c.ui->separator) c.ui->separator(c.ui->user);
+}
+
+void LanguageSwitch(Context& c) {
+    Text(c,T(c,"language.title","Language"));
+    const auto option=[&](const char* mode,const std::string& label) {
+        c.ui->same_line(c.ui->user,0,-1);
+        const bool selected=c.language==mode;
+        const bool pressed=c.ui->button_selected
+            ? c.ui->button_selected(c.ui->user,StringView(label),0,0,selected,1)!=0
+            : c.ui->button_enabled(c.ui->user,StringView(label),0,0,!selected)!=0;
+        if (pressed && !selected) {
+            c.language=mode;
+            SavePaths(c);
+        }
+    };
+    option("auto",T(c,"language.auto","Auto"));
+    option("zh-CN",T(c,"language.chinese","Chinese"));
+    option("ja-JP",T(c,"language.japanese","Japanese"));
+}
+
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
+        ApplyFolderChoice(c);
+        ApplyGameLanguage(c);
         c.icons.Frame(c.textures);
         LiveOverlay(c);
         if (c.hasExpired.exchange(false)) {
@@ -4016,15 +6078,21 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         }
         CabbirdWindowStateV1 state{sizeof(state)};
         if (!c.window.id || !Succeeded(c.windows->state(c.windows->user, c.window, &state)) || !state.open) {
+            RefreshStream(c,false);
             c.reportWasOpen = false;
             return;
         }
         std::int32_t visible{};
-        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0, &visible))) return;
+        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0, &visible))) {
+            RefreshStream(c,false);
+            return;
+        }
         struct End { Context& c; ~End() { static_cast<void>(c.windows->end(c.windows->user, c.window)); } } end{c};
-        if (!visible) return;
+        if (!visible) { RefreshStream(c,false); return; }
         if (std::exchange(c.reportRequested, false) && c.core && c.core->log)
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView("DamageStats: report visible"));
+        LanguageSwitch(c);
+        BackgroundMenu(c);
         if (!c.ui->begin_tab_bar(c.ui->user, StringView("stats-view"), 0)) return;
         struct Tabs {
             Context& c;
@@ -4034,31 +6102,35 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.ui->end_tab_bar(c.ui->user);
             }
         } tabs{c};
-        if (!std::exchange(c.reportWasOpen, true) && !c.requestedFight) {
-            const auto rows = c.ranking.load();
-            if (rows && !rows->empty()) OpenFightReport(c, rows->back().get());
+        if (!std::exchange(c.reportWasOpen, true)) {
+            c.liveStart={};
+            c.overviewStart={};
+            if (!c.requestedFight) {
+                const auto rows=c.ranking.load();
+                if (rows && !rows->empty()) OpenFightReport(c,rows->back().get());
+            }
         }
         ResolveFightReport(c);
-        if (c.ui->begin_tab_item(c.ui->user, StringView(T(c, "live.title", "Damage meter")), nullptr,
+        if (c.ui->begin_tab_item(c.ui->user, StringView(T(c, "live.title", "Damage meter")+"###stats-meter"), nullptr,
                 c.openLive ? CABBIRD_UI_TAB_ITEM_V1_SET_SELECTED : 0, 1)) {
             c.openLive = false;
             DrawMeter(c);
             c.ui->end_tab_item(c.ui->user);
         }
-        if (c.ui->slider_float && c.ui->begin_tab_item(c.ui->user, StringView(T(c, "live.layout", "HUD layout")), nullptr, 0, 1)) {
+        if (c.ui->slider_float && c.ui->begin_tab_item(c.ui->user, StringView(T(c, "live.layout", "HUD layout")+"###stats-layout"), nullptr, 0, 1)) {
             bool changed = c.ui->slider_float(c.ui->user, StringView(T(c, "live.x", "Horizontal position %")), &c.x, 0, 100) != 0;
             changed |= c.ui->slider_float(c.ui->user, StringView(T(c, "live.y", "Vertical position %")), &c.y, 0, 100) != 0;
             changed |= c.ui->slider_float(c.ui->user, StringView(T(c, "live.zoom", "Scale")), &c.zoom, 0.6f, 2) != 0;
             if (changed) SavePaths(c);
             c.ui->end_tab_item(c.ui->user);
         }
-        tabs.archive = c.ui->begin_tab_item(c.ui->user, StringView(T(c, "live.archive", "History and replay")), nullptr, c.openReport ? CABBIRD_UI_TAB_ITEM_V1_SET_SELECTED : 0, 1) != 0;
+        tabs.archive = c.ui->begin_tab_item(c.ui->user, StringView(T(c, "live.archive", "History and replay")+"###stats-archive"), nullptr, c.openReport ? CABBIRD_UI_TAB_ITEM_V1_SET_SELECTED : 0, 1) != 0;
         if (!tabs.archive) return;
         c.openReport = false;
         std::shared_ptr<const Document> imported;
         damage_stats::Error error;
         damage_stats::Error export_error;
-        bool busy, exported;
+        bool busy, exported, imageError;
         std::string pngSaved;
         {
             std::scoped_lock lock(c.mutex);
@@ -4066,6 +6138,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             error = c.error;
             busy = c.importing || c.exporting;
             exported = c.exported;
+            imageError = c.imageError;
             pngSaved = c.pngSaved;
             export_error = c.export_error;
         }
@@ -4093,7 +6166,31 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.selected = c.history.size() - 1;
             }
         }
+        bool exportImage{},exportMotion{};
+        if (c.selected<c.history.size()) {
+            const auto& current=*c.history[c.selected];
+            if (!busy && c.shufflePerFight) SelectForFight(c,current.backgroundSeed);
+            RefreshDisplay(c);
+            const bool loadingArt=c.artCleanup.id && c.accountHero.load().player && c.icons.art.Pending();
+            const auto label=loadingArt ? T(c,"report.loading_art","Loading artwork…") : T(c,"report.save","Export image");
+            const bool hasPage=c.activeTab=="tab.overview" ||
+                std::any_of(c.sheets.begin(),c.sheets.end(),[](const auto& page){return page.presented;});
+            const bool ready=!busy && !loadingArt && current.japanese==c.japanese &&
+                (!current.portraitAccount || *current.portraitAccount==c.accountHero.load());
+            if (c.ui->button_selected ? c.ui->button_selected(c.ui->user,StringView(label),0,0,1,ready && hasPage) :
+                c.ui->button_enabled(c.ui->user,StringView(label),0,0,ready && hasPage))
+                exportImage=true;
+            c.ui->same_line(c.ui->user,0,-1);
+            exportMotion=ExportChoices(c,current,ready);
+            if (!c.precisionMenu && !c.quickMenu && !c.motionMenu) c.ui->same_line(c.ui->user,0,-1);
+            if (Button(c,"report.folder","Change folder",!busy))
+                RequestExport(c,current,ExportMode::Folder);
+            c.ui->same_line(c.ui->user,0,-1);
+        }
         if (Button(c, "history.files", "Import / export")) c.fileTools = !c.fileTools;
+        if (imageError) Text(c,T(c,"report.image_error","Cannot save image. Choose a writable folder."));
+        else if (!pngSaved.empty()) c.ui->text_wrapped(c.ui->user,StringView(pngSaved));
+        else if (c.fileTools && !c.imageFolder.empty()) c.ui->text_wrapped(c.ui->user,StringView(c.imageFolder));
         if (c.fileTools && c.ui->input_text(c.ui->user, StringView(T(c, "import.path", "Encounter file path")), c.path.data(), c.path.size(), 0))
             SavePaths(c);
         if (c.fileTools && Button(c, "import.open", "Import archive", !busy)) RequestImport(c, PathText(c.path.data()));
@@ -4108,8 +6205,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         c.ui->same_line(c.ui->user, 0, -1);
         if (Button(c, "history.next", "Next encounter", !busy && c.selected + 1 < c.history.size())) { CancelReportFollow(c); ++c.selected; ResetSelection(c); }
         const auto& document = *c.history[c.selected];
-        c.ui->same_line(c.ui->user, 0, -1);
-        if (Button(c, "report.save", "Save PNG", !busy)) RequestExport(c, document, true);
+        const bool accountChanged=document.portraitAccount && *document.portraitAccount!=c.accountHero.load();
+        if ((document.japanese!=c.japanese || accountChanged) && error==damage_stats::Error::None) {
+            if (!busy) RequestImport(c,PathUtf8(document.path),document.preview);
+            return;
+        }
         if (document.previewStart) {
             c.ui->same_line(c.ui->user, 0, -1);
             if (Button(c, "report.refresh", "Refresh snapshot", !busy)) {
@@ -4117,22 +6217,22 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.previewRequest = document.previewStart;
             }
         }
-        auto heading=document.meta.date.empty() ? document.name : document.meta.date + "  " + document.meta.players;
-        if (!document.previewStart && !document.encounter.interrupted &&
-            (!document.encounter.partial || document.encounter.local_observation))
-            heading += "    ·    "+T(c,"report.finished","Battle ended");
-        Text(c,heading);
+        if (c.fileTools || c.show_history) {
+            auto heading=document.meta.date.empty() ? document.name : document.meta.date + "  " + document.meta.players;
+            if (!document.previewStart && !document.encounter.interrupted &&
+                (!document.encounter.partial || document.encounter.local_observation))
+                heading += "    ·    "+T(c,"report.finished","Battle ended");
+            Text(c,heading);
+        }
         if (c.fileTools && c.ui->input_text(c.ui->user, StringView(T(c, "export.path", "Output .azurfight path")),
                              c.destination.data(), c.destination.size(), 0)) SavePaths(c);
         if (c.fileTools && Button(c, "export.save", "Export archive", !busy && c.destination[0] && !document.previewStart)) RequestExport(c, document);
-        else if (exported && !pngSaved.empty()) c.ui->text_wrapped(c.ui->user, StringView(pngSaved));
-        else if (exported) Text(c, T(c, "export.done", "Archive saved"));
-        else Failures(c, export_error);
+        else if (exported && pngSaved.empty()) Text(c, T(c, "export.done", "Archive saved"));
+        else if (!imageError) Failures(c, export_error);
         const auto& e = document.encounter;
         CoverageWarnings(c, e);
         if (!c.ui->begin_tab_bar(c.ui->user, StringView("damage-tabs"), 0)) return;
         for (auto& sheet : c.sheets) sheet.presented = false;
-        for (auto& sheet : c.moreUnits) sheet.presented = false;
         const auto tab = [&](std::string_view key, std::string_view english, auto draw, std::uint32_t flags = 0) {
             if (c.selectedSection == key) {
                 flags = CABBIRD_UI_TAB_ITEM_V1_SET_SELECTED;
@@ -4141,8 +6241,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             if (c.ui->begin_tab_item(c.ui->user, StringView(T(c, key, english)), nullptr, flags, 1)) {
                 if (c.activeTab != key) {
                     c.activeTab = key;
+                    c.quickMenu=false;
+                    if (key!="tab.compare" || c.motion.section!=9) c.motionMenu=false;
+                    if (key=="tab.overview") c.overviewStart={};
                     for (auto& sheet : c.sheets) sheet.started = {};
-                    for (auto& sheet : c.moreUnits) sheet.started = {};
                 }
                 draw(); c.ui->end_tab_item(c.ui->user);
             }
@@ -4163,6 +6265,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         tab("tab.builds", "Build snapshots", [&] { Builds(c, e); });
         tab("tab.compare", "Comparison", [&] { Comparison(c, e); });
         c.ui->end_tab_bar(c.ui->user);
+        // Use this frame's tab and filters, not the previous frame's visible rows.
+        if (exportImage || exportMotion)
+            RequestExport(c,document,exportMotion ? ExportMode::Motion : ExportMode::Image);
     } catch (...) { Log(c, "DamageStats window draw failed"); }
 }
 
@@ -4171,9 +6276,25 @@ CabbirdStatusV1 BindConfig(Context& c, const CabbirdHostApiV1* host) {
     if (!config || !config->register_schema || !config->read || !config->write_atomic)
         return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
     const auto path_schema = Json{{"type", "string"}, {"maxLength", c.path.size() - 1}};
+    const auto percent=Json{{"type","integer"},{"minimum",0},{"maximum",100}};
     const auto schema = Json{{"type", "object"}, {"properties", {{"path", path_schema}, {"destination", path_schema},
+                                                                  {"language", {{"type", "string"}, {"enum", {"auto","zh-CN","ja-JP"}}}},
                                                                   {"recorder", {{"type", "string"}, {"maxLength", 32}}},
-                                                                  {"history_folder", path_schema}, {"live", {{"type", "boolean"}}},
+                                                                  {"history_folder", path_schema}, {"image_folder",path_schema}, {"film",path_schema},
+                                                                  {"scene_slot",{{"type","integer"},{"minimum",0},{"maximum",2006}}},
+                                                                  {"scene_shuffle",{{"type","boolean"}}},
+                                                                  {"movie_height",{{"type","integer"},{"enum",movieHeights}}},
+                                                                  {"movie_fps",{{"type","integer"},{"enum",movieRates}}},
+                                                                  {"essence_still",{{"type","boolean"}}},
+                                                                  {"glass_material",{{"type","integer"},{"minimum",0},{"maximum",2}}},
+                                                                  {"glass_transparency",percent},{"glass_blur",percent},{"glass_focus",percent},
+                                                                  {"glass_cards",{{"type","integer"},{"minimum",0},{"maximum",65}}},
+                                                                  {"essence_films", {{"type","object"},{"additionalProperties",path_schema}}},
+                                                                  {"image_width", {{"type","integer"},{"enum",imageWidths}}},
+                                                                  {"background", {{"type","string"},{"maxLength",32}}},
+                                                                  {"ambient", {{"type","boolean"}}},
+                                                                  {"shuffle", {{"type","boolean"}}},
+                                                                  {"live", {{"type", "boolean"}}},
                              {"overlay", {{"type", "boolean"}}}, {"x", {{"type", "number"}}},
                              {"y", {{"type", "number"}}}, {"zoom", {{"type", "number"}}}}},
                              {"required", {"path"}}, {"additionalProperties", false}}.dump();
@@ -4202,6 +6323,58 @@ CabbirdStatusV1 BindConfig(Context& c, const CabbirdHostApiV1* host) {
                 };
                 loadPath(c.path, "path"); loadPath(c.destination, "destination");
                 loadPath(c.history_folder, "history_folder");
+                if (const auto dir=json.find("image_folder"); dir!=json.end() && dir->is_string())
+                    c.imageFolder=dir->get<std::string>();
+                const auto readStyle=[&](const char* key,std::uint8_t& value,int max) {
+                    const auto item=json.find(key);
+                    if (item!=json.end() && item->is_number_integer() && *item>=0 && *item<=max)
+                        value=item->get<std::uint8_t>();
+                };
+                readStyle("glass_material",c.glassControl.material,2);
+                readStyle("glass_transparency",c.glassControl.transparency,100);
+                readStyle("glass_blur",c.glassControl.blur,100);
+                readStyle("glass_focus",c.glassControl.focus,100);
+                readStyle("glass_cards",c.glassControl.cards,65);
+                c.icons.art.glass.store(c.glassControl);
+                if (const auto clips=json.find("essence_films");clips!=json.end() && clips->is_object()) {
+                    for (const auto& entry:c.icons.art.Group(damage_stats::Gallery::Essence)) {
+                        const auto clip=clips->find(entry.Key());
+                        if (clip!=clips->end() && clip->is_string()) c.essenceFilms[entry.Key()]=clip->get<std::string>();
+                    }
+                }
+                if (const auto file=json.find("film");file!=json.end() && file->is_string()) {
+                    c.filmPath=file->get<std::string>();
+                    c.restoreFilm=!c.filmPath.empty();
+                }
+                if (const auto it=json.find("image_width");it!=json.end())
+                    for (auto width:imageWidths) if (*it==width) c.imageWidth=width;
+                if (const auto key=json.find("background");key!=json.end() && key->is_string())
+                    for (const auto& entry:c.icons.art.gallery) if (entry.Key()==key->get_ref<const std::string&>()) {
+                        c.icons.art.Select(&entry);
+                        c.gallery=entry.group;
+                        break;
+                    }
+                c.shufflePerFight=c.icons.art.Selected() && json.value("shuffle",false);
+                for (auto h:movieHeights) if (json.value("movie_height",0u)==h) c.stream.heightLimit=h;
+                for (auto f:movieRates) if (json.value("movie_fps",0u)==f) c.stream.fpsLimit=f;
+                c.essenceStill=json.value("essence_still",false);
+                if (!c.restoreFilm) {
+                    const auto slot=json.value("scene_slot",0u);
+                    if (damage_stats::FindScene(slot)) {
+                        c.stream.Select(slot,json.value("scene_shuffle",false));
+                        c.shufflePerFight=false;
+                        c.movieMenu=true;
+                        if (!c.stream.shuffle && c.glassControl.transparency<100) c.coverSlot=slot;
+                    } else if (const auto* choice=c.icons.art.Selected(); choice &&
+                               choice->group==damage_stats::Gallery::Essence && !c.essenceStill &&
+                               !c.shufflePerFight && c.glassControl.transparency<100) {
+                        if (auto* entry=damage_stats::EssenceScene(choice->id)) c.coverSlot=entry->slot;
+                    }
+                }
+                if (json.contains("ambient") && json["ambient"].is_boolean())
+                    c.icons.art.ambient=json["ambient"].get<bool>();
+                if (const auto mode=json.find("language"); mode!=json.end() && (*mode=="zh-CN" || *mode=="ja-JP"))
+                    c.language=mode->get<std::string>();
                 if (json.contains("recorder") && json["recorder"].is_string())
                     c.recorder = json["recorder"].get<std::string>();
                 if (json.contains("overlay") && json["overlay"].is_boolean()) c.overlay = json["overlay"].get<bool>();
@@ -4224,6 +6397,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->input = Query<CabbirdInputServiceV1>(host, CABBIRD_INPUT_SERVICE_V1_ID);
         c->entities = Query<CabbirdUnityEntitiesServiceV1>(host, CABBIRD_UNITY_ENTITIES_SERVICE_V1_ID);
         c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
+        c->lifecycle=Query<CabbirdGameLifecycleServiceV1>(host,CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
+        const auto artRuntime=cabbird::sdk::Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID,2);
+        if (artRuntime && artRuntime->struct_size>=sizeof(CabbirdIl2CppServiceV2) && artRuntime->with_runtime_v2)
+            c->artRuntime=artRuntime.get();
         if (c->entities && (!c->entities->entity_count || !c->entities->entity_at)) c->entities = nullptr;
         if (c->il2cpp && !c->il2cpp->with_runtime) c->il2cpp = nullptr;
         c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
@@ -4237,15 +6414,19 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                 std::string directory(size, '\0');
                 if (Succeeded(c->core->plugin_directory(c->core->user, directory.data(), &size))) {
                     const auto package = Utf8Path(directory.c_str());
-                    c->names = damage_stats::LoadNames(package / "assets", c->text.Locale());
-                    try { c->icons.Load(package); }
+                    c->hostLocale=c->text.Locale();
+                    c->names=damage_stats::LoadNames(package / "assets","zh-CN");
+                    c->japaneseNames=damage_stats::LoadNames(package / "assets","ja-JP");
+                    c->gameJapanese=c->hostLocale=="ja-JP";
+                    try {
+                        c->icons.LoadReportArt(package,c->names);
+                        if (c->icons.Sky().empty()) Log(*c,"DamageStats: report landscape unavailable");
+                    }
                     catch (const std::exception&) { Log(*c, "DamageStats: optional report icons unavailable"); }
                 }
             }
         }
         if (c->names.empty()) Log(*c, "DamageStats: name catalog unavailable, using recorded labels");
-        c->live.selfLabel = T(*c, "live.self", "You");
-        c->labels = ReportText(*c);
         const auto* textures = Query<CabbirdTextureServiceV1>(host, CABBIRD_TEXTURE_SERVICE_V1_ID);
         if (textures && textures->request && textures->draw && textures->release) c->textures = textures;
         if (!c->ui || !c->ui->text || !c->ui->input_text || !c->ui->button || !c->ui->button_enabled ||
@@ -4258,6 +6439,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             !c->scheduler || !c->scheduler->schedule) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto status = BindConfig(*c, host);
         if (!Succeeded(status)) return status;
+        c->japanese=c->UseJapanese();
+        c->live.selfLabel = T(*c, "live.self", "You");
+        c->labels = ReportText(*c);
         if (!damage_stats::IsRecordingId(c->recorder)) {
             c->recorder = damage_stats::NewRecordingId();
             c->newRecorder = true;
@@ -4273,6 +6457,7 @@ std::shared_ptr<const damage_stats::Fight> RestoredFight(const damage_stats::Enc
     auto fight = std::make_shared<damage_stats::Fight>();
     fight->from_archive=true;
     fight->seconds = encounter.seconds.value_or(0);
+    std::from_chars(encounter.map_id.data(),encounter.map_id.data()+encounter.map_id.size(),fight->map);
     if (encounter.damage_curve.size()==fight->curve.size())
         std::copy(encounter.damage_curve.begin(),encounter.damage_curve.end(),fight->curve.begin());
     const auto integer = [](const std::string& value) {
@@ -4321,10 +6506,11 @@ void CABBIRD_CALL RestoreLatest(void* raw, CabbirdGenerationHandleV1) noexcept {
         const auto list = damage_stats::ListHistory(Utf8Path(folder), Cancelled, &c);
         for (const auto& path : list.entries) {
             if (Cancelled(&c) || c.ranking.load()) return;
-            const auto archive = damage_stats::ReadEncounter(path, Cancelled, &c, &c.names);
+            const auto archive = damage_stats::ReadEncounter(path, Cancelled, &c, &c.Names());
             if (archive.error != damage_stats::Error::None || !archive.encounter.local_observation) continue;
             const auto fight = RestoredFight(archive.encounter);
             if (!fight) continue;
+            // Restoring meter totals must not warm the last party's textures.
             std::shared_ptr<const damage_stats::Fights> empty;
             std::scoped_lock lock(c.recordingsMutex);
             if (c.ranking.compare_exchange_strong(empty, std::make_shared<const damage_stats::Fights>(damage_stats::Fights{fight}))) {
@@ -4351,6 +6537,9 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.minimum_width = 420; spec.minimum_height = 240;
         spec.maximum_width = 8192; spec.maximum_height = 8192; spec.default_open = 0;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
+        if (Succeeded(status) && c.artRuntime && c.lifecycle && c.lifecycle->register_stop_cleanup &&
+            !Succeeded(c.lifecycle->register_stop_cleanup(c.lifecycle->user,CleanupReportArt,&c,&c.artCleanup)))
+            c.artCleanup={};
         if (Succeeded(status) && c.newRecorder) {
             SavePaths(c);
             c.newRecorder = false;
@@ -4368,6 +6557,8 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         c.stopping = true;
+        c.stream.Suspend();
+        c.icons.art.streamed=false;
         c.live.Close("stop");
         QueueFights(c);
         WriteFights(&c, {});
@@ -4378,10 +6569,13 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
             c.importing = false;
             c.exporting = false;
         }
+        ApplyFolderChoice(c);
         auto status = c.save.Flush() ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
         c.boardJob.store({});
         ReleaseBoard(c,c.liveBoard);
         ReleaseBoard(c,c.nextLive);
+        if (c.meterIcon.id) c.textures->release(c.textures->user,std::exchange(c.meterIcon,{}));
+        ReleaseFilm(c);
         c.icons.Release(c.textures);
         ResetSelection(c);
         if (c.window.id) {
@@ -4400,7 +6594,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.5"),
+          StringView("carolbcsi.damage-stats"), StringView("Damage Replay Viewer"), StringView("CarolBicsi"), StringView("0.3.56"),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

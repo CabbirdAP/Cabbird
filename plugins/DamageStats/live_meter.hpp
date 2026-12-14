@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
+#include "kibo_appearance.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <compare>
 #include <string>
 #include <vector>
@@ -71,6 +73,7 @@ struct LiveRow {
 };
 
 inline constexpr std::size_t kDamageBins = 40;
+inline constexpr auto kIdleTimeout = std::chrono::seconds(15);
 // Include the last hit in the last bin. Use the same boundaries for live data and replays.
 inline std::size_t DamageBin(std::uint64_t offset, std::uint64_t duration) {
     return (std::min)(static_cast<std::size_t>(double(offset) * kDamageBins / double(duration)), kDamageBins - 1);
@@ -82,6 +85,22 @@ struct Fight {
     std::int64_t started{};
     std::array<std::uint64_t,kDamageBins> curve{};
     bool from_archive{};
+    int map{};
+    std::chrono::steady_clock::time_point lastDamage{};
+    // Three players, each with up to three heroes and three companions.
+    // Keep owner identity even when the same hero appears on both teams.
+    struct Portrait {
+        SourceKind kind{};
+        int config{};
+        bool linked{};
+        unsigned form{};
+        KiboColors colors;
+        int player{};
+    };
+    std::array<Portrait,18> lineup{};
+    bool VisibleOnMeter(std::chrono::steady_clock::time_point now) const {
+        return !from_archive && now - lastDamage < kIdleTimeout;
+    }
 };
 using Fights = std::vector<std::shared_ptr<const Fight>>;
 struct LiveHit {
@@ -114,11 +133,23 @@ struct Observation {
     StatusEffect effect;
     int skill{};
 };
+struct PetBuild {
+    struct Aptitude { std::uint32_t attribute, level, initial; std::int32_t value; };
+    struct Skill { std::uint32_t id, level, slot; };
+    std::vector<Aptitude> aptitudes;
+    std::vector<std::uint32_t> talents;
+    std::vector<Skill> genes, skills;
+    std::optional<std::uint32_t> rank, grade;
+    std::optional<int> special;
+    bool identified{};
+    KiboColors colors;
+};
 struct UnitDescription {
     std::int64_t time{};
     Participant actor;
     int level{}, config{};
     std::vector<std::pair<std::string, std::int64_t>> attributes;
+    PetBuild pet;
 };
 struct Recording {
     std::vector<LiveHit> hits;
@@ -129,6 +160,8 @@ struct Recording {
     std::map<int, std::string> names;
     std::vector<UnitDescription> units;
     int local_player_id{};
+    // A pair is a simultaneous observation, never a claim about a slot number.
+    std::map<Participant, Participant> partners;
 };
 
 class Meter {
@@ -188,23 +221,49 @@ public:
     }
     bool Active() const { return !hits.empty(); }
     unsigned Number() const { return number; }
-    void Battle(bool active, Clock::time_point now = Clock::now()) {
+    void Battle(bool active, Clock::time_point = Clock::now()) {
         if (!Active()) return;
         if (active) {
             wasInBattle = true;
-            last = now;
+            // A persistent battle flag is not damage and must not keep the HUD alive.
         }
         else if (wasInBattle) Finish("battle_end");
     }
+    void Pair(const Participant& hero, const Participant& pet) {
+        if (hero.kind!=SourceKind::Hero || pet.kind!=SourceKind::Pet || hero.player!=pet.player ||
+            hero.name.empty() || pet.name.empty() || !players.contains(hero.player)) return;
+        // A swap or ambiguous identity invalidates the link for this encounter.
+        for (const auto& [a,b]:{std::pair{hero,pet},std::pair{pet,hero}}) {
+            auto [it,inserted]=partners.try_emplace(a,b);
+            if (!inserted && it->second!=b) it->second={};
+        }
+    }
     void Describe(Clock::time_point now, const Participant& actor, int level, int config,
-                  std::vector<std::pair<std::string, std::int64_t>> attributes = {}) {
+                  std::vector<std::pair<std::string, std::int64_t>> attributes = {}, PetBuild pet = {}) {
         if (!Active() || !players.contains(actor.player) || actor.kind == SourceKind::Unknown || level <= 0 || config <= 0) return;
         auto& previous = states[actor];
-        if (previous.level == level && previous.config == config) return;
+        if (previous.config!=config) { previous.form=0; previous.colors={}; }
+        const bool hasForm=pet.identified && pet.special && *pet.special>=0 && *pet.special<=5;
+        if (hasForm) {
+            previous.form=static_cast<unsigned>(*pet.special);
+            previous.colors=KiboColors::From(previous.form,pet.colors.alternate,pet.colors.material);
+        }
+        if (previous.level == level && previous.config == config) {
+            if (pet.identified) for (auto it=units.rbegin(); it!=units.rend(); ++it) {
+                if (it->actor != actor || it->config != config) continue;
+                if (!it->pet.identified) it->pet=std::move(pet);
+                else if (hasForm) {
+                    it->pet.special=pet.special;
+                    it->pet.colors=previous.colors;
+                }
+                break;
+            }
+            return;
+        }
         previous.level = level;
         previous.config = config;
         units.push_back({started + std::chrono::duration_cast<std::chrono::nanoseconds>(now - first).count(),
-                         actor, level, config, std::move(attributes)});
+                         actor, level, config, std::move(attributes), std::move(pet)});
     }
     void Observe(Clock::time_point now, const Participant& actor, const ActiveEffects* effects, int skill, int frame) {
         if (!Active() || !players.contains(actor.player)) return;
@@ -289,13 +348,35 @@ private:
             if (row.local) local = local ? -1 : id;
         }
         if (local > 0) recording.local_player_id = local;
+        for (const auto& [pet,hero]:partners)
+            if (pet.kind==SourceKind::Pet && hero.kind==SourceKind::Hero && partners.at(hero)==pet)
+                recording.partners.emplace(pet,hero);
     }
     std::shared_ptr<const Fight> Current() const {
-        // Keep DPS and the curve aligned with the log's last hit. Battle
-        // state updates govern the inactivity timeout, not the damage clock.
+        // Keep DPS and the curve aligned with the log, independently of the HUD timeout.
         const auto duration=hits.empty() ? 0 : hits.back().time-started;
         Fight fight{number, static_cast<double>(duration) / 1e9, 0, Snapshot()};
         fight.started = started;
+        fight.map = world;
+        fight.lastDamage = last;
+        std::size_t slot{};
+        const auto append=[&](const Participant& actor,const auto& state,bool linked=false) {
+            if (state.config && slot<fight.lineup.size())
+                fight.lineup[slot++]={actor.kind,state.config,linked,state.form,state.colors,actor.player};
+        };
+        for (const auto& [actor,state] : states) {
+            if (actor.kind!=SourceKind::Hero || !state.config) continue;
+            append(actor,state);
+            auto it=partners.find(actor);
+            if (it==partners.end() || it->second.kind!=SourceKind::Pet || partners.at(it->second)!=actor) continue;
+            if (auto pet=states.find(it->second);pet!=states.end()) append(pet->first,pet->second,true);
+        }
+        for (const auto& [actor,state] : states) {
+            if (actor.kind!=SourceKind::Pet) continue;
+            auto it=partners.find(actor);
+            if (it==partners.end() || it->second.kind!=SourceKind::Hero || partners.at(it->second)!=actor ||
+                !states.contains(it->second) || !states.at(it->second).config) append(actor,state);
+        }
         if (duration > 0) {
             // Hits arrive in clock order. As duration grows each bin's right edge
             // can only move forward. Start at the later of its cached prefix and
@@ -317,7 +398,7 @@ private:
     }
 public:
     void Expire(Clock::time_point now) {
-        if (!players.empty() && now - last >= std::chrono::seconds(12)) Finish("timeout");
+        if (!players.empty() && now - last >= kIdleTimeout) Finish("timeout");
     }
     std::vector<Recording> Take() { return std::exchange(completed, {}); }
     // Only requested by an open report. The HUD keeps using the lightweight Fight.
@@ -361,6 +442,7 @@ public:
         units.clear();
         observations.clear();
         states.clear();
+        partners.clear();
         execution = 0;
         wasInBattle = false;
         players.clear();
@@ -375,12 +457,14 @@ private:
     struct UnitState {
         int skill{}, frame{};
         int level{}, config{};
+        unsigned form{}; KiboColors colors;
         std::int64_t sampleTime{};
         std::uint64_t execution{};
         ActiveEffects effects;
         bool observed{};
     };
     std::map<Participant, UnitState> states;
+    std::map<Participant, Participant> partners;
     std::vector<Observation> observations;
     std::vector<UnitDescription> units;
     bool wasInBattle{};

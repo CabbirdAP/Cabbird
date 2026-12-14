@@ -47,6 +47,13 @@ inline constexpr CombatField combatFields[]{
     {"LIGHT_SHOOTDMGUP", "light_damage_bp", 59, true, true, StatGroup::Elements},
     {"DARK_SHOOTDMGUP", "dark_damage_bp", 60, true, true, StatGroup::Elements},
 };
+// Publish the owner and the game's default hero as a single snapshot. The
+// profile picture and the currently controlled party member are unrelated.
+struct AccountHero {
+    std::uint32_t player{};
+    int config{};
+    bool operator==(const AccountHero&) const = default;
+};
 class LiveReader {
     using Runtime = managed::Runtime;
     using Object = managed::Object;
@@ -70,6 +77,77 @@ class LiveReader {
         bool local{};
     };
     std::map<int, PlayerLabel> names;
+    Clock::time_point nextPetCheck{};
+    unsigned petEncounter{};
+    Root MyPlayer(const Runtime& r) {
+        constexpr auto world="Lens.Gameplay.Modules.Azur.AzurWorld";
+        Root manager(r,m.Invoke(r,m.Resolve(r,m.Find(r,world),"get_playerMgr",
+            "Azur.Gameplay.PlayerModule.PlayerManager",{},true)));
+        return Get(r,manager.get(),"get_myPlayerData","Azur.Gameplay.PlayerModule.MyPlayerData");
+    }
+    // Only look up our own deployed Kibo. A teammate may own an identically
+    // named Kibo, so neither a name nor a species ID is a sufficient join.
+    PetBuild PetDetails(const Runtime& r,Object* data,int config) {
+        PetBuild result;
+        auto id=m.Field<std::uint64_t>(r,data,"UUID","System.UInt64");
+        if (!id) return result;
+        auto player=MyPlayer(r);
+        auto store=Get(r,player.get(),"get_petData","Lens.Gameplay.UI.PetStore");
+        bool ownOnly=true;
+        void* args[]{&id,&ownOnly};
+        Root pet(r,m.Invoke(r,m.Member(r,store.get(),"GetPet","Lens.Gameplay.UI.PetData",
+            {"System.UInt64","System.Boolean"}),store.get(),args));
+        if (!pet.get() || m.Field<std::uint64_t>(r,pet.get(),"guid","System.UInt64")!=id ||
+            m.Field<int>(r,pet.get(),"configId","System.Int32")!=config) return result;
+        result.identified=true;
+        const auto items=[&](const char* field,const char* type) {
+            auto list="System.Collections.Generic.List<"+std::string(type)+">";
+            return m.List(r,m.Field<Object*>(r,pet.get(),field,list.c_str()),type);
+        };
+        const auto value=[&](Object* object,const char* method) {
+            return m.Value<std::uint32_t>(r,object,method,"System.UInt32");
+        };
+        const auto field=[&](Object* object,const char* key) {
+            return m.Field<std::uint32_t>(r,object,key,"System.UInt32");
+        };
+        // Each optional component is independent; a missing skill list must
+        // not discard the already sampled aptitudes or combat attributes.
+        try {
+            for (const auto& item:items("comprehension","Protocal.Cs.Comprehension")) if (auto* a=item.get())
+                result.aptitudes.push_back({value(a,"get_attrId"),value(a,"get_level"),value(a,"get_initLevel"),
+                    m.Value<int>(r,a,"get_value","System.Int32")});
+        } catch (const std::exception&) { ++sampleErrors; }
+        try {
+            for (const auto& item:items("talentIds","System.UInt32"))
+                result.talents.push_back(m.Unbox<std::uint32_t>(r,item.get(),"System.UInt32"));
+        } catch (const std::exception&) { ++sampleErrors; }
+        try {
+            for (const auto& item:items("geneInfos","Lens.Gameplay.UI.CNewGeneInfo")) if (auto* g=item.get())
+                result.genes.push_back({field(g,"geneId"),field(g,"geneLv"),field(g,"pos")});
+        } catch (const std::exception&) { ++sampleErrors; }
+        try {
+            for (const auto& item:items("skills","Protocal.Cs.PetSkillInfo")) if (auto* s=item.get())
+                result.skills.push_back({value(s,"get_skillId"),value(s,"get_skillLv"),value(s,"get_skillSlot")});
+        } catch (const std::exception&) { ++sampleErrors; }
+        try {
+            result.special=m.Field<int>(r,pet.get(),"special","Protocal.Cs.PetSpecialType");
+            // Read only the verified individual, never a species' roll table.
+            const auto form=static_cast<unsigned>(*result.special);
+            if (IsAlternate(form) || IsStarlit(form)) {
+                // A missing material must not discard a valid alternate portrait (or vice versa).
+                const auto color=[&](const char* key) -> std::uint32_t {
+                    try { return field(pet.get(),key); }
+                    catch (const std::exception&) { ++sampleErrors; return 0; }
+                };
+                result.colors=KiboColors::From(form,color("color"),color("colorMatId"));
+            }
+        } catch (const std::exception&) { ++sampleErrors; }
+        try {
+            result.rank=field(pet.get(),"rank");
+            result.grade=field(pet.get(),"grade");
+        } catch (const std::exception&) { ++sampleErrors; }
+        return result;
+    }
     std::string PlayerName(const Runtime& r, int player, bool& local) {
         constexpr auto world = "Lens.Gameplay.Modules.Azur.AzurWorld";
         Root manager(r, m.Invoke(r, m.Resolve(r, m.Find(r, world), "get_playerMgr",
@@ -115,7 +193,7 @@ class LiveReader {
         Clock::time_point next{};
         unsigned encounter{};
         Clock::time_point lastSkill{};
-        bool described{};
+        bool described{}, localPetChecked{};
     };
     // Keys are opaque snapshot identities. Re-read a current, valid row
     // before each observation. No managed references leave the Game domain.
@@ -157,6 +235,25 @@ class LiveReader {
         } catch (const std::exception&) { ++sampleErrors; }
         return values;
     }
+    void DescribeUnit(const Runtime& r,Object* data,ObservedUnit& unit,Clock::time_point now) {
+        const auto& who = unit.participant;
+        // An owner can become identifiable after the first combat snapshot.
+        const bool localPet=who.kind==SourceKind::Pet && names[who.player].local;
+        if (unit.described && (!localPet || unit.localPetChecked)) return;
+        try {
+            const auto config = m.Value<int>(r,data,"get_configId","System.Int32");
+            const auto level = m.Value<int>(r,data,"get_level","System.Int32");
+            if (config > 0 && level > 0) {
+                PetBuild pet;
+                if (localPet) try {
+                    unit.localPetChecked=true;
+                    pet=PetDetails(r,data,config);
+                } catch (const std::exception&) { ++sampleErrors; }
+                meter.Describe(now,who,level,config,CombatStats(r,data),std::move(pet));
+                unit.described = true;
+            }
+        } catch (const std::exception&) { ++sampleErrors; }
+    }
     void ObserveUnit(const Runtime& r, Object* data, ObservedUnit& unit, Clock::time_point now,
                      bool ownerConfirmed = false) {
         if (unit.lastSkill == now || !meter.Active() || unit.encounter != meter.Number()) return;
@@ -164,14 +261,7 @@ class LiveReader {
         const auto player = m.Value<int>(r,data,"get_playerId","System.Int32");
         if (player != who.player && !(player <= 0 && ownerConfirmed)) return;
         unit.lastSkill = now;
-        if (!unit.described) try {
-            const auto config = m.Value<int>(r,data,"get_configId","System.Int32");
-            const auto level = m.Value<int>(r,data,"get_level","System.Int32");
-            if (config > 0 && level > 0) {
-                meter.Describe(now,who,level,config,CombatStats(r,data));
-                unit.described = true;
-            }
-        } catch (const std::exception&) { ++sampleErrors; }
+        DescribeUnit(r,data,unit,now);
         int skill = -1, frame{};
         try {
             auto current = Get(r, data, "get_skillSyncInfo", "Lens.Gameplay.Modules.BigWorld.SkillSyncInfo");
@@ -224,8 +314,17 @@ class LiveReader {
                                 ? SourceKind::Pet : SourceKind::Unknown;
                             const auto pid=m.Value<int>(r,src.get(),"get_playerId","System.Int32");
                             auto name=Get(r,src.get(),"get_configName","System.String");
-                            if (pid>0 && name.get() && kind!=SourceKind::Unknown)
+                            if (pid>0 && name.get() && kind!=SourceKind::Unknown) {
                                 effect.from={pid,r.ReadString(name.get(),256).value_or(""),kind};
+                                // A support Kibo may never score a hit. Read the
+                                // source snapshot, not its own effects recursively.
+                                if (kind==SourceKind::Pet && pid==who.player && !effect.from.name.empty()) {
+                                    auto& caster=observed[reinterpret_cast<std::uintptr_t>(src.get())];
+                                    if (caster.encounter!=meter.Number() || caster.participant!=effect.from)
+                                        caster={effect.from,{},meter.Number()};
+                                    DescribeUnit(r,src.get(),caster,now);
+                                }
+                            }
                         }
                     } catch (const std::exception&) { /* The caster may have left the scene. */ }
                 }
@@ -234,6 +333,42 @@ class LiveReader {
             }
         } catch (const std::exception&) { ++sampleErrors; }
         meter.Observe(now,who,valid ? &effects : nullptr,skill,frame);
+    }
+    void ObserveDeployedPet(const Runtime& r,int player,Clock::time_point now) {
+        if (petEncounter==meter.Number() && now<nextPetCheck) return;
+        nextPetCheck=now+std::chrono::milliseconds(250);
+        petEncounter=meter.Number();
+        auto mine=MyPlayer(r);
+        auto handle=Get(r,mine.get(),"GetPetEntity","Lens.Gameplay.Modules.BigWorld.EntityHandle");
+        if (!handle.get() || !m.Value<bool>(r,handle.get(),"IsValid","System.Boolean")) return;
+        auto entity=Get(r,handle.get(),"get_entity","Lens.Gameplay.Modules.BigWorld.Entity");
+        const auto type=m.Name(r,entity.get());
+        if (type!="Lens.Gameplay.Modules.BigWorld.KiBoEntity" && type!="Lens.Gameplay.Modules.BigWorld.PetEntity") return;
+        auto* field=r.FindField(r.Functions().il2cpp_object_get_class(entity.get()),"data");
+        if (!field) return;
+        const auto shape=r.TypeName(r.Functions().il2cpp_field_get_type(field));
+        if (shape!="Lens.Gameplay.Modules.BigWorld.EntityData" &&
+            shape!="Lens.Gameplay.Modules.BigWorld.KiBoData" && shape!="Lens.Gameplay.Modules.BigWorld.PetData" &&
+            shape!="Lens.Gameplay.Modules.BigWorld.AliveData") return;
+        Root data(r,m.Field<Object*>(r,entity.get(),"data",shape.c_str()));
+        const auto kind=m.Name(r,data.get());
+        if (kind!="Lens.Gameplay.Modules.BigWorld.KiBoData" && kind!="Lens.Gameplay.Modules.BigWorld.PetData") return;
+        auto& entry=observed[reinterpret_cast<std::uintptr_t>(data.get())];
+        auto name=Get(r,data.get(),"get_configName","System.String");
+        const Participant pet{player,r.ReadString(name.get(),256).value_or(""),SourceKind::Pet};
+        if (pet.name.empty()) return;
+        if (entry.encounter!=meter.Number() || entry.participant!=pet)
+            entry={pet,{},meter.Number()};
+        ObserveUnit(r,data.get(),entry,now,true);
+        // Both handles belong to this player's current deployment. A delayed hit
+        // can belong to a different hero, so never use its attacker as a pairing.
+        auto current=Get(r,mine.get(),"GetHeroEntity","Lens.Gameplay.Modules.BigWorld.EntityHandle");
+        if (!current.get() || !m.Value<bool>(r,current.get(),"IsValid","System.Boolean")) return;
+        auto hero=Get(r,current.get(),"get_entity","Lens.Gameplay.Modules.BigWorld.Entity");
+        if (!hero.get() || m.Name(r,hero.get())!="Lens.Gameplay.Modules.BigWorld.HeroEntity" ||
+            m.Value<int>(r,hero.get(),"Lens.Framework.Utility.ICombatNumericalUnit.get_playerId","System.Int32")!=player) return;
+        auto title=Get(r,hero.get(),"Lens.Framework.Utility.ICombatNumericalUnit.get_configName","System.String");
+        if (title.get()) meter.Pair({player,r.ReadString(title.get(),256).value_or(""),SourceKind::Hero},pet);
     }
     void Add(const Runtime& r, Object* rec, Clock::time_point now, const std::string& target,
              std::uint64_t targetId) {
@@ -270,6 +405,9 @@ class LiveReader {
         meter.Record(now, player, actorName, m.Field<int>(r, rec, "dmgSkillId", "System.Int32"),
                      damage, target, kind, label.name, targetId, label.local);
         if (!meter.Active() || kind == SourceKind::Unknown) return;
+        if (label.local && kind==SourceKind::Hero && damage>0) try {
+            ObserveDeployedPet(r,player,now);
+        } catch (const std::exception&) { ++sampleErrors; }
         try {
             const auto dataType = kind == SourceKind::Hero ? "Lens.Gameplay.Modules.BigWorld.HeroData" :
                 type == "Lens.Gameplay.Modules.BigWorld.KiBoEntity" ? "Lens.Gameplay.Modules.BigWorld.KiBoData" :
@@ -336,6 +474,28 @@ class LiveReader {
         dirty |= !fresh.empty();
     }
 public:
+    AccountHero Protagonist(const Runtime& r) {
+        auto mine=MyPlayer(r);
+        if (!mine.get()) return {};
+        Root info(r,m.Field<Object*>(r,mine.get(),"baseInfoData","Azur.Gameplay.PlayerModule.PlayerInfoData"));
+        if (!info.get()) return {};
+        const auto player=m.Field<std::uint32_t>(r,info.get(),"id","System.UInt32");
+        if (!player) return {};
+        constexpr auto type="Azur.Gameplay.PlayerModule.EPlayerSexType";
+        auto sex=m.Field<int>(r,info.get(),"sex",type);
+        if (sex!=m.StaticField<int>(r,type,"Male",type) && sex!=m.StaticField<int>(r,type,"Female",type))
+            return {};
+        void* args[]{&sex};
+        const auto* method=m.Resolve(r,m.Find(r,"Azur.Gameplay.PlayerModule.MyPlayerHelper"),
+            "GetPlayerDefaultId","System.Int32",{type},true);
+        const auto config=m.Unbox<int>(r,m.Invoke(r,method,nullptr,args),"System.Int32");
+        return config>0 ? AccountHero{player,config} : AccountHero{};
+    }
+    std::string Language(const Runtime& r) {
+        constexpr auto manager="Lens.Gameplay.Managers.I18NManager.I18NManager";
+        Root tag(r,m.Invoke(r,m.Resolve(r,m.Find(r,manager),"get_CurLanguageTag","System.String",{},true)));
+        return tag.get() ? r.ReadString(tag.get(),32).value_or("") : "";
+    }
     std::string selfLabel;
     struct Stats {
         int world{};

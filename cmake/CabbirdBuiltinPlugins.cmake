@@ -206,9 +206,10 @@ target_link_libraries(DamageReplay PRIVATE nlohmann_json::nlohmann_json)
 
 cabbird_add_plugin(DamageStats
     SOURCES plugins/DamageStats/plugin.cpp plugins/DamageStats/encounter.cpp plugins/DamageStats/report_image.cpp
+            plugins/DamageStats/report_video.cpp
     MANIFEST plugins/DamageStats/manifest.json
     PACKAGE_NAME DamageStats)
-target_link_libraries(DamageStats PRIVATE nlohmann_json::nlohmann_json cabbird_miniz gdiplus)
+target_link_libraries(DamageStats PRIVATE nlohmann_json::nlohmann_json cabbird_miniz gdiplus mfplat mfreadwrite mfuuid)
 target_compile_options(DamageStats PRIVATE /utf-8)
 
 cabbird_add_plugin(MoveSpeed

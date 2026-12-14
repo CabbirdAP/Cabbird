@@ -42,6 +42,7 @@ function Test-IconPixels([IO.MemoryStream]$Stream) {
 }
 
 $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$portraits = @{}
 $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $assets 'icons.zip'))
 $size = 0L
 try {
@@ -51,9 +52,9 @@ try {
         if ($name -cnotmatch '^(?:hero|kibo|skill|element|essence|hero-element|kibo-element)-[0-9]+\.png\z') {
             throw "Unexpected DamageStats icon name: $name"
         }
-        # Match ReportIcons::Load limits. Legacy element art is checked but not loaded.
+        # Match ReportIcons::Load limits. Element badges are now loaded for unit cards.
         if (!$entry.Length -or $entry.Length -gt 1MB) { throw "Invalid icon size: $name" }
-        if ($name -notmatch '^(hero|kibo)-element-') { $size += $entry.Length }
+        $size += $entry.Length
         if ($size -gt 32MB) { throw "ReportIcons exceeds 32 MiB at $name" }
         $buffer = [IO.MemoryStream]::new([int]$entry.Length)
         try {
@@ -61,6 +62,9 @@ try {
             try { $source.CopyTo($buffer) } finally { $source.Dispose() }
             if ($buffer.Length -ne $entry.Length) { throw 'Truncated ZIP entry' }
             Test-IconPixels $buffer
+            if ($name -match '^kibo-([0-9]+)\.png$') {
+                $portraits[$Matches[1]] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($buffer.ToArray()))
+            }
         } catch {
             throw "DamageStats icon $name failed validation: $($_.Exception.Message)"
         } finally { $buffer.Dispose() }
@@ -84,4 +88,46 @@ foreach ($kind in $required.Keys) {
         if (!$names.Contains("$kind-$id.png")) { throw "Missing DamageStats icon: $kind-$id.png" }
     }
 }
-Write-Host "DamageStats icons OK ($($names.Count) PNGs, $size loaded bytes, $($kibo.Count) Kibo, $($heroes.Count) heroes, $($essences.Count) essences)"
+$catalog = Get-Content -LiteralPath (Join-Path $assets 'combat-catalog.json') -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable
+foreach ($entry in $catalog.skill_aliases.GetEnumerator()) {
+    if ($entry.Key -notmatch '^[0-9]+$' -or !$names.Contains("skill-$($entry.Value).png")) {
+        throw "Unresolved DamageStats skill artwork: $($entry.Key) -> $($entry.Value)"
+    }
+}
+# Same name, different art; and distinct catalog IDs that intentionally share a portrait.
+foreach ($pair in '500024:500298','500022:500072','500072:500356') {
+    $base,$form = $pair.Split(':')
+    if ($portraits[$base] -eq $portraits[$form]) { throw "Lost distinct Kibo portrait: $pair" }
+}
+foreach ($pair in '500072:501017','500356:501018','500156:500747','500133:500754','500610:500640','500026:500359') {
+    $base,$form = $pair.Split(':')
+    if ($portraits[$base] -ne $portraits[$form]) { throw "Kibo portrait no longer matches shared game art: $pair" }
+}
+foreach ($locale in 'zh-CN','ja-JP') {
+    $base = Get-Content -LiteralPath (Join-Path $assets "$locale.json") -Raw -Encoding UTF8 | ConvertFrom-Json -AsHashtable
+    $labels = $catalog[$locale]
+    foreach ($id in $heroes) {
+        if (!$base.hero[$id] -and !$labels.hero[$id] -and !$labels.outfit[$id]) { throw "Missing $locale hero: $id" }
+    }
+    foreach ($id in $kibo) {
+        if (!$base.pet[$id]) { throw "Missing $locale Kibo: $id" }
+    }
+    foreach ($id in $catalog.combat_skills) {
+        $title = $labels.skill[$id] ?? $base.skill[$id]
+        if (!$title -or $title -match '^(?:[0-9]+$|Skill[0-9]|备用技能|予備スキル)|普攻[0-9]|通常攻撃[0-9]') {
+            throw "Unresolved $locale combat skill: $id"
+        }
+    }
+}
+if (($catalog.combat_skills | Sort-Object -Unique).Count -lt 750) { throw "Missing DamageStats combat skills" }
+foreach ($id in $catalog.combat_skills) {
+    if (!$names.Contains("skill-$id.png") -and !$catalog.skill_aliases.ContainsKey($id)) {
+        throw "Missing DamageStats combat skill: $id"
+    }
+}
+foreach ($id in 0..9) {
+    foreach ($kind in 'hero', 'kibo') {
+        if (!$names.Contains("$kind-element-$id.png")) { throw "Missing $kind element $id" }
+    }
+}
+Write-Host "DamageStats icons OK ($($names.Count) PNGs, $size loaded bytes, $($kibo.Count) Kibo, $($heroes.Count) heroes, $($essences.Count) essences, $($catalog.combat_skills.Count) combat skills)"
