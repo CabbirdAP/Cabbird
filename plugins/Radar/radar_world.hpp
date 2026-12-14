@@ -98,7 +98,7 @@ public:
 
     void Step(const CabbirdIl2CppApiV2& api, Clock::time_point now, std::uint64_t mask, const Watchlist* watch) {
         lastSlice = "scene";
-        const auto deadline = now + std::chrono::microseconds(950);
+        const auto deadline = now + std::chrono::microseconds(650);
         Runtime r(api, &metadata_);
         auto* world = managed::Static(r, managed::kWorld, "get_Instance", managed::kWorld);
         if (!world || !managed::Get<bool>(r, world, "get_inGame")) {
@@ -152,12 +152,20 @@ public:
             std::erase_if(seen_, [](const auto& key) { return std::get<0>(key) == CategoryId::egg; });
         }
         eggsEnabled_ = showEggs;
+        if (mask & ~lastMask_) next_ = {};
+        lastMask_ = mask;
+        // Validate ownership on every tick, but do not run overdue reviews,
+        // enumeration and map projection together on the first resumed frame.
+        const auto gap = now - lastPoll_;
+        const bool resumed = lastPoll_ != Clock::time_point{} && gap >= std::chrono::milliseconds(400);
+        lastPoll_ = resumed ? Clock::time_point{} : now;
+        if (resumed || Clock::now() >= deadline) return;
         if (now >= nextCheck_ && (!ready.empty() || !localEggs_.marks.empty())) {
             lastSlice = "active";
-            RefreshActive(r, map);
+            RefreshActive(r, map, deadline);
             nextCheck_ = now + std::chrono::milliseconds(55);
+            if (Clock::now() >= deadline) return;
         }
-        if (Clock::now() >= deadline) return;
         if (now < next_) {
             lastSlice = "catalog";
             catalog.Step(r, Scene{scene, map, nullptr}, mask & ~kWorldLayers, watch, deadline);
@@ -177,7 +185,7 @@ public:
             return;
         }
 
-        int budget = 20;
+        int budget = 12;
         if (phase_ == 0 && !ScanLayer(mask, CategoryId::special)) {
             pending_.clear();
             phase_ = 1;
@@ -257,7 +265,9 @@ public:
         pending_.clear();
         seen_.clear();
         phase_ = cursor_ = 0;
-        next_ = now + std::chrono::milliseconds(1100);
+        // Active targets are reviewed separately. Discovery of new placements
+        // does not need to enumerate every layer again after only one second.
+        next_ = now + std::chrono::seconds(3);
     }
 
     std::string Progress() const {
@@ -279,7 +289,7 @@ public:
         ids_.clear();
         phase_ = cursor_ = 0;
         dynamic_ = false;
-        next_ = nextCheck_ = {};
+        next_ = nextCheck_ = lastPoll_ = {};
         review_ = 0;
     }
 
@@ -412,9 +422,9 @@ private:
 
     // Revisit already visible objects in small batches even during a catalog
     // scan. Do not let an older in-progress snapshot resurrect a collected mark.
-    void RefreshActive(Runtime& r, Object* map) {
+    void RefreshActive(Runtime& r, Object* map, Clock::time_point deadline) {
         using namespace managed;
-        const auto until = Clock::now() + std::chrono::microseconds(340);
+        const auto until = std::min(deadline, Clock::now() + std::chrono::microseconds(340));
         Scene current{scene, map, nullptr};
         const auto localChecks = std::min<std::size_t>(localEggs_.marks.size(), ready.empty() ? 12 : 2);
         const auto count = std::min<std::size_t>(ready.size() + localChecks, 12);
@@ -608,7 +618,8 @@ private:
     std::vector<std::int32_t> ids_;
     std::size_t phase_{}, cursor_{};
     bool dynamic_{}, eggsEnabled_{};
-    Clock::time_point next_{}, nextCheck_{};
+    Clock::time_point next_{}, nextCheck_{}, lastPoll_{};
+    std::uint64_t lastMask_{};
     std::size_t review_{};
 };
 

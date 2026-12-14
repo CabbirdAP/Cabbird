@@ -4,7 +4,7 @@
   "name": "Radar",
   "author": "CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Minimap, exploration targets, watchlist and session replay",
   "entry": "plugin.dll",
   "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },

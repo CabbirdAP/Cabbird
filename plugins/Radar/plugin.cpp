@@ -200,7 +200,9 @@ struct Target {
 };
 
 struct Snapshot {
-    Clock::time_point sampled;
+    // The data stays immutable on Render. Only a successful identical
+    // resample may renew its timestamp, never a missed game callback.
+    mutable std::atomic<Clock::time_point> sampled{};
     std::vector<Target> targets;
     std::int32_t scene{};
     std::array<double,3> origin{};
@@ -319,6 +321,10 @@ struct Context {
     std::atomic<bool> want_labels{};
     std::atomic<std::shared_ptr<const radar::Watchlist>> watchlist;
     std::atomic<std::shared_ptr<const Snapshot>> snapshot;
+    // Game only. Keep original order so equal distances and live ownership
+    // remain significant when deciding whether to reuse a sorted snapshot.
+    std::vector<radar::WorldTarget> lastTargets, lastLocations;
+    std::vector<std::uint64_t> lastLiveIds;
 };
 
 void Log(const Context& c, std::string_view message) noexcept {
@@ -381,6 +387,25 @@ std::shared_ptr<const Snapshot> MakeSnapshot(const radar::Frame& frame, Clock::t
             mark.x, mark.y, mark.z, std::move(name), mark.estimated, mark.unplaced, mark.trait, species, key});
     }
     return snapshot;
+}
+
+void PublishSample(Context& c, radar::Frame& frame, Clock::time_point now,
+                   std::map<std::uint32_t,std::size_t> counts, std::vector<std::uint64_t> ids, bool keepFrame) {
+    const auto& catalog = c.world.catalog;
+    const bool solo = c.world.HasSoloOwner();
+    const auto prior = c.snapshot.load();
+    if (prior && prior->scene == frame.scene && prior->solo == solo && prior->origin == frame.origin &&
+        prior->origin_known == frame.origin_known && prior->species_counts == counts &&
+        c.lastLiveIds == ids && c.lastTargets == frame.targets && c.lastLocations == catalog.points) {
+        prior->sampled.store(now);
+        return;
+    }
+    auto result = MakeSnapshot(frame,now,std::move(counts),nullptr,ids,&catalog,solo);
+    if (keepFrame) c.lastTargets = frame.targets;
+    else c.lastTargets = std::move(frame.targets);
+    c.lastLiveIds = std::move(ids);
+    if (c.lastLocations != catalog.points) c.lastLocations = catalog.points;
+    c.snapshot.store(std::move(result));
 }
 
 void ReadGameMap(Context& c, const CabbirdIl2CppApiV2& api) {
@@ -587,14 +612,14 @@ void FinishRecording(Context& c) {
 
 bool SampleFresh(const Snapshot& sample, const radar::GameMap* map, Clock::time_point now) {
     const bool large = map && map->large && map->scene == sample.scene && now - map->sampled < kMapExpiry;
-    return now - sample.sampled < (large ? kMapExpiry : kExpiry);
+    return now - sample.sampled.load() < (large ? kMapExpiry : kExpiry);
 }
 
 void TraceRadarReset(Context& c, Clock::time_point now, Clock::duration gap, std::string_view reason) {
     if (!c.core || !c.core->log || now < c.next_reset_report) return;
     c.next_reset_report = now + std::chrono::seconds(3);
     const auto sample = c.snapshot.load();
-    const auto age = sample ? std::chrono::duration_cast<std::chrono::milliseconds>(now - sample->sampled).count() : -1;
+    const auto age = sample ? std::chrono::duration_cast<std::chrono::milliseconds>(now - sample->sampled.load()).count() : -1;
     const auto ms = [](Clock::duration d) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(d).count()); };
     char line[192];
     std::snprintf(line, sizeof(line), "Radar: layer reset reason=%.*s sample_age_ms=%lld update_gap_ms=%lld draw_age_ms=%lld",
@@ -619,6 +644,26 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (!c.player) return;
         if (!recording && (c.replay.load() || now - c.last_draw.load(std::memory_order_relaxed) > kMapExpiry)) return;
         if (now < c.next_sample && (!c.runtime || now < c.next_world || now < c.world_retry)) return;
+        // Measure the whole game-side sample, including map polling and snapshot publication.
+        c.world_us = c.projection_us = 0;
+        struct SampleTime {
+            Context& c;
+            Clock::time_point started;
+            ~SampleTime() {
+                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
+                if (us > c.game_peak_us.load(std::memory_order_relaxed))
+                    c.game_peak_us.store(static_cast<unsigned>(us), std::memory_order_relaxed);
+                if (us >= 5000 && started >= c.next_slow_report && c.core && c.core->log) {
+                    c.next_slow_report = started + std::chrono::seconds(5);
+                    const auto stage = c.world_us ? c.world.lastSlice : std::string_view{"sample"};
+                    char line[192];
+                    std::snprintf(line, sizeof(line),
+                        "Radar: sample_us=%lld world_us=%u projection_us=%u slice=%.*s",
+                        static_cast<long long>(us), c.world_us, c.projection_us, static_cast<int>(stage.size()), stage.data());
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
+                }
+            }
+        } timer{c, now};
         const auto player = ReadPlayer(c.player);
         const bool valid = PlayerValid(player);
         if (!valid) {
@@ -658,26 +703,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             if (c.load_species.load() && c.runtime && !c.replay.load() && !c.species_catalog.load() && now >= c.species_retry)
                 c.runtime->with_runtime_v2(c.runtime->user, ReadSpeciesCatalog, &c);
         }
-        // Measure the whole game-side sample, including map polling and snapshot publication.
-        c.world_us = c.projection_us = 0;
-        struct SampleTime {
-            Context& c;
-            Clock::time_point started;
-            ~SampleTime() {
-                const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count();
-                if (us > c.game_peak_us.load(std::memory_order_relaxed))
-                    c.game_peak_us.store(static_cast<unsigned>(us), std::memory_order_relaxed);
-                if (us >= 5000 && started >= c.next_slow_report && c.core && c.core->log) {
-                    c.next_slow_report = started + std::chrono::seconds(5);
-                    const auto stage = c.world_us ? c.world.lastSlice : std::string_view{"sample"};
-                    char line[192];
-                    std::snprintf(line, sizeof(line),
-                        "Radar: sample_us=%lld world_us=%u projection_us=%u slice=%.*s",
-                        static_cast<long long>(us), c.world_us, c.projection_us, static_cast<int>(stage.size()), stage.data());
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
-                }
-            }
-        } timer{c, now};
         if (c.runtime && now >= c.world_retry && now >= c.next_world) {
             c.next_world = now + kWorldTick;
             const auto scene = c.world.scene;
@@ -775,8 +800,9 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             liveIds.resize(kept);
         }
         const auto& catalog = c.world.catalog;
-        c.snapshot.store(MakeSnapshot(frame, now, std::move(species_counts), nullptr, liveIds, &catalog, c.world.HasSoloOwner()));
-        if (recording && now >= c.next_frame) {
+        const bool capture = recording && now >= c.next_frame;
+        PublishSample(c,frame,now,std::move(species_counts),std::move(liveIds),capture);
+        if (capture) {
             frame.targets.reserve(frame.targets.size() + catalog.points.size());
             frame.targets.insert(frame.targets.end(), catalog.points.begin(), catalog.points.end());
             if (c.record_origin == Clock::time_point{}) c.record_origin = now;
@@ -1183,7 +1209,7 @@ void DrawMapMarks(Context& c, const CabbirdUiServiceV1& ui, const radar::GameMap
         ui.overlay_text(ui.user,left,top,StringView(details),cat.color,textSize);
     }
     // Report bounded diagnostics for expensive map sessions. No positions or names.
-    if (map.large && c.core && c.core->log) {
+    if (c.core && c.core->log) {
         if (!c.map_frames) {
             c.next_map_report = started + std::chrono::seconds(5);
             c.game_peak_us.exchange(0);
@@ -1194,7 +1220,7 @@ void DrawMapMarks(Context& c, const CabbirdUiServiceV1& ui, const radar::GameMap
             std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started).count()));
         if (started >= c.next_map_report) {
             const auto game = c.game_peak_us.exchange(0);
-            if (c.map_peak_visible >= kMarkers || game > 5000 || c.map_peak_us > 5000) {
+            if ((map.large && c.map_peak_visible >= kMarkers) || game > 5000 || c.map_peak_us > 5000) {
                 char msg[180];
                 std::snprintf(msg, sizeof(msg), "Radar: map frames=%u peak_visible=%u draw_max_us=%u sample_max_us=%u batch=%d",
                               c.map_frames, c.map_peak_visible, c.map_peak_us, game, int(batch));
@@ -1768,7 +1794,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         if (!UiSupported(ui)) return;
         const auto now = Clock::now();
         auto sample = c.snapshot.load();
-        if (sample && now - sample->sampled >= kExpiry) {
+        if (sample && now - sample->sampled.load() >= kExpiry) {
             const auto map = c.map.load();
             if (!SampleFresh(*sample, map.get(), now)) sample.reset();
         }
@@ -1897,7 +1923,7 @@ void CABBIRD_CALL Unload(void* raw) noexcept { delete static_cast<Context*>(raw)
 CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* descriptor) {
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor)) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("carolbicsi.radar"), StringView("Radar"), StringView("CarolBicsi"), StringView("1.0.5"),
+        StringView("carolbicsi.radar"), StringView("Radar"), StringView("CarolBicsi"), StringView("1.0.6"),
         Load, Start, Stop, Unload, Update, Draw};
     return cabbird::sdk::Ok();
 }
