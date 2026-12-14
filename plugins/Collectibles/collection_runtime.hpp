@@ -64,6 +64,16 @@ struct Target {
 enum class InteractionState { Waiting, Discovering, Prepared, Accepted, Unsupported, Unavailable };
 enum class ScanState { Pending, Complete, Unavailable };
 enum class ScanWorld { Current, Changed, Unavailable };
+struct ScanProgress {
+    std::string_view stage;
+    std::string_view kind;
+    std::uint32_t cursor{}, total{};
+    std::uint32_t catalogRows{}, catalogSpawnerCursor{}, catalogSpawnerTotal{};
+    std::uint32_t loadedCursor{}, loadedTotal{}, loadedInspected{};
+    std::string_view lastOperation;
+    std::int32_t lastTargetId{};
+    std::uint64_t lastOperationMicroseconds{}, registryCopyMicroseconds{};
+};
 
 // All names below are managed runtime identifiers. They are matched exactly and
 // are compatibility data rather than user-visible text.
@@ -239,7 +249,15 @@ inline bool ClassifyTarget(Target& target, const CatalogEntry* entry, PickupKind
 
 class Collector final {
 public:
-    void ResetScanReport() { stats_ = {}; worldId_ = 0; if (available_) failure_.clear(); }
+    void ResetScanReport() {
+        stats_ = {}; worldId_ = 0;
+        loadedStarted_ = false; loadedDone_ = true;
+        loadedInspected_ = loadedIndex_ = loadedCount_ = 0;
+        registryCopyMicroseconds_ = 0;
+        lastScanOperation_ = nullptr; lastScanTargetId_ = 0;
+        lastScanOperationMicroseconds_ = 0;
+        if (available_) failure_.clear();
+    }
     std::string_view LastFailure() const noexcept { return failure_; }
     std::string_view LastInteractionDetails() const noexcept { return interactionDetails_; }
     // True when the last interaction was a hit-collection node, which needs one hit per damage step.
@@ -247,6 +265,36 @@ public:
     // Interaction registry size and how many entries matched the last target.
     std::uint32_t LastRegistered() const noexcept { return lastRegistered_; }
     std::uint32_t LastTargetMatches() const noexcept { return lastTargetMatches_; }
+    ScanProgress Progress() const noexcept {
+        ScanProgress progress;
+        progress.loadedCursor = loadedIndex_;
+        progress.loadedTotal = loadedCount_;
+        progress.loadedInspected = loadedInspected_;
+        progress.lastOperation = lastScanOperation_ ? lastScanOperation_ : "";
+        progress.lastTargetId = lastScanTargetId_;
+        progress.lastOperationMicroseconds = lastScanOperationMicroseconds_;
+        progress.registryCopyMicroseconds = registryCopyMicroseconds_;
+        if (collectCatalog_ && catalog_.Pending()) {
+            progress.stage = catalog_.ProgressStage();
+            progress.catalogRows = catalog_.ProgressRows();
+            progress.catalogSpawnerCursor = catalog_.ProgressSpawnerIndex();
+            progress.catalogSpawnerTotal = catalog_.ProgressSpawnerCount();
+        } else if ((collectCatalog_ || scanChests_) && !loadedDone_) {
+            progress.stage = "loaded_registry";
+        } else if (scanKind_ < scanKinds_.size()) {
+            progress.stage = "map_ids";
+            progress.kind = scanKinds_[scanKind_].name;
+            progress.cursor = scanIndex_ > 0 ? static_cast<std::uint32_t>(scanIndex_) : 0;
+            if (scanKind_ < stats_.kinds.size()) progress.total = stats_.kinds[scanKind_].count;
+        } else if (loadedChestMerge_ < loadedChests_.size()) {
+            progress.stage = "merge_loaded_chests";
+            progress.cursor = static_cast<std::uint32_t>(loadedChestMerge_);
+            progress.total = static_cast<std::uint32_t>(loadedChests_.size());
+        } else {
+            progress.stage = "finalize";
+        }
+        return progress;
+    }
     bool CancelInteraction(const CabbirdIl2CppServiceV1* service) const {
         receipt_.Cancel(); puzzlePreparedMap_ = 0; puzzlePreparedDetails_.clear();
         std::vector<CabbirdIl2CppGCHandleV1> handles;
@@ -283,7 +331,10 @@ public:
             << " officialMatches=" << stats_.officialMatches << " queueCount=" << queueCount << ' ' << catalog_.Summary();
         out << " loadedInteractions=" << loadedInspected_ << " loadedPickupObjects=" << loadedPickups_.size()
             << " aoiFallbackMatches=" << stats_.nativeMatches << " loadedChestObjects=" << loadedChests_.size()
-            << " loadedChestAdded=" << stats_.loadedChestAdded;
+            << " loadedChestAdded=" << stats_.loadedChestAdded << " loadedRegistryCount=" << loadedCount_
+            << " registryCopyUs=" << registryCopyMicroseconds_;
+        if (lastScanOperation_) out << " lastScanOperation=" << lastScanOperation_
+            << " lastScanTargetId=" << lastScanTargetId_ << " lastScanOperationUs=" << lastScanOperationMicroseconds_;
         if (!loadedFailure_.empty()) out << " loadedPickupDetails=" << loadedFailure_;
         out << " categoryMatches=[";
         for (const auto& [id, count] : stats_.categories) out << id << ':' << count << ',';
@@ -466,7 +517,9 @@ public:
         catalog_.Begin();
         scanChests_ = chests;
         loadedPickups_.clear(); loadedChests_.clear(); loadedChestIndex_.clear(); loadedChestMerge_ = 0;
-        loadedStarted_ = loadedDone_ = false; loadedInspected_ = loadedIndex_ = 0; loadedFailure_.clear();
+        loadedStarted_ = loadedDone_ = false; loadedInspected_ = loadedIndex_ = loadedCount_ = 0; loadedFailure_.clear();
+        lastScanOperation_ = nullptr; lastScanTargetId_ = 0;
+        lastScanOperationMicroseconds_ = registryCopyMicroseconds_ = 0;
         return true;
     }
     ScanWorld CheckScanWorld(const Runtime& runtime) const {
@@ -497,7 +550,17 @@ public:
         Object *world{}, *map{}, *local{}, *manager{};
         if (!WorldState(runtime, world, map, local, manager)) return ScanState::Unavailable;
         std::int32_t worldId{};
-        if (!Value(runtime, Get(Call::WorldId), world, nullptr, worldId) || worldId != worldId_) return ScanError("AzurWorld.get_CurWorldId changed during scan");
+        if (!Value(runtime, Get(Call::WorldId), world, nullptr, worldId))
+            return ScanError("AzurWorld.get_CurWorldId unavailable during scan");
+        const bool mapChanged = reinterpret_cast<std::uintptr_t>(map) != scannedMap_;
+        const bool localMapChanged = reinterpret_cast<std::uintptr_t>(local) != scannedLocal_;
+        // The scan retains GC handles to snapshots created from these map objects.
+        // Abort before using them if the scene rematerializes without changing worldId.
+        if (worldId != worldId_ || mapChanged || localMapChanged)
+            return ScanError("scan world identity changed: scannedWorldId=" + std::to_string(worldId_) +
+                " currentWorldId=" + std::to_string(worldId) +
+                " mapChanged=" + std::to_string(mapChanged) +
+                " localMapChanged=" + std::to_string(localMapChanged));
         if (collectCatalog_ && catalog_.Pending()) { catalog_.Step(runtime); return ScanState::Pending; }
         if ((collectCatalog_ || scanChests_) && !loadedDone_) { ScanLoadedPickups(runtime, manager); return ScanState::Pending; }
         std::uint32_t budget = 32;
@@ -505,7 +568,10 @@ public:
             const auto type = scanKinds_[scanKind_];
             auto kind = type.value;
             void* parameters[]{&kind}; Object* ids{};
-            if (!Invoke(runtime, Get(Call::Objects), local, parameters, ids)) return ScanError(std::string("LocalMap.GetObjectsIdByType ") + type.name + " invocation failed");
+            auto operationStarted = std::chrono::steady_clock::now();
+            const bool objectsAvailable = Invoke(runtime, Get(Call::Objects), local, parameters, ids);
+            RecordScanOperation("GetObjectsIdByType", 0, operationStarted);
+            if (!objectsAvailable) return ScanError(std::string("LocalMap.GetObjectsIdByType ") + type.name + " invocation failed");
             if (!ids) { ++scanKind_; scanIndex_ = 0; continue; }
             Root root(runtime, ids);
             const auto* countMethod = Member(runtime, ids, "get_Count", {}, "System.Int32");
@@ -533,7 +599,9 @@ public:
                     if (target.official) { ++stats_.officialMatches; ++stats_.categories[target.categoryId]; }
                     else if (target.nativePickup != PickupKind::None) ++stats_.nativeMatches;
                 }
+                operationStarted = std::chrono::steady_clock::now();
                 const auto completion = Completion(runtime, target);
+                RecordScanOperation("GetObjectServerCompleteState", id, operationStarted);
                 if (completion == CompletionState::Unavailable) return ScanError("ServerMap.GetObjectServerCompleteState unavailable");
                 if (completion == CompletionState::Complete) {
                     ++stats_.kinds[scanKind_].complete;
@@ -549,7 +617,10 @@ public:
                     target.kind = loadedChests_[live->second].kind;
                 } else {
                     Vector3 position{}; bool found{}; void* positionArgs[]{&id, &position};
-                    if (!Value(runtime, Get(Call::Position), manager, positionArgs, found)) return ScanError("WorldMapMgr.GetWorldMapCreatePos invocation failed");
+                    operationStarted = std::chrono::steady_clock::now();
+                    const bool positionRead = Value(runtime, Get(Call::Position), manager, positionArgs, found);
+                    RecordScanOperation("GetWorldMapCreatePos", id, operationStarted);
+                    if (!positionRead) return ScanError("WorldMapMgr.GetWorldMapCreatePos invocation failed");
                     if (!found) continue;
                     target.position = {position.x, position.y, position.z};
                 }
@@ -566,7 +637,9 @@ public:
         for (; loadedChestMerge_ < loadedChests_.size() && budget; --budget, ++loadedChestMerge_) {
             auto target = loadedChests_[loadedChestMerge_];
             if (!scanSeen_.insert(target.mapId).second) continue;
+            const auto operationStarted = std::chrono::steady_clock::now();
             target.completion = Completion(runtime, target);
+            RecordScanOperation("GetObjectServerCompleteState", target.mapId, operationStarted);
             if (target.completion == CompletionState::Unavailable) return ScanError("loaded chest server state unavailable");
             if (target.completion == CompletionState::Unknown) ++stats_.unknownRetained;
             targets.push_back(std::move(target)); ++stats_.loadedChestAdded; ++stats_.positionSuccess;
@@ -1079,13 +1152,21 @@ private:
             Root valuesRoot(runtime, values);
             std::int32_t count{};
             if (!Value(runtime, Member(runtime, values, "get_Count", {}, "System.Int32"), values, nullptr, count) || count < 0 || count > 4096) { finish("registry snapshot count unavailable or exceeds budget"); return; }
+            loadedCount_ = static_cast<std::uint32_t>(count);
             const auto& api = runtime.Functions();
             auto* klass = runtime.FindClassAnyImage("Azur.Gameplay.World.WorldInteract", "WorldInteractObject");
             auto* type = klass ? api.il2cpp_type_get_object(api.il2cpp_class_get_type(klass)) : nullptr;
             void* parameters[]{type, &count};
             if (!type || !Invoke(runtime, Get(Call::ArrayCreate), nullptr, parameters, snapshot) || !snapshot) { finish("registry snapshot allocation unavailable"); return; }
             Root root(runtime, snapshot); std::int32_t index{}; Object* ignored{}; void* copy[]{root.get(), &index};
-            if (!root.get() || !Invoke(runtime, Member(runtime, values, "CopyTo", {"Azur.Gameplay.World.WorldInteract.WorldInteractObject[]", "System.Int32"}, "System.Void"), values, copy, ignored)) { finish("registry snapshot copy failed"); return; }
+            const auto copyStarted = std::chrono::steady_clock::now();
+            const bool copied = root.get() && Invoke(runtime,
+                Member(runtime, values, "CopyTo", {"Azur.Gameplay.World.WorldInteract.WorldInteractObject[]", "System.Int32"}, "System.Void"),
+                values, copy, ignored);
+            registryCopyMicroseconds_ = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - copyStarted).count());
+            RecordScanOperation("WorldInteract.Values.CopyTo", 0, copyStarted);
+            if (!copied) { finish("registry snapshot copy failed"); return; }
             loadedSnapshot_ = api.il2cpp_gchandle_new(root.get(), false);
             if (!loadedSnapshot_) { finish("registry snapshot handle unavailable"); return; }
         }
@@ -1161,6 +1242,13 @@ private:
     }
     bool Error(std::string message) const { failure_ = std::move(message); return false; }
     ScanState ScanError(std::string message) { Error(std::move(message)); return ScanState::Unavailable; }
+    void RecordScanOperation(const char* operation, std::int32_t targetId,
+        std::chrono::steady_clock::time_point started) const noexcept {
+        lastScanOperation_ = operation;
+        lastScanTargetId_ = targetId;
+        lastScanOperationMicroseconds_ = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+    }
     const Method* Get(Call call) const { return methods_[static_cast<std::size_t>(call)]; }
     bool BindField(const Runtime& runtime, const char* namespaze, const char* klass, const char* name, const char* type, Field*& destination, std::uint32_t storage = sizeof(void*)) {
         const auto fullName = std::string(namespaze) + '.' + klass;
@@ -1214,6 +1302,10 @@ private:
     CabbirdIl2CppGCHandleV1 loadedSnapshot_{};
     bool loadedStarted_{}, loadedDone_{};
     std::uint32_t loadedInspected_{}, loadedIndex_{};
+    std::uint32_t loadedCount_{};
+    mutable const char* lastScanOperation_{};
+    mutable std::int32_t lastScanTargetId_{};
+    mutable std::uint64_t lastScanOperationMicroseconds_{}, registryCopyMicroseconds_{};
     std::string loadedFailure_;
     CollectionCatalog catalog_;
     mutable std::string failure_;

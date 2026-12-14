@@ -20,6 +20,7 @@
 #include <set>
 #include <span>
 #include <cstdio>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -93,6 +94,8 @@ void from_json(const Json& j, Settings& s) { j.at("chests").get_to(s.chests); j.
     s.hideShrubs = j.value("hideShrubs", 1);
     s.nameFilter = j.value("nameFilter", std::string{}); s.distanceFilter = j.value("distanceFilter", 0);
     s.distanceMeters = j.value("distanceMeters", 300.f); s.page = j.value("page", 0u);
+    // Column IDs are persisted as-is; any future layout migration must be explicitly versioned,
+    // never applied on every deserialize, or saved sort choices will drift across restarts.
     s.sortColumn = j.value("sortColumn", kDistanceSortColumn);
     s.sortAscending = j.value("sortAscending", 1);
     s.categoryLayoutVersion = j.value("categoryLayoutVersion", 0);
@@ -123,7 +126,7 @@ struct KnownCollectible {
     std::string_view nameKey;
     std::string_view fallbackName;
 };
-constexpr std::array<KnownCollectible, 34> kKnownCollectibles{{
+constexpr std::array<KnownCollectible, 35> kKnownCollectibles{{
     {10650, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
     {10651, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
     {10652, NamedCategory::BuildingMaterialOre, "name.wind_copper_ore", "Wind Copper Ore"},
@@ -155,6 +158,7 @@ constexpr std::array<KnownCollectible, 34> kKnownCollectibles{{
     {11400, NamedCategory::Food, "name.ordinary_golden_wheat", "Ordinary Golden Wheat"},
     {11500, NamedCategory::BuildingMaterialOre, "name.flash_tin_ore", "Flash Tin Ore"},
     {11510, NamedCategory::BuildingMaterialTextile, "name.moonhemp", "Moonhemp"},
+    {11552, NamedCategory::BuildingMaterialTextile, "name.cloud_cotton", "Cloud Cotton"},
     {11594, NamedCategory::BuildingMaterialWood, "name.autumn_oak", "Autumn Oak"},
     {11595, NamedCategory::BuildingMaterialWood, "name.xinye_tree", "Xinye Tree"},
     // Keep the tree target in Food, but display the harvest reward rather than the source tree.
@@ -182,6 +186,7 @@ static_assert(KnownCollectibleFor(11110)->category == NamedCategory::BerryFruitT
 static_assert(KnownCollectibleFor(11340)->category == NamedCategory::Berry);
 static_assert(KnownCollectibleFor(11470)->category == NamedCategory::Berry);
 static_assert(KnownCollectibleFor(11530)->category == NamedCategory::Berry);
+static_assert(KnownCollectibleFor(11552)->category == NamedCategory::BuildingMaterialTextile);
 static_assert(KnownCollectibleFor(11400)->category == NamedCategory::Food);
 static_assert(KnownCollectibleFor(11596)->category == NamedCategory::Food);
 static_assert(KnownCollectibleFor(-1) == nullptr);
@@ -190,7 +195,7 @@ struct CollectionCategory {
     NamedCategory category;
 };
 // These IDs were resolved against both locale partitions of the shipped item-name catalog.
-constexpr std::array<CollectionCategory, 52> kCollectionCategories{{
+constexpr std::array<CollectionCategory, 53> kCollectionCategories{{
     // Fruit-tree harvests that can also yield wood stay in their dedicated category.
     {1005, NamedCategory::BerryFruitTree},
     {1006, NamedCategory::Berry},
@@ -200,6 +205,7 @@ constexpr std::array<CollectionCategory, 52> kCollectionCategories{{
     {1009, NamedCategory::Berry},
     {303000, NamedCategory::BuildingMaterialOre},
     {303001, NamedCategory::BuildingMaterialOre},
+    {5012, NamedCategory::BuildingMaterialTextile},
     {305901, NamedCategory::BuildingMaterialTextile},
     {305902, NamedCategory::BuildingMaterialTextile},
     // These catalog IDs identify red fruit, peach litchi, and juice-stone tree harvests.
@@ -265,7 +271,9 @@ constexpr bool EqualsAsciiInsensitive(std::string_view value, std::string_view e
     }
     return true;
 }
-// Game item-name data; preserve the exact text used for runtime matching.
+// This is the exact game-provided name ("灌木"), not UI copy: keep it independent
+// of the selected locale so IsShrubName matches the same source data in every language.
+// Unicode escapes keep the non-ASCII game text compatible with the source-literal rule.
 constexpr std::string_view kShrubName = "\u704c\u6728";
 constexpr bool IsShrubName(std::string_view name) {
     return name == kShrubName || EqualsAsciiInsensitive(name, "shrub") ||
@@ -320,6 +328,7 @@ constexpr NamedCategory StableCategoryFor(std::int32_t spawnerId, std::int32_t c
 }
 static_assert(StableCategoryFor(11190, 602001, true) == NamedCategory::Shrub);
 static_assert(StableCategoryFor(11230, 0, true) == NamedCategory::Shrub);
+static_assert(StableCategoryFor(11552, 5012, true) == NamedCategory::BuildingMaterialTextile);
 static_assert(StableCategoryFor(0, 602001, true) == NamedCategory::Berry);
 static_assert(StableCategoryFor(0, 602001, false) == NamedCategory::None);
 static_assert(StableCategoryFor(0, 303000, true) == NamedCategory::BuildingMaterialOre);
@@ -414,6 +423,9 @@ struct Context {
     std::array<double, 3> playerPosition{};
     bool playerPositionValid{};
     Clock::time_point playerPositionUpdated{};
+    // Draw remembers the last player-service epoch so cached coordinates cannot cross scenes.
+    std::uint64_t playerSnapshotGeneration{};
+    bool playerSnapshotGenerationValid{};
     std::atomic<std::shared_ptr<const std::array<double, 3>>> distanceOrigin;
     std::array<double, 3> runDistanceOrigin{};
     bool runDistanceOriginValid{}, runDistanceFilter{};
@@ -437,6 +449,11 @@ struct Context {
     bool scanLogPending{};
     bool scanPlayerWaitLogged{};
     std::string lastFailure;
+    Clock::time_point scanStartedAt{}, scanHeartbeatAt{};
+    std::uint64_t scanStepCount{};
+    std::uint64_t slowScanStepMicroseconds{};
+    ScanProgress slowScanProgressBefore{};
+    bool slowScanStepPending{};
     Model game;
     std::uint64_t scene{}, playerId{};
     std::uint32_t baseline{}, observedSequence{};
@@ -615,6 +632,12 @@ template<class T> const T* Query(const CabbirdHostApiV1* host, std::string_view 
 }
 bool PlayerValid(const CabbirdUnityPlayerSnapshotV1& player) {
     return (player.flags & CABBIRD_UNITY_PLAYER_V1_VALID) && player.entity_id;
+}
+std::string_view PlayerSnapshotReason(const CabbirdUnityPlayerSnapshotV1& snapshot) noexcept {
+    // The SDK marks an absent diagnostic with an empty buffer but does not promise NUL
+    // termination, so every read must stay within the fixed-size reason array.
+    const auto* const end = std::find(snapshot.reason, snapshot.reason + sizeof(snapshot.reason), '\0');
+    return {snapshot.reason, static_cast<std::size_t>(end - snapshot.reason)};
 }
 bool Executing(Phase phase) {
     return phase == Phase::Scanning || phase == Phase::Moving || phase == Phase::Settling || phase == Phase::Interacting;
@@ -868,21 +891,12 @@ void ScanLog(Context& c) {
         detail += ':';
         detail += std::to_string(c.game.categories[i].count);
     }
-    detail += "] targetCategoryIds=[";
-    bool firstTarget = true;
-    for (const auto& target : c.queue) {
-        if (target.chest) continue;
-        if (!firstTarget) detail += ',';
-        firstTarget = false;
-        detail += "{map=" + std::to_string(target.mapId);
-        detail += ",official=" + std::to_string(target.official ? 1 : 0);
-        detail += ",spawner=" + std::to_string(target.spawnerId);
-        detail += ",collection=" + std::to_string(target.collectionId);
-        detail += ",rawCategory=" + std::to_string(target.categoryId);
-        detail += ",rawLabel=" + target.categoryLabel;
-        detail += ",effectiveCategory=" + std::to_string(target.effectiveCategoryId) + '}';
-    }
     detail += ']';
+    if (c.scanStartedAt != Clock::time_point{}) {
+        detail += " scanSteps=" + std::to_string(c.scanStepCount);
+        detail += " scanElapsedMs=" + std::to_string(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - c.scanStartedAt).count());
+    }
     if (c.game.phase == Phase::Unavailable) {
         detail += " stage=" + std::string(FailureName(c.game.failure));
         if (c.collector.LastFailure().empty() && !c.lastFailure.empty()) detail += " NativeDetails=" + c.lastFailure;
@@ -894,6 +908,42 @@ void ScanLog(Context& c) {
         : c.game.phase == Phase::Ready ? c.text.Format("log.scan_complete", "Collectibles scan completed: {0}", args)
         : c.text.Format("log.scan_failed", "Collectibles scan failed: {0}", args);
     c.core->log(c.core->user, c.game.phase == Phase::Ready && !degraded ? CABBIRD_CORE_LOG_LEVEL_V1_INFO : CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
+}
+void AppendScanProgress(std::ostringstream& out, const ScanProgress& progress) {
+    out << "stage=" << progress.stage;
+    if (!progress.kind.empty()) out << " kind=" << progress.kind;
+    if (progress.total || progress.cursor) out << " cursor=" << progress.cursor << '/' << progress.total;
+    if (progress.stage.starts_with("catalog_"))
+        out << " catalogRows=" << progress.catalogRows << " catalogSpawners="
+            << progress.catalogSpawnerCursor << '/' << progress.catalogSpawnerTotal;
+    if (progress.stage == "loaded_registry")
+        out << " loadedIndex=" << progress.loadedCursor << '/' << progress.loadedTotal
+            << " loadedInspected=" << progress.loadedInspected;
+    if (!progress.lastOperation.empty())
+        out << " lastOperation=" << progress.lastOperation << " targetId=" << progress.lastTargetId
+            << " operationUs=" << progress.lastOperationMicroseconds;
+    if (progress.registryCopyMicroseconds)
+        out << " registryCopyUs=" << progress.registryCopyMicroseconds;
+}
+void LogScanProgress(Context& c, std::string_view event, std::uint64_t step,
+    std::uint64_t elapsedMicroseconds, const ScanProgress& before, const ScanProgress* after = nullptr) {
+    if (!c.core || !c.core->log) return;
+    std::ostringstream details;
+    details << "event=" << event << " step=" << step;
+    if (elapsedMicroseconds) details << " stepUs=" << elapsedMicroseconds;
+    details << " before{";
+    AppendScanProgress(details, before);
+    details << '}';
+    if (after) {
+        details << " after{";
+        AppendScanProgress(details, *after);
+        details << '}';
+    }
+    // Keep diagnostic terms searchable and rate-limit heartbeat calls at their source.
+    const auto message = "Collectibles scan progress: " + details.str();
+    const auto level = event == "slow_step"
+        ? CABBIRD_CORE_LOG_LEVEL_V1_WARNING : CABBIRD_CORE_LOG_LEVEL_V1_INFO;
+    c.core->log(c.core->user, level, StringView(message));
 }
 void Fail(Context& c, Failure failure, std::string_view detail = {}) {
     c.hold.End();
@@ -1019,13 +1069,32 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
         // again after teleport/streaming and are never retained by the route.
         c.scene = work.player.generation;
         c.playerId = work.player.entity_id;
+        c.scanStartedAt = Clock::now();
+        c.scanHeartbeatAt = {};
+        c.scanStepCount = 0;
+        c.slowScanStepPending = false;
         c.game.scanValid = false;
         c.game.phase = Phase::Scanning;
         return Ok();
     }
     if (c.game.phase == Phase::Scanning) {
         const auto before = c.queue.size();
+        const auto scanProgress = c.collector.Progress();
+        const auto stepStartedAt = Clock::now();
+        ++c.scanStepCount;
+        if (c.scanHeartbeatAt == Clock::time_point{} ||
+            stepStartedAt - c.scanHeartbeatAt >= std::chrono::seconds(2)) {
+            LogScanProgress(c, "heartbeat", c.scanStepCount, 0, scanProgress);
+            c.scanHeartbeatAt = stepStartedAt;
+        }
         const auto result = c.collector.ScanStep(runtime, c.queue);
+        const auto elapsed = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - stepStartedAt).count());
+        if (elapsed >= 250000) {
+            c.slowScanProgressBefore = scanProgress;
+            c.slowScanStepMicroseconds = elapsed;
+            c.slowScanStepPending = true;
+        }
         // The list is built from the queue, so every growth has to invalidate the view.
         if (c.queue.size() != before) {
             ++c.queueRevision;
@@ -1392,6 +1461,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.viewDirty.store(true, std::memory_order_release);
             c.categoriesDirty = true; ++c.queueRevision;
             c.collector.ResetScanReport(); c.scanLogPending = true;
+            c.scanStartedAt = {}; c.scanHeartbeatAt = {}; c.scanStepCount = 0;
+            c.slowScanStepPending = false;
         }
         // A pending manual teleport has to get past this idle shortcut, because it is handled below
         // and does not go through the route state machine.
@@ -1457,6 +1528,12 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         firstNewTarget = c.queue.size();
         hasAppendBoundary = true;
         const auto runtimeStatus = c.il2cpp->with_runtime(c.il2cpp->user, RuntimeEntry, &work);
+        if (c.slowScanStepPending) {
+            const auto after = c.collector.Progress();
+            LogScanProgress(c, "slow_step", c.scanStepCount, c.slowScanStepMicroseconds,
+                c.slowScanProgressBefore, &after);
+            c.slowScanStepPending = false;
+        }
         // Build localized display records on the Game thread, after leaving the IL2CPP callback.
         for (auto index = firstNewTarget; index < c.queue.size(); ++index) {
             // Finish every new record before Publish can filter, sort, or copy its Target into a result page.
@@ -1531,21 +1608,36 @@ std::string DistanceText(const std::array<double, 3>& origin, const Target& targ
     return buffer;
 }
 std::string CategoryText(Context& c, const Target& target) {
-    if (IsKnownCategory(target, NamedCategory::Shrub))
-        return c.text.Text("category.shrub", "Shrubs");
-    if (IsStarLaw(target)) return c.text.Text("category.starlaw", "Star Law");
-    if (IsKiboEgg(target)) return c.text.Text("category.kibo_egg", "Kibo Egg");
-    if (IsBerryFruitTree(target)) return c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)");
-    if (IsBerry(target)) return c.text.Text("category.berry", "Berries");
-    if (IsMedicinal(target)) return c.text.Text("category.medicinal", "Medicinal herbs");
-    if (IsFlower(target)) return c.text.Text("category.flower", "Flowers");
-    if (IsBuildingMaterialWood(target))
-        return c.text.Text("category.material_wood", "Building materials (wood)");
-    if (IsBuildingMaterialOre(target))
-        return c.text.Text("category.material_ore", "Building materials (ore)");
-    if (IsBuildingMaterialTextile(target))
-        return c.text.Text("category.material_textile", "Building materials (textile)");
-    if (IsFood(target)) return c.text.Text("category.food", "Food");
+    // EffectiveCategoryId is the canonical precedence for overlapping rules (for example,
+    // KiboEgg is resolved before Shrub). Reuse it here rather than rerunning Is* predicates
+    // in a second order, so the displayed label agrees with filtering and routing.
+    switch (EffectiveCategoryId(target)) {
+        case kKiboEggCategoryId:
+            return c.text.Text("category.kibo_egg", "Kibo Egg");
+        case kShrubCategoryId:
+            return c.text.Text("category.shrub", "Shrubs");
+        case kStarLawCategoryId:
+            return c.text.Text("category.starlaw", "Star Law");
+        case kBerryFruitTreeCategoryId:
+            return c.text.Text("category.berry_fruit_tree", "Berries (fruit trees)");
+        case kBerryCategoryId:
+            return c.text.Text("category.berry", "Berries");
+        case kMedicinalCategoryId:
+            return c.text.Text("category.medicinal", "Medicinal herbs");
+        case kFlowerCategoryId:
+            return c.text.Text("category.flower", "Flowers");
+        case kBuildingMaterialWoodCategoryId:
+            return c.text.Text("category.material_wood", "Building materials (wood)");
+        case kBuildingMaterialOreCategoryId:
+            return c.text.Text("category.material_ore", "Building materials (ore)");
+        case kBuildingMaterialTextileCategoryId:
+            return c.text.Text("category.material_textile", "Building materials (textile)");
+        case kFoodCategoryId:
+            return c.text.Text("category.food", "Food");
+        default:
+            break;
+    }
+    // Non-synthetic IDs keep their existing game-provided category and chest fallbacks.
     if (target.official) {
         if (!target.categoryLabel.empty()) return target.categoryLabel;
         if (target.categoryId == 0) return c.text.Text("category.catalogue", "Catalog collectible");
@@ -1709,20 +1801,39 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 Succeeded(playerStatus) && PlayerValid(snapshot) &&
                 std::isfinite(snapshot.position[0]) && std::isfinite(snapshot.position[1]) &&
                 std::isfinite(snapshot.position[2]);
+            // NOT_FOUND clears the snapshot, including generation; only a successful read can
+            // establish the current lifecycle epoch.
+            const bool snapshotHasGeneration = Succeeded(playerStatus);
+            const bool sceneGenerationChanged = snapshotHasGeneration && c.playerSnapshotGenerationValid &&
+                snapshot.generation != c.playerSnapshotGeneration;
+            if (snapshotHasGeneration) {
+                c.playerSnapshotGeneration = snapshot.generation;
+                c.playerSnapshotGenerationValid = true;
+            }
+            if (sceneGenerationChanged) {
+                // A new lifecycle invalidates coordinates and any distance origin from the old scene.
+                c.playerPositionValid = false;
+                c.distanceOrigin.store({}, std::memory_order_release);
+                // Rebuild any view whose distance filter or sort used the previous scene origin.
+                c.viewDirty.store(true, std::memory_order_release);
+                c.lastPlayerSnapshotFailure.clear();
+            }
+            const auto snapshotReason = PlayerSnapshotReason(snapshot);
             if (playerSnapshotValid) {
                 std::copy_n(snapshot.position, c.playerPosition.size(), c.playerPosition.begin());
                 c.playerPositionValid = true;
                 c.lastPlayerSnapshotFailure.clear();
-            } else if (snapshot.reason[0] &&
-                       std::strstr(snapshot.reason, "scene invalidated") != nullptr) {
+            } else {
+                // Never keep displaying the last known position after the service says there is
+                // no usable player snapshot; NOT_FOUND explicitly means no live player.
                 c.playerPositionValid = false;
             }
             if (!playerSnapshotValid && c.core && c.core->log) {
                 std::string failure = StatusDetail("player.snapshot", playerStatus);
                 failure += " flags=" + std::to_string(snapshot.flags);
                 failure += " entityId=" + std::to_string(snapshot.entity_id);
-                if (snapshot.reason[0])
-                    failure += " reason=" + std::string(snapshot.reason);
+                if (!snapshotReason.empty())
+                    failure += " reason=" + std::string(snapshotReason);
                 if (failure != c.lastPlayerSnapshotFailure) {
                     c.lastPlayerSnapshotFailure = failure;
                     const std::string_view args[]{failure};
@@ -1811,9 +1922,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.ui->slider_float(c.ui->user, StringView(c.text.Text("settings.distance_radius",
                     "Horizontal radius (meters)")), &c.settings.distanceMeters, 10.f, 5000.f);
         }
-        if (c.settings.sortColumn == kDistanceSortColumn)
-            c.ui->text(c.ui->user, StringView(c.text.Text("settings.distance_route_order",
-                "Starting now will collect in this distance order.")));
         if ((c.settings.distanceFilter || c.settings.sortColumn == kDistanceSortColumn) &&
             !c.playerPositionValid)
             c.ui->text(c.ui->user, StringView(c.text.Text("settings.distance_unavailable",
@@ -1920,7 +2028,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     cell(std::to_string(target.mapId));
                     cell(target.collectionId > 0 ? std::to_string(target.collectionId) : std::string{});
                     cell(target.spawnerId > 0 ? std::to_string(target.spawnerId) : std::string{});
-                    cell(IdentityText(target)); cell(PositionText(target));
+                    const bool targetComplete = target.completion == CompletionState::Complete ||
+                        target.route == RouteState::Complete || target.route == RouteState::AlreadyComplete;
+                    cell(IdentityText(target));
+                    cell(targetComplete ? "--" : PositionText(target));
                     cell(distanceOrigin ? DistanceText(*distanceOrigin, target) :
                         c.playerPositionValid ? DistanceText(c.playerPosition, target) : "--");
                     cell(CompletionText(c, target.completion)); cell(RouteText(c, target.route));

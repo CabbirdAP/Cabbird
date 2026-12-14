@@ -40,6 +40,19 @@ public:
             " catalogCachedTables=" + std::to_string(cachedTables_) +
             (detail_.empty() ? "" : " catalogDetails=" + detail_);
     }
+    std::string_view ProgressStage() const noexcept {
+        switch (stage_) {
+            case Stage::Types: return "catalog_types";
+            case Stage::Collections: return "catalog_collections";
+            case Stage::Done: return "catalog_done";
+        }
+        return "catalog_unknown";
+    }
+    std::uint32_t ProgressRows() const noexcept {
+        return stage_ == Stage::Types ? typeRows_ : collectionRows_;
+    }
+    std::uint32_t ProgressSpawnerIndex() const noexcept { return spawnerIndex_; }
+    std::uint32_t ProgressSpawnerCount() const noexcept { return spawnerCount_; }
     void Step(const Runtime& runtime) {
         std::uint32_t budget = 32;
         while (budget && stage_ != Stage::Done) {
