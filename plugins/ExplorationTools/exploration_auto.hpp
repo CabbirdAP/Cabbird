@@ -43,6 +43,15 @@ public:
     int Skipped() const noexcept { return skipped_; }
     int Total() const noexcept { return static_cast<int>(route_.size()); }
     int TargetId() const noexcept { return current_ ? current_->target.id : 0; }
+    std::string TipContext() const {
+        auto result = std::string(TargetKind()) + " " + std::to_string(TargetId());
+        if (current_ && !current_->target.name.empty()) result += " (" + current_->target.name + ")";
+        for (const auto& unit : units_) {
+            result += ", playable " + std::to_string(unit.id) + " worldmap " + std::to_string(unit.worldmap);
+            if (submittedClaims_.contains(unit.id)) result += " claim submitted";
+        }
+        return result;
+    }
     std::string_view Error() const noexcept { return error_; }
     void Start(Access& a, Targets& targets, AutomaticOptions options) {
         Stop(a);
@@ -361,17 +370,13 @@ private:
     static Object* Page(Access& a, const char* name) {
         return a.r.Invoke(a.r.Method(kUi,"GetPage","Azur.Gameplay.UI.Page",{"System.String"},true),nullptr,{a.String(name)});
     }
-    // Network errors have a separate page. Leave both dialogs to the player.
+    // UI groups can be sparse: GetShowedTopPage throws for an unregistered group.
+    // Query the two dialog pages by name, including their opening transition.
     static std::string_view CommonTip(Access& a) {
-        const auto* top = a.r.TryMethod(kUi, "GetShowedTopPage", "Azur.Gameplay.UI.Page", {"Azur.Gameplay.EUIGroup"}, true);
-        if (!top) return {};
-        for (std::int32_t group = 0; group < 4; ++group) {
-            auto* page = a.r.Invoke(top, nullptr, {&group});
-            if (!page) continue;
-            const auto type = a.Type(page);
-            if (type == "Lens.Gameplay.UI.PageNetCommonTip") return "PageNetCommonTip";
-            if (type == "Lens.Gameplay.UI.PageCommonTip") return "PageCommonTip";
-        }
+        const auto* shown = a.r.TryMethod(kUi, "IsPageOpeningOrOpened", "System.Boolean", {"System.String"}, true);
+        if (!shown) return {};
+        if (a.Boolean(a.r.Invoke(shown, nullptr, {a.String("pageNetCommonTip")}))) return "PageNetCommonTip";
+        if (a.Boolean(a.r.Invoke(shown, nullptr, {a.String("pageCommonTip")}))) return "PageCommonTip";
         return {};
     }
     bool Popups(Access& a, ULONGLONG now) {

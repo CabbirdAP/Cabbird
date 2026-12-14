@@ -437,7 +437,7 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
             c.nextSnapshot = 0;
             if (c.explorer.WaitingForTip()) {
                 const auto line = "ExplorationTools: paused for " + std::string(c.explorer.TipName()) +
-                    ", target " + std::string(c.explorer.TargetKind()) + " " + std::to_string(c.explorer.TargetId());
+                    ", target " + c.explorer.TipContext();
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
             }
         }
