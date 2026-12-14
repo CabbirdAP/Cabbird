@@ -98,7 +98,10 @@ public:
     }
 private:
     enum class State { Idle, Pick, Moving, Poll, Await, Puzzle, Cool };
-    struct Spec { const char* kind; int phase; const char* key; const char* label; bool anchor{}, attack{}, playable{}, oculus{}; };
+    struct Spec {
+        const char* kind; int phase; const char* key; const char* label; bool anchor{}, attack{}, playable{}, oculus{};
+        bool RequiresActive() const { return (phase == 1 && !anchor) || (phase == 3 && !playable); }
+    };
     struct Node { Target target; const Spec* spec{}; int visitMission{}; };
     struct UnitRef { int id{}, worldmap{}; };
     static constexpr Spec kSpecs[]{
@@ -230,7 +233,10 @@ private:
             for (auto* unit : a.Items(a.Get(manager, "PlayableUnits")))
                 if (a.Int(a.Get(unit, "worldmapId")) == node.target.id && Settled(a, unit)) return true;
         }
-        auto* server = a.Call(a.Map(), "GetServerData", {a.Box<std::int32_t>(node.target.id)});
+        return ServerComplete(a, node.target.id);
+    }
+    static bool ServerComplete(Access& a, int id) {
+        auto* server = a.Call(a.Map(), "GetServerData", {a.Box<std::int32_t>(id)});
         return server && a.Boolean(a.Get(server, "complete"));
     }
     std::pair<int, bool> Append(Access& a, Targets& targets, Vec3 origin) {
@@ -245,17 +251,23 @@ private:
                 for (const auto& value : kSpecs) if (value.kind == row.kind && value.phase == phase) { spec = &value; break; }
                 if (!spec || (phase == 1 && !options_.waypoints) || (phase > 1 && options_.waypointsOnly) || (phase == 3 && !options_.puzzles)) continue;
                 if (phase == 2 && (row.kind == "Oculus" || row.kind == "Wumi" || row.kind == "KiboEgg" ? !options_.oculi : !options_.chests)) continue;
-                // Inactive mechanisms cannot be interacted with. Leave them unseen
+                // Inactive dungeon entrances and mechanisms cannot be interacted with. Leave them unseen
                 // so a puzzle or a later refresh can make them eligible again.
-                if (phase == 3 && !spec->playable && !row.active) continue;
+                if (spec->RequiresActive() && !row.active) continue;
                 if (spec->playable && challenges.Read(a, row.playable).value_or(false)) { seen_.insert(row.id); continue; }
                 Node node{row, spec};
                 if (spec->anchor) {
                     const auto found = unlocks.find(row.id);
                     if (found == unlocks.end()) { ready = false; continue; }
+                    const bool simple = row.kind == "TransferPointSecondary";
                     if (found->second) {
-                        if (row.kind == "TransferPointSecondary") node.visitMission = Report::WaypointVisit(a, scene_, row.id);
+                        if (simple && !Complete(a, row.id) && Active(a, row.id))
+                            node.visitMission = Report::WaypointVisit(a, scene_, row.id).value_or(0);
                         if (node.visitMission <= 0 || Report::VisitCredited(a, node.visitMission)) { seen_.insert(row.id); continue; }
+                    } else if (simple && Complete(a, row.id) && ServerComplete(a, row.id) && Report::WaypointVisit(a, scene_, row.id) == 0) {
+                        // Extra markers can remain locked after the object is complete.
+                        // With no visit mission, there is nothing left to interact with.
+                        seen_.insert(row.id); continue;
                     }
                 } else if (Completed(a, node).value_or(false)) { seen_.insert(row.id); continue; }
                 Require(Finite(row.position) && std::abs(row.position.x) < 20000 && std::abs(row.position.z) < 20000 && row.position.y > -500 && row.position.y < 3000,
@@ -638,7 +650,7 @@ private:
                 if (*completed || (node.spec->playable && challenges.Read(a, node.target.playable).value_or(false))) {
                     ++index_; ++done_; continue;
                 }
-                if (node.spec->phase == 3 && !node.spec->playable && !Active(a, node.target.id)) {
+                if (node.spec->RequiresActive() && !Active(a, node.target.id)) {
                     seen_.erase(node.target.id); ++index_; ++skipped_; continue;
                 }
                 if (node.spec->playable && Manual(a,node.target)) { ++index_; ++skipped_; continue; }

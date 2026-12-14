@@ -60,18 +60,21 @@ public:
     static int PrimaryArea(Access& a, int scene, int area) {
         auto* game = a.Global("L_GameTpl"); return game ? CatalogArea(a, a.Call(game,"getWorldAreaTpl"), scene, area) : 0;
     }
-    // A simple node can already be a valid destination before its first visit.
-    // Only look up a visit mission for an unlocked, unvisited world object.
-    static int WaypointVisit(Access& a, int scene, int id) {
-        if (Complete(a, id) || !Active(a, id)) return 0;
+    // Zero means a known list without this marker. An unavailable catalogue
+    // cannot establish that a locked destination is outside exploration.
+    static std::optional<int> WaypointVisit(Access& a, int scene, int id) {
         auto* explore = a.Call(a.Global("L_GameTpl"), "getExploreTpl");
+        bool listed{};
         for (auto* row : a.Items(a.Call(explore, "getExploreTplByMapId", {a.Box<std::int32_t>(scene)}))) {
             if (a.Int(a.Get(row, "exploreType")) != 6) continue;
             const auto parts = a.Ints(a.Get(row, "condition"));
-            if (parts.size() >= 4 && parts[0] == 2500 && parts[1] == 26009 && parts[2] == scene && parts[3] == id)
-                return a.Int(a.Call(explore, "getId", {row}));
+            if (parts.size() < 4 || parts[0] != 2500 || parts[1] != 26009 || parts[2] != scene) continue;
+            listed = true;
+            if (parts[3] != id) continue;
+            const int mission = a.Int(a.Call(explore, "getId", {row}));
+            return mission > 0 ? std::optional<int>{mission} : std::nullopt;
         }
-        return 0;
+        return listed ? std::optional<int>{0} : std::nullopt;
     }
     static bool VisitCredited(Access& a, int mission) {
         Entry entry; entry.id = mission; entry.areaTotal = 1;
