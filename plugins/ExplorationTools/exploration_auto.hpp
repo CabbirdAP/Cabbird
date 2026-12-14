@@ -181,14 +181,20 @@ private:
     }
     // The game checks the result of a rider challenge, a taiko song or bowling: a requested finish never lands and the challenge
     // cannot be left, so these stay for the player
-    static bool Manual(Access& a, Object* unit) {
-        auto* config = a.Get(unit, "Config"); const int type = config ? a.Int(a.Get(config, "type")) : 0;
+    static bool ManualConfig(Access& a, Object* config) {
+        const int type = config ? a.Int(a.Get(config, "type")) : 0;
         return type == 2 || type == 18 || type == 19;
     }
-    static bool Manual(Access& a, int worldmap) {
-        for (auto* unit : a.Items(a.Get(a.Static(kWorld, "PlayableUnitMgr"), "PlayableUnits")))
-            if (a.Int(a.Get(unit, "worldmapId")) == worldmap) return Manual(a, unit);
-        return false;
+    static bool Manual(Access& a, const Target& target) {
+        for (auto* unit : a.Items(a.Get(a.Static(kWorld, "PlayableUnitMgr"), "PlayableUnits"))) {
+            if (a.Int(a.Get(unit, "worldmapId")) != target.id) continue;
+            if (auto* config = a.Get(unit, "Config")) return ManualConfig(a, config);
+        }
+        // Distant challenges may have no live unit until after we travel.
+        // A missing template is inconclusive. Keep the usual on-site checks.
+        if (target.playable <= 0) return false;
+        try { return ManualConfig(a, a.Table("TDPlayableTable", target.playable)); }
+        catch (const std::runtime_error&) { return false; }
     }
     // A running or nearby unit may belong to a different challenge. Only the
     // current map object owns the interaction, reward and exit that follow.
@@ -196,7 +202,7 @@ private:
         auto* manager = a.Static(kWorld, "PlayableUnitMgr"); std::vector<UnitRef> result;
         for (auto* unit : a.Items(a.Get(manager, "PlayableUnits"))) {
             const int id = a.Int(a.Get(unit, "id")), map = a.Int(a.Get(unit, "worldmapId"));
-            if (id <= 0 || map != node.target.id || skippedGames_.contains(map) || Manual(a,unit)) continue;
+            if (id <= 0 || map != node.target.id || skippedGames_.contains(map) || ManualConfig(a, a.Get(unit, "Config"))) continue;
             if (!AllDone(a, unit)) result.push_back({id,map});
         }
         return result;
@@ -630,7 +636,7 @@ private:
                 if (node.spec->phase == 3 && !node.spec->playable && !Active(a, node.target.id)) {
                     seen_.erase(node.target.id); ++index_; ++skipped_; continue;
                 }
-                if (node.spec->playable && Manual(a,node.target.id)) { ++index_; ++skipped_; continue; }
+                if (node.spec->playable && Manual(a,node.target)) { ++index_; ++skipped_; continue; }
                 current_ = std::move(node); ++index_; units_.clear(); finished_ = closedCurrent_ = booksChecked_ = false;
                 phase_ = current_->spec->phase; attempts_ = 0; nextInteract_ = now;
                 auto destination = current_->target.position;
