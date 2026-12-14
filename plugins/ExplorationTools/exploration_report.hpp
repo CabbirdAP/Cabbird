@@ -254,11 +254,16 @@ private:
                     const int spawn = a.Int(a.Call(spawners, "getId", {spawner}));
                     for (auto* instance : a.Items(a.Call(world, "getAllTplBySpawnerId", {a.Box<std::int32_t>(scene), a.Box<std::int32_t>(spawn)}))) {
                         const int id = a.Int(a.Call(world, "getId", {instance})); int playable{}, playableType{};
+                        bool skip{};
                         if (entry.metric == ProgressMetric::Challenges) {
                             auto* playables = a.Call(game, "getPlayableTpl"); playable = By(a, world, "getExpandId", instance, "expandId");
-                            auto* config = a.Call(playables, "getTplById", {a.Box<std::int32_t>(playable)}); if (config) playableType = a.Int(a.Call(playables, "getType", {config}));
+                            auto* config = a.Call(playables, "getTplById", {a.Box<std::int32_t>(playable)});
+                            if (config) playableType = a.Int(a.Call(playables, "getType", {config}));
+                            // The area panel counts types 28 and 29. Unconfigured objects and
+                            // types 1 and 17 do not contribute to its challenge totals.
+                            skip = !config || photos.contains(id) || playableType == 1 || playableType == 4 ||
+                                playableType == 17 || playableType == 22 || playableType == 38 || playableType == 39;
                         }
-                        const bool skip = entry.metric == ProgressMetric::Challenges && (photos.contains(id) || playableType == 4 || playableType == 22 || playableType == 28 || playableType == 29 || playableType == 38 || playableType == 39);
                         auto* areaValues = a.Get(instance, "worldAreaIds"); auto* story = a.Get(instance, "isstory");
                         const bool matches = story && a.False(story) && InArea(a, areas, scene, areaValues, entry.area);
                         if (type == 7 && entry.metric != ProgressMetric::None && entry.area > 0 && !skip && matches) {
