@@ -423,6 +423,7 @@ struct Context {
     std::array<double, 3> playerPosition{};
     bool playerPositionValid{};
     Clock::time_point playerPositionUpdated{};
+    Clock::time_point playerSnapshotUnavailableSince{};
     // Draw remembers the last player-service epoch so cached coordinates cannot cross scenes.
     std::uint64_t playerSnapshotGeneration{};
     bool playerSnapshotGenerationValid{};
@@ -1790,8 +1791,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         if (const auto settings = c.options.load(); settings && c.settings != *settings)
             c.settings = *settings;
         const auto now = Clock::now();
+        // Keep snapshot requests inside the host's short Game-domain refresh window. A 1s
+        // polling interval can let each read expire the prior player sample before it is observed.
         if (c.playerPositionUpdated == Clock::time_point{} ||
-            now - c.playerPositionUpdated >= std::chrono::seconds(1)) {
+            now - c.playerPositionUpdated >= std::chrono::milliseconds(100)) {
             c.playerPositionUpdated = now;
             CabbirdUnityPlayerSnapshotV1 snapshot{sizeof(snapshot)};
             const auto playerStatus = c.player && c.player->snapshot
@@ -1801,8 +1804,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 Succeeded(playerStatus) && PlayerValid(snapshot) &&
                 std::isfinite(snapshot.position[0]) && std::isfinite(snapshot.position[1]) &&
                 std::isfinite(snapshot.position[2]);
-            // NOT_FOUND clears the snapshot, including generation; only a successful read can
-            // establish the current lifecycle epoch.
+            // Use generation only from successful snapshots; NOT_FOUND does not promise one.
             const bool snapshotHasGeneration = Succeeded(playerStatus);
             const bool sceneGenerationChanged = snapshotHasGeneration && c.playerSnapshotGenerationValid &&
                 snapshot.generation != c.playerSnapshotGeneration;
@@ -1813,6 +1815,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             if (sceneGenerationChanged) {
                 // A new lifecycle invalidates coordinates and any distance origin from the old scene.
                 c.playerPositionValid = false;
+                c.playerSnapshotUnavailableSince = {};
                 c.distanceOrigin.store({}, std::memory_order_release);
                 // Rebuild any view whose distance filter or sort used the previous scene origin.
                 c.viewDirty.store(true, std::memory_order_release);
@@ -1822,11 +1825,15 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             if (playerSnapshotValid) {
                 std::copy_n(snapshot.position, c.playerPosition.size(), c.playerPosition.begin());
                 c.playerPositionValid = true;
+                c.playerSnapshotUnavailableSince = {};
                 c.lastPlayerSnapshotFailure.clear();
-            } else {
-                // Never keep displaying the last known position after the service says there is
-                // no usable player snapshot; NOT_FOUND explicitly means no live player.
-                c.playerPositionValid = false;
+            } else if (c.playerPositionValid) {
+                // Snapshot polling is once per second; tolerate brief gaps so one transient
+                // NOT_FOUND/UNAVAILABLE does not erase the distance-filter origin or flash "--".
+                if (c.playerSnapshotUnavailableSince == Clock::time_point{})
+                    c.playerSnapshotUnavailableSince = now;
+                else if (now - c.playerSnapshotUnavailableSince >= std::chrono::seconds(3))
+                    c.playerPositionValid = false;
             }
             if (!playerSnapshotValid && c.core && c.core->log) {
                 std::string failure = StatusDetail("player.snapshot", playerStatus);
@@ -1845,15 +1852,23 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.lastPlayerSnapshotFailure.clear();
             }
             if (!busy) {
-                std::shared_ptr<const std::array<double, 3>> origin;
-                if (c.playerPositionValid)
-                    origin = std::make_shared<const std::array<double, 3>>(c.playerPosition);
-                c.distanceOrigin.store(std::move(origin), std::memory_order_release);
-                if (c.settings.distanceFilter || c.settings.sortColumn == kDistanceSortColumn)
-                    c.viewDirty.store(true, std::memory_order_release);
+                const auto currentOrigin = c.distanceOrigin.load(std::memory_order_acquire);
+                const bool originUnchanged = c.playerPositionValid
+                    ? currentOrigin && *currentOrigin == c.playerPosition
+                    : !currentOrigin;
+                if (!originUnchanged) {
+                    std::shared_ptr<const std::array<double, 3>> origin;
+                    if (c.playerPositionValid)
+                        origin = std::make_shared<const std::array<double, 3>>(c.playerPosition);
+                    c.distanceOrigin.store(std::move(origin), std::memory_order_release);
+                    if (c.settings.distanceFilter || c.settings.sortColumn == kDistanceSortColumn)
+                        c.viewDirty.store(true, std::memory_order_release);
+                }
             }
         }
-        const std::string playerPosition = c.playerPositionValid ? PositionText(c.playerPosition) : "--";
+        const std::string playerPosition = c.playerPositionValid
+            ? PositionText(c.playerPosition)
+            : c.text.Text("player.position_unavailable", "Current player coordinates unavailable");
         const std::string_view playerPositionArgs[]{playerPosition};
         c.ui->text(c.ui->user, StringView(c.text.Format("player.position",
             "Current player world coordinates (X, Z height, Y): {0}", playerPositionArgs)));

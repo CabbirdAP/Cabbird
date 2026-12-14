@@ -7,6 +7,7 @@
     "window.title": "收集物",
     "plugin.description": "扫描当前已准备地图的静态目标，再逐个传送并调用已支持的原生收集交互仅本次目标匹配的服务器完成与奖励回包计为已收集",
     "player.position": "玩家当前世界坐标（X, Z高度, Y）：{0}",
+    "player.position_unavailable": "未获取到当前玩家坐标",
     "settings.chests": "宝箱",
     "settings.collections": "收集物",
     "settings.ready": "等待可交互（秒）",

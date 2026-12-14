@@ -7,6 +7,7 @@
     "window.title": "收集物",
     "plugin.description": "掃描目前地圖的收集目標，依序傳送並執行原生互動；收到對應目標的伺服器完成與獎勵回覆後，才計入已收集數量",
     "player.position": "玩家目前世界座標（X, Z高度, Y）：{0}",
+    "player.position_unavailable": "尚未取得目前玩家座標",
     "settings.chests": "寶箱",
     "settings.collections": "收集物",
     "settings.ready": "等待可互動（秒）",
