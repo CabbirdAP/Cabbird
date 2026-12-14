@@ -163,7 +163,8 @@ public:
                 if (!type) { ++category_; continue; }
                 list_.Reset(a.r, a.Call(map, "GetObjectsIdByType", {a.Box<std::int32_t>(scene), a.Box<std::int32_t>(*type)}));
                 index_ = 0;
-                if (!list_.value) { buildingReady_ = false; ++category_; continue; }
+                // An otherwise loaded scene can have no list for an unused object type.
+                if (!list_.value) { ++category_; continue; }
             }
             auto* list = list_.Get(a.r);
             const int count = a.Int(a.Get(list, "Count"));
@@ -205,7 +206,9 @@ public:
         if (category_ != std::size(kTypes) + std::size(kDynamic)) return;
         ReadRemote(a);
         rows_.clear(); for (const auto& row : building_) if (row.source == "map") rows_.push_back(row);
-        travelRows_ = std::move(building_); building_.clear(); ready_ = true; lastScanReady_ = buildingReady_; nextScan_ = now + 10000; if (++revision_ == 0) ++revision_;
+        // Require real map rows. Remote egg candidates alone say nothing about scene readiness.
+        lastScanReady_ = buildingReady_ && !rows_.empty();
+        travelRows_ = std::move(building_); building_.clear(); ready_ = true; nextScan_ = now + 10000; if (++revision_ == 0) ++revision_;
         list_.Reset(a.r); map_.Reset(a.r); category_ = index_ = 0; seen_.clear();
     }
     std::vector<Target> Live(Access& a, bool monsters) {

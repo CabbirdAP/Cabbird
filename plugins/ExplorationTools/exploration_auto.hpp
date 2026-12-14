@@ -61,7 +61,7 @@ public:
         options_ = options; options_.delay = std::clamp(options.delay, 0.35f, 6.f);
         if (options.waypointsOnly) { options_.waypoints = true; options_.books = options_.claim = false; }
         route_.clear(); seen_.clear(); units_.clear(); books_.clear(); skippedGames_.clear(); index_ = 0;
-        done_ = skipped_ = phase_ = attempts_ = retries_ = emptyScans_ = 0;
+        done_ = skipped_ = phase_ = attempts_ = retries_ = emptyScans_ = incompleteScans_ = 0;
         state_ = State::Pick; current_.reset(); finished_ = closedCurrent_ = correction_ = false;
         error_.clear(); nextScan_ = pauseAt_ = retryAt_ = quietAt_ = otherWorldAt_ = 0; otherWorld_ = 0;
         requestedRevision_ = targets.Revision() + 1; targets.Refresh();
@@ -603,8 +603,16 @@ private:
                 if (targets.Scanning() || !targets.Ready() || targets.Scene() != scene_ || targets.Revision() < requestedRevision_) return;
                 requestedRevision_ = 0; nextScan_ = now + 750;
                 const auto [added, ready] = Append(a,targets,origin);
-                if (added) { quietAt_ = 0; emptyScans_ = 0; break; }
-                if (!ready) { quietAt_ = 0; emptyScans_ = 0; return; }
+                if (added) { quietAt_ = 0; emptyScans_ = incompleteScans_ = 0; break; }
+                if (!ready) {
+                    quietAt_ = 0; emptyScans_ = 0;
+                    if (++incompleteScans_ >= 8) {
+                        Stop(a);
+                        error_ = text_->Text("error.scan", "Exploration stopped after repeated incomplete map scans. Refresh and retry.");
+                    }
+                    return;
+                }
+                incompleteScans_ = 0;
                 if (!quietAt_) quietAt_ = now; ++emptyScans_;
                 if (emptyScans_ >= 3 && now - quietAt_ >= 2000) {
                     if (options_.claim && now >= lastClaim_ + 10000) { report.Claim(a); lastClaim_ = now; }
@@ -698,7 +706,7 @@ private:
     std::uint32_t stateMessage_{},baseline_{},moveSequence_{},requestedRevision_{};
     ULONGLONG nextScan_{},quietAt_{},pauseAt_{},retryAt_{},otherWorldAt_{},startedAt_{},holdAt_{},deadline_{},nextInteract_{},waitAt_{},moveDeadline_{},jengaFinishAt_{},lastHeal_{},lastClaim_{};
     std::size_t index_{};
-    int scene_{},otherWorld_{},phase_{},done_{},skipped_{},attempts_{},retries_{},emptyScans_{};
+    int scene_{},otherWorld_{},phase_{},done_{},skipped_{},attempts_{},retries_{},emptyScans_{},incompleteScans_{};
     State state_{},stateBeforeMove_{};
     std::string_view tipName_{};
     bool rescan_{},running_{},pendingMove_{},moveObserved_{},attackPending_{},finished_{},closedCurrent_{},booksChecked_{},correction_{};
