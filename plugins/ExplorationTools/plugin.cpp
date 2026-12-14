@@ -105,7 +105,7 @@ struct Model {
     Json report = Json::object();
     TargetSelection selection;
     CabbirdUnityPlayerSnapshotV1 player{sizeof(player)};
-    bool automatic{}, guideValid{}, minimapValid{}, radarFailed{}, reportFailed{};
+    bool automatic{}, waitingForTip{}, guideValid{}, minimapValid{}, radarFailed{}, reportFailed{};
     double target[3]{};
     std::string targetName;
     Json guideRow = Json::object();
@@ -431,7 +431,15 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                 c.explorer.Start(access,c.targets,options);
             }
         }
+        const bool wasWaitingForTip = c.explorer.WaitingForTip();
         c.explorer.Tick(access,c.targets,c.report);
+        if (wasWaitingForTip != c.explorer.WaitingForTip()) {
+            c.nextSnapshot = 0;
+            if (c.explorer.WaitingForTip()) {
+                const auto line = "ExplorationTools: paused for PageCommonTip, target " + std::string(c.explorer.TargetKind());
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(line));
+            }
+        }
         const std::int32_t explorerTarget=c.explorer.TargetId();
         c.farm.SetExcluded(explorerTarget>0?std::span<const std::int32_t>(&explorerTarget,1):std::span<const std::int32_t>{});
         c.farm.Tick(access,c.targets);
@@ -445,6 +453,7 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
             c.nextSnapshot=GetTickCount64()+(settings->guide?500:1000);
             c.snapshotSelection = selection;
             auto model=std::make_shared<Model>();
+            model->waitingForTip = c.explorer.WaitingForTip();
             model->selection = selection;
             model->player=player;model->automatic=c.automatic;model->phase=c.phase;model->done=c.done;model->skipped=c.skipped;model->total=c.total;
             try {
@@ -699,6 +708,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             ui->text(ui->user, StringView(c.text.Text("error.player", "Regain control of your character. If transformed, finish or leave the challenge")));
         else if (issue == SceneIssue::NotPrepared)
             ui->text(ui->user, StringView(c.text.Text("error.scene", "Enter a scene before using this action")));
+        else if (model && model->waitingForTip)
+            ui->text(ui->user, StringView(c.text.Text("progress.dialog", "Exploration paused. Dismiss the game dialog to resume")));
         bool hotkeys_drawn{};
         struct Capture {
             Context& c; bool& drawn;

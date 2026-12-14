@@ -26,6 +26,11 @@ public:
             "Exploration movement services are unavailable");
     }
     bool Running() const noexcept { return running_; }
+    bool WaitingForTip() const noexcept { return waitingForTip_; }
+    std::string_view TargetKind() const noexcept {
+        if (!current_ || current_->target.kind.empty()) return "unknown";
+        return current_->target.kind;
+    }
     // The host skips Tick while the scene is unreadable: freeze the timers so the target is not timed out meanwhile
     void Suspend() noexcept { if (running_) Pause(GetTickCount64()); }
     bool Busy() const noexcept { return running_ || hold_.id || attackPending_; }
@@ -55,7 +60,7 @@ public:
         try { UnlockFog(a); } catch (const std::exception& exception) { error_ = exception.what(); }
     }
     void Stop(Access& a, bool releasePages = false) {
-        running_ = pendingMove_ = false; state_ = State::Idle; current_.reset();
+        running_ = pendingMove_ = waitingForTip_ = false; state_ = State::Idle; current_.reset();
         pauseAt_ = retryAt_ = 0; popupAt_.fill(0); resultAt_.fill(0); lootAt_ = 0; rescan_ = false; books_.clear(); skippedGames_.clear(); closedCurrent_ = false;
         std::exception_ptr first;
         try { Leave(a); } catch (...) {} // the scene may already be gone
@@ -346,6 +351,17 @@ private:
     static Object* Page(Access& a, const char* name) {
         return a.r.Invoke(a.r.Method(kUi,"GetPage","Azur.Gameplay.UI.Page",{"System.String"},true),nullptr,{a.String(name)});
     }
+    // Match the same top-level game dialog as MapMarkers. Only the player can
+    // decide what to do with a common tip, even if a reward page is behind it.
+    static bool CommonTipVisible(Access& a) {
+        const auto* top = a.r.TryMethod(kUi, "GetShowedTopPage", "Azur.Gameplay.UI.Page", {"Azur.Gameplay.EUIGroup"}, true);
+        if (!top) return false;
+        for (std::int32_t group = 0; group < 4; ++group) {
+            auto* page = a.r.Invoke(top, nullptr, {&group});
+            if (page && a.Type(page) == "Lens.Gameplay.UI.PageCommonTip") return true;
+        }
+        return false;
+    }
     bool Popups(Access& a, ULONGLONG now) {
         auto* ui = a.Global("L_UI"); bool blocked{};
         for (std::size_t i{}; i < 4; ++i) {
@@ -503,7 +519,8 @@ private:
             return;
         }
         otherWorld_ = 0; otherWorldAt_ = 0;
-        if (Popups(a,now)) { Pause(now); return; }
+        waitingForTip_ = CommonTipVisible(a);
+        if (waitingForTip_ || Popups(a,now)) { Pause(now); return; }
         auto* map = a.Map();
         if (!a.World() || !map || scene != scene_ || a.False(a.Get(map,"IsScenePrepared"))) { Pause(now); return; }
         const auto player = cabbird::plugins::ReadPlayer(player_);
@@ -575,8 +592,7 @@ private:
         }
         if (closedCurrent_) { skippedGames_.insert(current_->target.id); Finish(a,false,now,text_->Text("runtime.43","Left unfinished minigame")); return; }
         if (now >= deadline_) {
-            const auto& kind = current_->target.kind;
-            Finish(a, false, now, "Target did not complete after bounded retries, skipped " + (kind.empty() ? "unknown" : kind));
+            Finish(a, false, now, "Target did not complete after bounded retries, skipped " + std::string(TargetKind()));
             return;
         }
         if (now - holdAt_ >= 180 && Distance(origin,destination_) > .15*.15) {
@@ -635,6 +651,7 @@ private:
     std::size_t index_{};
     int scene_{},otherWorld_{},phase_{},done_{},skipped_{},attempts_{},retries_{},emptyScans_{};
     State state_{},stateBeforeMove_{};
+    bool waitingForTip_{};
     bool rescan_{},running_{},pendingMove_{},moveObserved_{},attackPending_{},finished_{},closedCurrent_{},booksChecked_{},correction_{};
     std::string error_;
 };
