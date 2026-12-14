@@ -23,6 +23,9 @@ constexpr const char* MetricKey(ProgressMetric metric) {
     return index < std::size(keys) ? keys[index] : "";
 }
 
+// The route and the progress list must agree on which games need player input.
+constexpr bool RequiresManualPlay(int type) { return type == 2 || type == 18 || type == 19; }
+
 // Borrow the store only for this Game callback. Completion survives a replayable
 // challenge resetting its world object. A finish flag alone does not prove payout.
 class ChallengeProgress final {
@@ -272,7 +275,13 @@ private:
                                 auto* source = a.Table("TDWorldSpawnerTable", spawn); detail.name = a.Name(source);
                                 if (detail.name.empty()) detail.name = PuzzleName(a, source, spawn);
                                 detail.tag = detail.name;
-                            } else if (entry.metric == ProgressMetric::Challenges) detail.tag = Challenge(playableType);
+                            } else if (entry.metric == ProgressMetric::Challenges) {
+                                detail.tag = Challenge(playableType);
+                                if (RequiresManualPlay(playableType)) {
+                                    const std::string_view args[]{detail.tag, detail.name};
+                                    detail.name = text_->Format("target.manual-challenge", "{0} (manual) - {1}", args);
+                                }
+                            }
                             add(std::move(detail));
                         }
                         ++*entry.total;
@@ -333,6 +342,8 @@ private:
     }
     std::string Challenge(int type) const {
         if (type == 2) return T("runtime.51", "Mount challenge");
+        if (type == 18) return T("challenge.taiko", "Taiko");
+        if (type == 19) return T("challenge.bowling", "Bowling");
         if (type == 5 || type == 24 || type == 26 || type == 41) return T("runtime.52", "Transformation challenge");
         if (type == 27 || type == 32) return T("runtime.53", "Tracking challenge");
         if (type <= 0) return T("runtime.68", "Exploration challenge");

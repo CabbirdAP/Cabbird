@@ -42,6 +42,7 @@ public:
     int Phase() const noexcept { return phase_; }
     int Done() const noexcept { return done_; }
     int Skipped() const noexcept { return skipped_; }
+    int ManualSkipped() const noexcept { return manualSkipped_; }
     int Total() const noexcept { return static_cast<int>(route_.size()); }
     int TargetId() const noexcept { return current_ ? current_->target.id : 0; }
     std::string TipContext() const {
@@ -61,7 +62,7 @@ public:
         options_ = options; options_.delay = std::clamp(options.delay, 0.35f, 6.f);
         if (options.waypointsOnly) { options_.waypoints = true; options_.books = options_.claim = false; }
         route_.clear(); seen_.clear(); units_.clear(); books_.clear(); skippedGames_.clear(); index_ = 0;
-        done_ = skipped_ = phase_ = attempts_ = retries_ = emptyScans_ = incompleteScans_ = 0;
+        done_ = skipped_ = manualSkipped_ = phase_ = attempts_ = retries_ = emptyScans_ = incompleteScans_ = 0;
         state_ = State::Pick; current_.reset(); finished_ = closedCurrent_ = correction_ = false;
         error_.clear(); nextScan_ = pauseAt_ = retryAt_ = quietAt_ = otherWorldAt_ = 0; otherWorld_ = 0;
         requestedRevision_ = targets.Revision() + 1; targets.Refresh();
@@ -182,8 +183,7 @@ private:
     // The game checks the result of a rider challenge, a taiko song or bowling: a requested finish never lands and the challenge
     // cannot be left, so these stay for the player
     static bool ManualConfig(Access& a, Object* config) {
-        const int type = config ? a.Int(a.Get(config, "type")) : 0;
-        return type == 2 || type == 18 || type == 19;
+        return config && RequiresManualPlay(a.Int(a.Get(config, "type")));
     }
     static bool Manual(Access& a, const Target& target) {
         for (auto* unit : a.Items(a.Get(a.Static(kWorld, "PlayableUnitMgr"), "PlayableUnits"))) {
@@ -636,7 +636,7 @@ private:
                 if (node.spec->phase == 3 && !node.spec->playable && !Active(a, node.target.id)) {
                     seen_.erase(node.target.id); ++index_; ++skipped_; continue;
                 }
-                if (node.spec->playable && Manual(a,node.target)) { ++index_; ++skipped_; continue; }
+                if (node.spec->playable && Manual(a,node.target)) { ++index_; ++skipped_; ++manualSkipped_; continue; }
                 current_ = std::move(node); ++index_; units_.clear(); finished_ = closedCurrent_ = booksChecked_ = false;
                 phase_ = current_->spec->phase; attempts_ = 0; nextInteract_ = now;
                 auto destination = current_->target.position;
@@ -712,7 +712,7 @@ private:
     std::uint32_t stateMessage_{},baseline_{},moveSequence_{},requestedRevision_{};
     ULONGLONG nextScan_{},quietAt_{},pauseAt_{},retryAt_{},otherWorldAt_{},startedAt_{},holdAt_{},deadline_{},nextInteract_{},waitAt_{},moveDeadline_{},jengaFinishAt_{},lastHeal_{},lastClaim_{};
     std::size_t index_{};
-    int scene_{},otherWorld_{},phase_{},done_{},skipped_{},attempts_{},retries_{},emptyScans_{},incompleteScans_{};
+    int scene_{},otherWorld_{},phase_{},done_{},skipped_{},manualSkipped_{},attempts_{},retries_{},emptyScans_{},incompleteScans_{};
     State state_{},stateBeforeMove_{};
     std::string_view tipName_{};
     bool rescan_{},running_{},pendingMove_{},moveObserved_{},attackPending_{},finished_{},closedCurrent_{},booksChecked_{},correction_{};
