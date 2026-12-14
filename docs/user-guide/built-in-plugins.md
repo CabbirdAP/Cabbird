@@ -32,14 +32,14 @@
 | 相机工具（Camera Tools） | `cabbird.camera-tools` | Cabbird | 额外视距、FOV、自由相机、场景跟随加载与开发者模式传送 |
 | 第一人称视角（First Person） | `cabbird.first-person` | Cabbird | 自动跟随角色双眼、手动眼高与前后偏移、FOV 和自身模型隐藏 |
 | No Skill Cooldown | `nekohiko.no-skill-cd` | NEKONIKO | 清除当前角色与奇波的技能冷却与充能 |
-| 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、光环（可保留一滴血、保护稀有种）、无限冲刺和奇波擂台（对战 NPC） |
+| 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya / laoyb | 能量、隐身、捕捉冷却、脱战、怪物行为、光环（可保留一滴血、保护稀有种）、无限冲刺和奇波擂台（对战 NPC） |
 | Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
 | 外观与角色试用（Appearance Tools） | `cabbird.appearance-tools` | Cabbird / CarolBicsi | 衣柜、角色和奇波皮肤、宿舍外观、本地角色试用与属性 |
 | 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 小玉与米砂专属宿舍造型、衣物贴合、原生骨骼动态及分部位不透明度 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生仓库奇波，并导出包裹、家园与奇波数据 |
-| 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
+| 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya / laoyb | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪；生产页整合工作台、熔炉、熔炼铺、制革台、制革铺、纺织铺的半成品与商品，共鸣石台、元素石炉、炼金台各自独立成页，按现有材料逐级计算并自动补齐中间产物；界面变宽时自动分列 |
 | 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
 | 简化输出循环（Easy Rotation） | `cabbird.easy-rotation` | Cabbird / Compeador | 法兰塔的普通攻击必定接上追击 |
 | 家园奇波排班（Home Kibo Planner） | `cabbird.home-kibo-planner` | 帕鲁 | 扫描家园岗位、推荐并执行派驻、一键撤回在岗奇波 |

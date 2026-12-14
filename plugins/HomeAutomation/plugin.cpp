@@ -330,12 +330,15 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         configured = c->core->plugin_directory(c->core->user, directory.data(), &size);
         if (!Succeeded(configured)) return configured;
         while (!directory.empty() && directory.back() == '\0') directory.pop_back();
-        home_names::Shared().Load(std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(directory.data()), directory.size())) / "assets" / "names.json");
+        const auto plugin_directory = std::filesystem::path(
+            std::u8string_view(reinterpret_cast<const char8_t*>(directory.data()), directory.size()));
+        home_names::Shared().Load(plugin_directory / "assets" / "names.json");
         home_names::Shared().SetLocale(c->text.Locale());
         configured = c->mill.Bind(host, c->text, c->core);
         if (!Succeeded(configured)) return configured;
         configured = c->workshop.Bind(host, c->text, c->core);
         if (!Succeeded(configured)) return configured;
+        c->workshop.LoadAssets(plugin_directory);
         configured = BindHotkeys(*c, host);
         if (!Succeeded(configured)) return configured;
         configured = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
@@ -351,8 +354,8 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         CabbirdWindowSpecV1 spec{sizeof(spec)};
         spec.id = StringView("home-automation");
         spec.title = StringView(title);
-        spec.initial_width = 480; spec.initial_height = 520;
-        spec.minimum_width = 100; spec.minimum_height = 100;
+        spec.initial_width = 780; spec.initial_height = 700;
+        spec.minimum_width = 640; spec.minimum_height = 480;
         spec.maximum_width = 8192; spec.maximum_height = 8192; spec.default_open = 1;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (Succeeded(status)) c.running.store(true);
@@ -390,6 +393,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation"), StringView("Home Automation"),
-        StringView("Cabbird / Sakuya"), StringView("1.3.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Cabbird / Sakuya / laoyb"), StringView("1.6.19"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

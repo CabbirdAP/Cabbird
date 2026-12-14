@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "regions": [
+    {
+      "region": 1,
+      "buildIds": [
+        110011
+      ],
+      "names": [
+        "共鸣石台",
+        "共鳴石台",
+        "Resonance Stone Table"
+      ]
+    },
+    {
+      "region": 2,
+      "buildIds": [
+        20091
+      ],
+      "names": [
+        "元素石炉",
+        "元素石爐",
+        "Elemental Stone Furnace",
+        "Element Stone Furnace"
+      ]
+    },
+    {
+      "region": 3,
+      "buildIds": [
+        90011
+      ],
+      "names": [
+        "炼金台",
+        "煉金台",
+        "Alchemy Table"
+      ]
+    }
+  ]
+}
