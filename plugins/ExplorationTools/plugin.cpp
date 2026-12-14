@@ -250,9 +250,8 @@ bool MatchesTarget(const Context& c, const Json& row, const Settings& settings, 
             const auto area = row.find("area_id");
             if (area == row.end() || !area->is_number_integer() || area->get<int>() != settings.area) return false;
         }
-        if (metric == ProgressMetric::Starlinks) {
-            if (settings.rareOnly && !row.value("rare", false)) return false;
-        } else if (settings.hideDone) {
+        if (metric == ProgressMetric::Starlinks && settings.rareOnly && !row.value("rare", false)) return false;
+        if (settings.hideDone) {
             const auto done = row.find("completed");
             if (done == row.end() || !done->is_boolean() || done->get<bool>()) return false;
         }
