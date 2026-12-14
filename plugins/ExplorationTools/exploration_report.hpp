@@ -366,14 +366,8 @@ private:
     Json Details(Access& a, const Config& config, const std::map<int, Progress>& missions, int scene, MetricMask metrics) {
         Json rows = Json::array();
         const bool waypoints = (metrics & MetricBit(ProgressMetric::Waypoints)) != 0;
-        const auto unlocks = waypoints ? TransferUnlocks(a, scene) : std::map<int,bool>{};
         std::map<int,std::string> markNames;
-        if (waypoints) {
-            const int transfer = a.r.Enum("Azur.Gameplay.MapManager.mapSievingType", "transfer");
-            for (auto* row : WorldFilterMarks(a, scene))
-                if (a.Int(a.Get(row, "worldId")) == scene && a.Int(a.Get(row, "markType")) == transfer)
-                    markNames[a.Int(a.Get(row, "worldmapId"))] = a.Name(row);
-        }
+        const auto unlocks = waypoints ? TransferUnlocks(a, scene, &markNames) : std::map<int,bool>{};
         ChallengeProgress challenges;
         for (const auto& detail : config.details) {
             if (!(metrics & MetricBit(detail.metric))) continue;

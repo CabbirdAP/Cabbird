@@ -63,19 +63,26 @@ inline std::vector<Object*> WorldFilterMarks(Access& a, int scene) {
         "System.Collections.Generic.List<Azur.Gameplay.Table.TDWorldFilterMark>", {"System.Int32"}, true), nullptr, {&scene});
     return a.Items(rows);
 }
-inline std::map<int, bool> TransferUnlocks(Access& a, int scene) {
+inline std::map<int, bool> TransferUnlocks(Access& a, int scene, std::map<int, std::string>* names = nullptr) {
     // Use the current native map catalogue/store rather than the older game
     // template functions that can be absent from L_GameTpl / L_SceneStore.
     auto* manager = a.Static("Lens.Gameplay.Modules.Azur.AzurWorld", "MapMgr");
     Require(manager, "Map manager is not prepared");
     auto* store = a.r.Invoke(a.r.Method("Azur.Gameplay.MapManager.MapManager", "GetMapStore", "Lens.Gameplay.UI.MapStore"), manager);
     Require(store, "Waypoint store is not prepared");
-    const int transfer = a.r.Enum("Azur.Gameplay.MapManager.mapSievingType", "transfer");
+    constexpr auto filter = "Azur.Gameplay.MapManager.mapSievingType";
+    const int transfer = a.r.Enum(filter, "transfer");
+    // Simple nodes use a separate filter, but share the same position ID and unlock store.
+    const auto secondary = a.r.TryField(filter, "subTransfer", filter, true)
+        ? std::optional<int>{a.r.Enum(filter, "subTransfer")} : std::nullopt;
     std::map<int, std::optional<int>> positions;
     for (auto* row : WorldFilterMarks(a, scene)) {
-        if (a.Int(a.Get(row, "worldId")) != scene || a.Int(a.Get(row, "markType")) != transfer) continue;
+        if (a.Int(a.Get(row, "worldId")) != scene) continue;
+        const int kind = a.Int(a.Get(row, "markType"));
+        if (kind != transfer && kind != secondary) continue;
         const int id = a.Int(a.Get(row, "worldmapId")), position = a.Int(a.Get(row, "posId"));
         if (id <= 0) continue;
+        if (names) (*names)[id] = a.Name(row);
         if (const auto found = positions.find(id); found != positions.end() && found->second != position) found->second.reset();
         else if (position > 0) positions.emplace(id, position);
         else positions[id] = {};
