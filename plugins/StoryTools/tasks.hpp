@@ -18,17 +18,19 @@ public:
     bool Pending() const noexcept { return active_; }
     void Stop(n::Runtime& r) noexcept { active_ = false; inbox_.Reset(r); points_.clear(); transfer_ = 0; point_ = 0; moving_ = false; }
     bool Release(const CabbirdIl2CppServiceV2* service) noexcept { return inbox_.Release(service); }
-    void Start(game::Values& v, const CabbirdUnityPlayerTeleportServiceV1* teleport, const CabbirdUnityPlayerSnapshotV1& player, std::uint64_t now, bool safe_guard = true) {
+    void Start(game::Values& v, const CabbirdUnityPlayerTeleportServiceV1* teleport, const CabbirdUnityPlayerSnapshotV1& player, std::uint64_t now) {
         if (active_) return;
         const auto epoch = player.generation; player_ = player.entity_id;
         Stop(v.r); target_ = Resolve(v, true); auto* manager = Manager(v); auto* node = Node(v, manager, target_.task, target_.node);
         auto conditions = v.Items(v.Get(node, "conditionList")); n::Require(!conditions.empty(), "Advance this node through dialogue or manually");
-        if (safe_guard && !v.Items(v.Get(node, "beforActionList")).empty()) {
-            auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
-            if (!v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(target_.task), v.Box(target_.node)}))) {
-                v.Call(store, "ReqTaskClientBeforeSave", {v.Box(target_.task), v.Box(target_.node), nullptr});
+        try {
+            if (!v.Items(v.Get(node, "beforActionList")).empty()) {
+                auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
+                if (!v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(target_.task), v.Box(target_.node)}))) {
+                    v.Call(store, "ReqTaskClientBeforeSave", {v.Box(target_.task), v.Box(target_.node), nullptr});
+                }
             }
-        }
+        } catch (...) {}
         struct Candidate { int index{}, rank{}; }; std::vector<Candidate> order;
         for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(target_.task), v.Box(target_.node)})))
             order.push_back({v.Int(v.Get(info, "index")), (v.Bool(v.Get(info, "isComplate")) ? 2 : 0) + (v.Bool(v.Get(info, "isUnneed")) ? 1 : 0)});
@@ -113,105 +115,6 @@ public:
             if (auto point = fromId(v.Get(condition, "npcId"))) return *point;
         }
         throw std::runtime_error("Tracked task has no valid position in this scene");
-    }
-    bool IsSensitiveTransitionNode(game::Values& v, int& out_task, int& out_node) {
-        out_task = 0;
-        out_node = 0;
-        try {
-            if (auto* dungeon = v.Static(kWorld, "get_DungeonMgr");
-                dungeon && v.Bool(v.Call(dungeon, "CheckIsDungeonScene"))) {
-                return true;
-            }
-        } catch (...) {
-        }
-        try {
-            auto* manager = v.Static(kWorld, "get_TaskMgr");
-            if (!manager) return false;
-            const auto check_task = [&](int id) {
-                if (id <= 0 || v.Bool(v.Call(manager, "IsFinishTask", {v.Box(id)}))) return false;
-                const int node_id = v.Int(v.Call(manager, "GetExcuteNode", {v.Box(id)}));
-                if (node_id <= 0) return false;
-                auto* metadata = v.Call(manager, "TryGetLoadedTaskMetadata", {v.Box(id)});
-                if (!metadata) return false;
-                auto* node = v.Static("Azur.Gameplay.Task.TaskHelper", "GetTaskBaseNodeData", {metadata, v.Box(node_id)});
-                if (!node) return false;
-                try {
-                    if (!v.Items(v.Get(node, "beforActionList")).empty()) {
-                        auto* store = v.Store("Lens.Gameplay.UI.TaskStore");
-                        if (!v.Bool(v.Call(store, "GetTaskNodeBeforIsFinish", {v.Box(id), v.Box(node_id)}))) {
-                            out_task = id;
-                            out_node = node_id;
-                            return true;
-                        }
-                    }
-                } catch (...) {}
-                for (auto list_field : {"afterActionList", "taskCondAfterActionList"}) {
-                    try {
-                        if (!v.Items(v.Get(node, list_field)).empty()) {
-                            out_task = id;
-                            out_node = node_id;
-                            return true;
-                        }
-                    } catch (...) {}
-                }
-                std::set<int> incomplete_indices;
-                try {
-                    for (auto* info : v.Items(v.Call(manager, "GetNodeInfoParam", {v.Box(id), v.Box(node_id)}))) {
-                        if (!v.Bool(v.Get(info, "isComplate"))) {
-                            incomplete_indices.insert(v.Int(v.Get(info, "index")));
-                        }
-                    }
-                } catch (...) {
-                    incomplete_indices.clear();
-                }
-                std::vector<Object*> conditions;
-                try {
-                    conditions = v.Items(v.Get(node, "conditionList"));
-                } catch (...) {
-                    return false;
-                }
-                for (auto* condition : conditions) {
-                    try {
-                        if (!incomplete_indices.empty()) {
-                            try {
-                                const int index = v.Int(v.Get(condition, "index"));
-                                if (!incomplete_indices.contains(index)) continue;
-                            } catch (...) {}
-                        }
-                        const auto type = ShortType(v, condition);
-                        if (type == "TaskCondEntityStatusData" ||
-                            type == "TaskCondCompletePlayableData" ||
-                            type == "TaskCondPlayableStepData" ||
-                            type == "TaskCondPlayableIsFinishData" ||
-                            type == "TaskCondWorldUnitVirtualStateData" ||
-                            type == "TaskCondDungeonData") {
-                            out_task = id;
-                            out_node = node_id;
-                            return true;
-                        }
-                    } catch (...) {}
-                }
-                return false;
-            };
-            int trace_id{};
-            try {
-                trace_id = v.Int(v.Call(manager, "GetTraceTaskId"));
-                if (check_task(trace_id)) return true;
-            } catch (...) {}
-            try {
-                const auto ids = v.Items(v.Call(manager, "GetTaskExecuteTaskId", {v.Box(false)}));
-                const std::size_t limit = (std::min)(ids.size(), std::size_t{8});
-                for (std::size_t i{}; i < limit; ++i) {
-                    try {
-                        const int id = v.Int(ids[i]);
-                        if (id == trace_id) continue;
-                        if (check_task(id)) return true;
-                    } catch (...) {}
-                }
-            } catch (...) {}
-        } catch (...) {
-        }
-        return false;
     }
 
     void Rescue(game::Values& v, std::vector<std::string>* diagnostics = nullptr) {
