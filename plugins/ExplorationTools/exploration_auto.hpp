@@ -4,6 +4,7 @@
 #include "cabbird/plugin_support/native_reply.hpp"
 #include "cabbird/sdk/services/player_motion.h"
 #include <functional>
+#include <map>
 
 namespace exploration {
 struct AutomaticOptions {
@@ -71,7 +72,7 @@ public:
     }
     void Stop(Access& a, bool releasePages = false) {
         running_ = pendingMove_ = false; state_ = State::Idle; current_.reset();
-        tipName_ = {}; submittedClaims_.clear();
+        tipName_ = {}; submittedClaims_.clear(); claimReadyAt_.clear();
         pauseAt_ = retryAt_ = 0; popupAt_.fill(0); resultAt_.fill(0); lootAt_ = 0; rescan_ = false; books_.clear(); skippedGames_.clear(); closedCurrent_ = false;
         std::exception_ptr first;
         try { Leave(a); } catch (...) {} // the scene may already be gone
@@ -266,6 +267,7 @@ private:
     void Finish(Access& a, bool success, ULONGLONG now, std::string_view reason = {}) {
         // Quit first: if that throws, the retry finishes this target again instead of from a half-updated state
         if (!success) Leave(a);
+        claimReadyAt_.clear();
         if (success) { ++done_; error_.clear(); } else { ++skipped_; error_ = reason; }
         finished_ = true; reply_.Reset(a.r); attackPending_ = false;
         state_ = State::Cool; waitAt_ = now + static_cast<ULONGLONG>(options_.delay * 1000);
@@ -348,20 +350,30 @@ private:
         return list;
     }
     void Drive(Access& a, Object* unit, bool allowStart, bool& acted) {
-        if (!a.Boolean(a.Get(unit,"initialized")) || AllDone(a, unit)) return;
+        if (!a.Boolean(a.Get(unit,"initialized"))) return;
         const int id = a.Int(a.Get(unit,"id"));
         if (id <= 0 || submittedClaims_.contains(id)) return;
+        if (AllDone(a, unit)) { claimReadyAt_.erase(id); return; }
         if (!a.Boolean(a.StaticCall(kUnits,"IsFinish",{unit}))) {
+            claimReadyAt_.erase(id);
             if (!a.Boolean(a.Get(unit,"isRunning"))) { if (!allowStart) return; a.StaticCall(kUnits,"TryStartPlayable",{unit,nullptr}); }
             else a.StaticCall(kUnits,"SetPlayableUnitFinish",{unit,a.Box<std::int32_t>(0),nullptr,a.Box<std::uint32_t>(9999)});
-        } else if (!a.Boolean(a.Get(unit,"stateComplete"))) a.StaticCall(kUnits,"SetPlayableUnitComplete",{unit,a.Box<std::int32_t>(0),nullptr});
-        else if (a.Boolean(a.StaticCall(kUnits,"CanClaimAllReward",{unit})) && !a.Boolean(a.StaticCall(kUnits,"IsAllRewardClaimed",{unit}))) {
+        } else if (!a.Boolean(a.Get(unit,"stateComplete"))) {
+            claimReadyAt_.erase(id);
+            a.StaticCall(kUnits,"SetPlayableUnitComplete",{unit,a.Box<std::int32_t>(0),nullptr});
+        } else if (a.Boolean(a.StaticCall(kUnits,"CanClaimAllReward",{unit})) && !a.Boolean(a.StaticCall(kUnits,"IsAllRewardClaimed",{unit}))) {
+            // Some challenges briefly look claimable while their automatic payout is in flight.
+            // Recheck eligibility on a later tick before building a manual claim.
+            constexpr ULONGLONG payoutGraceMs = 2100;
+            const auto now = GetTickCount64();
+            if (now < claimReadyAt_.try_emplace(id, now + payoutGraceMs).first->second) return;
             auto* slots = RewardSlots(a,unit);
             if (!slots) return;
             // An accepted request can outlive the next 750 ms tick. Only the game can confirm completion.
             if (!a.Boolean(a.StaticCall(kUnits,"ClaimPlayableFinishRewards",{unit,slots,a.Box<std::int32_t>(-1),nullptr}))) return;
             submittedClaims_.insert(id);
-        } else return;
+            claimReadyAt_.erase(id);
+        } else { claimReadyAt_.erase(id); return; }
         acted = true;
     }
     bool FinishMinigame(Access& a, ULONGLONG now) {
@@ -370,8 +382,12 @@ private:
             auto* unit = Unit(a,ref);
             if (!unit || a.Int(a.Get(unit,"worldmapId")) != current_->target.id) continue;
             if (now < jengaFinishAt_) return true;
-            jengaFinishAt_ = now + 750; ++attempts_;
-            bool acted{}; Drive(a,unit,false,acted); return acted;
+            jengaFinishAt_ = now + 750;
+            bool acted{}; Drive(a,unit,false,acted);
+            const auto wait = claimReadyAt_.find(ref.id);
+            if (wait != claimReadyAt_.end() && now < wait->second) return true;
+            ++attempts_;
+            return acted;
         }
         return false;
     }
@@ -672,6 +688,7 @@ private:
     std::vector<int> tips_;
     std::vector<UnitRef> units_;
     std::set<int> ownedErrors_, seen_, books_, skippedGames_, submittedClaims_;
+    std::map<int, ULONGLONG> claimReadyAt_;
     std::vector<Node> route_;
     std::optional<Node> current_;
     AutomaticOptions options_;
