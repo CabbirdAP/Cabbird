@@ -21,6 +21,7 @@ struct Target {
     Vec3 position{};
     std::string kind, name, source;
     bool complete{}, active{}, known{true}, spot{}, rare{};
+    int playable{};
 };
 inline double Distance(Vec3 a, Vec3 b) {
     const double x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
@@ -33,11 +34,12 @@ inline Json TargetJson(const Target& t) {
         {"area_id", t.area}, {"egg_tier", t.eggTier}, {"egg_element", t.eggElement}, {"rare", t.rare},
         {"x", t.position.x}, {"y", t.position.y}, {"z", t.position.z}};
 }
-inline bool Position(Access& a, int scene, int id, Vec3& position, int* spawner = nullptr) {
+inline bool Position(Access& a, int scene, int id, Vec3& position, int* spawner = nullptr, int* playable = nullptr) {
     auto* row = a.StaticCall("Azur.Gameplay.Table.TDWorldmapTable", "GetData", {a.Box<std::int32_t>(id), a.Box<std::int32_t>(scene)});
     Object* point{}; int spawn{};
     if (row && a.Int(a.Get(row, "id")) == id && a.Int(a.Get(row, "cityId")) == scene) {
         point = a.Get(row, "Position"); spawn = a.Int(a.Get(row, "spawnerId"));
+        if (playable) *playable = a.Int(a.Get(row, "expandId"));
     } else {
         auto* dynamic = a.Call(a.Map(), "GetDynamicData", {a.Box<std::int32_t>(id)});
         if (dynamic && a.Int(a.Get(dynamic, "worldMapId")) == id && a.Int(a.Get(dynamic, "mapId")) == scene) {
@@ -162,7 +164,9 @@ public:
             const int id = a.Int(a.Get(list, index_++));
             if (id <= 0 || !seen_.insert(id).second) continue;
             Target target; target.id = id; target.world = scene; target.group = spec.group; target.kind = spec.name; target.source = "map";
-            if (!Position(a, scene, id, target.position, &target.spawner)) { buildingReady_ = false; continue; }
+            if (!Position(a, scene, id, target.position, &target.spawner, target.kind == "Playable" ? &target.playable : nullptr)) {
+                buildingReady_ = false; continue;
+            }
             target.name = target.spawner > 0 ? a.Name(a.Table("TDWorldSpawnerTable", target.spawner)) : std::string{};
             if (spec.group == 6) {
                 const auto found = unlocks_.find(id); target.known = found != unlocks_.end();

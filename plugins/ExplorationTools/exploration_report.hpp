@@ -23,6 +23,36 @@ constexpr const char* MetricKey(ProgressMetric metric) {
     return index < std::size(keys) ? keys[index] : "";
 }
 
+// Borrow the store only for this Game callback. Completion survives a replayable
+// challenge resetting its world object. A finish flag alone does not prove payout.
+class ChallengeProgress final {
+public:
+    std::optional<bool> Read(Access& a, int playable, bool allowFinish = false) {
+        if (playable <= 0) return {};
+        if (!resolved_) {
+            resolved_ = true;
+            auto* manager = a.Static("Lens.Gameplay.UI.StoreManager", "Instance");
+            auto* dictionary = a.Get(manager, "m_typeDict");
+            if (!dictionary) return {};
+            auto* type = a.r.SystemType("Lens.Gameplay.UI.PlayableStore");
+            if (!a.Boolean(a.Call(dictionary, "ContainsKey", {type}))) return {};
+            store_ = a.Call(dictionary, "get_Item", {type});
+            if (!store_) return {};
+            auto* cls = a.r.Api().v1.il2cpp_object_get_class(store_);
+            completed_ = a.r.TryMethod(cls, "CheckIsCompleted", "System.Boolean", {"System.UInt32"});
+            if (!completed_) finish_ = a.r.TryMethod(cls, "CheckIsFinish", "System.Boolean", {"System.UInt32"});
+        }
+        const auto* method = completed_ ? completed_ : allowFinish ? finish_ : nullptr;
+        if (!method) return {};
+        auto id = static_cast<std::uint32_t>(playable);
+        return a.r.Value<bool>(a.r.Invoke(method, store_, {&id}));
+    }
+private:
+    bool resolved_{};
+    Object* store_{};
+    const Method *completed_{}, *finish_{};
+};
+
 // C++ equivalent of Kibo's official exploration configuration and progress join
 class Report final {
 public:
@@ -344,18 +374,7 @@ private:
                 if (a.Int(a.Get(row, "worldId")) == scene && a.Int(a.Get(row, "markType")) == transfer)
                     markNames[a.Int(a.Get(row, "worldmapId"))] = a.Name(row);
         }
-        Object* playables{};
-        const Method* challengeComplete{};
-        if (metrics & MetricBit(ProgressMetric::Challenges)) {
-            auto* manager = a.Static("Lens.Gameplay.UI.StoreManager", "Instance"); auto* dictionary = a.Get(manager, "m_typeDict");
-            auto* type = a.r.SystemType("Lens.Gameplay.UI.PlayableStore");
-            if (dictionary && a.Boolean(a.Call(dictionary, "ContainsKey", {type}))) playables = a.Call(dictionary, "get_Item", {type});
-            if (playables) {
-                auto* cls = a.r.Api().v1.il2cpp_object_get_class(playables);
-                challengeComplete = a.r.TryMethod(cls,"CheckIsCompleted","System.Boolean",{"System.UInt32"});
-                if (!challengeComplete) challengeComplete = a.r.TryMethod(cls,"CheckIsFinish","System.Boolean",{"System.UInt32"});
-            }
-        }
+        ChallengeProgress challenges;
         for (const auto& detail : config.details) {
             if (!(metrics & MetricBit(detail.metric))) continue;
             const auto mission = missions.find(detail.entry); const Progress progress = mission == missions.end() ? Progress{} : mission->second;
@@ -364,9 +383,8 @@ private:
                 if (const auto found = unlocks.find(detail.id); found != unlocks.end()) complete = found->second;
                 else if (progress.complete.value_or(false)) complete = true;
                 else complete = Complete(a, detail.id);
-            } else if (detail.kind == "challenge" && challengeComplete && detail.playable > 0) {
-                auto id = static_cast<std::uint32_t>(detail.playable);
-                complete = a.r.Value<bool>(a.r.Invoke(challengeComplete,playables,{&id}));
+            } else if (detail.kind == "challenge") {
+                complete = challenges.Read(a, detail.playable, true);
             }
             if (!complete && (detail.kind == "object" || detail.kind == "challenge")) complete = progress.complete.value_or(false) || Complete(a, detail.id);
             else if (!complete && detail.kind == "facility") {
