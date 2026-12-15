@@ -8420,6 +8420,7 @@ constexpr std::uint64_t kVerifyDelayTicks = 4;
 
 struct ResolvedPlayer {
     bool valid{};
+    std::int64_t sampled_at_ms{};
     std::uint64_t generation{};
     std::uint64_t entity_id{};
     std::uintptr_t data{};
@@ -8446,6 +8447,13 @@ struct PlayerComponentState : ServiceState {
     // Protected by the snapshot mutex. A demand must reach a Game tick even
     // when the tick itself takes longer than the idle window.
     static constexpr std::int64_t idle_ms = 250;
+    static constexpr auto expired_reason = "Game-domain player sample expired; awaiting refresh";
+
+    // Readers renew demand, never the age of the last successful sample.
+    bool SampleExpired(std::int64_t now) const {
+        return player.valid && now - player.sampled_at_ms > idle_ms;
+    }
+
     std::int64_t requested_until{};
     bool refresh_requested{};
     std::uint32_t ticks_until_refresh{};
@@ -8467,10 +8475,12 @@ bool ResolveAuthoritativeMainPlayer(azur::ControlledPlayer* player, std::string*
 // Called under the same lock as the snapshot read.
 void RequestPlayerRefresh(PlayerComponentState& component) {
     const auto now = PlayerClockMillis();
-    if (component.requested_until < now) {
+    const bool expired = component.SampleExpired(now);
+    if (expired || component.requested_until < now) {
         component.ticks_until_refresh = 0;
         component.player = {};
-        component.reason = "awaiting a current Game-domain player sample";
+        component.reason = expired ? PlayerComponentState::expired_reason
+                                   : "awaiting a current Game-domain player sample";
     }
     component.requested_until = now + PlayerComponentState::idle_ms;
     component.refresh_requested = true;
@@ -8731,11 +8741,11 @@ void RefreshUnityPlayer() {
     std::scoped_lock lock(state.mutex);
     // A slow Game tick can outlast the request. Preserve either the sample or
     // its failure reason for one idle window, without renewing passive samples.
-    if (requested) {
-        const auto now = PlayerClockMillis();
-        if (now > component.requested_until) component.requested_until = now + PlayerComponentState::idle_ms;
-    }
+    const auto now = PlayerClockMillis();
+    if (requested && now > component.requested_until)
+        component.requested_until = now + PlayerComponentState::idle_ms;
     if (resolved_ok) {
+        resolved.sampled_at_ms = now;
         state.player = resolved;
         state.reason.clear();
     } else {
@@ -8760,10 +8770,14 @@ HostUnityPlayerStats SnapshotHostUnityPlayer() {
     if (!adapter_call) return {};
     using namespace unity_adapter_player_detail;
     HostUnityPlayerStats stats;
-    stats.sample_count = ComponentState().sample_count.load(std::memory_order_relaxed);
+    auto& state = ComponentState();
+    stats.sample_count = state.sample_count.load(std::memory_order_relaxed);
     stats.sample_tick_interval = UnityAdapterServices::Current()->Sampling().player_tick_interval;
-    auto& state = State();
     std::scoped_lock lock(state.mutex);
+    if (state.SampleExpired(PlayerClockMillis())) {
+        stats.reason = BorrowedServiceText(20, PlayerComponentState::expired_reason);
+        return stats;
+    }
     stats.live = state.player.valid;
     stats.entity_id = state.player.entity_id;
     std::snprintf(stats.data_class, sizeof(stats.data_class), "%s", state.player.data_class);
