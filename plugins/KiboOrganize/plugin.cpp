@@ -644,7 +644,7 @@ void DrawSection(Context& c, const CabbirdUiServiceV1* ui, const char* id, const
     const std::vector<T>& values, const std::vector<std::string>& labels, std::vector<T>& chosen) {
     const bool expanded = c.openSections.count(id) > 0;
     if (ui->button) {
-        const std::string label = title + (expanded ? "  [+]" : "  [-]") + "###sec-" + id;
+        const std::string label = title + (expanded ? "  [-]" : "  [+]") + "###sec-" + id;
         if (ui->button(ui->user, StringView(label), 0, 0)) {
             if (expanded) c.openSections.erase(id);
             else { c.openSections.clear(); c.openSections.insert(id); }
@@ -893,12 +893,13 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
             const auto* pet = list[index];
             ui->table_next_row(ui->user);
             ui->table_next_column(ui->user);
-            if (ui->checkbox_square) {
+            if (ui->checkbox_square || ui->checkbox) {
                 bool chosen{};
                 { std::lock_guard lock(c.selectedLock); chosen = c.selected.count(pet->guid) > 0; }
                 int checked = chosen ? 1 : 0;
                 const std::string id = "##sel" + std::to_string(index);
-                if (ui->checkbox_square(ui->user, StringView(id), &checked)) {
+                const auto checkbox = ui->checkbox_square ? ui->checkbox_square : ui->checkbox;
+                if (checkbox(ui->user, StringView(id), &checked)) {
                     std::lock_guard lock(c.selectedLock);
                     if (checked) c.selected.insert(pet->guid); else c.selected.erase(pet->guid);
                 }
@@ -1055,6 +1056,8 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.petTemplates.clear(); c.talentNames.clear(); c.raceNames.clear();
         c.cache = native::Cache{};
         c.openSections.clear(); c.sectionPage.clear();
+        c.model.store(nullptr);
+        c.uiSeenAt.store(0);
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
