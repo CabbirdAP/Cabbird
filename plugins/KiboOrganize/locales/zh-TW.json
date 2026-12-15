@@ -39,6 +39,22 @@
     "stage.mature": "成熟期",
     "stage.perfect": "完全體",
     "box.fallback": "小屋",
-    "box.summary": "{0} 個小屋裝了 {1} 隻奇波"
+    "box.summary": "{0} 個小屋裝了 {1} 隻奇波",
+    "plugin.description": "按來源小屋、元素、物種、種族、階段、工種和等級篩選奇波，預覽移動規劃後按設定間隔逐隻搬進目標小屋；目標小屋滿 30 格後多出的奇波原地不動",
+    "log.settings": "已儲存的設定無效，已使用預設值。",
+    "labor.1": "燃火",
+    "labor.2": "手工",
+    "labor.3": "伐木",
+    "labor.4": "元素",
+    "labor.5": "耕作",
+    "labor.6": "澆水",
+    "labor.7": "採礦",
+    "labor.9": "照料",
+    "labor.11": "鍛造",
+    "labor.other": "工種",
+    "org.plan.placed": "{0} → 小屋{1} · 格{2}",
+    "org.plan.full": "{0} → 小屋{1} 已滿，無格位（原地不動）",
+    "org.plan.blocked": "⚠ 目標空間不足：{0} 隻沒有格位，將原地不動",
+    "org.plan.empty": "沒有需要移動的奇波"
   }
 }

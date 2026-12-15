@@ -32,7 +32,7 @@ using sdk::Ok;
 using sdk::StringView;
 using sdk::Succeeded;
 
-constexpr std::string_view kId = "local.kibo-organize";
+constexpr std::string_view kId = "sixkn.kibo-organize";
 constexpr std::string_view kSettingsId = "kibo-organize-settings";
 
 struct Settings {
@@ -97,18 +97,18 @@ inline const char* RomanLevel(int level) {
 }
 // Home labor ids as the instance reports them: the nine labors of the live build. Quarrying and
 // harvesting existed in the beta only, so ids 8 and 10 stay unnamed on purpose.
-inline const char* LaborName(int id) {
+inline std::string LaborName(const sdk::Localizer& text, int id) {
     switch (id) {
-    case 1: return "燃火";
-    case 2: return "手工";
-    case 3: return "伐木";
-    case 4: return "元素";
-    case 5: return "耕作";
-    case 6: return "浇水";
-    case 7: return "采矿";
-    case 9: return "照料";
-    case 11: return "锻造";
-    default: return "工种";
+    case 1: return text.Text("labor.1", "Fire");
+    case 2: return text.Text("labor.2", "Handicraft");
+    case 3: return text.Text("labor.3", "Logging");
+    case 4: return text.Text("labor.4", "Elemental");
+    case 5: return text.Text("labor.5", "Farming");
+    case 6: return text.Text("labor.6", "Watering");
+    case 7: return text.Text("labor.7", "Mining");
+    case 9: return text.Text("labor.9", "Caring");
+    case 11: return text.Text("labor.11", "Forging");
+    default: return text.Text("labor.other", "Labor");
     }
 }
 struct PetInfo {
@@ -133,6 +133,7 @@ struct Model {
     std::map<int, int> elementCount, petCount, stageCount, laborCount;
     std::map<std::string, int> raceCount;
     std::array<int, 4> bandCount{};
+    std::map<int, int> laborMax;    // laborId -> highest grade in the current list
 };
 // Template data by pet id. It never changes within a session, so the scan reads each
 // template once instead of once per kibo per tick.
@@ -183,6 +184,68 @@ Object* PetStore(kiboorganize::Access& a) {
     if (!type || !a.Boolean(a.Call(dictionary, "ContainsKey", {type}))) return nullptr;
     return a.Call(dictionary, "get_Item", {type});
 }
+// Each filter lists only the values that still exist under the other filters. skip names the
+// filter whose own selection is ignored while its options are collected.
+bool PassesFilters(const PetInfo& pet, const Settings& settings, int skip) {
+    const auto inSet = [](const std::vector<int>& set, int value) {
+        return std::find(set.begin(), set.end(), value) != set.end();
+    };
+    if (skip != 0 && !settings.srcBoxes.empty() && !inSet(settings.srcBoxes, pet.box)) return false;
+    if (skip != 1 && !settings.filterElements.empty() && !inSet(settings.filterElements, pet.element)) return false;
+    if (skip != 2 && !settings.filterPets.empty() && !inSet(settings.filterPets, pet.petId)) return false;
+    if (skip != 3 && !settings.filterRaceKeys.empty() &&
+        std::find(settings.filterRaceKeys.begin(), settings.filterRaceKeys.end(), pet.raceName) == settings.filterRaceKeys.end()) return false;
+    if (skip != 4 && !settings.lvBands.empty()) {
+        bool inside{};
+        for (const int band : settings.lvBands) {
+            const int low = 1 + band * 10, high = band >= 3 ? 9999 : low + 9;
+            if (pet.lv >= low && pet.lv <= high) { inside = true; break; }
+        }
+        if (!inside) return false;
+    }
+    if (skip != 5 && !settings.filterRanks.empty() && !inSet(settings.filterRanks, pet.rank)) return false;
+    return true;
+}
+// The sorted list the panel shows; the plan builder walks the same order so the preview matches
+// the rows on screen.
+std::vector<const PetInfo*> SortedPets(const Model& model, const Settings& settings) {
+    std::vector<const PetInfo*> list;
+    for (const auto& pet : model.pets) {
+        if (!PassesFilters(pet, settings, -1)) continue;
+        if (!settings.filterLabors.empty() && std::none_of(settings.filterLabors.begin(), settings.filterLabors.end(),
+            [&](int want) { return std::find(pet.laborIds.begin(), pet.laborIds.end(), want) != pet.laborIds.end(); })) continue;
+        list.push_back(&pet);
+    }
+    std::sort(list.begin(), list.end(), [&](const PetInfo* l, const PetInfo* r) {
+        int cmp{};
+        // A labor sort, when any labor is picked, wins over the field sort: the
+        // kibo with the best grade among the picked labors comes first.
+        if (!settings.sortLabors.empty()) {
+            const auto bestGrade = [&](const PetInfo* pet) {
+                int best{};
+                for (const int want : settings.sortLabors) {
+                    const auto found = pet->laborGrade.find(want);
+                    if (found != pet->laborGrade.end() && found->second > best) best = found->second;
+                }
+                return best;
+            };
+            const int lv = bestGrade(l), rv = bestGrade(r);
+            if (lv != rv) return settings.sortAsc ? lv > rv : lv < rv;
+            return false;
+        }
+        switch (settings.sortField) {
+        case 1: cmp = l->element - r->element; break;
+        case 2: cmp = l->race - r->race; break;
+        case 3: cmp = l->lv - r->lv; break;
+        case 4: cmp = l->rank - r->rank; break;
+        case 5: cmp = l->box - r->box; break;
+        case 6: cmp = (l->petId > r->petId) - (l->petId < r->petId); break;
+        default: cmp = l->name.compare(r->name); break;
+        }
+        return settings.sortAsc ? cmp < 0 : cmp > 0;
+    });
+    return list;
+}
 CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
@@ -225,17 +288,20 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                                 auto* guid = guids[index];
                                 PetInfo info;
                                 try { info.guid = a.r.Value<std::uint64_t>(guid); } catch (...) {}
+                                if (info.guid == 0) continue;
                                 // GetPetBoxIdx is 0-based: 0 is the box the game calls 1.
                                 const int rawBoxIdx = a.Int(a.Call(store, "GetPetBoxIdx", {guid}));
                                 if (rawBoxIdx < 0) continue;
                                 info.box = rawBoxIdx + 1;
+                                // datas[index] is the pet object itself: reuse it for boxId and
+                                // the fields below instead of asking GetPet once more.
+                                auto* data = index < datas.size() ? datas[index] : nullptr;
+                                if (!data) data = a.Call(store, "GetPet", {guid, a.Box<bool>(false)});
                                 int rawBoxId{}; bool rawOk{};
-                                try { if (auto* pd = a.Call(store, "GetPet", {guid, a.Box<bool>(false)})) { rawBoxId = a.Int(a.Get(pd, "boxId")); rawOk = true; } } catch (...) {}
+                                if (data) { try { rawBoxId = a.Int(a.Get(data, "boxId")); rawOk = true; } catch (...) {} }
                                 // A kibo whose stored boxId disagrees with the live map is in no box
                                 // (world kibo, deployed kibo): it must not inflate a box count.
                                 if (rawOk && static_cast<int>(rawBoxId / 100) != info.box) continue;
-                                auto* data = index < datas.size() ? datas[index] : nullptr;
-                                if (!data) data = a.Call(store, "GetPet", {guid, a.Box<bool>(false)});
                                 std::vector<int> talentIds;
                                 if (data) {
                                     info.petId = a.Int(a.Get(data, "configId"));
@@ -250,7 +316,7 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                                                 info.laborIds.push_back(lid);
                                                 info.laborGrade[lid] = grade;
                                                 if (!info.laborText.empty()) info.laborText += ' ';
-                                                info.laborText += std::string(LaborName(lid)) + std::to_string(grade);
+                                                info.laborText += LaborName(c.text, lid) + std::to_string(grade);
                                             }
                                         }
                                     } catch (...) {}
@@ -372,6 +438,10 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                     if (pet.lv > 0) ++model->bandCount[static_cast<std::size_t>(std::min(3, (pet.lv - 1) / 10))];
                     if (pet.petId > 0 && !pet.name.empty()) model->petNames.emplace(pet.petId, pet.name);
                     for (const int lid : pet.laborIds) ++model->laborCount[lid];
+                    for (const auto& [lid, grade] : pet.laborGrade) {
+                        const auto found = model->laborMax.find(lid);
+                        if (found == model->laborMax.end() || grade > found->second) model->laborMax[lid] = grade;
+                    }
                 }
             }
         }
@@ -424,7 +494,8 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
             std::size_t turn{};
             int blocked{};
             bool full{};
-            for (const auto& pet : model->pets) {
+            for (const PetInfo* petPtr : SortedPets(*model, settings)) {
+                const auto& pet = *petPtr;
                 if (only && !only->count(pet.guid)) continue;
                 if (tos.empty()) break;
                 const int to = tos[turn % tos.size()];
@@ -437,7 +508,9 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                         ++turn;
                         occupied[to].insert(slot);
                         plan.push_back({pet.guid, {to, slot}});
-                        placed += pet.name + " → 小屋" + std::to_string(to) + " · 格" + std::to_string(slot) + "\n";
+                        const std::string nameText = pet.name, toText = std::to_string(to), slotText = std::to_string(slot);
+                        const std::string_view args[]{nameText, toText, slotText};
+                        placed += c.text.Format("org.plan.placed", "{0} -> Home {1} / Slot {2}", args) + "\n";
                         continue;
                     }
                     // Thirty slots is the fixed box capacity, so an empty result here means the box
@@ -445,19 +518,26 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                     full = true;
                 }
                 ++blocked;
-                stuck += pet.name + " → 小屋" + std::to_string(to) + " 已满，无格位（原地不动）\n";
+                const std::string nameText = pet.name, toText = std::to_string(to);
+                const std::string_view args[]{nameText, toText};
+                stuck += c.text.Format("org.plan.full", "{0} -> Home {1} is full, no slot (stays put)", args) + "\n";
             }
             std::string text;
             if (blocked > 0) {
-                text = "⚠ 目标空间不足：" + std::to_string(blocked) + " 只没有格位，将原地不动\n";
+                const std::string blockedText = std::to_string(blocked);
+                const std::string_view args[]{blockedText};
+                text = c.text.Format("org.plan.blocked", "Not enough room in the target homes: {0} kibo have no slot and will stay put", args) + "\n";
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                    StringView("Kibo Organize: target box full, " + std::to_string(blocked) + " kibo stay put"));
+                    StringView("Kibo Organize: target box full, " + blockedText + " kibo stay put"));
             }
             text += placed;
             text += stuck;
-            if (text.empty()) text = "没有需要移动的奇波";
+            if (text.empty()) text = c.text.Text("org.plan.empty", "No kibo to move");
             { std::lock_guard pl(c.planLock); c.planText = text; }
         };
+        // Everything below needs a live scene: with no PetStore to read, a plan cannot be built
+        // and the queue pauses instead of firing requests that keep failing.
+        if (scene > 0) {
         // Clearing throws away the plan on screen and whatever is still queued, so a run built
         // against a stale box layout cannot start by itself.
         if (c.pendingClearPlan.exchange(0) > 0) {
@@ -479,25 +559,40 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
             { std::lock_guard lock(c.selectedLock); targets = c.selected; }
             std::vector<std::pair<std::uint64_t, std::pair<int, int>>> plan;
             buildPlan(settings.boxTos, &targets, plan);
-            { std::lock_guard ql(c.queueLock); c.moveQueue = std::move(plan); c.moveIndex = 0; c.moveNext = 0; c.moveTotalQueued = static_cast<int>(c.moveQueue.size()); }
+            const int queued = static_cast<int>(plan.size());
+            { std::lock_guard ql(c.queueLock); c.moveQueue = std::move(plan); c.moveIndex = 0; c.moveNext = 0; c.moveTotalQueued = queued; }
+            c.moveTotal.store(queued); c.moveSent.store(0); c.moveFailed.store(0);
             { std::lock_guard lock(c.selectedLock); c.selected.clear(); }
         }
         // The queue paces the moves: one per tick window, separated by the configured delay, so a
-        // batch of thirty does not reach the server as thirty messages in one frame.
+        // batch of thirty does not reach the server as thirty messages in one frame. The entry is
+        // taken under the lock, sent outside it, and the counters are updated under the lock again.
         {
-            std::lock_guard ql(c.queueLock);
-            if (c.moveIndex < c.moveQueue.size() && GetTickCount64() >= c.moveNext) {
-                const auto [guid, target] = c.moveQueue[c.moveIndex];
+            std::uint64_t guid{};
+            int targetBox{}, targetSlot{};
+            int totalQueued{};
+            bool due{};
+            {
+                std::lock_guard ql(c.queueLock);
+                if (c.moveIndex < c.moveQueue.size() && GetTickCount64() >= c.moveNext) {
+                    const auto& entry = c.moveQueue[c.moveIndex];
+                    guid = entry.first; targetBox = entry.second.first; targetSlot = entry.second.second;
+                    totalQueued = c.moveTotalQueued;
+                    due = true;
+                }
+            }
+            if (due) {
                 bool ok{};
-                try { ok = sendSet(guid, target.first, target.second); } catch (const std::exception& e) {
+                try { ok = sendSet(guid, targetBox, targetSlot); } catch (const std::exception& e) {
                     c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
                         StringView(std::string("queued move failed: ") + e.what()));
                 } catch (...) {}
-                c.moveTotal.store(c.moveTotalQueued);
+                c.moveTotal.store(totalQueued);
                 c.moveSent.store(c.moveSent.load() + (ok ? 1 : 0));
                 if (!ok) c.moveFailed.store(c.moveFailed.load() + 1);
-                ++c.moveIndex;
                 const double delay = std::clamp(settings.moveDelay, 0.0, 10.0);
+                std::lock_guard ql(c.queueLock);
+                ++c.moveIndex;
                 c.moveNext = GetTickCount64() + static_cast<ULONGLONG>(delay * 1000.0);
                 if (c.moveIndex >= c.moveQueue.size()) {
                     const std::string line = "organize queue done: total=" + std::to_string(c.moveTotalQueued)
@@ -507,7 +602,7 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                 }
             }
         }
-
+        }
         c.model.store(std::move(model));
         return Ok();
     } catch (const std::exception&) {
@@ -529,6 +624,7 @@ void DrawBoxPage(Context& c, const CabbirdUiServiceV1* ui, const Model* model) {
     }
     if (!model || !ui->begin_table || !ui->table_next_row || !ui->table_next_column || !ui->end_table) return;
     if (!ui->begin_table(ui->user, StringView("kibo-organize-boxes"), 2, 0, 0, 0)) return;
+    struct EndTable final { const CabbirdUiServiceV1* ui; ~EndTable() { static_cast<void>(ui->end_table(ui->user)); } } table{ui};
     ui->table_next_row(ui->user);
     for (const auto& label : {c.text.Text("table.box", "Home"), c.text.Text("table.count", "Kibo")}) {
         ui->table_next_column(ui->user); ui->text(ui->user, StringView(label));
@@ -540,7 +636,6 @@ void DrawBoxPage(Context& c, const CabbirdUiServiceV1* ui, const Model* model) {
         ui->table_next_column(ui->user); ui->text(ui->user, StringView(row.name));
         ui->table_next_column(ui->user); ui->text(ui->user, StringView(std::to_string(row.count)));
     }
-    ui->end_table(ui->user);
 }
 // One filter dropdown: a button that unfolds a paged list of switches, with its own select-all
 // and deselect buttons. Values and labels are parallel arrays; T is int or string.
@@ -549,7 +644,7 @@ void DrawSection(Context& c, const CabbirdUiServiceV1* ui, const char* id, const
     const std::vector<T>& values, const std::vector<std::string>& labels, std::vector<T>& chosen) {
     const bool expanded = c.openSections.count(id) > 0;
     if (ui->button) {
-        const std::string label = title + (expanded ? "  ▲" : "  ▼") + "###sec-" + id;
+        const std::string label = title + (expanded ? "  [+]" : "  [-]") + "###sec-" + id;
         if (ui->button(ui->user, StringView(label), 0, 0)) {
             if (expanded) c.openSections.erase(id);
             else { c.openSections.clear(); c.openSections.insert(id); }
@@ -604,7 +699,7 @@ void DrawPlanLines(Context& c, const CabbirdUiServiceV1* ui) {
     if (lines >= 30) ui->text(ui->user, StringView("..."));
 }
 
-void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* model) {
+void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* model, Settings& settings) {
     if (!model || model->pets.empty()) {
         if (ui->text) ui->text(ui->user, StringView(c.text.Text("org.no-pets", "The kibo cannot be read yet")));
         return;
@@ -614,7 +709,7 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
     };
     const auto boxName = [&](int id) -> std::string {
         for (const auto& box : model->boxes) if (box.id == id) return box.name;
-        return c.text.Text("box.fallback", "Home") + std::to_string(id + 1);
+        return c.text.Text("box.fallback", "Home") + std::to_string(id);
     };
     const auto boxCount = [&](int id) -> int {
         for (const auto& box : model->boxes) if (box.id == id) return box.count;
@@ -657,25 +752,7 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
         if (inSet(chosen, value)) chosen.erase(std::remove(chosen.begin(), chosen.end(), value), chosen.end());
         else chosen.push_back(value);
     };
-    // Each filter lists only the values that still exist under the other filters.
-    const auto passExcept = [&](const PetInfo& pet, int skip) {
-        if (skip != 0 && !c.settings.srcBoxes.empty() && !inSet(c.settings.srcBoxes, pet.box)) return false;
-        if (skip != 1 && !c.settings.filterElements.empty() && !inSet(c.settings.filterElements, pet.element)) return false;
-        if (skip != 2 && !c.settings.filterPets.empty() && !inSet(c.settings.filterPets, pet.petId)) return false;
-        if (skip != 3 && !c.settings.filterRaceKeys.empty() &&
-            std::find(c.settings.filterRaceKeys.begin(), c.settings.filterRaceKeys.end(), pet.raceName) == c.settings.filterRaceKeys.end()) return false;
-        if (skip != 4 && !c.settings.lvBands.empty()) {
-            bool inside{};
-            for (const int band : c.settings.lvBands) {
-                const int low = 1 + band * 10, high = band >= 3 ? 9999 : low + 9;
-                if (pet.lv >= low && pet.lv <= high) { inside = true; break; }
-            }
-            if (!inside) return false;
-        }
-        if (skip != 5 && !c.settings.filterRanks.empty() && !inSet(c.settings.filterRanks, pet.rank)) return false;
-        return true;
-    };
-    std::vector<int> boxIds;
+  std::vector<int> boxIds;
     for (const auto& box : model->boxes) boxIds.push_back(box.id);
     std::vector<int> elementIds, petOptions, stageOptions;
     std::vector<std::string> raceOptions;
@@ -683,10 +760,10 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
         std::set<int> elements, pets, stages;
         std::set<std::string> races;
         for (const auto& pet : model->pets) {
-            if (passExcept(pet, 1) && pet.element > 0) elements.insert(pet.element);
-            if (passExcept(pet, 2) && pet.petId > 0) pets.insert(pet.petId);
-            if (passExcept(pet, 3) && !pet.raceName.empty()) races.insert(pet.raceName);
-            if (passExcept(pet, 5) && pet.rank > 0) stages.insert(pet.rank);
+            if (PassesFilters(pet, settings, 1) && pet.element > 0) elements.insert(pet.element);
+            if (PassesFilters(pet, settings, 2) && pet.petId > 0) pets.insert(pet.petId);
+            if (PassesFilters(pet, settings, 3) && !pet.raceName.empty()) races.insert(pet.raceName);
+            if (PassesFilters(pet, settings, 5) && pet.rank > 0) stages.insert(pet.rank);
         }
         elementIds.assign(elements.begin(), elements.end());
         petOptions.assign(pets.begin(), pets.end());
@@ -706,18 +783,18 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
     const auto countRace = [&](const std::string& key) { return lookup(model->raceCount, key); };
     std::vector<std::string> boxLabels;
     for (const int id : boxIds) boxLabels.push_back(tag(boxName(id), countBox(id)));
-    DrawSection(c, ui, "src", c.text.Text("org.srcbox", "Source home") + (c.settings.srcBoxes.empty() ? "" : " (" + std::to_string(c.settings.srcBoxes.size()) + ")"),
-        boxIds, boxLabels, c.settings.srcBoxes);
+    DrawSection(c, ui, "src", c.text.Text("org.srcbox", "Source home") + (settings.srcBoxes.empty() ? "" : " (" + std::to_string(settings.srcBoxes.size()) + ")"),
+        boxIds, boxLabels, settings.srcBoxes);
     if (ui->same_line) ui->same_line(ui->user, 0, 8);
     std::vector<std::string> elementLabels;
     for (const int id : elementIds) elementLabels.push_back(tag(elemName(id), countElement(id)));
-    DrawSection(c, ui, "el", c.text.Text("table.element", "Element") + (c.settings.filterElements.empty() ? "" : " (" + std::to_string(c.settings.filterElements.size()) + ")"),
-        elementIds, elementLabels, c.settings.filterElements);
+    DrawSection(c, ui, "el", c.text.Text("table.element", "Element") + (settings.filterElements.empty() ? "" : " (" + std::to_string(settings.filterElements.size()) + ")"),
+        elementIds, elementLabels, settings.filterElements);
     if (ui->same_line) ui->same_line(ui->user, 0, 8);
     std::vector<std::string> petLabels;
     for (const int id : petOptions) petLabels.push_back(tag(petName(id), countPet(id)));
-    DrawSection(c, ui, "pet", c.text.Text("table.species", "Species") + (c.settings.filterPets.empty() ? "" : " (" + std::to_string(c.settings.filterPets.size()) + ")"),
-        petOptions, petLabels, c.settings.filterPets);
+    DrawSection(c, ui, "pet", c.text.Text("table.species", "Species") + (settings.filterPets.empty() ? "" : " (" + std::to_string(settings.filterPets.size()) + ")"),
+        petOptions, petLabels, settings.filterPets);
     if (ui->same_line) ui->same_line(ui->user, 0, 8);
     std::vector<std::string> raceLabels;
     for (const auto& key : raceOptions) {
@@ -731,88 +808,51 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
         }
         raceLabels.push_back(tag(shown, countRace(key)));
     }
-    DrawSection(c, ui, "race", c.text.Text("table.race", "Race") + (c.settings.filterRaceKeys.empty() ? "" : " (" + std::to_string(c.settings.filterRaceKeys.size()) + ")"),
-        raceOptions, raceLabels, c.settings.filterRaceKeys);
+    DrawSection(c, ui, "race", c.text.Text("table.race", "Race") + (settings.filterRaceKeys.empty() ? "" : " (" + std::to_string(settings.filterRaceKeys.size()) + ")"),
+        raceOptions, raceLabels, settings.filterRaceKeys);
     if (ui->same_line) ui->same_line(ui->user, 0, 8);
     std::vector<std::string> stageLabels;
     for (const int id : stageOptions) stageLabels.push_back(tag(stageName(id), countStage(id)));
-    DrawSection(c, ui, "stage", c.text.Text("table.stage", "Stage") + (c.settings.filterRanks.empty() ? "" : " (" + std::to_string(c.settings.filterRanks.size()) + ")"),
-        stageOptions, stageLabels, c.settings.filterRanks);
+    DrawSection(c, ui, "stage", c.text.Text("table.stage", "Stage") + (settings.filterRanks.empty() ? "" : " (" + std::to_string(settings.filterRanks.size()) + ")"),
+        stageOptions, stageLabels, settings.filterRanks);
     if (ui->same_line) ui->same_line(ui->user, 0, 8);
     const std::vector<int> laborValues{1, 2, 3, 4, 5, 6, 7, 9, 11};
     std::vector<int> laborOptions;
     std::vector<std::string> laborLabels;
     for (const int id : laborValues) {
         laborOptions.push_back(id);
-        laborLabels.push_back(tag(LaborName(id), lookup(model->laborCount, id)));
+        laborLabels.push_back(tag(LaborName(c.text, id), lookup(model->laborCount, id)));
     }
-    DrawSection(c, ui, "labor", c.text.Text("table.labor", "Labor") + (c.settings.filterLabors.empty() ? "" : " (" + std::to_string(c.settings.filterLabors.size()) + ")"),
-        laborOptions, laborLabels, c.settings.filterLabors);
+    DrawSection(c, ui, "labor", c.text.Text("table.labor", "Labor") + (settings.filterLabors.empty() ? "" : " (" + std::to_string(settings.filterLabors.size()) + ")"),
+        laborOptions, laborLabels, settings.filterLabors);
     if (ui->same_line) ui->same_line(ui->user, 0, 8);
     const std::vector<int> lvValues{0, 1, 2, 3};
     const std::vector<std::string> lvLabels{tag(bands[0], countBand(0)), tag(bands[1], countBand(1)), tag(bands[2], countBand(2)), tag(bands[3], countBand(3))};
-    DrawSection(c, ui, "lv", c.text.Text("sort.lv", "Level") + (c.settings.lvBands.empty() ? "" : " (" + std::to_string(c.settings.lvBands.size()) + ")"),
-        lvValues, lvLabels, c.settings.lvBands);    if (ui->same_line) ui->same_line(ui->user, 0, 16);
+    DrawSection(c, ui, "lv", c.text.Text("sort.lv", "Level") + (settings.lvBands.empty() ? "" : " (" + std::to_string(settings.lvBands.size()) + ")"),
+        lvValues, lvLabels, settings.lvBands);    if (ui->same_line) ui->same_line(ui->user, 0, 16);
     const std::string fields[]{c.text.Text("sort.name", "Name"), c.text.Text("table.element", "Element"),
         c.text.Text("table.race", "Race"), c.text.Text("sort.lv", "Level"), c.text.Text("table.stage", "Stage"),
         c.text.Text("table.box", "Home"), c.text.Text("table.id", "No.")};
     // The saved setting may be older than this list; clamp before indexing it.
-    if (c.settings.sortField < 0 || c.settings.sortField >= static_cast<int>(std::size(fields))) c.settings.sortField = 0;
+    if (settings.sortField < 0 || settings.sortField >= static_cast<int>(std::size(fields))) settings.sortField = 0;
     if (ui->button) {
-        const std::string fieldLabel = c.text.Text("sort.by", "Sort") + ": " + fields[c.settings.sortField] + "##org-sort";
-        if (ui->button(ui->user, StringView(fieldLabel), 0, 0)) c.settings.sortField = (c.settings.sortField + 1) % 7;
+        const std::string fieldLabel = c.text.Text("sort.by", "Sort") + ": " + fields[settings.sortField] + "##org-sort";
+        if (ui->button(ui->user, StringView(fieldLabel), 0, 0)) settings.sortField = (settings.sortField + 1) % 7;
         if (ui->same_line) ui->same_line(ui->user, 0, 6);
-        const std::string dirLabel = (c.settings.sortAsc ? c.text.Text("sort.asc", "Ascending") : c.text.Text("sort.desc", "Descending")) + "##org-dir";
-        if (ui->button(ui->user, StringView(dirLabel), 0, 0)) c.settings.sortAsc = c.settings.sortAsc ? 0 : 1;
+        const std::string dirLabel = (settings.sortAsc ? c.text.Text("sort.asc", "Ascending") : c.text.Text("sort.desc", "Descending")) + "##org-dir";
+        if (ui->button(ui->user, StringView(dirLabel), 0, 0)) settings.sortAsc = settings.sortAsc ? 0 : 1;
     if (ui->same_line) ui->same_line(ui->user, 0, 8);
     {
         std::vector<std::string> sortLaborLabels;
         for (const int id : laborValues) {
-            int most{};
-            for (const auto& pet : model->pets) { const auto f = pet.laborGrade.find(id); if (f != pet.laborGrade.end() && f->second > most) most = f->second; }
-            sortLaborLabels.push_back(tag(LaborName(id), most));
+            const auto found = model->laborMax.find(id);
+            sortLaborLabels.push_back(tag(LaborName(c.text, id), found == model->laborMax.end() ? 0 : found->second));
         }
-        DrawSection(c, ui, "sortlabor", c.text.Text("sort.labor", "Labor sort") + (c.settings.sortLabors.empty() ? "" : " (" + std::to_string(c.settings.sortLabors.size()) + ")"),
-            laborValues, sortLaborLabels, c.settings.sortLabors);
+        DrawSection(c, ui, "sortlabor", c.text.Text("sort.labor", "Labor sort") + (settings.sortLabors.empty() ? "" : " (" + std::to_string(settings.sortLabors.size()) + ")"),
+            laborValues, sortLaborLabels, settings.sortLabors);
     }
     }
-    std::vector<const PetInfo*> list;
-    for (const auto& pet : model->pets) {
-        // passExcept with skip = -1 applies every filter except none; the labor filter is the
-        // one it does not cover.
-        if (!passExcept(pet, -1)) continue;
-        if (!c.settings.filterLabors.empty() && std::none_of(c.settings.filterLabors.begin(), c.settings.filterLabors.end(),
-            [&](int want) { return std::find(pet.laborIds.begin(), pet.laborIds.end(), want) != pet.laborIds.end(); })) continue;
-        list.push_back(&pet);
-    }
-    std::sort(list.begin(), list.end(), [&](const PetInfo* l, const PetInfo* r) {
-        int cmp{};
-            // A labor sort, when any labor is picked, wins over the field sort: the
-            // kibo with the best grade among the picked labors comes first.
-            if (!c.settings.sortLabors.empty()) {
-                const auto bestGrade = [&](const PetInfo* pet) {
-                    int best{};
-                    for (const int want : c.settings.sortLabors) {
-                        const auto found = pet->laborGrade.find(want);
-                        if (found != pet->laborGrade.end() && found->second > best) best = found->second;
-                    }
-                    return best;
-                };
-                const int lv = bestGrade(l), rv = bestGrade(r);
-                if (lv != rv) return c.settings.sortAsc ? lv > rv : lv < rv;
-                return false;
-            }
-        switch (c.settings.sortField) {
-        case 1: cmp = l->element - r->element; break;
-        case 2: cmp = l->race - r->race; break;
-        case 3: cmp = l->lv - r->lv; break;
-        case 4: cmp = l->rank - r->rank; break;
-        case 5: cmp = l->box - r->box; break;
-        case 6: cmp = (l->petId > r->petId) - (l->petId < r->petId); break;
-        default: cmp = l->name.compare(r->name); break;
-        }
-        return c.settings.sortAsc ? cmp < 0 : cmp > 0;
-    });
+    const auto list = SortedPets(*model, settings);
     if (ui->text) {
         const std::string hitCount = std::to_string(list.size());
         const std::string_view args[]{hitCount};
@@ -841,6 +881,7 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
         struct EndScroll final { const CabbirdUiServiceV1* ui; ~EndScroll() { static_cast<void>(ui->end_child(ui->user)); } } scroll{ui};
     if (ui->begin_table && ui->table_next_row && ui->table_next_column && ui->end_table &&
         ui->begin_table(ui->user, StringView("kibo-organize-filter"), 10, 2u, 0, 0)) {
+        struct EndTable final { const CabbirdUiServiceV1* ui; ~EndTable() { static_cast<void>(ui->end_table(ui->user)); } } table{ui};
         ui->table_next_row(ui->user);
         for (const auto& label : {std::string{}, c.text.Text("table.id", "No."), c.text.Text("table.name", "Name"),
                  c.text.Text("table.element", "Element"), c.text.Text("table.race", "Race"), c.text.Text("sort.lv", "Level"),
@@ -876,23 +917,22 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
             }
             ui->table_next_column(ui->user); ui->text(ui->user, StringView(boxName(pet->box)));
         }
-        ui->end_table(ui->user);
     }
     }
     if (ui->button && ui->text) {
         std::vector<int> filterBoxIds;
         std::vector<std::string> filterBoxLabels;
         for (const auto& box : model->boxes) { filterBoxIds.push_back(box.id); filterBoxLabels.push_back(tag(box.name, countBox(box.id))); }
-        DrawSection(c, ui, "fmoveto", c.text.Text("org.to", "Target home") + (c.settings.boxTos.empty() ? "" : " (" + std::to_string(c.settings.boxTos.size()) + ")"),
-            filterBoxIds, filterBoxLabels, c.settings.boxTos);
+        DrawSection(c, ui, "fmoveto", c.text.Text("org.to", "Target home") + (settings.boxTos.empty() ? "" : " (" + std::to_string(settings.boxTos.size()) + ")"),
+            filterBoxIds, filterBoxLabels, settings.boxTos);
         if (ui->same_line) ui->same_line(ui->user, 0, 12);
         int selectedCount{};
         { std::lock_guard lock(c.selectedLock); selectedCount = static_cast<int>(c.selected.size()); }
         const std::string selectedText = std::to_string(selectedCount);
         const std::string_view args[]{selectedText};
         ui->text(ui->user, StringView(c.text.Format("org.selected", "{0} selected", args)));
-        { float delayValue = static_cast<float>(c.settings.moveDelay);
-          if (ui->slider_float && ui->slider_float(ui->user, StringView(c.text.Text("org.delay", "Delay between moves (s)")), &delayValue, 0.f, 10.f)) c.settings.moveDelay = delayValue; }
+        { float delayValue = static_cast<float>(settings.moveDelay);
+          if (ui->slider_float && ui->slider_float(ui->user, StringView(c.text.Text("org.delay", "Delay between moves (s)")), &delayValue, 0.f, 10.f)) settings.moveDelay = delayValue; }
         if (ui->button(ui->user, StringView(c.text.Text("org.preview", "Preview plan") + "##org-prev-sel"), 0, 0) && selectedCount > 0) c.pendingPreview.store(1);
         if (ui->same_line) ui->same_line(ui->user, 0, 8);
         if (ui->button(ui->user, StringView(c.text.Text("org.move-selected", "Move selected") + "##org-move-sel"), 0, 0) && selectedCount > 0)
@@ -910,8 +950,8 @@ void DrawOrganizePage(Context& c, const CabbirdUiServiceV1* ui, const Model* mod
     }
 }
 
-void DrawPanel(Context& c, const CabbirdUiServiceV1* ui, const Model* model) {
-    const auto before = c.settings;
+void DrawPanel(Context& c, const CabbirdUiServiceV1* ui, const Model* model, Settings& settings) {
+    const auto before = settings;
     if (ui->begin_tab_bar && ui->end_tab_bar && ui->begin_tab_item && ui->end_tab_item &&
         ui->begin_tab_bar(ui->user, StringView("kibo-organize.tabs"), 0)) {
         struct EndBar final { const CabbirdUiServiceV1* ui; ~EndBar() { static_cast<void>(ui->end_tab_bar(ui->user)); } } bar{ui};
@@ -922,10 +962,13 @@ void DrawPanel(Context& c, const CabbirdUiServiceV1* ui, const Model* model) {
                 draw();
             }
         };
-        tab(c.text.Text("tab.organize", "Organize"), "kibo-organize.org", [&] { DrawOrganizePage(c, ui, model); });
+        tab(c.text.Text("tab.organize", "Organize"), "kibo-organize.org", [&] { DrawOrganizePage(c, ui, model, settings); });
         tab(c.text.Text("tab.box", "Homes"), "kibo-organize.box", [&] { DrawBoxPage(c, ui, model); });
     }
-    if (before != c.settings) c.config.Queue(Json(c.settings));
+    if (before != settings) {
+        { std::lock_guard lock(c.settingsMutex); c.settings = settings; }
+        c.config.Queue(Json(settings));
+    }
 }
 CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     auto& c = *static_cast<Context*>(raw);
@@ -944,17 +987,23 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         const auto extended = sdk::Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
         c->il2cpp2 = extended && extended->struct_size >= sizeof(*extended.get()) ? extended.get() : nullptr;
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
-        if (!c->core || !c->core->log || !ui || !ui->checkbox || !ui->slider_float ||
-            !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->begin || !c->windows->end ||
+        if (!c->core || c->core->struct_size < sizeof(*c->core) || !c->core->log ||
+            !ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->slider_float ||
+            !c->windows || c->windows->struct_size < sizeof(*c->windows) || !c->windows->register_window ||
+            !c->windows->release_window || !c->windows->begin || !c->windows->end ||
             !c->il2cpp2 || !c->il2cpp2->with_runtime_v2 ||
-            !c->lifecycle || !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup)
+            !c->lifecycle || c->lifecycle->struct_size < sizeof(*c->lifecycle) ||
+            !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto status = c->config.Bind(host, kSettingsId, Schema());
         if (!Succeeded(status)) return status;
         if (const auto saved = c->config.Read()) {
-            const auto settings = saved->get<Settings>();
-            if (Valid(settings)) c->settings = settings;
-            else c->core->log(c->core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            bool restored{};
+            try {
+                const auto settings = saved->get<Settings>();
+                if (Valid(settings)) { c->settings = settings; restored = true; }
+            } catch (...) {}
+            if (!restored) c->core->log(c->core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
                 StringView(c->text.Text("log.settings", "Kibo Organize: saved settings are invalid; defaults retained.")));
         }
         const auto cleanup = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
@@ -994,6 +1043,18 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
             c.window = {};
         }
+        // Drop queued work, pending flags and session caches so the next start begins clean.
+        {
+            std::lock_guard ql(c.queueLock);
+            c.moveQueue.clear(); c.moveIndex = 0; c.moveNext = 0; c.moveTotalQueued = 0;
+        }
+        { std::lock_guard pl(c.planLock); c.planText.clear(); }
+        { std::lock_guard sl(c.selectedLock); c.selected.clear(); }
+        c.pendingClearPlan.store(0); c.pendingPreview.store(0); c.pendingSelectedMove.store(0);
+        c.moveTotal.store(0); c.moveSent.store(0); c.moveFailed.store(0);
+        c.petTemplates.clear(); c.talentNames.clear(); c.raceNames.clear();
+        c.cache = native::Cache{};
+        c.openSections.clear(); c.sectionPage.clear();
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -1029,8 +1090,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         struct End final { Context& c; ~End() { static_cast<void>(c.windows->end(c.windows->user, c.window)); } } end{c};
         if (!visible) return;
         c.uiSeenAt.store(GetTickCount64());
-        std::scoped_lock lock(c.settingsMutex);
-        DrawPanel(c, ui, model.get());
+        Settings draft;
+        { std::lock_guard lock(c.settingsMutex); draft = c.settings; }
+        DrawPanel(c, ui, model.get(), draft);
     } catch (...) {}
 }
 } // namespace
@@ -1038,9 +1100,9 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     d->id = StringView(kId);
-    d->name = StringView("奇波小屋整理");
-    d->author = StringView("yys");
-    d->version = StringView("1.01");
+    d->name = StringView("Kibo Organize");
+    d->author = StringView("sixkn");
+    d->version = StringView("1.0.0");
     d->struct_size = sizeof(*d);
     d->api_minor = CABBIRD_PLUGIN_API_V1_MINOR;
     d->on_load = Load;
