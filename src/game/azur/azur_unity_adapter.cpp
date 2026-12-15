@@ -8726,19 +8726,19 @@ void RefreshUnityPlayer() {
     const auto authoritative_id = authoritative.entity_id;
     ResolvedPlayer resolved;
     std::string reason = authoritative_reason;
-    if (authoritative_ok && ResolvePlayer(&resolved, &reason,
-            authoritative_data, authoritative_class, authoritative_id)) {
-        std::scoped_lock lock(state.mutex);
-        // A Game tick or the resolution itself can outlast the request.
-        // Only an explicit demand can renew the window, never passive sampling.
-        if (requested) {
-            const auto now = PlayerClockMillis();
-            if (now > component.requested_until) component.requested_until = now + PlayerComponentState::idle_ms;
-        }
+    const bool resolved_ok = authoritative_ok && ResolvePlayer(&resolved, &reason,
+        authoritative_data, authoritative_class, authoritative_id);
+    std::scoped_lock lock(state.mutex);
+    // A slow Game tick can outlast the request. Preserve either the sample or
+    // its failure reason for one idle window, without renewing passive samples.
+    if (requested) {
+        const auto now = PlayerClockMillis();
+        if (now > component.requested_until) component.requested_until = now + PlayerComponentState::idle_ms;
+    }
+    if (resolved_ok) {
         state.player = resolved;
         state.reason.clear();
     } else {
-        std::scoped_lock lock(state.mutex);
         state.player = ResolvedPlayer{};
         state.reason = std::move(reason);
     }
