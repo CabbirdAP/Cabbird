@@ -261,9 +261,12 @@ private:
                     if (found == unlocks.end()) { ready = false; continue; }
                     const bool simple = row.kind == "TransferPointSecondary";
                     if (found->second) {
-                        if (simple && !Complete(a, row.id) && Active(a, row.id))
-                            node.visitMission = Report::WaypointVisit(a, scene_, row.id).value_or(0);
-                        if (node.visitMission <= 0 || Report::VisitCredited(a, node.visitMission)) { seen_.insert(row.id); continue; }
+                        if (!simple || Complete(a, row.id)) { seen_.insert(row.id); continue; }
+                        if (!Active(a, row.id)) continue;
+                        const auto mission = Report::WaypointVisit(a, scene_, row.id);
+                        if (!mission) { ready = false; continue; }
+                        if (*mission <= 0 || Report::VisitCredited(a, *mission)) { seen_.insert(row.id); continue; }
+                        node.visitMission = *mission;
                     } else if (simple && Complete(a, row.id) && ServerComplete(a, row.id) && Report::WaypointVisit(a, scene_, row.id) == 0) {
                         // Extra markers can remain locked after the object is complete.
                         // With no visit mission, there is nothing left to interact with.
@@ -650,7 +653,7 @@ private:
                 if (*completed || (node.spec->playable && challenges.Read(a, node.target.playable).value_or(false))) {
                     ++index_; ++done_; continue;
                 }
-                if (node.spec->RequiresActive() && !Active(a, node.target.id)) {
+                if ((node.visitMission > 0 || node.spec->RequiresActive()) && !Active(a, node.target.id)) {
                     seen_.erase(node.target.id); ++index_; ++skipped_; continue;
                 }
                 if (node.spec->playable && Manual(a,node.target)) { ++index_; ++skipped_; continue; }

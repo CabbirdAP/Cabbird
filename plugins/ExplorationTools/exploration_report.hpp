@@ -63,18 +63,32 @@ public:
     // Zero means a known list without this marker. An unavailable catalogue
     // cannot establish that a locked destination is outside exploration.
     static std::optional<int> WaypointVisit(Access& a, int scene, int id) {
-        auto* explore = a.Call(a.Global("L_GameTpl"), "getExploreTpl");
-        bool listed{};
-        for (auto* row : a.Items(a.Call(explore, "getExploreTplByMapId", {a.Box<std::int32_t>(scene)}))) {
-            if (a.Int(a.Get(row, "exploreType")) != 6) continue;
-            const auto parts = a.Ints(a.Get(row, "condition"));
-            if (parts.size() < 4 || parts[0] != 2500 || parts[1] != 26009 || parts[2] != scene) continue;
-            listed = true;
-            if (parts[3] != id) continue;
-            const int mission = a.Int(a.Call(explore, "getId", {row}));
-            return mission > 0 ? std::optional<int>{mission} : std::nullopt;
+        try {
+            auto* game = a.Global("L_GameTpl");
+            if (!game || !a.Get(game, "getExploreTpl")) return std::nullopt;
+            auto* explore = a.Call(game, "getExploreTpl");
+            if (!explore || !a.Get(explore, "getExploreTplByMapId")) return std::nullopt;
+            auto* store = a.StaticCall(kStore, "GetStore");
+            if (!store) return std::nullopt;
+            auto* info = a.Call(store, "GetExploreInfo", {a.Box<std::int32_t>(scene)});
+            // Subscenes share a map catalogue, but conditions still identify the scene.
+            const int map = a.Int(a.Get(info, "mapId"), scene);
+            bool listed{};
+            for (auto* row : a.Items(a.Call(explore, "getExploreTplByMapId", {a.Box<std::int32_t>(map)}))) {
+                if (a.Int(a.Get(row, "exploreType")) != 6) continue;
+                const auto parts = a.Ints(a.Get(row, "condition"));
+                if (parts.size() < 4 || parts[0] != 2500 || parts[1] != 26009 || parts[2] != scene) continue;
+                listed = true;
+                if (parts[3] != id) continue;
+                if (!a.Get(explore, "getId")) return std::nullopt;
+                const int mission = a.Int(a.Call(explore, "getId", {row}));
+                return mission > 0 ? std::optional<int>{mission} : std::nullopt;
+            }
+            return listed ? std::optional<int>{0} : std::nullopt;
+        } catch (const std::runtime_error&) {
+            // A failed template read is inconclusive. The route already bounds incomplete scans.
+            return std::nullopt;
         }
-        return listed ? std::optional<int>{0} : std::nullopt;
     }
     static bool VisitCredited(Access& a, int mission) {
         Entry entry; entry.id = mission; entry.areaTotal = 1;
