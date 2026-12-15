@@ -56,6 +56,7 @@ public:
     void Load(const CabbirdHostApiV1* host,const std::filesystem::path&,sdk::Localizer& text) {
         text_=&text;
         core_=Query<CabbirdCoreServiceV1>(host,CABBIRD_CORE_SERVICE_V1_ID);
+        popupPages_.Bind(core_);
         player_=Query<CabbirdUnityPlayerServiceV1>(host,CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         teleport_=Query<CabbirdUnityPlayerTeleportServiceV1>(host,CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID);
         motion_=Query<CabbirdUnityPlayerMotionServiceV1>(host,CABBIRD_UNITY_PLAYER_MOTION_SERVICE_V1_ID);
@@ -128,7 +129,7 @@ public:
             const auto now=GetTickCount64();
             if(suspendedSince_){Log("Automatic collection: resumed after "+std::to_string((now-suspendedSince_)/1000)+"s");suspendedSince_=0;resumeAt_=now+1500;}
             if(area_.active&&now>=area_.backAt)RestoreArea(a);
-            if(command==Action::Start){Halt(a);Require(effective_.groups!=0,"Select at least one automatic collection group");runGroups_=effective_.groups;runKeyword_=effective_.keyword;running_=true;popupLogged_.fill(false);popupCheck_=0;popupPages_={};phase_=Phase::Seek;emptyRevision_=0;seekSince_=0;travelFailures_=0;resumeAt_=0;moveRetryUntil_=0;hopPending_=false;scene_=a.Scene();failed_.store(false);}
+            if(command==Action::Start){Halt(a);Require(effective_.groups!=0,"Select at least one automatic collection group");runGroups_=effective_.groups;runKeyword_=effective_.keyword;running_=true;phase_=Phase::Seek;emptyRevision_=0;seekSince_=0;travelFailures_=0;resumeAt_=0;moveRetryUntil_=0;hopPending_=false;scene_=a.Scene();failed_.store(false);}
             else if(command==Action::Stop)Halt(a);
             else if(command==Action::Skip&&running_){CancelTravel();phase_=Phase::Seek;current_.reset();}
             else if(command==Action::Reset){visited_[a.Scene()].clear();done_=gone_=0;targets.Refresh();effects_.Reset(runtime,extended);failed_.store(false);}
@@ -188,6 +189,7 @@ public:
     }
     void Halt(exploration::Access& a){
         suspendedSince_=0;
+        popupLogged_.fill(false);popupCheck_=0;popupPages_.Reset();
         action_.store(Action::None);running_=false;phase_=Phase::Idle;current_.reset();waitSince_=0;
         std::exception_ptr first;
         try{CancelTravel();}catch(...){first=std::current_exception();}
