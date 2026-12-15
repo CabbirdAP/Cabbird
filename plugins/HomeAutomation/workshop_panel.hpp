@@ -314,6 +314,14 @@ private:
         } catch (...) {}
     }
     static std::string Label(int id, const std::string& name) { return name.empty() ? std::to_string(id) : name; }
+    // Distinct egg kinds can share a localized name. Only qualify rows that would look identical.
+    static void DistinguishEggNames(std::vector<EggKind>& kinds) {
+        std::map<std::string, int> counts;
+        for (const auto& kind : kinds) ++counts[kind.name];
+        for (auto& kind : kinds)
+            if (!kind.name.empty() && counts.at(kind.name) > 1)
+                kind.name += " (" + std::to_string(kind.id) + ")";
+    }
     static const CookJob* FindCook(const Settings& s, int recipe) {
         const auto it = std::find_if(s.cook.begin(), s.cook.end(), [&](const CookJob& job) { return job.recipe == recipe; });
         return it == s.cook.end() ? nullptr : &*it;
@@ -357,6 +365,7 @@ private:
     void Refresh(Runtime& r, int detail, const Settings& settings) {
         local_.stakes = hatchery_.Stakes(r);
         local_.kinds = hatchery_.Kinds(r);
+        DistinguishEggNames(local_.kinds);
         local_.recipes = CookRecipes(r, layout_, cookSites_);
         local_.pots = cook_.Sites(r, CookBuildings(r, layout_));
         local_.goods = Goods(r, layout_, goodsSites_);
