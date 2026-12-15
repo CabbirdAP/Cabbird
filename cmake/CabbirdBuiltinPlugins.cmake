@@ -381,6 +381,13 @@ cabbird_add_plugin(KeepOneHp
     PACKAGE_NAME KeepOneHp)
 target_link_libraries(KeepOneHp PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(KiboOrganize
+    SOURCES plugins/KiboOrganize/plugin.cpp
+    MANIFEST plugins/KiboOrganize/manifest.json
+    PACKAGE_NAME KiboOrganize)
+target_link_libraries(KiboOrganize PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(KiboOrganize PRIVATE /utf-8)
+
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
     # so plugins keep full control over Win32 header inclusion order).
