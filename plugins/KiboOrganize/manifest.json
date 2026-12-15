@@ -3,7 +3,7 @@
   "id": "local.kibo-organize",
   "name": "奇波小屋整理",
   "description": "奇波小屋整理：按小屋、元素、物种、种族、阶段、等级和工种筛选奇波，先预览移动规划，再按可配置间隔逐只搬进目标小屋。目标小屋格位不够时从满了的那只起原地不动。所有读取都在本地完成。（Kibo Organize）",
-  "author": "local",
+  "author": "yys",
   "license": "AGPL-3.0-only",
   "version": "1.01",
   "entry": "plugin.dll",

@@ -1039,7 +1039,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     d->id = StringView(kId);
     d->name = StringView("奇波小屋整理");
-    d->author = StringView("local");
+    d->author = StringView("yys");
     d->version = StringView("1.01");
     d->struct_size = sizeof(*d);
     d->api_minor = CABBIRD_PLUGIN_API_V1_MINOR;
