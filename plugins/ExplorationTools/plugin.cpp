@@ -463,19 +463,20 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                 const bool creatures = selection.collectionGroup == 0 || selection.collectionGroup == 5;
                 const auto scene = model->report.at("region").value("scene_id", 0);
                 if ((starlinks || creatures) && (!selection.scene || selection.scene == scene) && model->report.contains("details")) {
-                    auto rows=c.radar.Items(access,c.targets);
                     // The starlinks list holds the fixed exploration entries and the whole-map
                     // radar's special kibo, not the living kibo and monsters of the scene
-                    // (source=live). Those are not exploration progress. Their positions are still
-                    // useful: a starlink entry names a kibo id and has no position of its own, so
-                    // the nearest live monster of the same species lends it one. That keeps the
-                    // guide arrow on the starlink targets instead of on whatever wandered past.
+                    // (source=live): those are not exploration progress, and listing them put
+                    // every wandering monster in front of the player. Their positions are still
+                    // useful - a starlink entry names a kibo id and has no position of its own, so
+                    // the nearest live monster of the same species lends it one, which keeps the
+                    // guide arrow on the starlink targets. Radar::Items() drops live rows itself
+                    // (and skips them for the proximity check) so a radar rare is not swallowed.
+                    Json living = Json::array();
+                    auto rows = starlinks ? c.radar.Items(access, c.targets, false, &living) : c.radar.Items(access, c.targets);
                     std::map<int, std::vector<const Json*>> located;
-                    for (const auto& row : rows)
-                        if (row.value("source", std::string{}) == "live" && row.value("pet", 0) > 0)
-                            located[row.value("pet", 0)].push_back(&row);
+                    for (const auto& row : living)
+                        if (row.value("pet", 0) > 0) located[row.value("pet", 0)].push_back(&row);
                     for (auto& row : rows) {
-                        if (row.value("source", std::string{}) == "live") continue;
                         if (starlinks) row["progress_metric"] = static_cast<unsigned>(ProgressMetric::Starlinks);
                         model->report["details"]["items"].push_back(std::move(row));
                     }
