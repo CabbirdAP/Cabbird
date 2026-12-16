@@ -2237,8 +2237,8 @@ struct Context {
     std::map<std::int32_t, MapNode> nodes_;
     std::set<std::int32_t> appearanceSeen_;
     std::set<std::int32_t> rareSeen_;
-    // The objects the server has marked as taken.
-    std::set<std::int32_t> takenIds_;
+    // Object ids may be reused in different worlds.
+    std::set<std::pair<std::int32_t, std::int32_t>> takenIds_;
     bool petStoreProbed_{};
     bool storeProbeLogged_{};
     bool storeNamesLogged_{};
@@ -2707,11 +2707,15 @@ const TypeRow* TypeOf(const Catalog& catalog, std::int32_t typeId) {
     return found == types.end() ? nullptr : &found->second;
 }
 
-// The name of a pet, by the id of the pet. The name is the one the pet
-// table of the game gives it; a pet the table does not name has no name.
-std::string PetNameOf(const Context& c, std::int32_t petId) {
-    const auto found = c.petNames_.find(petId);
-    return found == c.petNames_.end() ? std::string{} : found->second;
+// Both names must refer to the same individual, even when the pet table is incomplete.
+std::string PetNameOf(const Context& c, std::int32_t petId, std::int32_t enemyId = 0) {
+    if (petId) {
+        const auto pet = c.petNames_.find(petId);
+        if (pet != c.petNames_.end() && !pet->second.empty()) return pet->second;
+    }
+    if (!enemyId) return {};
+    const auto enemy = c.enemyNames_.find(enemyId);
+    return enemy == c.enemyNames_.end() ? std::string{} : enemy->second;
 }
 
 // The walk reports three outcomes: it made progress, it hit a transient
@@ -2906,7 +2910,7 @@ Walk ScanRemoteSpecialPets(const Runtime& runtime, Context& c, Object* mapServic
                         if (raw == c.completeState_) done = true;
                     }
                 }
-                if (done) c.takenIds_.insert(objectId);
+                if (done) c.takenIds_.emplace(c.worldId_, objectId);
             }
             Object* sync{};
             api.il2cpp_field_get_value(serverData, c.syncField_, &sync);
@@ -3564,6 +3568,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
     while (budget && c.wholeMapIndex_ < c.wholeMapIds_.size()) {
         --budget;
         const auto objectId = c.wholeMapIds_[c.wholeMapIndex_++];
+        const auto groupKey = std::make_pair(c.worldId_, objectId);
         if (c.core && c.core->log && (c.wholeMapIndex_ % 500 == 0)) {
             const std::string detail = "RarityScan: walking object " +
                 std::to_string(c.wholeMapIndex_) + " of " + std::to_string(c.wholeMapIds_.size());
@@ -3641,13 +3646,13 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                 // ordinary pet in a settled group is simply wild, and marking
                 // it as taken would hide it from the list.
                 ++c.rareGone_;
-                const auto known = c.known_.find(std::make_pair(c.worldId_, objectId));
+                const auto known = c.known_.find(groupKey);
                 if (known != c.known_.end()) {
                     known->second.completion = c.text.Text("state.caught", "Caught");
                 }
-                c.takenIds_.insert(objectId);
+                c.takenIds_.insert(groupKey);
             } else {
-                c.takenIds_.erase(objectId);
+                c.takenIds_.erase(groupKey);
             }
         }
         // A group the server holds as inactive is not in the world either, but
@@ -3765,7 +3770,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         if (valueMethod) Value(runtime, valueMethod, sync, nullptr, specialValue);
         if (colorfulMethod) Value(runtime, colorfulMethod, sync, nullptr, colorfulId);
 
-        c.groupRares_[std::make_pair(c.worldId_, objectId)] = {slotKnown ? specialIndex : -1, specialType};
+        c.groupRares_[groupKey] = {slotKnown ? specialIndex : -1, specialType};
 
         // The group members: the visible ones and the whole group.
         //
@@ -3808,8 +3813,8 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             const auto visible = memberAt("get_VisibleEnemies", visibleCount, checkVisible);
             if (!memberId) memberId = visible;
         }
-        if (visibility == SpecialSlot::Missing) c.takenIds_.insert(objectId);
-        if (specialType > 0 && !c.takenIds_.count(objectId)) ++c.wholeMapRare_;
+        if (visibility == SpecialSlot::Missing) c.takenIds_.insert(groupKey);
+        if (specialType > 0 && !c.takenIds_.count(groupKey)) ++c.wholeMapRare_;
         // The server says the group holds nothing at all.
         if (allCount == 0 && visibleCount == 0) {
             ++c.emptyGroups_;
@@ -3818,8 +3823,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         // The walk has come to this group and found no member in it: the
         // group holds no pet. A row of it sends the player to a place where
         // nothing stands.
-        if (c.visitedGroups_.count(std::make_pair(c.worldId_, objectId)) &&
-            !c.groupMembers_.count(std::make_pair(c.worldId_, objectId))) {
+        if (c.visitedGroups_.count(groupKey) && !c.groupMembers_.count(groupKey)) {
             ++c.emptyGroups_;
             continue;
         }
@@ -3954,11 +3958,12 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                 }
             }
         }
-        // The name of the pet itself, from the group's configuration.
-        if (petName.empty()) petName = PetName(runtime, c, objectId, specialIndex);
+        // PetName can fall back to slot zero, which need not be the rare member.
+        if (specialType > 0) petName = PetNameOf(c, petId, specialEnemy);
+        else if (petName.empty()) petName = PetName(runtime, c, objectId, specialIndex);
         // The type of the group is a row of the table of the groups, and that
         // row holds the monsters of the group.
-        if (petName.empty() && rollType > 0) {
+        if (!specialType && petName.empty() && rollType > 0) {
             const auto group = c.groupEnemies_.find(rollType);
             if (group != c.groupEnemies_.end()) {
                 for (const auto enemy : group->second) {
@@ -3980,10 +3985,6 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         Target target;
         target.mapId = static_cast<std::int32_t>(c.targets_.size() + 1);
         target.objectId = objectId;
-        if (specialType > 0 && (randomRare || specialEnemy)) {
-            const auto pet = c.petNames_.find(petId);
-            petName = pet != c.petNames_.end() ? pet->second : std::string{};
-        }
         target.petId = (specialType > 0 || petId) ? petId : memberId;
         target.enemyId = specialType > 0 ? specialEnemy : memberId;
         target.groupId = specialIndex;
@@ -4008,7 +4009,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         // The list accumulates: a scan adds what the server has told us since
         // the last one and never removes what it told us before.
         {
-            auto& slot = c.known_[std::make_pair(target.worldId, objectId)];
+            auto& slot = c.known_[groupKey];
             // A rare pet that was caught keeps its state, but everything else
             // about it is refreshed: the name and the pet id are learned over
             // time. An ordinary pet never keeps a taken state: the server's
@@ -4017,7 +4018,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             slot = target;
             // Per-spawn evidence wins over the collection, which may contain
             // another individual with the same species and rarity.
-            if (specialType != 0 && c.takenIds_.count(objectId)) {
+            if (specialType != 0 && c.takenIds_.count(groupKey)) {
                 slot.completion = c.text.Text("state.caught", "Caught");
             } else if (specialType != 0 && ((presenceKnown && haveSpecial) || visibility == SpecialSlot::Present)) {
                 slot.completion = c.text.Text("state.unknown", "Unknown");
@@ -4043,7 +4044,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                 // the groups that are near the player, so the flag of a group
                 // of another map says nothing, and the state that was found
                 // before is the one that holds.
-                slot.completion = (wasTaken || c.takenIds_.count(objectId))
+                slot.completion = wasTaken
                     ? c.text.Text("state.caught", "Caught")
                     : c.text.Text("state.unknown", "Unknown");
             } else {
@@ -6122,11 +6123,11 @@ std::string CompletionOf(Context& c, const Target& target, bool wasTaken) {
         cacheIsToday = c.cacheDay_ == SpawnDay(
             c.spawnResetHour_, c.spawnResetUtcOffsetMinutes_);
     }
-    if ((cacheIsToday && wasTaken) || c.takenIds_.count(target.objectId)) return caught;
+    if ((cacheIsToday && wasTaken) || c.takenIds_.count({target.worldId, target.objectId})) return caught;
     // The group of the pet stands near the player and the game does not have
     // it among the groups it has created: the pet of it is gone, and the
     // only thing that takes a pet away is the player.
-    if (c.playerKnown_ && !c.liveGroupIds_.count(target.objectId)) {
+    if (c.playerKnown_ && target.worldId == c.worldId_ && !c.liveGroupIds_.count(target.objectId)) {
         const auto dx = c.playerPosition_[0] - target.position[0];
         const auto dy = c.playerPosition_[1] - target.position[1];
         const auto dz = c.playerPosition_[2] - target.position[2];
@@ -6581,6 +6582,17 @@ void Publish(Context& c) {
             }
             if (matches != 1) specialMember = nullptr;
         }
+        // A roll can name a species or a slot absent from the packaged group.
+        // Keep its observed position unless a live member already reports this rarity.
+        if (identify && !specialMember && std::none_of(entry.second.begin(), entry.second.end(),
+                [&](const GroupMember& member) { return member.rarity == observation->specialType; })) {
+            Target row = *observation;
+            row.memberIndex = rare->second.index;
+            const auto state = c.objectCompletion_.find(entry.first);
+            if (state != c.objectCompletion_.end() && state->second == c.text.Text("state.caught", "Caught"))
+                row.completion = state->second;
+            addRow(row);
+        }
         std::size_t index = 0;
         for (const auto& member : entry.second) {
             Target row;
@@ -6669,21 +6681,9 @@ void Publish(Context& c) {
             // place with a new one.
             // The name of the pet.
             {
-                std::string label;
                 const auto base = c.enemyBasePet_.find(member.configId);
-                if (base != c.enemyBasePet_.end()) {
-                    row.petId = base->second;
-                    const auto pet = c.petNames_.find(base->second);
-                    if (pet != c.petNames_.end()) label = pet->second;
-                }
-                if (label.empty()) {
-                    const auto enemy = c.enemyNames_.find(member.configId);
-                    if (enemy != c.enemyNames_.end()) label = enemy->second;
-                }
-                if (!label.empty()) {
-                    row.petName = label;
-                    row.name = label;
-                }
+                if (base != c.enemyBasePet_.end()) row.petId = base->second;
+                row.name = row.petName = PetNameOf(c, row.petId, member.configId);
             }
             if (row.petId) {
                 const std::string place = std::to_string(row.worldId) + ":" +
@@ -6780,8 +6780,10 @@ void Publish(Context& c) {
                 auto& existing = c.targets_[memberFound->second];
                 if (!existing.specialType && row.specialType > 0) {
                     existing = row;
-                    rareNears.push_back({row.petId, false, row.position[0], row.position[1],
-                        row.position[2], memberFound->second});
+                    if (row.petId) {
+                        rareNears.push_back({row.petId, false, row.position[0], row.position[1],
+                            row.position[2], memberFound->second});
+                    }
                 } else if (existing.petName.empty() && !row.petName.empty()) existing = row;
                 continue;
             }
@@ -9488,6 +9490,8 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             c.visitedGroups_.clear();
             c.known_.clear();
             c.groupRares_.clear();
+            c.takenIds_.clear();
+            c.objectCompletion_.clear();
             {
                 std::scoped_lock lock(c.cacheDayMutex_);
                 c.cacheDay_ = SpawnDay(c.spawnResetHour_, c.spawnResetUtcOffsetMinutes_);
