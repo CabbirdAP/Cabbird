@@ -2746,6 +2746,7 @@ std::int32_t RarePetId(const Runtime& runtime, Context& c, std::int32_t objectId
     Json* chain);
 std::int32_t ResolveRareEnemy(const Runtime& runtime, Context& c, std::int32_t objectId,
     std::int32_t specialIndex, Json* chain);
+std::int32_t GroupEnemyAt(const Context& c, std::int32_t groupId, std::int32_t specialIndex, Json* chain);
 RarityFlags FlagsOfMapRarity(std::int32_t rarity);
 CaughtRarity RarityOf(const Context& c, std::int32_t petId);
 void ProbePetStores(const Runtime& runtime, Context& c);
@@ -3379,6 +3380,21 @@ bool BuildNodeIndex(const Runtime& runtime, Context& c, Object* mapManager, std:
     return true;
 }
 
+enum class SpecialSlot { Unknown, Present, Missing };
+
+// VisibleEnemies holds slot numbers, not a dense array indexed by SpecialIndex.
+// An unreadable or uninitialised list is not evidence that a pet was taken.
+template <class Read>
+SpecialSlot FindSpecialSlot(std::int32_t count, std::int32_t index, Read read) {
+    if (index < 0 || count <= 0 || count > 64) return SpecialSlot::Unknown;
+    for (std::int32_t i = 0; i < count; ++i) {
+        std::int32_t slot{};
+        if (!read(i, slot) || slot < 0) return SpecialSlot::Unknown;
+        if (slot == index) return SpecialSlot::Present;
+    }
+    return SpecialSlot::Missing;
+}
+
 // The whole-map pet scan.
 //
 // The map object list is the same source the Collectibles plugin walks: the
@@ -3628,9 +3644,8 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                 const auto known = c.known_.find(std::make_pair(c.worldId_, objectId));
                 if (known != c.known_.end()) {
                     known->second.completion = c.text.Text("state.caught", "Caught");
-                } else {
-                    c.takenIds_.insert(objectId);
                 }
+                c.takenIds_.insert(objectId);
             } else {
                 c.takenIds_.erase(objectId);
             }
@@ -3656,10 +3671,9 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
 
         const auto* specialTypeMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialType", {});
         const auto* haveSpecialMethod = runtime.FindMethodBySignature(syncClass, "get_HaveSpecial", {});
-        if (haveSpecialMethod) {
-            bool haveSpecial{};
-            if (Value(runtime, haveSpecialMethod, sync, nullptr, haveSpecial) && haveSpecial) ++c.wholeMapHaveSpecial_;
-        }
+        bool haveSpecial{};
+        const bool presenceKnown = haveSpecialMethod && Value(runtime, haveSpecialMethod, sync, nullptr, haveSpecial);
+        if (presenceKnown && haveSpecial) ++c.wholeMapHaveSpecial_;
         // The roll of the server.
         //
         // It is the list of the groups of the random group, and the type of
@@ -3668,6 +3682,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         // of the world, and that table is what says what the group is. The
         // rarity is not in the roll itself.
         std::int32_t rollType = 0;
+        bool singleRoll = false;
         const auto* randomResults = runtime.FindMethodBySignature(syncClass, "get_RandomResults", {});
         if (randomResults) {
             Object* results{};
@@ -3677,6 +3692,7 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                 if (Value(runtime, Member(runtime, resultsRoot.get(), "get_Count", {}, "System.Int32"),
                         resultsRoot.get(), nullptr, count) && count > 0) {
                     ++c.wholeMapWithResults_;
+                    singleRoll = count == 1;
                     // The group has answered: the server has rolled its rarity.
                     // The mark is only for a group that really holds a roll,
                     // for a group that holds none has not answered at all.
@@ -3739,18 +3755,17 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
                 c.wholeMapRolls_[objectId] = {rollType, rollRarity};
             }
         }
-        if (specialType) ++c.wholeMapRare_;
-
         // The rare member of the group.
         std::int32_t specialIndex{}, colorfulId{}, specialValue{};
         const auto* indexMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialIndex", {});
         const auto* valueMethod = runtime.FindMethodBySignature(syncClass, "get_SpecialValue", {});
         const auto* colorfulMethod = runtime.FindMethodBySignature(syncClass, "get_ColorfulId", {});
-        if (indexMethod) Value(runtime, indexMethod, sync, nullptr, specialIndex);
+        const bool slotKnown = indexMethod && Value(runtime, indexMethod, sync, nullptr, specialIndex) &&
+            specialIndex >= 0;
         if (valueMethod) Value(runtime, valueMethod, sync, nullptr, specialValue);
         if (colorfulMethod) Value(runtime, colorfulMethod, sync, nullptr, colorfulId);
 
-        c.groupRares_[std::make_pair(c.worldId_, objectId)] = {specialIndex, specialType};
+        c.groupRares_[std::make_pair(c.worldId_, objectId)] = {slotKnown ? specialIndex : -1, specialType};
 
         // The group members: the visible ones and the whole group.
         //
@@ -3761,16 +3776,26 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         std::int32_t memberId = 0;
         std::int32_t allCount = -1;
         std::int32_t visibleCount = -1;
-        const auto memberAt = [&](const char* listName, std::int32_t& count) -> std::int32_t {
+        // SpecialType and its colour may outlive the individual.
+        auto visibility = SpecialSlot::Unknown;
+        const bool checkVisible = specialType > 0 && presenceKnown && !haveSpecial && slotKnown;
+        const auto memberAt = [&](const char* listName, std::int32_t& count, bool checkSlots) -> std::int32_t {
             const auto* allMethod = runtime.FindMethodBySignature(syncClass, listName, {});
             Object* list{};
             if (!allMethod || !Invoke(runtime, allMethod, sync, nullptr, list) || !list) return 0;
             Root listRoot(runtime, list);
             std::int32_t read{};
-            Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"), listRoot.get(), nullptr, read);
+            if (!Value(runtime, Member(runtime, listRoot.get(), "get_Count", {}, "System.Int32"),
+                    listRoot.get(), nullptr, read)) return 0;
             count = read;
             const auto* item = Member(runtime, listRoot.get(), "get_Item", {"System.Int32"}, "System.Int32");
             if (!item || read <= 0) return 0;
+            if (checkSlots) {
+                visibility = FindSpecialSlot(read, specialIndex, [&](std::int32_t i, std::int32_t& slot) {
+                    void* args[]{&i};
+                    return Value(runtime, item, listRoot.get(), args, slot);
+                });
+            }
             auto index = specialIndex;
             if (index < 0 || index >= read) index = 0;
             std::int32_t member{};
@@ -3778,8 +3803,13 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             if (Value(runtime, item, listRoot.get(), indexArgs, member)) return member;
             return 0;
         };
-        memberId = memberAt("get_AllEnemies", allCount);
-        if (!memberId) memberId = memberAt("get_VisibleEnemies", visibleCount);
+        memberId = memberAt("get_AllEnemies", allCount, false);
+        if (!memberId || checkVisible) {
+            const auto visible = memberAt("get_VisibleEnemies", visibleCount, checkVisible);
+            if (!memberId) memberId = visible;
+        }
+        if (visibility == SpecialSlot::Missing) c.takenIds_.insert(objectId);
+        if (specialType > 0 && !c.takenIds_.count(objectId)) ++c.wholeMapRare_;
         // The server says the group holds nothing at all.
         if (allCount == 0 && visibleCount == 0) {
             ++c.emptyGroups_;
@@ -3899,10 +3929,18 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             }
         }
 
-        // The pet's own id, which is how the caught pets are listed. The chain
-        // that leads to it is kept, so a step that fails is visible.
-        const auto petId = RarePetId(runtime, c, objectId, specialIndex, nullptr);
-
+        // SpecialIndex addresses the actual spawn group. A random spawner's
+        // expandId is a pool, so resolve it only when there is a single roll.
+        const bool randomRare = c.kindName_ == "RandomEnemies" && specialType > 0;
+        std::int32_t specialEnemy{};
+        if (specialType > 0 && slotKnown) {
+            if (!randomRare) specialEnemy = ResolveRareEnemy(runtime, c, objectId, specialIndex, nullptr);
+            else if (singleRoll) specialEnemy = GroupEnemyAt(c, rollType, specialIndex, nullptr);
+        }
+        const auto specialPet = c.enemyBasePet_.find(specialEnemy);
+        const auto petId = specialType > 0
+            ? (specialPet != c.enemyBasePet_.end() ? specialPet->second : 0)
+            : RarePetId(runtime, c, objectId, specialIndex, nullptr);
 
         // The map node knows the name and the position of the object.
         std::string petName;
@@ -3942,8 +3980,12 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
         Target target;
         target.mapId = static_cast<std::int32_t>(c.targets_.size() + 1);
         target.objectId = objectId;
-        target.petId = petId ? petId : memberId;
-        target.enemyId = memberId;
+        if (specialType > 0 && (randomRare || specialEnemy)) {
+            const auto pet = c.petNames_.find(petId);
+            petName = pet != c.petNames_.end() ? pet->second : std::string{};
+        }
+        target.petId = (specialType > 0 || petId) ? petId : memberId;
+        target.enemyId = specialType > 0 ? specialEnemy : memberId;
         target.groupId = specialIndex;
         // The map this pet stands in. A pet of another map cannot be walked
         // to from here: every map has its own coordinates.
@@ -3973,14 +4015,13 @@ Walk ScanWholeMapPets(const Runtime& runtime, Context& c) {
             // flag is about the group, not about one pet in it.
             const auto wasTaken = slot.completion == c.text.Text("state.caught", "Caught") && target.specialType != 0;
             slot = target;
-            // The player's own list is the authority. The same kind of pet can
-            // be caught with different rarities, so the rarity has to match:
-            // a caught ordinary pet says nothing about the star coloured one
-            // standing next to it.
-            // The player's own collection is only an authority for the rare
-            // pets: an ordinary pet that was caught before says nothing about
-            // the one standing here now.
-            if (specialType != 0 && petId && c.caughtConfigIds_.count(petId)) {
+            // Per-spawn evidence wins over the collection, which may contain
+            // another individual with the same species and rarity.
+            if (specialType != 0 && c.takenIds_.count(objectId)) {
+                slot.completion = c.text.Text("state.caught", "Caught");
+            } else if (specialType != 0 && ((presenceKnown && haveSpecial) || visibility == SpecialSlot::Present)) {
+                slot.completion = c.text.Text("state.unknown", "Unknown");
+            } else if (specialType != 0 && !randomRare && !presenceKnown && petId && c.caughtConfigIds_.count(petId)) {
                 const auto caught = RarityOf(c, petId);
                 if (caught.known) {
                     // The map's numbering and the client's one differ, so both
@@ -5679,32 +5720,18 @@ void BuildNameTables(const Runtime& runtime, Context& c) {
 // The group's enemy list holds ids of their own kind, so a group entry is
 // resolved in two steps: the list gives the pack, and the pack names the
 // enemy. The chain that led there is kept, so a step that fails is visible.
-std::int32_t ResolveRareEnemy(const Runtime& runtime, Context& c, std::int32_t objectId,
-    std::int32_t specialIndex, Json* chain) {
+std::int32_t GroupEnemyAt(const Context& c, std::int32_t groupId, std::int32_t specialIndex, Json* chain) {
     const auto fail = [&](const char* where) {
         if (chain) (*chain)["enemyFail"] = where;
         return std::int32_t{0};
     };
-    if (!c.worldId_) return fail("no world id");
-    Object* row{};
-    std::int32_t rowId = objectId;
-    std::int32_t world = c.worldId_;
-    void* rowArgs[]{&rowId, &world};
-    if (!Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MapRow)], nullptr, rowArgs, row) || !row)
-        return fail("no map row");
-    Root rowRoot(runtime, row);
-    std::int32_t expandId{};
-    if (!StructValue(runtime, c.methods_[static_cast<std::size_t>(Call::MapExpandId)], rowRoot.get(), expandId))
-        return fail("no expand id");
-    if (chain) (*chain)["expandId"] = expandId;
-    if (!expandId) return fail("expand id is zero");
-    const auto group = c.groupEnemies_.find(expandId);
+    const auto group = c.groupEnemies_.find(groupId);
     if (group == c.groupEnemies_.end()) return fail("group not in table");
     if (chain) (*chain)["groupEnemies"] = static_cast<std::int32_t>(group->second.size());
     if (group->second.empty()) return fail("group has no enemies");
-    auto index = specialIndex;
-    if (index < 0 || index >= static_cast<std::int32_t>(group->second.size())) index = 0;
-    const auto listed = group->second[static_cast<std::size_t>(index)];
+    if (specialIndex < 0 || specialIndex >= static_cast<std::int32_t>(group->second.size()))
+        return fail("member index out of range");
+    const auto listed = group->second[static_cast<std::size_t>(specialIndex)];
     if (chain) (*chain)["listedId"] = listed;
     // The listed id is the pack's id, so the enemy is one step further.
     const auto pack = c.enemyPackEnemy_.find(listed);
@@ -5726,6 +5753,28 @@ std::int32_t ResolveRareEnemy(const Runtime& runtime, Context& c, std::int32_t o
         return unit->second;
     }
     return fail("pack not in table");
+}
+
+std::int32_t ResolveRareEnemy(const Runtime& runtime, Context& c, std::int32_t objectId,
+    std::int32_t specialIndex, Json* chain) {
+    const auto fail = [&](const char* where) {
+        if (chain) (*chain)["enemyFail"] = where;
+        return std::int32_t{0};
+    };
+    if (!c.worldId_) return fail("no world id");
+    Object* row{};
+    std::int32_t rowId = objectId;
+    std::int32_t world = c.worldId_;
+    void* rowArgs[]{&rowId, &world};
+    if (!Invoke(runtime, c.methods_[static_cast<std::size_t>(Call::MapRow)], nullptr, rowArgs, row) || !row)
+        return fail("no map row");
+    Root rowRoot(runtime, row);
+    std::int32_t expandId{};
+    if (!StructValue(runtime, c.methods_[static_cast<std::size_t>(Call::MapExpandId)], rowRoot.get(), expandId))
+        return fail("no expand id");
+    if (chain) (*chain)["expandId"] = expandId;
+    if (!expandId) return fail("expand id is zero");
+    return GroupEnemyAt(c, expandId, specialIndex, chain);
 }
 
 // The name of the rare pet of a group, from the group's configuration.
@@ -6504,6 +6553,34 @@ void Publish(Context& c) {
         // another map is left out, for the list is of the map.
         if (settings.currentMapOnly && worldId && c.worldId_ && worldId != c.worldId_ &&
             !settings.showOtherMaps) continue;
+        const auto rare = c.groupRares_.find(entry.first);
+        const auto knownGroup = c.known_.find(entry.first);
+        const auto* observation = knownGroup == c.known_.end() ? nullptr : &knownGroup->second;
+        // Map assets can list just one of several identical members, or put
+        // different species in another order. Prefer the actual enemy and slot.
+        // Older fixed-group cache entries stored a slot in enemyId but have a
+        // valid petId. Random pools cannot be identified from that legacy id.
+        const bool identify = observation && observation->specialType > 0 &&
+            rare != c.groupRares_.end() && rare->second.rarity > 0 &&
+            (observation->kind == "RandomEnemies" ||
+             (observation->kind == "FixedEnemies" && observation->petId > 0));
+        const GroupMember* specialMember = nullptr;
+        if (identify && observation->specialType == rare->second.rarity &&
+            observation->groupId == rare->second.index) {
+            const bool matchPet = observation->kind == "FixedEnemies" &&
+                !c.enemyBasePet_.count(observation->enemyId);
+            std::size_t matches = 0;
+            for (const auto& candidate : entry.second) {
+                if (matchPet) {
+                    const auto base = c.enemyBasePet_.find(candidate.configId);
+                    if (base == c.enemyBasePet_.end() || base->second != observation->petId) continue;
+                } else if (!observation->enemyId || candidate.configId != observation->enemyId) continue;
+                specialMember = &candidate;
+                if (candidate.memberIndex == rare->second.index) { matches = 1; break; }
+                ++matches;
+            }
+            if (matches != 1) specialMember = nullptr;
+        }
         std::size_t index = 0;
         for (const auto& member : entry.second) {
             Target row;
@@ -6515,18 +6592,14 @@ void Publish(Context& c) {
             row.specialType = member.rarity;
             row.boss = member.boss;
             row.colorfulId = member.colorfulId;
-            // A group's rarity belongs only to the member index named by the
-            // server. Pet identity is not sufficient: one group may contain
-            // several members of the same pet kind.
-            const auto rare = c.groupRares_.find(std::make_pair(worldId, objectId));
+            row.memberIndex = member.memberIndex >= 0 ? member.memberIndex : static_cast<std::int32_t>(index);
             if (rare != c.groupRares_.end() &&
-                rare->second.index == (member.memberIndex >= 0
-                    ? member.memberIndex : static_cast<std::int32_t>(index))) {
+                (identify ? specialMember == &member : rare->second.index == row.memberIndex)) {
                 row.specialType = rare->second.rarity;
-                const auto known = c.known_.find(std::make_pair(worldId, objectId));
-                if (known != c.known_.end() && known->second.specialType > 0) {
-                    row.specialValue = known->second.specialValue;
-                    if (known->second.colorfulId) row.colorfulId = known->second.colorfulId;
+                row.memberIndex = rare->second.index;
+                if (observation && observation->specialType > 0) {
+                    row.specialValue = observation->specialValue;
+                    if (observation->colorfulId) row.colorfulId = observation->colorfulId;
                 }
             }
             row.position[0] = member.position[0];
@@ -6541,7 +6614,6 @@ void Publish(Context& c) {
             if ((row.specialType == 4 || row.specialType == 5) &&
                 IsBlockedPlace(row.position[0], row.position[1], row.position[2])) continue;
             row.kind = "member";
-            row.memberIndex = member.memberIndex >= 0 ? member.memberIndex : static_cast<std::int32_t>(index);
             row.rarity = RarityLabel(c.text, row.specialType);
             row.category = row.rarity;
             // The state of the group. The server says whether the rare pet of
@@ -6706,7 +6778,11 @@ void Publish(Context& c) {
             const auto memberFound = membersByKey.find(memberKey);
             if (memberFound != membersByKey.end()) {
                 auto& existing = c.targets_[memberFound->second];
-                if (existing.petName.empty() && !row.petName.empty()) existing = row;
+                if (!existing.specialType && row.specialType > 0) {
+                    existing = row;
+                    rareNears.push_back({row.petId, false, row.position[0], row.position[1],
+                        row.position[2], memberFound->second});
+                } else if (existing.petName.empty() && !row.petName.empty()) existing = row;
                 continue;
             }
             const RowKey key{row.worldId, static_cast<std::int32_t>(objectId),
