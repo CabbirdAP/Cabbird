@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cabbird/plugin_support/automation.hpp"
+#include "task_books.hpp"
 #include "guides.hpp"
 #include "tasks.hpp"
 #include "rewards.hpp"
@@ -42,9 +43,8 @@ inline constexpr Reward kRewards[]{
 inline constexpr std::uint32_t kAllRewards = (1U << std::size(kRewards)) - 1;
 
 // A modal can keep the story idle while preventing task objects from loading.
-// Check only while a task action is requested or pending. Reading
-// a book and choosing items to submit remain under the player's control.
-inline const char* TaskPageBlocker(game::Values& values) {
+// During automatic story skip, avoid checking unrelated pages unless a book is open.
+inline const char* TaskPageBlocker(game::Values& values, bool booksOnly = false) {
     auto& r = values.r;
     const auto* opened = r.TryMethod("Azur.Gameplay.UI.UIManager", "IsPageOpeningOrOpened",
                                      "System.Boolean", {"System.String"}, true);
@@ -52,11 +52,12 @@ inline const char* TaskPageBlocker(game::Values& values) {
     auto showing = [&](const char* name) {
         return values.Bool(r.Invoke(opened, nullptr, {r.String(name)}));
     };
-    if (showing("pageReward") || showing("pageGachaShow")) return "error.task-reward";
-    if (showing("pageLibraryBookBrowse")) return "error.task-book";
+    const bool book = showing("pageLibraryBookBrowse");
+    if (booksOnly && !book) return nullptr;
     if (showing("pageTaskSubmit")) return "error.task-submit";
+    if (showing("pageReward") || showing("pageGachaShow")) return "error.task-reward";
     if (showing("pageGuideInfoWindow") || showing("pageGuideBossInfo")) return "error.task-tutorial";
-    return nullptr;
+    return book ? "error.task-book" : nullptr;
 }
 
 class Extension final {
@@ -162,6 +163,7 @@ private:
     const CabbirdUnityPlayerServiceV1* player_{};
     const CabbirdUnityPlayerTeleportServiceV1* teleport_{};
     cabbird::plugins::native::Cache native_cache_;
+    tasks::TaskBooks books_;
     guides::Controls guides_;
     tasks::Actions tasks_;
     Metadata methods_;
@@ -611,8 +613,9 @@ private:
         wants_skip_ = animation || skip_once_until_ != 0;
         CheckTeleport(now);
         const bool action = commands & (AdvanceTask | StopTask | RescueTask | FindTask | TeleportTask | CloseTutorialOnce | SkipGuideOnce);
+        const bool skip_books = auto_skip_intent_.load(std::memory_order_relaxed) || bulk_.load();
         const bool work = action || reward_requests || tutorial_manual_ || guide_pending_ || task_pending_.load() ||
-            (selected & (CloseTutorial | SkipGuide)) || bulk_.load();
+            (selected & (CloseTutorial | SkipGuide)) || skip_books || books_.Watching(now);
         if (!work || (!action && !reward_requests && now < next_native_)) return;
         next_native_ = now + 200;
         const bool report_action = action || reward_requests || task_pending_.load() || guide_manual_ || tutorial_manual_;
@@ -620,20 +623,39 @@ private:
             if (commands & SkipGuideOnce) guide_manual_ = true;
             if (commands & CloseTutorialOnce) tutorial_manual_ = true;
             if (guide_pending_ && !(selected & SkipGuide) && !guide_manual_) { guides_.StopGuide(native); guide_pending_ = false; }
-            if (commands & StopTask) { tasks_.Stop(native); task_pending_ = false; }
-            constexpr auto world_actions = AdvanceTask | RescueTask | TeleportTask;
-            if ((commands & world_actions) || tasks_.Pending()) {
-                const auto* blocker = TaskPageBlocker(values);
-                task_hint_ = blocker;
-                if (blocker && (commands & world_actions)) {
-                    commands &= ~world_actions;
-                    Report(blocker, blocker, true);
-                }
+            if (commands & StopTask) {
+                tasks_.Stop(native);
+                books_.Reset();
+                task_pending_ = false;
+                task_hint_ = nullptr;
+                commands &= ~AdvanceTask;
             }
             const auto player = cabbird::plugins::ReadPlayer(player_);
+            constexpr auto world_actions = AdvanceTask | RescueTask | TeleportTask;
+            const bool requested = (commands & world_actions) || tasks_.Pending();
+            const bool may_close = !(commands & (StopTask | StopBulk)) &&
+                ((commands & AdvanceTask) || skip_books || books_.Watching(now));
+            if (requested || may_close) {
+                const auto* blocker = TaskPageBlocker(values, !requested);
+                if (!blocker) books_.PageClosed();
+                bool closed = false;
+                if (blocker && std::string_view(blocker) == "error.task-book" && may_close &&
+                    cabbird::plugins::PlayerValid(player) && (!tasks_.Pending() || tasks_.Owns(player))) {
+                    try {
+                        closed = books_.Close(values, player.generation, now, (commands & AdvanceTask) || skip_books);
+                    } catch (const std::exception& error) { Report(blocker, error.what(), false); }
+                }
+                task_hint_ = closed ? nullptr : blocker;
+                if (blocker && (commands & world_actions)) {
+                    commands &= ~world_actions;
+                    if (!closed) Report(blocker, blocker, true);
+                }
+                if (closed && bulk_.load()) bulk_idle_ = 0;
+            }
             if (commands & AdvanceTask) {
                 Require(cabbird::plugins::PlayerValid(player), "Player is unavailable for task advancement");
-                tasks_.Start(values, teleport_, player, now); task_pending_ = tasks_.Pending();
+                tasks_.Start(values, teleport_, player, now);
+                task_pending_ = tasks_.Pending();
             }
             if (commands & RescueTask) {
                 std::vector<std::string> warnings;
@@ -642,7 +664,13 @@ private:
             }
             if (commands & (FindTask | TeleportTask)) FindPosition(values, (commands & TeleportTask) != 0);
             if (reward_requests) Claim(values, reward_requests);
-            if (tasks_.Pending()) { tasks_.Tick(values, teleport_, player.generation, now); task_pending_ = tasks_.Pending(); }
+            if (tasks_.Pending()) {
+                const auto task = tasks_.PendingId();
+                tasks_.Tick(values, teleport_, player.generation, now);
+                // The page can open after the task counter has already advanced.
+                books_.Watch(task, player.generation, now);
+                task_pending_ = tasks_.Pending();
+            }
             if ((selected & CloseTutorial) || bulk_.load() || tutorial_manual_) {
                 const auto tutorial = guides_.Tutorial(values);
                 if (tutorial != guides::Controls::Closing) tutorial_manual_ = false;
@@ -655,6 +683,7 @@ private:
             if (!guide_pending_) guide_manual_ = false;
         } catch (const std::exception& error) {
             const auto* blocker = task_pending_.load() && !tasks_.Pending() ? task_hint_.load() : nullptr;
+            if (task_pending_.load() && !tasks_.Pending()) books_.Reset();
             task_pending_ = tasks_.Pending();
             guides_.StopGuide(native); guide_pending_ = guide_manual_ = tutorial_manual_ = false;
             Report(blocker ? blocker : "error.action", error.what(), report_action);
@@ -679,6 +708,7 @@ private:
             self.options = 0; self.pending_ = 0; self.rewards_ = 0;
             self.auto_skip_intent_ = false;
             self.bulk_ = false; self.task_pending_ = false; self.wants_skip_ = false;
+            self.books_.Reset(); self.task_hint_ = nullptr;
             self.auto_skip_ready_ = false; self.was_playing_ = false;
             self.section_ready_since_ = 0; self.story_ended_at_ = 0;
             self.guide_pending_ = self.guide_manual_ = self.tutorial_manual_ = false;

@@ -16,6 +16,10 @@ struct Request { std::string method{"ReqDoTaskIndexStep"}; int event{}, argument
 class Actions final {
 public:
     bool Pending() const noexcept { return active_; }
+    int PendingId() const noexcept { return active_ ? target_.task : 0; }
+    bool Owns(const CabbirdUnityPlayerSnapshotV1& player) const noexcept {
+        return active_ && player.generation == epoch_ && player.entity_id == player_;
+    }
     void Stop(n::Runtime& r) noexcept { active_ = false; inbox_.Reset(r); points_.clear(); transfer_ = 0; point_ = 0; moving_ = false; }
     bool Release(const CabbirdIl2CppServiceV2* service) noexcept { return inbox_.Release(service); }
     void Start(game::Values& v, const CabbirdUnityPlayerTeleportServiceV1* teleport, const CabbirdUnityPlayerSnapshotV1& player, std::uint64_t now) {
