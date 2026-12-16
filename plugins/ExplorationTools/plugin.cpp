@@ -476,6 +476,17 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                     std::map<int, std::vector<const Json*>> located;
                     for (const auto& row : living)
                         if (row.value("pet", 0) > 0) located[row.value("pet", 0)].push_back(&row);
+                    // The whole-map enemy groups carry the same kibo id, so a starlink entry can
+                    // be placed without the player walking up to it (the live list only holds
+                    // what is loaded around the player). Groups that are already gone are skipped.
+                    std::vector<Json> mapGroups;
+                    if (starlinks) {
+                        for (const auto& target : c.targets.RouteRows())
+                            if (target.group == 5 && target.pet > 0 && !target.complete)
+                                mapGroups.push_back(exploration::TargetJson(target));
+                        for (const auto& row : mapGroups)
+                            located[row.value("pet", 0)].push_back(&row);
+                    }
                     for (auto& row : rows) {
                         if (starlinks) row["progress_metric"] = static_cast<unsigned>(ProgressMetric::Starlinks);
                         model->report["details"]["items"].push_back(std::move(row));
