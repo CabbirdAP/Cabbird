@@ -3,6 +3,7 @@
 #include "cabbird/plugin_support/automation.hpp"
 #include "guides.hpp"
 #include "tasks.hpp"
+#include "quest_accept.hpp"
 #include "rewards.hpp"
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -24,7 +25,7 @@ enum Options : std::uint32_t { AutoPick = 1, SkipAnimation = 2, CloseTutorial = 
 enum Action : std::uint32_t {
     SkipCurrent = 1, StartBulk = 2, StopBulk = 4, Unstuck = 8, Dismiss = 16,
     AdvanceTask = 32, StopTask = 64, RescueTask = 128, FindTask = 256, TeleportTask = 512,
-    CloseTutorialOnce = 1024, SkipGuideOnce = 2048
+    CloseTutorialOnce = 1024, SkipGuideOnce = 2048, AcceptSideQuests = 4096
 };
 
 struct Reward final { const char* id; const char* key; const char* english; };
@@ -83,7 +84,7 @@ public:
     }
     CabbirdStatusV1 Cleanup() noexcept { return il2cpp_->with_runtime_v2(il2cpp_->user, StopOnGame, this); }
     bool ReleaseHandles() noexcept {
-        if (!guides_.Release(il2cpp_) || !tasks_.Release(il2cpp_)) return false;
+        if (!guides_.Release(il2cpp_) || !tasks_.Release(il2cpp_) || !acceptance_.Release(il2cpp_)) return false;
         const CabbirdIl2CppGCHandleV1 handles[]{last_branch_, last_fragment_, last_section_};
         std::array<CabbirdIl2CppGCHandleV1, 3> owned{};
         std::size_t count{};
@@ -116,6 +117,7 @@ public:
         Button(ui, text, "task.find", "Find tracked target", FindTask);
         ui->same_line(ui->user, 0, 6);
         Button(ui, text, "task.teleport", "Teleport to tracked target", TeleportTask);
+        DrawAcceptance(ui, text);
         {
             std::scoped_lock lock(view_mutex_);
             if (position_found_) {
@@ -146,6 +148,7 @@ private:
     cabbird::plugins::native::Cache native_cache_;
     guides::Controls guides_;
     tasks::Actions tasks_;
+    tasks::SideQuestBatch acceptance_;
     Metadata methods_;
     std::map<std::string, const CabbirdIl2CppTypeV1*> enum_types_;
     std::map<std::pair<std::string, std::string>, int> enum_constants_;
@@ -436,6 +439,46 @@ private:
             Report("error.teleport", "Task teleport verification timed out", true);
         }
     }
+    void DrawAcceptance(const CabbirdUiServiceV1* ui, Localizer& text) {
+        using State = tasks::SideQuestBatch::State;
+        const auto state = acceptance_.Status();
+        if (state == State::Running) Button(ui, text, "task.stop-accept", "Stop accepting", StopTask);
+        else if (state != State::Stopping) Button(ui, text, "task.accept", "Accept all available side quests", AcceptSideQuests);
+        if (state == State::Idle) return;
+        const int accepted = acceptance_.Accepted();
+        const auto count = std::to_string(accepted);
+        const std::string_view args[]{count};
+        std::string message;
+        switch (state) {
+        case State::Done:
+            message = accepted ? text.Format("task.accept-done", "Accepted {0} side quests", args)
+                               : text.Text("task.accept-none", "No available side quests");
+            break;
+        case State::Running:
+            message = text.Format("task.accept-running", "Accepting side quests, {0} confirmed", args);
+            break;
+        case State::Stopping:
+            message = text.Format("task.accept-stopping", "Stopping after the pending reply ({0} confirmed)", args);
+            break;
+        case State::Stopped:
+            message = text.Format("task.accept-stopped", "Stopped after accepting {0} side quests", args);
+            break;
+        case State::Blocked:
+            message = text.Format("task.accept-blocked", "Try again when idle in the open world ({0} confirmed)", args);
+            break;
+        case State::Rejected:
+            message = text.Format("task.accept-rejected", "The game declined a request, stopped ({0} confirmed)", args);
+            break;
+        case State::Timeout:
+            message = text.Format("task.accept-timeout", "No confirmation, check the quest list ({0} confirmed)", args);
+            break;
+        case State::Failed:
+            message = text.Format("task.accept-failed", "Could not continue, check the quest list ({0} confirmed)", args);
+            break;
+        default: return;
+        }
+        ui->text(ui->user, StringView(message));
+    }
     void Claim(game::Values& values, std::uint32_t requested) {
         const auto result = rewards::Claims(values).Run(requested);
         const auto summary = "Story Tools rewards: requests=" + std::to_string(result.requests) +
@@ -582,6 +625,18 @@ private:
         }
         wants_skip_ = animation || skip_once_until_ != 0;
         CheckTeleport(now);
+        if ((commands & AcceptSideQuests) || tasks::SideQuestBatch::Busy(acceptance_.Status())) {
+            const bool interrupt = tasks_.Pending() || teleport_pending_ || bulk_.load() || reward_requests ||
+                (commands & (StopTask | AdvanceTask | RescueTask | TeleportTask | SkipCurrent | Unstuck |
+                             Dismiss | CloseTutorialOnce | SkipGuideOnce));
+            try {
+                acceptance_.Tick(values, cabbird::plugins::ReadPlayer(player_), now,
+                                 (commands & AcceptSideQuests) != 0, interrupt);
+            } catch (const std::exception& error) {
+                acceptance_.Reset(native, tasks::SideQuestBatch::State::Failed);
+                Report("error.action", error.what(), false);
+            }
+        }
         const bool action = commands & (AdvanceTask | StopTask | RescueTask | FindTask | TeleportTask | CloseTutorialOnce | SkipGuideOnce);
         const bool work = action || reward_requests || tutorial_manual_ || guide_pending_ || task_pending_.load() ||
             (selected & (CloseTutorial | SkipGuide)) || bulk_.load();
@@ -646,7 +701,7 @@ private:
             self.guide_pending_ = self.guide_manual_ = self.tutorial_manual_ = false;
             cabbird::plugins::native::Runtime native(*api, &self.native_cache_);
             const auto r = native.View();
-            self.guides_.Stop(native); self.tasks_.Stop(native);
+            self.guides_.Stop(native); self.tasks_.Stop(native); self.acceptance_.Reset(native);
             self.ReplaceRoot(r, self.last_branch_, nullptr);
             self.ReplaceRoot(r, self.last_fragment_, nullptr);
             self.ReplaceRoot(r, self.last_section_, nullptr);
