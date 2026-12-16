@@ -511,10 +511,18 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
             !c->lifecycle->unregister_stop_cleanup)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-        const auto profile = sdk::LoadProfile(sdk::Host(host), "compatibility.profile.json",
-            {"ap", "GameAssembly.dll", "il2cpp", "cabbird.auto-loot.v1"});
-        if (!profile) { Failure(*c, profile.error()); return Status(CABBIRD_STATUS_V1_UNAVAILABLE); }
-        c->mining.Configure(profile.value().Value("stateMessage", 65535));
+        try {
+            const auto profile = sdk::LoadProfile(sdk::Host(host), "compatibility.profile.json",
+                {"ap", "GameAssembly.dll", "il2cpp", "cabbird.auto-loot.v1"});
+            if (!profile) {
+                Failure(*c, profile.error());
+                return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+            }
+            c->mining.Configure(profile.value().Value("stateMessage", 65535));
+        } catch (const std::exception& error) {
+            Failure(*c, error.what());
+            return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        }
         const auto bound = c->config.Bind(host, "auto-loot-settings", Schema());
         if (!Succeeded(bound)) return bound;
         try {

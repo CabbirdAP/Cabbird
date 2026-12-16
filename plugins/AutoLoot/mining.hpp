@@ -26,7 +26,7 @@ class Mining final {
 
     struct Node { std::int32_t id{}; std::array<float, 3> position{}; int tool{}, steps{1}; };
     struct Metadata { std::array<float, 3> position{}; int tool{}, steps{1}; };
-    struct Pending { Node node; int tool{}, config{}, steps{1}; std::uint64_t sentAt{}, nextAt{}; };
+    struct Pending { Node node; int tool{}, config{}, steps{1}; std::uint64_t startedAt{}, sentAt{}, nextAt{}; };
     struct State { bool complete{}, present{}; std::uint32_t step{}, hp{}; };
 
     static Object* Static(Runtime& r, const char* type, const char* name, const char* result) {
@@ -52,9 +52,11 @@ class Mining final {
         auto* data = r.Invoke(r.Method(kMap, "GetServerData",
             "Azur.Gameplay.World.Service.Map.ObjectServerData", {"System.Int32"}), map, {&id});
         if (!data) return {r.Value<bool>(r.Invoke(r.Method(kMap, "IsObjectComplete", "System.Boolean", {"System.Int32"}), map, {&id})), false, 0, 0};
+        const bool complete = r.Read<bool>(data, "complete", "System.Boolean");
         auto* state = r.FieldBox(data, "stateData", "Azur.Gameplay.World.Service.Map.CommonState.StateData");
-        return {r.Read<bool>(data, "complete", "System.Boolean"), true,
-            r.Read<std::uint32_t>(state, "step", "System.UInt32"), r.Read<std::uint32_t>(state, "curHp", "System.UInt32")};
+        if (!state) return {complete, false, 0, 0};
+        return {complete, true, r.Read<std::uint32_t>(state, "step", "System.UInt32"),
+            r.Read<std::uint32_t>(state, "curHp", "System.UInt32")};
     }
     std::optional<Metadata> Resource(Runtime& r, std::int32_t id, std::int32_t city) {
         if (id <= 0) return {};
@@ -90,7 +92,7 @@ class Mining final {
                 if (replacementSteps > 0) steps = replacementSteps;
             }
         }
-        n::Require(std::isfinite(steps) && tool >= 0 && tool <= 2, "Breakable resource metadata is invalid");
+        if (!std::isfinite(steps) || tool < 0 || tool > 2) return {};
         Metadata result{position, tool, static_cast<int>(std::clamp(std::floor(steps), 1.f, 20.f))};
         metadata_.emplace(id, result);
         return result;
@@ -154,7 +156,7 @@ class Mining final {
         for (auto it = pending_.begin(); it != pending_.end();) {
             auto& pending = it->second;
             if (now < pending.nextAt) { ++it; continue; }
-            if (now - pending.sentAt > 10000) { it = pending_.erase(it); continue; }
+            if (now - pending.startedAt > 10000) { it = pending_.erase(it); continue; }
             const auto state = ServerState(r, map, it->first);
             if (state.complete) { due_[it->first] = now + 60000; it = pending_.erase(it); continue; }
             if (state.present && state.step >= static_cast<std::uint32_t>(pending.steps) && state.hp == 0) {
@@ -209,21 +211,28 @@ public:
         pending.steps = meta->steps;
         pending.config = BestTool(r, pending.tool);
         if (pending.tool != 0 && pending.config <= 0) return false;
+        auto* map = Map(r);
+        if (!map) return false;
         if (pending.tool == 0) {
-            auto* map = Map(r);
-            if (!map) return false;
-            pending.sentAt = now;
+            pending.startedAt = pending.sentAt = now;
             Interact(r, map, pending);
             due_[id] = now + 12000;
             return true;
         }
         SendState(r, pending.node, pending.tool, pending.config, pending.steps);
-        pending.sentAt = now;
+        pending.startedAt = pending.sentAt = now;
         pending.nextAt = now + 350;
         pending_.emplace(id, pending);
         return true;
     }
 private:
+    n::Cache cache_;
+    std::uint32_t stateMessage_{};
+    std::int32_t scene_{};
+    std::map<std::int32_t, Metadata> metadata_;
+    std::map<std::int32_t, Pending> pending_;
+    std::map<std::int32_t, std::uint64_t> due_;
+    bool messageChecked_{};
     n::Cache cache_;
     std::uint32_t stateMessage_{};
     std::int32_t scene_{};
