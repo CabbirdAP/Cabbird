@@ -464,14 +464,40 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                 const auto scene = model->report.at("region").value("scene_id", 0);
                 if ((starlinks || creatures) && (!selection.scene || selection.scene == scene) && model->report.contains("details")) {
                     auto rows=c.radar.Items(access,c.targets);
+                    // The starlinks list holds the fixed exploration entries and the whole-map
+                    // radar's special kibo, not the living kibo and monsters of the scene
+                    // (source=live). Those are not exploration progress. Their positions are still
+                    // useful: a starlink entry names a kibo id and has no position of its own, so
+                    // the nearest live monster of the same species lends it one. That keeps the
+                    // guide arrow on the starlink targets instead of on whatever wandered past.
+                    std::map<int, std::vector<const Json*>> located;
+                    for (const auto& row : rows)
+                        if (row.value("source", std::string{}) == "live" && row.value("pet", 0) > 0)
+                            located[row.value("pet", 0)].push_back(&row);
                     for (auto& row : rows) {
-                        // The starlinks list holds the fixed exploration entries and the whole-map
-                        // radar's special kibo, not the living kibo and monsters of the scene
-                        // (source=live). Those are not exploration progress, and keeping them also
-                        // dragged the guide arrow onto whatever wandered past the player.
-                        if (starlinks && row.value("source", std::string{}) == "live") continue;
+                        if (row.value("source", std::string{}) == "live") continue;
                         if (starlinks) row["progress_metric"] = static_cast<unsigned>(ProgressMetric::Starlinks);
                         model->report["details"]["items"].push_back(std::move(row));
+                    }
+                    if (starlinks) {
+                        for (auto& item : model->report["details"]["items"]) {
+                            if (item.contains("x") || item.value("progress_metric", 0u) != static_cast<unsigned>(ProgressMetric::Starlinks)) continue;
+                            const auto known = located.find(item.value("pet", 0));
+                            if (known == located.end()) continue;
+                            double best = std::numeric_limits<double>::infinity();
+                            const Json* chosen{};
+                            for (const Json* live : known->second) {
+                                const double dx = live->at("x").get<double>() - player.position[0];
+                                const double dy = live->at("y").get<double>() - player.position[1];
+                                const double dz = live->at("z").get<double>() - player.position[2];
+                                const double distance = dx * dx + dy * dy + dz * dz;
+                                if (distance < best) { best = distance; chosen = live; }
+                            }
+                            if (!chosen) continue;
+                            item["x"] = chosen->at("x"); item["y"] = chosen->at("y"); item["z"] = chosen->at("z");
+                            item["active"] = chosen->value("active", true);
+                            item["source"] = "live-pet";
+                        }
                     }
                     model->radarFailed=!c.radar.Error().empty();if(model->radarFailed)Failure(c,c.radar.Error());
                 }
