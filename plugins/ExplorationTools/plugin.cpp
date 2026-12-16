@@ -273,6 +273,9 @@ const Json* NearestTarget(const Context& c, const Json& items, const Settings& s
     double best = std::numeric_limits<double>::infinity();
     constexpr const char* fields[]{"x", "y", "z"};
     for (const auto& row : items) {
+        // A borrowed position (live-pet) only drives the guide arrow; teleporting follows the
+        // table, which hides its button for those rows, so NextTarget skips them as well.
+        if (visited != nullptr && row.value("source", std::string{}) == "live-pet") continue;
         if ((onlyAvailable && !Available(row)) || (visited && visited->contains(TargetKey(row))) ||
             !HasPosition(row) || !MatchesTarget(c, row, settings, filter)) continue;
         double distance{};
@@ -471,21 +474,28 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                     // the nearest live monster of the same species lends it one, which keeps the
                     // guide arrow on the starlink targets. Radar::Items() drops live rows itself
                     // (and skips them for the proximity check) so a radar rare is not swallowed.
+                    // A borrowed position only feeds the minimap guide, so without the guide
+                    // nothing has to be resolved and no wild group has to be read.
+                    const bool place = starlinks && settings->guide;
                     Json living = Json::array();
-                    auto rows = starlinks ? c.radar.Items(access, c.targets, false, &living) : c.radar.Items(access, c.targets);
+                    auto rows = starlinks ? c.radar.Items(access, c.targets, false, place ? &living : nullptr) : c.radar.Items(access, c.targets);
                     std::map<int, std::vector<const Json*>> located;
-                    for (const auto& row : living)
-                        if (row.value("pet", 0) > 0) located[row.value("pet", 0)].push_back(&row);
-                    // The whole-map enemy groups carry the same kibo id, so a starlink entry can
-                    // be placed without the player walking up to it (the live list only holds
-                    // what is loaded around the player). Groups that are already gone are skipped.
-                    std::vector<Json> mapGroups;
-                    if (starlinks) {
+                    if (place) {
+                        for (const auto& row : living)
+                            if (row.value("pet", 0) > 0) located[row.value("pet", 0)].push_back(&row);
+                        // The whole-map enemy groups carry the same kibo ids, so a starlink entry
+                        // can be placed without the player walking up to it (the live list only
+                        // holds what is loaded around the player). Only groups that are active in
+                        // this scene qualify: a stale group would win the distance check and then
+                        // be filtered out as inactive, hiding the arrow of a kibo that does have
+                        // an active group or a live one nearby.
+                        std::vector<Json> mapGroups;
                         for (const auto& target : c.targets.RouteRows())
-                            if (target.group == 5 && target.pet > 0 && !target.complete)
+                            if (target.group == 5 && target.world == scene && target.active && !target.complete)
                                 mapGroups.push_back(exploration::TargetJson(target));
                         for (const auto& row : mapGroups)
-                            located[row.value("pet", 0)].push_back(&row);
+                            for (const auto& pet : row["pets"])
+                                if (pet.get<int>() > 0) located[pet.get<int>()].push_back(&row);
                     }
                     for (auto& row : rows) {
                         if (starlinks) row["progress_metric"] = static_cast<unsigned>(ProgressMetric::Starlinks);
@@ -883,14 +893,22 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     constexpr std::uint32_t pageSize = 40;
                     const auto pages = std::max<std::uint32_t>(1, static_cast<std::uint32_t>((rows.size() + pageSize - 1) / pageSize));
                     c.settings.page = std::min(c.settings.page, pages - 1);
+                    const auto first = static_cast<std::size_t>(c.settings.page) * pageSize;
+                    const auto end = std::min(rows.size(), first + pageSize);
+                    // The action column is shared by every exploration and collection page, so its
+                    // title stays unless this page shows no teleport button at all (the starlink
+                    // page borrows positions and hides them).
+                    bool hasTeleport{};
+                    for (std::size_t index = first; index < end; ++index)
+                        if (HasPosition(*rows[index]) && rows[index]->value("source", std::string{}) != "live-pet") { hasTeleport = true; break; }
                     if (ui->begin_table(ui->user, StringView("exploration.targets"), 4, 0, 0, 0)) {
                         ui->table_next_row(ui->user);
                         for (const auto& label : {c.text.Text("table.name", "Target"), c.text.Text("table.id", "ID"),
-                                 c.text.Text("table.state", "State"), std::string{}}) {
+                                 c.text.Text("table.state", "State"),
+                                 hasTeleport ? c.text.Text("table.action", "Action") : std::string{}}) {
                             ui->table_next_column(ui->user); ui->text(ui->user, StringView(label));
                         }
-                        const auto end = std::min(rows.size(), static_cast<std::size_t>(c.settings.page + 1) * pageSize);
-                        for (std::size_t index = c.settings.page * pageSize; index < end; ++index) {
+                        for (std::size_t index = first; index < end; ++index) {
                             const auto& row = *rows[index];
                             const auto id = row.value<std::int64_t>("id", 0);
                             const auto metric = RowMetric(row);
