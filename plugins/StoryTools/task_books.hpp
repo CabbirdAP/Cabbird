@@ -8,18 +8,17 @@ namespace story_extension::tasks {
 class TaskBooks final {
 public:
     void Watch(int task, std::uint64_t generation, std::uint64_t now) noexcept {
-        if (task_ != task || generation_ != generation) closed_ = 0;
-        task_ = task;
-        generation_ = generation;
+        Remember(task, generation);
         until_ = now + 4000;
     }
     bool Watching(std::uint64_t now) const noexcept { return task_ && now < until_; }
     void PageClosed() noexcept { closed_ = 0; }
     void Reset() noexcept { *this = {}; }
 
-    bool Close(game::Values& v, std::uint64_t generation, std::uint64_t now, bool allowCurrent) {
+    bool Close(game::Values& v, std::uint64_t generation, std::uint64_t now, bool advance, bool skipping) {
         if (generation != generation_) Reset();
-        if (!Watching(now) && !allowCurrent) return false;
+        const bool follow = advance || Watching(now);
+        if (!follow && !skipping) return false;
         constexpr auto world = "Lens.Gameplay.Modules.Azur.AzurWorld";
         auto* manager = v.Static(world, "get_TaskMgr");
         if (!v.Bool(v.Get(manager, "m_hasPlayTask"))) return false;
@@ -51,7 +50,10 @@ public:
             auto* ui = v.NeedGlobal("L_UI");
             auto* page = v.r.String("pageLibraryBookBrowse");
             if (!v.Bool(v.Call(ui, "checkPageOpen", {page}))) return false;
-            Watch(task, generation, now);
+            // Only a manual advance can outlive its trigger. Turning skip off
+            // between two books should leave the second one open.
+            if (follow) Watch(task, generation, now);
+            else Remember(task, generation);
             closed_ = book;
             v.Call(ui, "close", {page});
             return true;
@@ -60,6 +62,11 @@ public:
     }
 
 private:
+    void Remember(int task, std::uint64_t generation) noexcept {
+        if (task_ != task || generation_ != generation) closed_ = 0;
+        task_ = task;
+        generation_ = generation;
+    }
     static bool Is(game::Values& v, game::Object* value, std::string_view type) {
         if (!value) return false;
         const auto name = game::n::Canonical(v.r.TypeName(value));

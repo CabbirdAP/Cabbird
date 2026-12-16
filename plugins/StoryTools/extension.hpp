@@ -642,7 +642,7 @@ private:
                 if (blocker && std::string_view(blocker) == "error.task-book" && may_close &&
                     cabbird::plugins::PlayerValid(player) && (!tasks_.Pending() || tasks_.Owns(player))) {
                     try {
-                        closed = books_.Close(values, player.generation, now, (commands & AdvanceTask) || skip_books);
+                        closed = books_.Close(values, player.generation, now, (commands & AdvanceTask) != 0, skip_books);
                     } catch (const std::exception& error) { Report(blocker, error.what(), false); }
                 }
                 task_hint_ = closed ? nullptr : blocker;
