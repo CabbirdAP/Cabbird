@@ -45,19 +45,24 @@ inline constexpr std::uint32_t kAllRewards = (1U << std::size(kRewards)) - 1;
 // A modal can keep the story idle while preventing task objects from loading.
 // During automatic story skip, avoid checking unrelated pages unless a book is open.
 inline const char* TaskPageBlocker(game::Values& values, bool booksOnly = false) {
-    auto& r = values.r;
-    const auto* opened = r.TryMethod("Azur.Gameplay.UI.UIManager", "IsPageOpeningOrOpened",
-                                     "System.Boolean", {"System.String"}, true);
-    if (!opened) return nullptr;
-    auto showing = [&](const char* name) {
-        return values.Bool(r.Invoke(opened, nullptr, {r.String(name)}));
-    };
-    const bool book = showing("pageLibraryBookBrowse");
-    if (booksOnly && !book) return nullptr;
-    if (showing("pageTaskSubmit")) return "error.task-submit";
-    if (showing("pageReward") || showing("pageGachaShow")) return "error.task-reward";
-    if (showing("pageGuideInfoWindow") || showing("pageGuideBossInfo")) return "error.task-tutorial";
-    return book ? "error.task-book" : nullptr;
+    try {
+        auto& r = values.r;
+        const auto* opened = r.TryMethod("Azur.Gameplay.UI.UIManager", "IsPageOpeningOrOpened",
+                                         "System.Boolean", {"System.String"}, true);
+        if (!opened) return nullptr;
+        auto showing = [&](const char* name) {
+            return values.Bool(r.Invoke(opened, nullptr, {r.String(name)}));
+        };
+        const bool book = showing("pageLibraryBookBrowse");
+        if (booksOnly && !book) return nullptr;
+        if (showing("pageTaskSubmit")) return "error.task-submit";
+        if (showing("pageReward") || showing("pageGachaShow")) return "error.task-reward";
+        if (showing("pageGuideInfoWindow") || showing("pageGuideBossInfo")) return "error.task-tutorial";
+        return book ? "error.task-book" : nullptr;
+    } catch (const std::exception&) {
+        // UI metadata may be unavailable during a scene change. Keep the other tasks running.
+        return nullptr;
+    }
 }
 
 class Extension final {

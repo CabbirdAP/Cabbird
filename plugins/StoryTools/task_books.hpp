@@ -17,13 +17,12 @@ public:
 
     bool Close(game::Values& v, std::uint64_t generation, std::uint64_t now, bool advance, bool skipping) {
         if (generation != generation_) Reset();
-        const bool follow = advance || Watching(now);
-        if (!follow && !skipping) return false;
         constexpr auto world = "Lens.Gameplay.Modules.Azur.AzurWorld";
         auto* manager = v.Static(world, "get_TaskMgr");
         if (!v.Bool(v.Get(manager, "m_hasPlayTask"))) return false;
         const int task = v.Int(v.Get(manager, "m_nowPlayId"));
-        if (task <= 0 || (Watching(now) && task_ != task)) return false;
+        const bool follow = advance || (task_ == task && Watching(now));
+        if (task <= 0 || (!follow && !skipping)) return false;
         const int tracked = v.Int(v.Call(manager, "GetTraceTaskId"));
         if (tracked > 0 && tracked != task) return false;
         auto* story = v.Static(world, "get_StoryMgr");
@@ -50,12 +49,12 @@ public:
             auto* ui = v.NeedGlobal("L_UI");
             auto* page = v.r.String("pageLibraryBookBrowse");
             if (!v.Bool(v.Call(ui, "checkPageOpen", {page}))) return false;
+            v.Call(ui, "close", {page});
             // Only a manual advance can outlive its trigger. Turning skip off
             // between two books should leave the second one open.
             if (follow) Watch(task, generation, now);
             else Remember(task, generation);
             closed_ = book;
-            v.Call(ui, "close", {page});
             return true;
         }
         return false;
@@ -63,7 +62,10 @@ public:
 
 private:
     void Remember(int task, std::uint64_t generation) noexcept {
-        if (task_ != task || generation_ != generation) closed_ = 0;
+        if (task_ != task || generation_ != generation) {
+            closed_ = 0;
+            until_ = 0;
+        }
         task_ = task;
         generation_ = generation;
     }
