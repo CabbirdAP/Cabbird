@@ -886,7 +886,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     if (ui->begin_table(ui->user, StringView("exploration.targets"), 4, 0, 0, 0)) {
                         ui->table_next_row(ui->user);
                         for (const auto& label : {c.text.Text("table.name", "Target"), c.text.Text("table.id", "ID"),
-                                 c.text.Text("table.state", "State"), c.text.Text("table.action", "Action")}) {
+                                 c.text.Text("table.state", "State"), std::string{}}) {
                             ui->table_next_column(ui->user); ui->text(ui->user, StringView(label));
                         }
                         const auto end = std::min(rows.size(), static_cast<std::size_t>(c.settings.page + 1) * pageSize);
@@ -906,7 +906,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                             if (row.contains("completed") && row["completed"].is_boolean())
                                 ui->text(ui->user, StringView(Completed(row) ? c.text.Text("state.complete", "Completed") : c.text.Text("state.incomplete", "Incomplete")));
                             ui->table_next_column(ui->user);
-                            if (HasPosition(row)) {
+                            // A borrowed position (live-pet) is a guess from a nearby wild group;
+                            // keep the arrow but leave the teleport button to real landmarks.
+                            if (HasPosition(row) && row.value("source", std::string{}) != "live-pet") {
                                 const auto category = std::to_string(static_cast<unsigned>(metric));
                                 const auto label = c.text.Text("action.teleport", "Teleport") + "##explore-" + category + "-" + std::to_string(id);
                                 if (ui->button(ui->user, StringView(label), 0, 0)) {
