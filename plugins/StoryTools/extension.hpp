@@ -41,6 +41,24 @@ inline constexpr Reward kRewards[]{
 };
 inline constexpr std::uint32_t kAllRewards = (1U << std::size(kRewards)) - 1;
 
+// A modal can keep the story idle while preventing task objects from loading.
+// Check only while a task action is requested or pending. Reading
+// a book and choosing items to submit remain under the player's control.
+inline const char* TaskPageBlocker(game::Values& values) {
+    auto& r = values.r;
+    const auto* opened = r.TryMethod("Azur.Gameplay.UI.UIManager", "IsPageOpeningOrOpened",
+                                     "System.Boolean", {"System.String"}, true);
+    if (!opened) return nullptr;
+    auto showing = [&](const char* name) {
+        return values.Bool(r.Invoke(opened, nullptr, {r.String(name)}));
+    };
+    if (showing("pageReward") || showing("pageGachaShow")) return "error.task-reward";
+    if (showing("pageLibraryBookBrowse")) return "error.task-book";
+    if (showing("pageTaskSubmit")) return "error.task-submit";
+    if (showing("pageGuideInfoWindow") || showing("pageGuideBossInfo")) return "error.task-tutorial";
+    return nullptr;
+}
+
 class Extension final {
 public:
     std::atomic<std::uint32_t> options{};
@@ -124,7 +142,7 @@ public:
                 ui->text(ui->user, StringView(text.Format("task.position", "Target: {0}, {1}, {2}", args)));
             }
         }
-        DrawError(ui, text);
+        DrawError(ui, text, task_pending_.load() ? task_hint_.load() : nullptr);
     }
     void DrawRewards(const CabbirdUiServiceV1* ui, Localizer& text) {
         if (ui->button(ui->user, StringView(text.Text("reward.all", "Claim all eligible rewards")), 0, 0))
@@ -151,6 +169,7 @@ private:
     std::map<std::pair<std::string, std::string>, int> enum_constants_;
     std::atomic<std::uint32_t> pending_{}, rewards_{};
     std::atomic_bool bulk_{}, task_pending_{}, auto_skip_intent_{};
+    std::atomic<const char*> task_hint_{}; // String literals only, no game objects on the UI thread.
     bool guide_pending_{}, guide_manual_{}, tutorial_manual_{}, wants_skip_{}, auto_skip_ready_{}, was_playing_{}, animation_attempted_{}, dialog_fallback_{};
     ULONGLONG next_native_{}, next_guide_{}, bulk_started_{}, bulk_idle_{}, skip_once_until_{}, fragment_since_{}, section_ready_since_{}, story_ended_at_{}, branch_since_{}, last_recovery_{}, next_dialog_{};
     unsigned bulk_count_{};
@@ -166,10 +185,19 @@ private:
     void Button(const CabbirdUiServiceV1* ui, Localizer& text, const char* key, const char* english, Action action) {
         if (ui->button(ui->user, StringView(text.Text(key, english)), 0, 0)) pending_.fetch_or(action);
     }
-    void DrawError(const CabbirdUiServiceV1* ui, Localizer& text) {
+    void DrawError(const CabbirdUiServiceV1* ui, Localizer& text, const char* hint = nullptr) {
         std::string key;
         { std::scoped_lock lock(view_mutex_); key = error_key_; }
-        if (!key.empty()) ui->text(ui->user, StringView(text.Text(key, "Action unavailable; check the current game state")));
+        if (key.empty() && hint) key = hint;
+        if (key == "error.task-reward")
+            ui->text(ui->user, StringView(text.Text("error.task-reward", "Close the rewards or item display to continue.")));
+        else if (key == "error.task-book")
+            ui->text(ui->user, StringView(text.Text("error.task-book", "Close the open letter or book to continue.")));
+        else if (key == "error.task-tutorial")
+            ui->text(ui->user, StringView(text.Text("error.task-tutorial", "Use Close current tutorial before continuing the task.")));
+        else if (key == "error.task-submit")
+            ui->text(ui->user, StringView(text.Text("error.task-submit", "Finish or cancel the item submission before continuing.")));
+        else if (!key.empty()) ui->text(ui->user, StringView(text.Text(key, "Action unavailable; check the current game state")));
     }
     void Report(const char* key, std::string_view reason, bool user_action) noexcept {
         try {
@@ -531,7 +559,7 @@ private:
     void Step(const Runtime& r, cabbird::plugins::native::Runtime& native) {
         game::Values values(native);
         const auto now = GetTickCount64();
-        const auto commands = pending_.exchange(0);
+        auto commands = pending_.exchange(0);
         const auto reward_requests = rewards_.exchange(0);
         const auto selected = options.load();
         if (commands || reward_requests) ClearError();
@@ -593,6 +621,15 @@ private:
             if (commands & CloseTutorialOnce) tutorial_manual_ = true;
             if (guide_pending_ && !(selected & SkipGuide) && !guide_manual_) { guides_.StopGuide(native); guide_pending_ = false; }
             if (commands & StopTask) { tasks_.Stop(native); task_pending_ = false; }
+            constexpr auto world_actions = AdvanceTask | RescueTask | TeleportTask;
+            if ((commands & world_actions) || tasks_.Pending()) {
+                const auto* blocker = TaskPageBlocker(values);
+                task_hint_ = blocker;
+                if (blocker && (commands & world_actions)) {
+                    commands &= ~world_actions;
+                    Report(blocker, blocker, true);
+                }
+            }
             const auto player = cabbird::plugins::ReadPlayer(player_);
             if (commands & AdvanceTask) {
                 Require(cabbird::plugins::PlayerValid(player), "Player is unavailable for task advancement");
@@ -617,9 +654,10 @@ private:
             }
             if (!guide_pending_) guide_manual_ = false;
         } catch (const std::exception& error) {
+            const auto* blocker = task_pending_.load() && !tasks_.Pending() ? task_hint_.load() : nullptr;
             task_pending_ = tasks_.Pending();
             guides_.StopGuide(native); guide_pending_ = guide_manual_ = tutorial_manual_ = false;
-            Report("error.action", error.what(), report_action);
+            Report(blocker ? blocker : "error.action", error.what(), report_action);
         }
     }
 
