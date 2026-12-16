@@ -465,6 +465,11 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                 if ((starlinks || creatures) && (!selection.scene || selection.scene == scene) && model->report.contains("details")) {
                     auto rows=c.radar.Items(access,c.targets);
                     for (auto& row : rows) {
+                        // The starlinks list holds the fixed exploration entries and the whole-map
+                        // radar's special kibo, not the living kibo and monsters of the scene
+                        // (source=live). Those are not exploration progress, and keeping them also
+                        // dragged the guide arrow onto whatever wandered past the player.
+                        if (starlinks && row.value("source", std::string{}) == "live") continue;
                         if (starlinks) row["progress_metric"] = static_cast<unsigned>(ProgressMetric::Starlinks);
                         model->report["details"]["items"].push_back(std::move(row));
                     }
