@@ -155,8 +155,8 @@ class Mining final {
     void Poll(Runtime& r, Object* map, std::uint64_t now) {
         for (auto it = pending_.begin(); it != pending_.end();) {
             auto& pending = it->second;
-            if (now < pending.nextAt) { ++it; continue; }
             if (now - pending.startedAt > 10000) { it = pending_.erase(it); continue; }
+            if (pending.nextAt > now) { ++it; continue; }
             const auto state = ServerState(r, map, it->first);
             if (state.complete) { due_[it->first] = now + 60000; it = pending_.erase(it); continue; }
             if (state.present && state.step >= static_cast<std::uint32_t>(pending.steps) && state.hp == 0) {
@@ -226,13 +226,6 @@ public:
         return true;
     }
 private:
-    n::Cache cache_;
-    std::uint32_t stateMessage_{};
-    std::int32_t scene_{};
-    std::map<std::int32_t, Metadata> metadata_;
-    std::map<std::int32_t, Pending> pending_;
-    std::map<std::int32_t, std::uint64_t> due_;
-    bool messageChecked_{};
     n::Cache cache_;
     std::uint32_t stateMessage_{};
     std::int32_t scene_{};
