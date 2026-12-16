@@ -312,6 +312,7 @@ CabbirdStatusV1 BindHotkeys(Context& ctx, const CabbirdHostApiV1* host) {
     action("story.skip-guide", "action.skip-guide", "Skip current guide", story_extension::SkipGuideOnce);
     action("tasks.begin", "task.advance", "Advance tracked target", story_extension::AdvanceTask);
     action("tasks.stop", "task.stop", "Stop task request", story_extension::StopTask);
+    action("tasks.accept", "task.accept", "Accept all available side quests", story_extension::AcceptSideQuests);
     action("tasks.rescue", "task.rescue", "Recover task objects", story_extension::RescueTask);
     action("tasks.find-position", "task.find", "Find tracked target", story_extension::FindTask);
     action("tasks.teleport", "task.teleport", "Teleport to tracked target", story_extension::TeleportTask);
