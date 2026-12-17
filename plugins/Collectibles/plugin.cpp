@@ -54,6 +54,9 @@ constexpr double kPaipaiTreeLandingOffset = 1.5;
 constexpr std::uint32_t kUnsortedColumn = 11;
 constexpr std::uint32_t kDistanceSortColumn = 7;
 constexpr std::uint32_t kSortableColumnCount = 11;
+constexpr double kDistancePreviewMovementThresholdSquared = 1.0;
+constexpr auto kDistancePreviewMinimumRefresh = std::chrono::milliseconds(500);
+constexpr auto kDistancePreviewMaximumStaleness = std::chrono::milliseconds(1500);
 constexpr auto kSchema = R"({"type":"object","required":["chests","collections","settleSeconds"],"additionalProperties":false,"properties":{"chests":{"type":"integer","minimum":0,"maximum":1},"collections":{"type":"integer","minimum":0,"maximum":1},"settleSeconds":{"type":"number","minimum":0.2,"maximum":10},"page":{"type":"integer","minimum":0,"maximum":1000000},"categories":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":64},"categoryLayoutVersion":{"type":"integer","minimum":0,"maximum":1},"readySeconds":{"type":"number","minimum":4,"maximum":30},"skipCompleteChests":{"type":"integer","minimum":0,"maximum":1},"startIndex":{"type":"integer","minimum":1,"maximum":1000000},"earlySkipEmpty":{"type":"integer","minimum":0,"maximum":1},"onlyUnknownNames":{"type":"integer","minimum":0,"maximum":1},"hideEagleBiteBean":{"type":"integer","minimum":0,"maximum":1},"hideDustStone":{"type":"integer","minimum":0,"maximum":1},"hideShrubs":{"type":"integer","minimum":0,"maximum":1},"nameFilter":{"type":"string","maxLength":127},"distanceFilter":{"type":"integer","minimum":0,"maximum":1},"distanceMeters":{"type":"number","minimum":10,"maximum":5000},"sortColumn":{"type":"integer","minimum":0,"maximum":11},"sortAscending":{"type":"integer","minimum":0,"maximum":1}}})";
 struct Settings {
     int chests{1}, collections{1};
@@ -383,7 +386,17 @@ struct Model {
 };
 constexpr std::size_t kRowsPerPage = 20;
 using ResultPage = std::vector<Target>;
-struct Results { std::vector<std::shared_ptr<const ResultPage>> pages; std::size_t total{}; };
+struct PlayerPositionSample {
+    std::array<double, 3> position{};
+    Clock::time_point sampledAt{};
+    std::uint64_t generation{};
+    bool valid{}, generationValid{};
+};
+struct Results {
+    std::vector<std::shared_ptr<const ResultPage>> pages;
+    std::size_t total{};
+    std::shared_ptr<const std::array<double, 3>> distanceOrigin;
+};
 struct Context {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
     Localizer text;
@@ -416,6 +429,7 @@ struct Context {
     std::vector<std::size_t> routeIndex;
     // Category selection the current run started with; changing it restarts the route from the top.
     std::vector<std::int32_t> runCategories;
+    int runHideEagleBiteBean{}, runHideDustStone{}, runHideShrubs{};
     std::string runNameFilter;
     bool runDistanceSort{};
     int runDistanceSortAscending{1};
@@ -427,6 +441,12 @@ struct Context {
     // Draw remembers the last player-service epoch so cached coordinates cannot cross scenes.
     std::uint64_t playerSnapshotGeneration{};
     bool playerSnapshotGenerationValid{};
+    std::atomic<std::shared_ptr<const PlayerPositionSample>> latestPlayerSample;
+    Clock::time_point playerSampleAppliedAt{}, lastDistanceViewRefresh{};
+    bool distanceViewWasEnabled{};
+    std::uint64_t distanceOriginGeneration{}, runDistanceOriginGeneration{};
+    bool distanceOriginGenerationValid{}, runDistanceOriginGenerationValid{};
+    // Game Update owns distanceOrigin writes; Draw publishes player samples and reads results.
     std::atomic<std::shared_ptr<const std::array<double, 3>>> distanceOrigin;
     std::array<double, 3> runDistanceOrigin{};
     bool runDistanceOriginValid{}, runDistanceFilter{};
@@ -509,6 +529,7 @@ static_assert(SyntheticCategoryId(KnownCollectibleFor(11030)->category) == kBerr
 static_assert(SyntheticCategoryId(KnownCollectibleFor(11003)->category) == kBerryFruitTreeCategoryId);
 static_assert(SyntheticCategoryId(KnownCollectibleFor(11020)->category) == kBerryFruitTreeCategoryId);
 std::int32_t EffectiveCategoryId(const Target& target) {
+    if (target.chest) return 0;
     if (IsKiboEgg(target)) return kKiboEggCategoryId;
     if (IsShrubTarget(target)) return kShrubCategoryId;
     const auto categoryId = SyntheticCategoryId(
@@ -526,11 +547,14 @@ bool TargetEnabled(const Settings& settings, const Target& target) {
     return std::find(settings.categories.begin(), settings.categories.end(), target.effectiveCategoryId) !=
         settings.categories.end();
 }
+double HorizontalDistanceSquared(const std::array<double, 3>& left, const std::array<double, 3>& right) {
+    const double dx = right[0] - left[0];
+    const double dy = right[2] - left[2];
+    return dx * dx + dy * dy;
+}
 double HorizontalDistanceSquared(const std::array<double, 3>& origin, const Target& target) {
     // This game reports coordinates as X, height-Z, Y; the ground plane is components 0 and 2.
-    const double dx = target.position[0] - origin[0];
-    const double dy = target.position[2] - origin[2];
-    return dx * dx + dy * dy;
+    return HorizontalDistanceSquared(origin, target.position);
 }
 bool WithinDistance(const std::array<double, 3>& origin, const Target& target, float meters) {
     const double radius = meters;
@@ -837,9 +861,69 @@ void Publish(Context& c) {
             rows->push_back(*c.resultView[index]);
         c.gamePages[page] = std::move(rows);
     }
-    c.results.store(std::make_shared<Results>(Results{c.gamePages, c.resultView.size()}));
+    c.results.store(std::make_shared<Results>(Results{
+        c.gamePages, c.resultView.size(), c.distanceOrigin.load(std::memory_order_acquire)}));
     c.game.total = static_cast<std::uint32_t>(c.view.size());
     c.dirtyPages.clear(); c.resultPublished = Clock::now();
+}
+void ApplyLatestPlayerSample(Context& c) {
+    const auto sample = c.latestPlayerSample.load(std::memory_order_acquire);
+    if (!sample || Executing(c.game.phase)) return;
+    const auto settings = c.options.load();
+    const bool distanceViewEnabled = settings &&
+        (settings->distanceFilter || settings->sortColumn == kDistanceSortColumn);
+    const bool distanceViewModeChanged = distanceViewEnabled != c.distanceViewWasEnabled;
+    const bool newSample = sample->sampledAt > c.playerSampleAppliedAt;
+    if (!newSample && !distanceViewModeChanged) return;
+    if (newSample) c.playerSampleAppliedAt = sample->sampledAt;
+    c.distanceViewWasEnabled = distanceViewEnabled;
+
+    const auto now = Clock::now();
+    const auto currentOrigin = c.distanceOrigin.load(std::memory_order_acquire);
+    const bool generationChanged = sample->generationValid &&
+        c.distanceOriginGenerationValid && sample->generation != c.distanceOriginGeneration;
+    if (sample->generationValid) {
+        c.distanceOriginGeneration = sample->generation;
+        c.distanceOriginGenerationValid = true;
+    }
+    if (generationChanged) {
+        std::shared_ptr<const std::array<double, 3>> origin;
+        if (sample->valid)
+            origin = std::make_shared<const std::array<double, 3>>(sample->position);
+        c.distanceOrigin.store(std::move(origin), std::memory_order_release);
+        c.lastDistanceViewRefresh = now;
+        c.viewDirty.store(true, std::memory_order_release);
+        return;
+    }
+    if (!sample->valid) {
+        if (currentOrigin) {
+            c.distanceOrigin.store({}, std::memory_order_release);
+            c.lastDistanceViewRefresh = now;
+            if (distanceViewEnabled)
+                c.viewDirty.store(true, std::memory_order_release);
+        }
+        return;
+    }
+    if (!distanceViewEnabled) return;
+    if (distanceViewModeChanged || !currentOrigin) {
+        c.distanceOrigin.store(
+            std::make_shared<const std::array<double, 3>>(sample->position),
+            std::memory_order_release);
+        c.lastDistanceViewRefresh = now;
+        c.viewDirty.store(true, std::memory_order_release);
+        return;
+    }
+    const double movementSquared = HorizontalDistanceSquared(*currentOrigin, sample->position);
+    if (movementSquared <= 0.0) return;
+    const auto elapsed = now - c.lastDistanceViewRefresh;
+    if (elapsed < kDistancePreviewMinimumRefresh ||
+        (movementSquared < kDistancePreviewMovementThresholdSquared &&
+            elapsed < kDistancePreviewMaximumStaleness)) return;
+    c.distanceOrigin.store(
+        std::make_shared<const std::array<double, 3>>(sample->position),
+        std::memory_order_release);
+    c.lastDistanceViewRefresh = now;
+    c.viewDirty.store(true, std::memory_order_release);
 }
 void CommitUiSettings(Context& c, const Settings& before, const Settings& edited) {
     auto expected = c.options.load();
@@ -1132,12 +1216,18 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
         // Such state cannot be resumed safely, even if the remaining settings still match.
         const bool routeOrderIncomplete = c.routeOrder.size() != c.queue.size() ||
             c.routeIndex.size() != c.queue.size();
+        const bool runOriginGenerationChanged = c.runDistanceOriginValid &&
+            (!c.runDistanceOriginGenerationValid ||
+                c.runDistanceOriginGeneration != work.player.generation);
         const bool fresh = routeOrderIncomplete ||
             (c.game.phase != Phase::Stopped && c.game.phase != Phase::Unavailable) ||
             (settings && (c.runCategories != settings->categories ||
+                c.runHideEagleBiteBean != settings->hideEagleBiteBean ||
+                c.runHideDustStone != settings->hideDustStone ||
+                c.runHideShrubs != settings->hideShrubs ||
                 c.runDistanceFilter != (settings->distanceFilter != 0) ||
                 c.runDistanceMeters != settings->distanceMeters)) ||
-            distanceSortChanged || c.runNameFilter != nameFilter;
+            distanceSortChanged || c.runNameFilter != nameFilter || runOriginGenerationChanged;
         if (fresh) {
             const bool nextDistanceFilter = settings && settings->distanceFilter != 0;
             const float nextDistanceMeters = settings ? settings->distanceMeters : 300.f;
@@ -1167,7 +1257,12 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
             c.runDistanceSortAscending = nextDistanceSortAscending;
             c.runDistanceOrigin = nextDistanceOrigin;
             c.runDistanceOriginValid = nextDistanceOriginValid;
+            c.runDistanceOriginGeneration = work.player.generation;
+            c.runDistanceOriginGenerationValid = true;
             c.distanceOrigin.store(std::move(nextDistanceOriginSnapshot), std::memory_order_release);
+            c.distanceOriginGeneration = work.player.generation;
+            c.distanceOriginGenerationValid = true;
+            c.lastDistanceViewRefresh = Clock::now();
             c.viewDirty.store(true, std::memory_order_release);
             if (ConsumeViewDirty(c)) RebuildView(c);
             BuildRouteOrder(c, c.runDistanceSort);
@@ -1182,12 +1277,20 @@ CabbirdStatusV1 Execute(Work& work, const CabbirdIl2CppApiV1& api) {
                 }
             }
             c.game.completed = c.game.skipped = c.game.unknownSkipped = 0;
-            if (settings) c.runCategories = settings->categories;
+            if (settings) {
+                c.runCategories = settings->categories;
+                c.runHideEagleBiteBean = settings->hideEagleBiteBean;
+                c.runHideDustStone = settings->hideDustStone;
+                c.runHideShrubs = settings->hideShrubs;
+            }
             c.runNameFilter = nameFilter;
         } else if ((c.runDistanceFilter || c.runDistanceSort) && c.runDistanceOriginValid) {
             c.distanceOrigin.store(
                 std::make_shared<const std::array<double, 3>>(c.runDistanceOrigin),
                 std::memory_order_release);
+            c.distanceOriginGeneration = c.runDistanceOriginGeneration;
+            c.distanceOriginGenerationValid = c.runDistanceOriginGenerationValid;
+            c.lastDistanceViewRefresh = Clock::now();
             c.viewDirty.store(true, std::memory_order_release);
             if (ConsumeViewDirty(c)) RebuildView(c);
         }
@@ -1432,6 +1535,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         if (!c.active.load()) return;
+        ApplyLatestPlayerSample(c);
         if (!c.hotkeys.Update()) Fail(c, Failure::Services, "Collection feature hotkeys could not be applied");
         const auto command = c.command.exchange(Command::None);
 
@@ -1813,12 +1917,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.playerSnapshotGenerationValid = true;
             }
             if (sceneGenerationChanged) {
-                // A new lifecycle invalidates coordinates and any distance origin from the old scene.
+                // A new lifecycle invalidates cached coordinates before publishing its new sample.
                 c.playerPositionValid = false;
                 c.playerSnapshotUnavailableSince = {};
-                c.distanceOrigin.store({}, std::memory_order_release);
-                // Rebuild any view whose distance filter or sort used the previous scene origin.
-                c.viewDirty.store(true, std::memory_order_release);
                 c.lastPlayerSnapshotFailure.clear();
             }
             const auto snapshotReason = PlayerSnapshotReason(snapshot);
@@ -1828,7 +1929,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 c.playerSnapshotUnavailableSince = {};
                 c.lastPlayerSnapshotFailure.clear();
             } else if (c.playerPositionValid) {
-                // Snapshot polling is once per second; tolerate brief gaps so one transient
+                // Snapshot polling is every 100ms; tolerate brief gaps so one transient
                 // NOT_FOUND/UNAVAILABLE does not erase the distance-filter origin or flash "--".
                 if (c.playerSnapshotUnavailableSince == Clock::time_point{})
                     c.playerSnapshotUnavailableSince = now;
@@ -1851,20 +1952,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             } else if (c.playerPositionValid) {
                 c.lastPlayerSnapshotFailure.clear();
             }
-            if (!busy) {
-                const auto currentOrigin = c.distanceOrigin.load(std::memory_order_acquire);
-                const bool originUnchanged = c.playerPositionValid
-                    ? currentOrigin && *currentOrigin == c.playerPosition
-                    : !currentOrigin;
-                if (!originUnchanged) {
-                    std::shared_ptr<const std::array<double, 3>> origin;
-                    if (c.playerPositionValid)
-                        origin = std::make_shared<const std::array<double, 3>>(c.playerPosition);
-                    c.distanceOrigin.store(std::move(origin), std::memory_order_release);
-                    if (c.settings.distanceFilter || c.settings.sortColumn == kDistanceSortColumn)
-                        c.viewDirty.store(true, std::memory_order_release);
-                }
-            }
+            auto sample = std::make_shared<PlayerPositionSample>();
+            sample->position = c.playerPosition;
+            sample->sampledAt = now;
+            sample->generation = c.playerSnapshotGeneration;
+            sample->valid = c.playerPositionValid;
+            sample->generationValid = c.playerSnapshotGenerationValid;
+            c.latestPlayerSample.store(std::move(sample), std::memory_order_release);
         }
         const std::string playerPosition = c.playerPositionValid
             ? PositionText(c.playerPosition)
@@ -1974,8 +2068,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 "skipped: {0} already complete, {1} never appeared, {2} unsupported, {3} timed out", skipArgs)));
         }
         const auto results = c.results.load();
-        if (results && results->total) {
-            const auto distanceOrigin = c.distanceOrigin.load(std::memory_order_acquire);
+        if (results && results->total && !results->pages.empty()) {
+            const auto distanceOrigin = results->distanceOrigin;
+            const bool useResultDistanceOrigin =
+                c.settings.distanceFilter || c.settings.sortColumn == kDistanceSortColumn;
             const auto page = std::min<std::size_t>(c.settings.page, results->pages.size() - 1);
             c.settings.page = static_cast<std::uint32_t>(page);
             const std::string pageNumber = std::to_string(page + 1), pageCount = std::to_string(results->pages.size());
@@ -2002,8 +2098,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                     std::string buttonLabel(label);
                     if (c.settings.sortColumn == column)
                         buttonLabel += c.settings.sortAscending
-                            ? c.text.Text("table.sort_ascending", " ▲")
-                            : c.text.Text("table.sort_descending", " ▼");
+                            ? c.text.Text("table.sort_ascending", " ^")
+                            : c.text.Text("table.sort_descending", " v");
                     buttonLabel += "##collectibles-sort-" + std::to_string(column);
                     c.ui->table_next_column(c.ui->user);
                     if (c.ui->button_enabled(c.ui->user, StringView(buttonLabel), 0, 0, true)) {
@@ -2047,7 +2143,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                         target.route == RouteState::Complete || target.route == RouteState::AlreadyComplete;
                     cell(IdentityText(target));
                     cell(targetComplete ? "--" : PositionText(target));
-                    cell(distanceOrigin ? DistanceText(*distanceOrigin, target) :
+                    cell(useResultDistanceOrigin && distanceOrigin ? DistanceText(*distanceOrigin, target) :
                         c.playerPositionValid ? DistanceText(c.playerPosition, target) : "--");
                     cell(CompletionText(c, target.completion)); cell(RouteText(c, target.route));
                     cell(SourceText(c, target));
