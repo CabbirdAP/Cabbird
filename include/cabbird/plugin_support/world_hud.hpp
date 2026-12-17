@@ -732,7 +732,12 @@ struct Plugin {
             spec.maximum_width = 1200;
             spec.maximum_height = 800;
             spec.default_open = 1;
-            return c.windows->register_window(c.windows->user, &spec, &c.window);
+            const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
+            if (!Succeeded(status) && c.cleanup.id) {
+                c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
+                c.cleanup = {};
+            }
+            return status;
         } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
     }
     static CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
