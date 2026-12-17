@@ -50,25 +50,7 @@ class Engine final {
         int world{};
         bool verifying{}; Clock::time_point verify_until{};
     };
-    struct Kill {
-        Row row; int world{}, hits{}; bool weaken{};
-        float left{-1}; Clock::time_point progress{};
-        std::uint64_t strikesSinceDrop{};
-        bool sawHpDrop{};
-
-        void Issued(std::uint64_t count,float hp,Clock::time_point now){
-            if(!count)return;
-            if constexpr(!route_capture::kBossKibo){
-                if(!strikesSinceDrop){left=hp;progress=now;}
-            }
-            strikesSinceDrop+=count;
-        }
-        void Observe(float hp){
-            if(!strikesSinceDrop||!std::isfinite(hp)||hp<=0)return;
-            if(hp<left){sawHpDrop=true;strikesSinceDrop=0;}
-            left=hp;
-        }
-    };
+    struct Kill { Row row; int world{}, hits{}; bool weaken{}; float left{-1}; Clock::time_point progress{}; };
     struct Round {
         std::vector<Vec3> stops; std::size_t index{};
         std::vector<bool> daily;   // BossKibo: the stop is a boss of the day, where every monster is a target
@@ -723,31 +705,9 @@ private:
     // A kill is over. A boss with more than one HP bar looks dead between bars, so the boss build
     // keeps the entity in play and stays at the stop for bossLinger seconds to see it come back.
     void KillDone(const Row& row,const Settings& s,Clock::time_point now){
-        // row belongs to kill_, so finish using it before resetting the job.
-        if(route_capture::kBossKibo&&BossRow(row,s))
-            linger_until_=now+std::chrono::seconds(std::clamp(s.bossLinger,0,60));
-        else visited_.insert(row.uuid);
         kill_.reset();next_scan_={};
-    }
-    static bool GoneAfterHit(Runtime& r,Object* handle,const Kill& job){
-        if(job.weaken||(!job.strikesSinceDrop&&!job.sawHpDrop))return false;
-        // ReadCaptureCreature also returns empty for a dead or replaced entity.
-        auto* data=cabbird::plugins::native::CaptureData(r,handle);
-        if(data&&(!r.Is(data,r.Class("Lens.Gameplay.Modules.BigWorld.MonsterData"))||
-                  r.Read<std::uint64_t>(data,"UUID","System.UInt64")!=job.row.uuid))return false;
-        return (!data&&job.sawHpDrop)||cabbird::plugins::native_aura::Aura::IsDead(r,job.row.entityId);
-    }
-    bool WaitForDamage(Kill& job,float hp,Clock::time_point now){
-        job.Observe(hp);
-        if(job.strikesSinceDrop<3)return false;
-        // Count reported strikes, not route ticks. Give delayed HP updates
-        // time to arrive without repeating the same attack every frame.
-        if(now-job.progress>=std::chrono::milliseconds(2500)){
-            Note(F("log.kill_no_hp_drop","Skipped {0} after {1} attacks without an HP drop",
-                   {job.row.name,std::to_string(job.strikesSinceDrop)}));
-            visited_.insert(job.row.uuid);kill_.reset();next_scan_={};
-        }
-        return true;
+        if constexpr(route_capture::kBossKibo)if(BossRow(row,s)){linger_until_=now+std::chrono::seconds(std::clamp(s.bossLinger,0,60));return;}
+        visited_.insert(row.uuid);
     }
     std::string StartKill(const Row& row,const Settings& s,Clock::time_point now){
         kill_=Kill{row,world_,0,false};
@@ -760,7 +720,7 @@ private:
         auto* handle=cabbird::plugins::native::CaptureHandleOf(r,job.row.entityId);
         auto current=cabbird::plugins::native::ReadCaptureCreature(r,handle);
         if(!current||current->uuid!=job.row.uuid){
-            if(!current&&GoneAfterHit(r,handle,job))CountKill(job.row.name);
+            if(!current&&!job.weaken)CountKill(job.row.name);
             if(!job.weaken)KillDone(job.row,s,now);else{visited_.insert(job.row.uuid);kill_.reset();next_scan_={};}
             return "idle";
         }
@@ -790,11 +750,7 @@ private:
                 if(job.weaken)aura_.Stop(r.Api());
                 visited_.insert(job.row.uuid);kill_.reset();return "idle";
             }
-        }else{
-            if constexpr(!route_capture::kWorkKibo)
-                if(WaitForDamage(job,current->hp,now))return kill_?"busy":"idle";
-            if(++job.hits>(job.weaken?20:50)){visited_.insert(job.row.uuid);kill_.reset();return "idle";}
-        }
+        }else if(++job.hits>(job.weaken?20:50)){visited_.insert(job.row.uuid);kill_.reset();return "idle";}
         if(Squared(origin_,current->position)>std::pow(mode_==5||mode_==6?s.spotKillRadius:s.killRadius,2))return Travel(current->position,now,s.tpDelay);
         // The boss build weakens under the game's HP lock, so a burst cannot kill the special it wants.
         const bool locked=route_capture::kBossKibo&&job.weaken;
@@ -803,7 +759,6 @@ private:
         const bool rare=job.weaken||(route_capture::kBossKibo&&job.row.rare);
         const auto result=aura_.HitTarget(r.Api(),job.row.entityId,job.row.uuid,rare,static_cast<std::uint32_t>(hits),locked);
         cabbird::plugins::native::Require(result.error.empty(),result.error);
-        job.Issued(result.hits,current->hp,now);
         if(result.kills){CountKill(job.row.name);KillDone(job.row,s,now);return "idle";}
         return "busy|"+F("lua.message_072","Killing {0} (attempt {1})",{job.row.name,std::to_string(job.hits)});
     }

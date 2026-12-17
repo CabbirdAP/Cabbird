@@ -61,9 +61,6 @@ class Aura final {
     struct SelectedTarget { std::int32_t id{};std::uint64_t uuid{}; };
     struct PendingReturn { CabbirdIl2CppGCHandleV1 handle{};std::int32_t version{};std::uint32_t index{}; };
 public:
-    static bool IsDead(Runtime& r,std::int32_t id) {
-        return r.Value<bool>(r.Invoke(r.Method(kManager,"IsEntityDead","System.Boolean",{"System.Int32"},true),nullptr,{&id}));
-    }
     // TotalHp is the current sum of all bars, not a maximum. Read both values
     // on the same scale, including while a multi-bar target changes bars.
     static std::optional<float> RemainingPercent(Runtime& r,Object* data) {
@@ -121,7 +118,6 @@ public:
                 if (!data || !Alive(r,data,id)) continue;
                 const auto hp=Hp(r,data).hp;
                 if (hp<=0) continue;
-                const auto identity=Identify(r,data);
                 const auto base=Hit(r,me,self,handle,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,0);
                 ++result.hits;
                 const double estimated=base>0?std::ceil((static_cast<double>(hp)+1)/base*1.5)+1:maxHits;
@@ -133,7 +129,8 @@ public:
                     Hit(r,me,self,next,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,hit);
                     ++result.hits;
                 }
-                if (ConfirmedKill(r,identity)) ++result.kills;
+                auto* after = Data(r,Lookup(r,id));
+                if (!after || !Alive(r,after,id)) ++result.kills;
             } catch (const std::exception& error) { FirstError(result,error.what()); }
         }
         return result;
@@ -323,7 +320,9 @@ private:
                     Hit(r,me,self,next,kit->damageType,kit->config,kit->source,kit->collision,kit->formula,hit);
                     ++result.hits;
                 }
-                if (ConfirmedKill(r,target.identity)) ++result.kills;
+                auto* afterHandle = Lookup(r,target.identity.id);
+                auto* after = Data(r,afterHandle);
+                if (!after || (Identify(r,after)==target.identity && !Alive(r,after,target.identity.id))) ++result.kills;
             } catch (const std::exception& error) { FirstError(result,error.what()); }
         }
         return result;
@@ -411,13 +410,7 @@ private:
     }
     bool Alive(Runtime& r,Object* data,std::int32_t id) {
         return Get<std::int32_t>(r,data,"aliveState","Lens.Gameplay.Modules.BigWorld.EEntityAliveState")==alive_ &&
-            !IsDead(r,id);
-    }
-    bool ConfirmedKill(Runtime& r,const Identity& target) {
-        // A missing handle can also mean the target left the loaded area.
-        auto* after=Data(r,Lookup(r,target.id));
-        if (!after) return IsDead(r,target.id);
-        return Identify(r,after)==target && !Alive(r,after,target.id);
+            !r.Value<bool>(r.Invoke(r.Method(kManager,"IsEntityDead","System.Boolean",{"System.Int32"},true),nullptr,{&id}));
     }
     static Vec3 Position(Runtime& r,Object* data) {
         auto* box = r.Invoke(r.Method(ClassOf(r,data),"GetPosition","UnityEngine.Vector3"),data);
