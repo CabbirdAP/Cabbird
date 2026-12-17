@@ -203,6 +203,7 @@
     "column.share": "割合 %",
     "column.source": "発生元",
     "column.action": "アクション",
+    "column.skill": "スキル",
     "column.target": "対象",
     "column.event": "イベント",
     "column.boss": "ボスダメージ",

@@ -7,6 +7,7 @@
 #include <mfreadwrite.h>
 #include <wrl/client.h>
 #include <cmath>
+#include <limits>
 
 namespace damage_stats {
 using Microsoft::WRL::ComPtr;
@@ -102,8 +103,20 @@ ReportFilm::Size ReportFilm::Sample(std::size_t frame,int w,int h,GlassStyle sty
 // Decode only on the worker. Use the Windows decoder rather than bundling
 // another codec. Never open a remote URL or run the game's story director.
 std::shared_ptr<const ReportFilm> ReadReportFilm(const std::filesystem::path& path,const std::atomic_bool& stop) {
+    std::error_code fileError;
     if (stop || !path.is_absolute() || path.native().starts_with(L"\\\\") ||
-        _wcsicmp(path.extension().c_str(),L".mp4") || !std::filesystem::is_regular_file(path)) return {};
+        _wcsicmp(path.extension().c_str(),L".mp4") || !std::filesystem::is_regular_file(path,fileError) || fileError) return {};
+    HMODULE mfplat=LoadLibraryW(L"mfplat.dll");
+    HMODULE mfreadwrite=LoadLibraryW(L"mfreadwrite.dll");
+    if (!mfplat || !mfreadwrite) {
+        if (mfplat) FreeLibrary(mfplat);
+        if (mfreadwrite) FreeLibrary(mfreadwrite);
+        return {};
+    }
+    struct MediaModules {
+        HMODULE platform,reader;
+        ~MediaModules() { FreeLibrary(reader); FreeLibrary(platform); }
+    } modules{mfplat,mfreadwrite};
     struct Apartment {
         HRESULT result=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         ~Apartment() { if (SUCCEEDED(result)) CoUninitialize(); }
@@ -157,6 +170,8 @@ std::shared_ptr<const ReportFilm> ReadReportFilm(const std::filesystem::path& pa
                 FAILED(actual->GetGUID(MF_MT_SUBTYPE,&format)) || format!=MFVideoFormat_RGB32 ||
                 FAILED(MFGetAttributeSize(actual.Get(),MF_MT_FRAME_SIZE,&cw,&ch)) ||
                 cw<w || ch<h || cw-w>=16 || ch-h>=16) return {};
+            w=cw;
+            h=ch;
         }
         if (flags&MF_SOURCE_READERF_ENDOFSTREAM) break;
         if (!sample) continue;
@@ -180,7 +195,8 @@ std::shared_ptr<const ReportFilm> ReadReportFilm(const std::filesystem::path& pa
             if (FAILED(actual->GetUINT32(MF_MT_DEFAULT_STRIDE,&pitch))) pitch=w*4;
             stride=LONG(pitch);
             if (FAILED(buffer->Lock(&top,nullptr,&bytes))) return {};
-            if (bytes<static_cast<size_t>(std::abs(stride))*h) { buffer->Unlock(); return {}; }
+            if (stride==(std::numeric_limits<LONG>::min)() ||
+                bytes<static_cast<size_t>(std::abs(stride))*h) { buffer->Unlock(); return {}; }
             if (stride<0) top-=ptrdiff_t(h-1)*stride;
         }
         for (int y=0;y<film->height;++y) {

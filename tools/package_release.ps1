@@ -171,7 +171,8 @@ foreach ($package in $packages) {
     & $cmake --install $build --config $Configuration --prefix $stage `
         --component $package.InstallComponent
     if ($LASTEXITCODE -ne 0) { throw "install failed for $($package.InstallComponent)" }
-    if ($package.InstallComponent -eq 'GameRuntime') {
+    if ($package.InstallComponent -eq 'GameRuntime' -and
+        (Test-Path (Join-Path $stage 'Cabbird\plugins\DamageStats'))) {
         & (Join-Path $PSScriptRoot 'check_damage_stats_icons.ps1') -Package (Join-Path $stage 'Cabbird\plugins\DamageStats')
     }
 

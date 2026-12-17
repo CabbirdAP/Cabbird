@@ -204,7 +204,8 @@ cabbird_add_plugin(DamageStats
             plugins/DamageStats/report_video.cpp
     MANIFEST plugins/DamageStats/manifest.json
     PACKAGE_NAME DamageStats)
-target_link_libraries(DamageStats PRIVATE nlohmann_json::nlohmann_json cabbird_miniz gdiplus mfplat mfreadwrite mfuuid)
+target_link_libraries(DamageStats PRIVATE nlohmann_json::nlohmann_json cabbird_miniz gdiplus mfplat mfreadwrite mfuuid delayimp)
+target_link_options(DamageStats PRIVATE /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
 target_compile_options(DamageStats PRIVATE /utf-8)
 
 cabbird_add_plugin(MoveSpeed

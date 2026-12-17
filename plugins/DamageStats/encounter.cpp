@@ -1953,7 +1953,8 @@ std::size_t PruneRecordings(const std::filesystem::path& folder, std::chrono::sy
             if (!fs::is_regular_file(it->symlink_status(status))) continue;
             const auto meta = ReadArchive({}, path, true).manifest;
             if (!OwnRecording(path, meta, recorder) || *Number(meta, "end_ns") > limit) continue;
-            if (fs::remove(path)) {
+            std::error_code removeError;
+            if (fs::remove(path, removeError) && !removeError) {
                 ++removed;
                 if (removedPaths) removedPaths->push_back(path);
             }

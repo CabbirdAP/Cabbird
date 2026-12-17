@@ -521,6 +521,7 @@ public:
         targets.clear();
         names.clear();
         observed.clear();
+        effectNames.clear();
         sampledEffects = sampleErrors = 0;
         if (clearHistory) {
             meter = {};
@@ -553,7 +554,8 @@ public:
             if (cabbird::sdk::Succeeded(entities.entity_at(entities.user, static_cast<std::uint32_t>(cursor++), &row))
                 && row.struct_size >= sizeof(row) && row.entity_data
                 && (row.flags & CABBIRD_UNITY_ENTITY_V1_VALID) && !(row.flags & CABBIRD_UNITY_ENTITY_V1_STALE)) {
-                if (row.kind == CABBIRD_UNITY_ENTITY_V1_KIND_MONSTER) Inspect(r, row, now);
+                if (row.kind == CABBIRD_UNITY_ENTITY_V1_KIND_MONSTER) try { Inspect(r, row, now); }
+                    catch (const std::exception&) { ++sampleErrors; }
                 if (const auto it = observed.find(row.entity_data); it != observed.end() && now >= it->second.next) {
                     try {
                         Root data(r,reinterpret_cast<Object*>(static_cast<std::uintptr_t>(row.entity_data)));
