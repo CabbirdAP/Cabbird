@@ -25,11 +25,13 @@ static_assert(sizeof(Point) == 3 * sizeof(float));
 
 template<class T> T Get(Runtime& r, Object* o, std::string_view name, std::string_view type = native::ScalarName<T>(),
                         std::initializer_list<std::string_view> signature = {}, std::initializer_list<void*> args = {}) {
+    native::Require(o != nullptr, "World HUD object is unavailable");
     return r.Value<T>(r.Invoke(r.Method(r.Api().v1.il2cpp_object_get_class(o), name, type, signature), o, args), type);
 }
 
 inline Object* Ref(Runtime& r, Object* o, std::string_view name, std::string_view type,
                    std::initializer_list<std::string_view> signature = {}, std::initializer_list<void*> args = {}) {
+    native::Require(o != nullptr, "World HUD object is unavailable");
     return r.Invoke(r.Method(r.Api().v1.il2cpp_object_get_class(o), name, type, signature), o, args);
 }
 
@@ -56,9 +58,19 @@ inline std::vector<std::int32_t> TableIds(Runtime& r, std::string_view type) {
     auto* cls = r.Api().v1.il2cpp_object_get_class(keys);
     const auto* next = r.Method(cls, "MoveNext", kBool);
     const auto* current = r.Method(cls, "get_Current", kInt);
+    const auto* dispose = r.Is(keys, r.Class("System.IDisposable"))
+        ? r.Method("System.IDisposable", "Dispose", "System.Void") : nullptr;
     std::vector<std::int32_t> ids;
-    while (r.Value<bool>(r.Invoke(next, keys)))
-        ids.push_back(r.Value<std::int32_t>(r.Invoke(current, keys)));
+    try {
+        while (r.Value<bool>(r.Invoke(next, keys))) {
+            native::Require(ids.size() < 100000, "World HUD table exceeds its limit");
+            ids.push_back(r.Value<std::int32_t>(r.Invoke(current, keys)));
+        }
+    } catch (...) {
+        if (dispose) { try { r.Invoke(dispose, keys); } catch (...) {} }
+        throw;
+    }
+    if (dispose) r.Invoke(dispose, keys);
     return ids;
 }
 
