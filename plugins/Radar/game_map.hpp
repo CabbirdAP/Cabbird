@@ -37,8 +37,9 @@ struct GameMap {
             return {px, py, std::abs(px) + inset >= half.x || std::abs(py) + inset >= half.y};
         }
         const double d = std::hypot(u, v);
-        const bool edge = d > radius - inset;
-        const double f = edge ? (radius - inset) / d : 1.0;
+        const double available = std::max(0.0, static_cast<double>(radius) - inset);
+        const bool edge = d > available;
+        const double f = edge && d > 0 ? available / d : 1.0;
         return {static_cast<float>(u * f), static_cast<float>(v * f), edge};
     }
 };

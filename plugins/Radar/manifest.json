@@ -26,6 +26,6 @@
   ],
   "capabilities": [
     "input", "ui", "ui-window", "ui-overlay", "ui-overlay-persistent", "configuration",
-    "scheduler", "unity-player-snapshot", "unity-entities", "unity-il2cpp", "memory-read", "storage"
+    "scheduler", "unity-player-snapshot", "unity-entities", "unity-il2cpp", "storage"
   ]
 }

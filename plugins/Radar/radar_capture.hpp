@@ -590,6 +590,7 @@ private:
     }
 
     void RememberRetired(Slot slot) {
+        if (retired_.size() >= kWorldLimit && !retired_.contains(slot)) return;
         const auto time = groupTimes_.find(slot.object);
         retired_.try_emplace(slot, time == groupTimes_.end() ? 0 : time->second);
     }
@@ -711,7 +712,8 @@ inline Recording ReadPacketCapture(std::istream& stream) {
         const auto size = capture::LE(bytes.substr(0, 4)), sequence = capture::LE(bytes.substr(8, 8));
         const auto stamp = capture::LE(bytes.substr(16, 8));
         const auto route = static_cast<unsigned>(capture::LE(bytes.substr(24, 4)));
-        const auto kind = static_cast<unsigned>(bytes[6]), direction = static_cast<unsigned>(bytes[7]);
+        const auto kind = static_cast<unsigned>(static_cast<std::uint8_t>(bytes[6]));
+        const auto direction = static_cast<unsigned>(static_cast<std::uint8_t>(bytes[7]));
         if (size < header_size || size > header_size + body_limit || capture::LE(bytes.substr(4, 2)) != 1 ||
                 capture::LE(bytes.substr(28, 4)) || size > file_limit - read) capture::Invalid();
         read += static_cast<std::size_t>(size);

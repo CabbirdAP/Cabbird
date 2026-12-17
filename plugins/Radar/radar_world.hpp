@@ -179,7 +179,10 @@ public:
                     // Optional unit enumeration must not reset every map layer.
                     localEggs_ = {};
                     localEggs_.next = now + kUnitInterval;
-                    completionStatus += std::string(" loaded_egg_error=") + error.what();
+                    if (eggError_ != error.what()) {
+                        eggError_ = error.what();
+                        completionStatus = "Radar: loaded_egg_error=" + eggError_;
+                    }
                 }
             }
             return;
@@ -279,6 +282,7 @@ public:
         if (scene != current) catalog = {};
         scene = current;
         completionStatus.clear();
+        eggError_.clear();
         completed_.Clear();
         progress_ = {};
         ready = memory_.Restore(scene);
@@ -294,6 +298,7 @@ public:
     }
 
 private:
+    std::string eggError_;
     void AdvanceLayer(const Kind& kind) {
         ids_.clear();
         cursor_ = 0;

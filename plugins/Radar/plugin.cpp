@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <windows.h>
 
 namespace {
 using namespace cabbird::plugins;
@@ -332,11 +333,17 @@ void Log(const Context& c, std::string_view message) noexcept {
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_ERROR, StringView(message));
 }
 
+bool HasButtonSelected(const CabbirdUiServiceV1& ui) noexcept {
+    return ui.struct_size >= offsetof(CabbirdUiServiceV1, button_selected) +
+        sizeof(ui.button_selected) && ui.button_selected;
+}
+
 std::shared_ptr<const Snapshot> MakeSnapshot(const radar::Frame& frame, Clock::time_point now,
                                              std::map<std::uint32_t, std::size_t> species_counts = {},
                                              const radar::Watchlist* replayWatch = nullptr,
                                              std::span<const std::uint64_t> liveIds = {},
-                                             const radar::MapCatalog* catalog = nullptr, bool solo = false) {
+                                             const radar::MapCatalog* catalog = nullptr, bool solo = false,
+                                             bool japanese = false) {
     auto snapshot = std::make_shared<Snapshot>();
     snapshot->sampled = now;
     snapshot->origin_known = frame.origin_known;
@@ -372,7 +379,8 @@ std::shared_ptr<const Snapshot> MakeSnapshot(const radar::Frame& frame, Clock::t
         const auto species = mark.species ? mark.species : creature && !mark.id ? mark.member : 0;
         auto name = mark.name;
         if (species && (name.empty() || name.starts_with('#'))) {
-            if (const auto* entry = radar::Aliases(species)) name = entry->chinese;
+            if (const auto* entry = radar::Aliases(species))
+                name = japanese ? entry->japanese : entry->chinese;
         }
         if (replayWatch && creature && !mark.unplaced && frame.origin_known && std::hypot(x,z) <= 300 && !mark.estimated) {
             if (species) ++snapshot->species_counts[species];
@@ -400,7 +408,8 @@ void PublishSample(Context& c, radar::Frame& frame, Clock::time_point now,
         prior->sampled.store(now);
         return;
     }
-    auto result = MakeSnapshot(frame,now,std::move(counts),nullptr,ids,&catalog,solo);
+    auto result = MakeSnapshot(frame,now,std::move(counts),nullptr,ids,&catalog,solo,
+        c.text.Locale().starts_with("ja"));
     if (keepFrame) c.lastTargets = frame.targets;
     else c.lastTargets = std::move(frame.targets);
     c.lastLiveIds = std::move(ids);
@@ -557,8 +566,26 @@ void CABBIRD_CALL LoadReplay(void* raw, CabbirdGenerationHandleV1) noexcept {
         }
         importing = !capture.empty();
         if (importing) {
+            const auto first = capture.find_first_not_of(" \t\r\n");
+            const auto last = capture.find_last_not_of(" \t\r\n");
+            if (first == std::string::npos) throw std::runtime_error("Radar capture path is empty");
+            capture = capture.substr(first, last - first + 1);
+            if (capture.size() >= 2 && capture.front() == '"' && capture.back() == '"')
+                capture = capture.substr(1, capture.size() - 2);
             const auto path = std::filesystem::path(std::u8string(capture.begin(), capture.end()));
-            if (!std::filesystem::is_regular_file(path)) throw std::runtime_error("Radar capture is not a file");
+            if (!path.is_absolute() || path.native().starts_with(L"\\\\") ||
+                path.extension() != L".capture")
+                throw std::runtime_error("Radar capture path is not local .capture");
+            std::error_code ec;
+            for (auto part = path; !part.empty(); part = part.parent_path()) {
+                const auto attributes = GetFileAttributesW(part.c_str());
+                if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                    throw std::runtime_error("Radar capture path is unavailable");
+                if (part == part.parent_path()) break;
+            }
+            if (!std::filesystem::is_regular_file(path, ec) || ec ||
+                std::filesystem::file_size(path, ec) > 128U * 1024U * 1024U || ec)
+                throw std::runtime_error("Radar capture is not a supported file");
             std::ifstream file(path, std::ios::binary);
             c.replay.store(std::make_shared<radar::Recording>(radar::ReadPacketCapture(file)));
         } else {
@@ -1359,7 +1386,8 @@ void AdvanceReplay(Context& c, const std::shared_ptr<const radar::Recording>& ar
     }
     const auto& frame = archive->At(c.replay_ms);
     if (!c.replay_snapshot || frame.ms != c.last_replay_ms) {
-        c.replay_snapshot = MakeSnapshot(frame, now, {}, c.watchlist.load().get());
+        c.replay_snapshot = MakeSnapshot(frame, now, {}, c.watchlist.load().get(), {}, nullptr,
+            false, c.text.Locale().starts_with("ja"));
         c.last_replay_ms = frame.ms;
     }
 }
@@ -1650,7 +1678,7 @@ bool DrawSettingsAndList(Context& c, const CabbirdUiServiceV1& ui, std::shared_p
     for (std::size_t i = 0; i < categoryPages.size(); ++i) {
         if (i) ui.same_line(ui.user, 0, -1);
         const auto label = c.text.Text(categoryPages[i].first, categoryPages[i].second);
-        if (ui.button_selected ? ui.button_selected(ui.user, StringView(label), 0, 0, i == c.category_page, 1)
+        if (HasButtonSelected(ui) ? ui.button_selected(ui.user, StringView(label), 0, 0, i == c.category_page, 1)
                                : ui.button_enabled(ui.user, StringView(label), 0, 0, i != c.category_page))
             c.category_page = i;
     }
@@ -1736,7 +1764,7 @@ bool DrawSettingsAndList(Context& c, const CabbirdUiServiceV1& ui, std::shared_p
             const bool selected = self ? c.select_self : c.highlighted == target;
             auto label = std::string(name) + "###radar-row-" +
                 (self ? "self" : std::to_string(target - snapshot->targets.data()));
-            const bool clicked = ui.struct_size >= offsetof(CabbirdUiServiceV1, button_selected) + sizeof(ui.button_selected) && ui.button_selected
+            const bool clicked = HasButtonSelected(ui)
                 ? ui.button_selected(ui.user, StringView(label), 0, 0, selected, 1)
                 : ui.button_enabled(ui.user, StringView(label), 0, 0, 1);
             if (clicked) {
@@ -1904,17 +1932,21 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
 
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     auto& c = *static_cast<Context*>(raw);
+    auto status = cabbird::sdk::Ok();
     if (c.window.id) {
-        const auto status = c.windows->release_window(c.windows->user, c.window);
-        if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
+        status = c.windows->release_window(c.windows->user, c.window);
+        c.window = {};
     }
+    c.record_state.store(RecordState::idle);
+    c.replay_snapshot.reset();
     const bool settings_saved = c.config.Stop();
     const bool species_saved = c.species_config.Stop();
     if (!settings_saved || !species_saved) {
         Log(c, "Radar: could not save settings");
         return Status(CABBIRD_STATUS_V1_FAILED);
     }
-    return cabbird::sdk::Ok();
+    return Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND ?
+        cabbird::sdk::Ok() : status;
 }
 
 void CABBIRD_CALL Unload(void* raw) noexcept { delete static_cast<Context*>(raw); }
