@@ -11,6 +11,7 @@
 // Cooking and goods orders go out one at a time and count as taken once a material drops or a queue grows.
 #include "cabbird/plugin_support/home_names.hpp"
 #include "mill_native.hpp"
+#include "cabbird/plugin_support/xlua_values.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -43,6 +44,7 @@ using Clock = std::chrono::steady_clock;
 // Game configuration supplied by the package Profile.
 struct Layout {
     std::int32_t cookGroup{}, cookShopGroup{}, workbenchGroup{}, studioGroup{}, goodsTab{}, goodsItemType{};
+    std::int32_t millGroup{};  // not a production page: its products go through the mill tab
 };
 
 struct Material {
@@ -67,12 +69,16 @@ struct CookRecipe {
     bool locked{};
     std::string name;
     std::vector<CookGroup> groups;  // materials whose quality decides the dish
+    std::array<int, 5> products{};  // dish item per quality 1..5, 0 when the recipe has no such quality
 };
-struct Good {
-    int id{}, out{}, price{};  // price: today's change in percent
+// One entry of a production page: the product it orders, its output item and how many it makes.
+// region: 0 general production, 1 resonance stone table, 2 element stone furnace, 3 alchemy table.
+struct Product {
+    int recipe{}, item{}, count{1}, type{}, price{}, stock{}, region{};
     bool locked{};
     std::string name;
     std::vector<Material> materials;
+    std::vector<Material> options;  // alternative inputs of the recipe's material group, if any
 };
 struct Site {
     std::uint32_t guid{};
@@ -82,6 +88,7 @@ struct Site {
 struct Order {
     int key{}, recipe{}, product{};
     std::vector<int> items, per;
+    std::vector<int> choice;  // selected material-group items handed to the game, empty = automatic
 };
 enum class Outcome { Sent, Wait, Full, Idle, NoSite };
 struct OrderResult {
@@ -113,19 +120,77 @@ inline std::vector<std::pair<int, int>> Entries(Runtime& r, int product, const c
     }
     return result;
 }
-inline std::vector<Building> Buildings(Runtime& r, std::initializer_list<std::int32_t> groups) {
+// The item TDProducts.rewardId names: the output of a product order.
+inline int RewardItem(Runtime& r, int product) {
+    const auto reward = Entries(r, product, "get_rewardId");
+    return reward.empty() ? 0 : reward.front().first;
+}
+// Element particles are currencies, so the bag does not hold them. Read the wallet instead; the
+// home resource product ids 160002..160010 map to currency ids 700..708.
+inline bool ParticleItem(int item) {
+    return (item >= 700 && item <= 708) || (item >= 160002 && item <= 160010);
+}
+inline int ParticleCurrency(int item) {
+    return item >= 160002 && item <= 160010 ? item - 159302 : item;
+}
+inline int CurrencyNum(Runtime& r, int currency) {
+    // The game's own Lua player store has the wallet the home page shows: L_PlayerStore:getCurrencyNum(id).
+    try {
+        xlua::Values values(r);
+        if (auto* store = values.GetGlobal("L_PlayerStore")) {
+            const auto result = values.CallMethod(store, "getCurrencyNum", {values.Box<std::int32_t>(currency)});
+            if (!result.empty() && result.front()) return static_cast<int>(values.Number(result.front()));
+        }
+    } catch (...) {}
+    return -1;
+}
+// Item counts for the production page: bag first, then the currency wallet for element particles.
+inline int Count(Runtime& r, int item, std::map<int, int>* cache = nullptr) {
+    if (cache != nullptr)
+        if (const auto found = cache->find(item); found != cache->end()) return found->second;
+    auto* bag = Bag(r);
+    const int held = Have(r, bag, item);
+    int result = held;
+    if (held <= 0 && ParticleItem(item)) {
+        const int wallet = CurrencyNum(r, ParticleCurrency(item));
+        if (wallet > 0) result = wallet;
+    }
+    if (cache != nullptr) cache->emplace(item, result);
+    return result;
+}// The name the home build config shows for a placed building; empty when it cannot be read.
+inline std::string BuildName(Runtime& r, Object* build) {
+    try {
+        auto* config = Call(r, build, "GetBuildConfig", "Azur.Gameplay.Table.TDHomeBuilding");
+        auto* name = Call(r, config, "get_name", "Lens.Gameplay.Modules.BigWorld.Config.LangString");
+        return Text(r, Call(r, name, "get_value", "System.String"));
+    } catch (...) {
+        return {};
+    }
+}
+inline std::vector<Building> HomeBuildings(Runtime& r) {
     std::vector<Building> result;
     auto* builds = Call(r, Store(r), "GetBuildDatas",
         "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeBuildData>");
     for (auto* build : r.Items(builds, 4096)) {
         if (!build) continue;
-        const auto id = static_cast<std::int32_t>(r.Read<std::uint32_t>(build, "buildId", "System.UInt32"));
-        const auto group = Int(r, Row(r, "TDHomeBuildingProduction", id), "get_groupId");
-        if (std::find(groups.begin(), groups.end(), group) == groups.end()) continue;
-        result.push_back({build, r.Read<std::uint32_t>(build, "guid", "System.UInt32"), id});
+        result.push_back({build, r.Read<std::uint32_t>(build, "guid", "System.UInt32"),
+                          static_cast<std::int32_t>(r.Read<std::uint32_t>(build, "buildId", "System.UInt32"))});
     }
     std::sort(result.begin(), result.end(), [](const Building& a, const Building& b) { return a.guid < b.guid; });
     return result;
+}
+// The home building's production group: 0 for a building without a production page.
+inline int ProductionGroup(Runtime& r, std::int32_t building) {
+    return Int(r, Row(r, "TDHomeBuildingProduction", building), "get_groupId");
+}
+inline std::vector<Building> Buildings(Runtime& r, const std::set<std::int32_t>& groups) {
+    std::vector<Building> result;
+    for (const auto& building : HomeBuildings(r))
+        if (groups.contains(ProductionGroup(r, building.id))) result.push_back(building);
+    return result;
+}
+inline std::vector<Building> Buildings(Runtime& r, std::initializer_list<std::int32_t> groups) {
+    return Buildings(r, std::set<std::int32_t>(groups.begin(), groups.end()));
 }
 inline int MaxQueue(Runtime& r, Object* module, std::int32_t building) {
     return r.Value<std::int32_t>(Call(r, module, "GetMaxproduceQueueNum", "System.Int32", {"System.Int32"}, {&building}));
@@ -418,7 +483,6 @@ public:
         OrderResult result;
         if (buildings.empty()) { result.outcome = Outcome::NoSite; return result; }
         auto* module = Products(r, Store(r));
-        auto* bag = Bag(r);
         const auto now = ServerNow(r);
         if (collect) result.collected = Collect(r, module, buildings, now, confirmWait);
         // A confirmed or refused order returns first: the caller takes it off the targets before the next order.
@@ -426,7 +490,7 @@ public:
             int queued = -1;
             for (const auto& building : buildings)
                 if (building.guid == pending_->building) queued = static_cast<int>(QueueItems(r, building.data).size());
-            if (Have(r, bag, pending_->item) < pending_->before || queued > pending_->queued) {
+            if (Count(r, pending_->item) < pending_->before || queued > pending_->queued) {
                 result.confirmedKey = pending_->key;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
@@ -455,7 +519,7 @@ public:
             if (wanted <= 0 || refused_.contains(order.key) || order.items.empty()) continue;
             int units = wanted;
             for (std::size_t i{}; i < order.items.size(); ++i)
-                units = std::min(units, order.per[i] > 0 ? Have(r, bag, order.items[i]) / order.per[i] : 0);
+                units = std::min(units, order.per[i] > 0 ? Count(r, order.items[i]) / order.per[i] : 0);
             std::int32_t product = order.product;
             const auto limit = r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
             units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
@@ -463,7 +527,7 @@ public:
             for (std::size_t i{}; i < buildings.size(); ++i) {
                 const auto& building = buildings[i];
                 if (queued[i] >= MaxQueue(r, module, building.id) || !allowed(building.id, order.recipe)) continue;
-                const auto before = Have(r, bag, order.items.front());
+                const auto before = Count(r, order.items.front());
                 Send(r, module, cook, building.guid, order, units);
                 pending_ = Pending{order.key, units, order.items.front(), before, building.guid, queued[i], Clock::now()};
                 result.outcome = Outcome::Sent;
@@ -492,7 +556,7 @@ private:
         } else {
             r.Invoke(r.Method(mill::ProductModule, "ReqNormalProductStart", "System.Void",
                 {"System.UInt32", "System.UInt32", "System.UInt32", "System.UInt32[]", "System.Action<System.Int32>"}),
-                module, {&guid, &recipe, &count, UIntArray(r, {}), nullptr});
+                module, {&guid, &recipe, &count, UIntArray(r, order.choice), nullptr});
         }
     }
     // A building is collected once its whole queue is done, never halfway. A request is not repeated for the
@@ -522,9 +586,6 @@ private:
 
 inline std::vector<Building> CookBuildings(Runtime& r, const Layout& layout) {
     return Buildings(r, {layout.cookGroup, layout.cookShopGroup});
-}
-inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout) {
-    return Buildings(r, {layout.workbenchGroup, layout.studioGroup});
 }
 
 // Recipes of every cooking building. sites: recipe -> building ids that list it.
@@ -598,30 +659,64 @@ inline std::vector<Material> CookMaterials(Runtime& r, const CookRecipe& recipe,
     return result;
 }
 
-// Goods on the goods page of every workbench and studio. sites: recipe -> building ids that list it.
-inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites) {
-    std::vector<Good> result;
+// Every product a production building can order. The workbench and the studio keep their goods
+// page, the page that already lists the semi-finished goods next to the products; a building
+// type this plugin was not written for (furnace, tannery, weaving shop) is read with tab -1,
+// which returns every page of it. sites: recipe -> building ids that list it.
+inline std::vector<Product> Catalog(Runtime& r, const Layout& layout, const std::set<std::int32_t>& groups,
+                                    const std::map<std::int32_t, int>& regionByGroup,
+                                    const std::map<int, std::vector<Material>>& optionGroups,
+                                    std::map<int, std::set<int>>& sites) {
+    std::vector<Product> result;
     sites.clear();
     auto* module = Products(r, Store(r));
-    auto* bag = Bag(r);
+    std::map<int, int> counts;
     std::set<int> seen;
-    for (const auto& building : GoodsBuildings(r, layout)) {
-        for (auto* config : PageList(r, module, building.id, layout.goodsTab)) {
+    for (const auto& building : Buildings(r, groups)) {
+        const auto group = ProductionGroup(r, building.id);
+        const auto tab = group == layout.workbenchGroup || group == layout.studioGroup ? layout.goodsTab : -1;
+        std::vector<Object*> configs;
+        try {
+            configs = PageList(r, module, building.id, tab);
+        } catch (...) {
+            continue;  // a building without a production page has nothing to add
+        }
+        for (auto* config : configs) {
             if (!config) continue;
             const auto id = r.Read<std::int32_t>(config, "Id", "System.Int32");
             sites[id].insert(building.id);
             if (!seen.insert(id).second) continue;
             const auto reward = Entries(r, id, "get_rewardId");
-            if (reward.empty() || Int(r, Row(r, "TDCommonItem", reward.front().first), "get_type") != layout.goodsItemType) continue;
-            const auto* name = home_names::Shared().Find(home_names::Item, reward.front().first);
-            Good good{id, reward.front().first, r.Read<std::int32_t>(config, "PriceChangePercent", "System.Int32"),
-                      r.Read<bool>(config, "IsLock", "System.Boolean"),
-                      name ? *name : Text(r, r.Read<Object*>(config, "ItemName", "System.String")), {}};
+            if (reward.empty()) continue;
+            Product product;
+            product.recipe = id;
+            product.item = reward.front().first;
+            product.count = std::max(1, reward.front().second);
+            product.type = Int(r, Row(r, "TDCommonItem", product.item), "get_type");
+            product.price = r.Read<std::int32_t>(config, "PriceChangePercent", "System.Int32");
+            product.locked = r.Read<bool>(config, "IsLock", "System.Boolean");
+            if (const auto region = regionByGroup.find(group); region != regionByGroup.end())
+                product.region = region->second;
+            const auto* name = home_names::Shared().Find(home_names::Item, product.item);
+            product.name = name ? *name : Text(r, r.Read<Object*>(config, "ItemName", "System.String"));
+            product.stock = Count(r, product.item, &counts);
             for (const auto& [item, count] : Entries(r, id, "get_material"))
-                good.materials.push_back({item, count, ItemName(r, item), Have(r, bag, item)});
-            result.push_back(std::move(good));
+                product.materials.push_back({item, count, ItemName(r, item), Count(r, item, &counts)});
+            auto optionGroup = optionGroups.find(product.item);
+            if (optionGroup == optionGroups.end() && product.item >= 160002 && product.item <= 160010)
+                optionGroup = optionGroups.find(product.item - 159302);
+            if (optionGroup != optionGroups.end()) {
+                product.options = optionGroup->second;
+                for (auto& option : product.options) option.have = Count(r, option.item, &counts);
+                // These recipes read their input from a group; the first option is the default.
+                if (!product.options.empty()) product.materials = {product.options.front()};
+            }
+            result.push_back(std::move(product));
         }
     }
+    std::sort(result.begin(), result.end(), [](const Product& a, const Product& b) {
+        return a.type != b.type ? a.type < b.type : a.item < b.item;
+    });
     return result;
 }
 } // namespace cabbird::plugins::workshop

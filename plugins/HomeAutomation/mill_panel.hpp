@@ -9,6 +9,7 @@
 // A run still going when the game closes is saved with what it has left and picked up in the next session.
 // Bind in Load, Draw in Render, Update and Cleanup in Game, Stop in Lifecycle.
 #include "mill_native.hpp"
+#include "ui_items.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -570,48 +571,70 @@ private:
             }
         }
         const bool manual = s.mode == 0;
-        const int columns = manual ? 5 : 4;
-        if (!ui_->begin_table(ui_->user, StringView("mill-recipes"), columns, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0))
-            return;
-        ui_->table_next_row(ui_->user);
-        if (Column()) Text(T("mill.col.crop", "Crop -> product"));
-        if (Column()) Text(T("mill.col.stock", "Stock"));
-        if (Column()) Text(T("mill.col.possible", "Possible"));
-        if (Column()) Text(manual ? T("mill.col.target", "Target") : T("mill.col.listed", "Listed"));
-        if (manual && Column()) Text(T("mill.col.left", "Left"));
-        for (const auto& recipe : shown_.recipes) {
-            for (const auto& crop : recipe.crops) {
-                ui_->table_next_row(ui_->user);
-                if (Column()) Text(Label(crop.crop, crop.cropName) + " -> " + Label(crop.out, crop.outName));
-                if (Column()) Text(std::to_string(crop.have));
-                if (Column()) Text(std::to_string(Possible(s, recipe, crop)));
-                if (Column()) {
-                    const std::string id = "##mill-" + std::to_string(crop.crop);
-                    if (recipe.locked) {
-                        Text(T("mill.locked", "Locked"));
-                    } else if (!editable) {
-                        Text(manual ? std::to_string(Target(s, crop.crop))
-                                    : (Listed(s, crop.crop) ? T("mill.yes", "Yes") : std::string{"-"}));
-                    } else if (manual) {
-                        std::uint32_t units = static_cast<std::uint32_t>(Target(s, crop.crop));
-                        ui_->set_next_item_width(ui_->user, -1);
-                        if (ui_->input_uint32(ui_->user, StringView(id), &units, 1, 10))
-                            SetTarget(s, crop.crop, static_cast<int>(std::min<std::uint32_t>(units, kMaximumUnits)));
-                    } else {
-                        int value = Listed(s, crop.crop) ? 1 : 0;
-                        if (ui_->checkbox(ui_->user, StringView(id), &value)) {
-                            if (value && !Listed(s, crop.crop) && s.listed.size() < kMaximumEntries) s.listed.push_back(crop.crop);
-                            if (!value) std::erase(s.listed, crop.crop);
-                        }
+        // One card per product: a row per star grade on the right.
+        // Each row carries the target for the crop of that grade; grades the recipe does not have stay empty.
+        Text(T("mill.card.legend", "Crop · stock/possible"));
+        ui_items::Grid(ui_, "mill-recipes", 340.f, shown_.recipes.size(), [&](std::size_t index) {
+            const auto& recipe = shown_.recipes[index];
+            int icon{};
+            int lowest = 6;
+            for (const auto& crop : recipe.crops)
+                if (crop.quality < lowest) {
+                    lowest = crop.quality;
+                    icon = crop.out;
+                }
+            const auto child = "mill-card-" + std::to_string(recipe.id);
+            if (!ui_->begin_child(ui_->user, StringView(child), 250.f, 260, 0)) {
+                ui_->end_child(ui_->user);
+                return;
+            }
+            Text(Label(icon, recipe.name));
+            if (recipe.locked) {
+                Text(T("mill.locked", "Locked"));
+                ui_->end_child(ui_->user);
+                return;
+            }
+            for (int quality = 1; quality <= 5; ++quality) {
+                const Crop* crop = nullptr;
+                for (const auto& entry : recipe.crops)
+                    if (entry.quality == quality) {
+                        crop = &entry;
+                        break;
+                    }
+                Text(ui_items::Stars(quality));
+                SameLine();
+                if (crop == nullptr) {
+                    Text("-");
+                    continue;
+                }
+                if (!editable) {
+                    Text(F("produce.target_line", "Target {0}", {std::to_string(Target(s, crop->crop))}));
+                    SameLine();
+                    const auto left = shown_.remaining.find(crop->crop);
+                    Text(F("produce.left_line", "Left {0}",
+                           {left != shown_.remaining.end() ? std::to_string(left->second) : std::string{"-"}}));
+                    continue;
+                }
+                if (manual) {
+                    int units = Target(s, crop->crop);
+                    const auto id = "##mill-q-" + std::to_string(crop->crop);
+                    if (ui_items::NumberField(ui_, id, units, kMaximumUnits)) SetTarget(s, crop->crop, units);
+                } else {
+                    int value = Listed(s, crop->crop) ? 1 : 0;
+                    const auto id = "##mill-q-" + std::to_string(crop->crop);
+                    if (ui_->checkbox(ui_->user, StringView(id), &value)) {
+                        if (value && !Listed(s, crop->crop) && s.listed.size() < kMaximumEntries)
+                            s.listed.push_back(crop->crop);
+                        if (!value) std::erase(s.listed, crop->crop);
                     }
                 }
-                if (manual && Column()) {
-                    const auto it = shown_.remaining.find(crop.crop);
-                    Text(shown_.running && it != shown_.remaining.end() ? std::to_string(it->second) : std::string{"-"});
-                }
+                SameLine();
+                Text(F("mill.card.ratio", "{0} {1}/{2}",
+                       {Label(crop->crop, crop->cropName), std::to_string(crop->have),
+                        std::to_string(Possible(s, recipe, *crop))}));
             }
-        }
-        ui_->end_table(ui_->user);
+            ui_->end_child(ui_->user);
+        });
     }
     void DrawOptions() {
         auto& s = settings_;
