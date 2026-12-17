@@ -33,7 +33,7 @@ struct Catalog {
 
 struct Progress {
     std::int32_t have{}, limit{};
-    bool Incomplete() const { return limit == 5 && have >= 0 && have < limit; }
+    bool Incomplete() const { return limit > 0 && have >= 0 && have < limit; }
 };
 
 class CaptureBook final {
@@ -99,6 +99,7 @@ private:
         const auto loading = r.Enum(kEnemyState, "Loading");
         const auto center = Get<Point>(r, group, "get_GroupCenter", kVector);
         const auto count = Get<std::int32_t>(r, members, "get_Count");
+        native::Require(count >= 0 && count <= 1024, "Capture Book enemy group exceeds its limit");
         for (std::int32_t i{}; i < count; ++i) {
             auto* enemy = Ref(r, members, "get_Item", kEnemyUnit, {kInt}, {&i});
             if (!enemy) continue;
@@ -142,6 +143,8 @@ private:
             ? r.Read<Point>(server, "bornPosition", kVector) : Get<Point>(r, map, "get_Position", kVector);
         const auto size = Get<std::int32_t>(r, enemies, "get_Count");
         const auto count = Get<std::int32_t>(r, slots, "get_Count");
+        native::Require(size >= 0 && size <= 1024 && count >= 0 && count <= 1024,
+            "Capture Book enemy slots exceed their limit");
         for (std::int32_t i{}; i < count; ++i) {
             auto slot = Get<std::int32_t>(r, slots, "get_Item", kInt, {kInt}, {&i});
             if (slot >= 0 && slot < size)
