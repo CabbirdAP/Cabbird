@@ -479,45 +479,50 @@ CabbirdStatusV1 CABBIRD_CALL TickV2(void* raw, const CabbirdIl2CppApiV2* api) no
                     const bool place = starlinks && settings->guide;
                     Json living = Json::array();
                     auto rows = starlinks ? c.radar.Items(access, c.targets, false, place ? &living : nullptr) : c.radar.Items(access, c.targets);
-                    std::map<int, std::vector<const Json*>> located;
+                    // Anchors are copied by value on purpose: the rows they come from are locals
+                    // of this tick, so a stored pointer would outlive its owner and be read after
+                    // the owner is gone.
+                    struct PetAnchor { double x{}, y{}, z{}; bool active{true}; };
+                    std::map<int, std::vector<PetAnchor>> located;
                     if (place) {
                         for (const auto& row : living)
-                            if (row.value("pet", 0) > 0) located[row.value("pet", 0)].push_back(&row);
+                            if (row.value("pet", 0) > 0)
+                                located[row.value("pet", 0)].push_back({row.value("x", 0.0), row.value("y", 0.0), row.value("z", 0.0), row.value("active", true)});
                         // The whole-map enemy groups carry the same kibo ids, so a starlink entry
                         // can be placed without the player walking up to it (the live list only
                         // holds what is loaded around the player). Only groups that are active in
                         // this scene qualify: a stale group would win the distance check and then
                         // be filtered out as inactive, hiding the arrow of a kibo that does have
                         // an active group or a live one nearby.
-                        std::vector<Json> mapGroups;
                         for (const auto& target : c.targets.RouteRows())
                             if (target.group == 5 && target.world == scene && target.active && !target.complete)
-                                mapGroups.push_back(exploration::TargetJson(target));
-                        for (const auto& row : mapGroups)
-                            for (const auto& pet : row["pets"])
-                                if (pet.get<int>() > 0) located[pet.get<int>()].push_back(&row);
+                                for (const auto pet : target.pets)
+                                    if (pet > 0)
+                                        located[pet].push_back({target.position.x, target.position.y, target.position.z, true});
                     }
                     for (auto& row : rows) {
                         if (starlinks) row["progress_metric"] = static_cast<unsigned>(ProgressMetric::Starlinks);
                         model->report["details"]["items"].push_back(std::move(row));
                     }
-                    if (starlinks) {
+                    if (place && !located.empty()) {
                         for (auto& item : model->report["details"]["items"]) {
                             if (item.contains("x") || item.value("progress_metric", 0u) != static_cast<unsigned>(ProgressMetric::Starlinks)) continue;
                             const auto known = located.find(item.value("pet", 0));
                             if (known == located.end()) continue;
                             double best = std::numeric_limits<double>::infinity();
-                            const Json* chosen{};
-                            for (const Json* live : known->second) {
-                                const double dx = live->at("x").get<double>() - player.position[0];
-                                const double dy = live->at("y").get<double>() - player.position[1];
-                                const double dz = live->at("z").get<double>() - player.position[2];
+                            std::size_t chosen = known->second.size();
+                            for (std::size_t index{}; index < known->second.size(); ++index) {
+                                const auto& anchor = known->second[index];
+                                const double dx = anchor.x - player.position[0];
+                                const double dy = anchor.y - player.position[1];
+                                const double dz = anchor.z - player.position[2];
                                 const double distance = dx * dx + dy * dy + dz * dz;
-                                if (distance < best) { best = distance; chosen = live; }
+                                if (distance < best) { best = distance; chosen = index; }
                             }
-                            if (!chosen) continue;
-                            item["x"] = chosen->at("x"); item["y"] = chosen->at("y"); item["z"] = chosen->at("z");
-                            item["active"] = chosen->value("active", true);
+                            if (chosen >= known->second.size()) continue;
+                            const auto& anchor = known->second[chosen];
+                            item["x"] = anchor.x; item["y"] = anchor.y; item["z"] = anchor.z;
+                            item["active"] = anchor.active;
                             item["source"] = "live-pet";
                         }
                     }
