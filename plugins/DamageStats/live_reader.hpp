@@ -299,11 +299,11 @@ class LiveReader {
                     auto& effect = effects[uid];
                     effect.id = id;
                     effect.stacks = (std::max)(1,m.Value<int>(r,buff,"get_numberLayers","System.Int32"));
-                    if (!effectNames.contains(id)) {
+                    if (!effectNames.contains(id) && effectNames.size()<2048) {
                         auto name = Get(r,buff,"get_elementName","System.String");
                         effectNames[id] = name.get() ? r.ReadString(name.get(),256).value_or("") : "";
                     }
-                    effect.name = effectNames.at(id);
+                    if (auto known=effectNames.find(id);known!=effectNames.end()) effect.name=known->second;
                     try {
                         auto src = Get(r,buff,"get_p_attackerData","Lens.Gameplay.Modules.BigWorld.AliveData");
                         if (src.get()==data) effect.from=who;
@@ -391,7 +391,7 @@ class LiveReader {
         auto name = Get(r, actor.get(), "Lens.Framework.Utility.ICombatNumericalUnit.get_configName", "System.String");
         // The raw skill value can be positive while the applied amount is zero.
         const auto damage = m.Field<float>(r, rec, "RealDamage", "System.Single");
-        if (!std::isfinite(damage) || damage < 0 || (!damage && !meter.Active())) return;
+        if (!std::isfinite(damage) || damage < 0 || damage > 1e12f || (!damage && !meter.Active())) return;
         if (damage > 0) ++owned;
         auto& label = names[player];
         if (label.name.empty() && now >= label.nextLookup) {
@@ -448,6 +448,7 @@ class LiveReader {
         std::vector<Root> records;
         if (array.get()) {
             const auto length = r.Functions().il2cpp_array_length(array.get());
+            if (length>4096) { ++sampleErrors; return; }
             const auto* get = m.Resolve(r, m.Find(r, "System.Array"), "GetValue", "System.Object", {"System.Int32"});
             for (int i = 0; static_cast<std::size_t>(i) < length; ++i) {
                 void* args[]{&i};

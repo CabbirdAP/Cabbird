@@ -178,7 +178,7 @@ public:
                 const std::string& playerName = {}, std::uint64_t targetId = 0, bool local = false) {
         // The archive stores whole points per hit. Use the same unit for
         // rankings, source totals and the live graph before aggregating.
-        if (player <= 0 || !std::isfinite(damage) || damage < 0) return;
+        if (player <= 0 || !std::isfinite(damage) || damage < 0 || damage > 1e12) return;
         damage = std::round(damage);
         Expire(now);
         if (players.empty()) {

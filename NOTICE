@@ -71,11 +71,11 @@ archive from AzurPromiliaPlugins/AzurPromilia_Damage_Plugin by azurpromiliafan.
 Source format and behavior reference: https://github.com/AzurPromiliaPlugins/AzurPromilia_Damage_Plugin/tree/bdf250b4f818a2b91c5bd791425180ed3b917337aa8c082994105db989b75597
 License: AGPL-3.0-only. The viewer uses Chinese and Japanese game names,
 build labels, skill mappings and gear reference data derived from the upstream
-damage-names, build-labels and equipment-catalog files. The base icon archive in
-DamageStats/assets/icons.zip comes from the same upstream Damage Plugin.
+damage-names, build-labels and equipment-catalog files. Game artwork is not
+bundled; users may supply an optional local icon archive or icons directory.
 The supplemental combat-catalog.json (map names, combat skill and icon
-bindings, Kibo forms, talents and aptitude grades) and additional shared skill
-art in the ZIP use the local AzurPromiliaData CN, JP and apc catalogs:
+bindings, Kibo forms, talents and aptitude grades) uses the local
+AzurPromiliaData CN, JP and apc catalogs:
 https://github.com/X-Zero-L/AzurPromiliaData/tree/fdc5f6c1af6bfefa1c166ffa219443da78fa32e5
 Additional Kibo portraits are keyed by Japanese catalog IDs. The images include
 published enemy portraits and named Kibo screenshots when no icon exists.
