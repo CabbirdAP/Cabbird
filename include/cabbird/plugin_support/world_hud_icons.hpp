@@ -15,6 +15,7 @@ namespace cabbird::plugins::world_hud {
 inline std::string IconPath(native::Runtime& runtime, native::Object* row, std::string_view getter,
                             std::string_view prefix) noexcept {
     try {
+        if (!row || !runtime.Api().v1.il2cpp_array_length) return {};
         const auto* method = runtime.TryMethod(runtime.Api().v1.il2cpp_object_get_class(row), getter, "System.String[]");
         auto* paths = method ? runtime.Invoke(method, row) : nullptr;
         if (!paths || runtime.Api().v1.il2cpp_array_length(paths) == 0) return {};
@@ -119,6 +120,7 @@ public:
     const char* LastFailure() const { return lastFailure_; }
     template<class Receive>
     bool ReadOnce(Runtime& r, std::string_view path, Time now, Receive receive) {
+        if (pending_ && pending_->path != path) Stop(r);
         if (!pending_) {
             lastFailure_="none";
             pending_.emplace(Pending{std::string(path),now + std::chrono::milliseconds(1200)});
@@ -137,12 +139,15 @@ public:
     [[nodiscard]] bool ReadingPixels() const { return pending_ && pending_->readback; }
     [[nodiscard]] bool NeedsCleanup() const { return surface_ || (pending_ && pending_->object); }
     void Stop(Runtime& r) {
-        ReleaseAsset(r);
-        if (surface_) {
-            r.Invoke(r.Method("UnityEngine.Object", "Destroy", "System.Void", {"UnityEngine.Object"}, true),
-                     nullptr, {surface_->Get()});
-            surface_.reset();
+        std::exception_ptr failure;
+        try { ReleaseAsset(r); } catch (...) { failure = std::current_exception(); }
+        auto surface = std::exchange(surface_, std::nullopt);
+        if (surface) {
+            try { Destroy(r, surface->Get()); }
+            catch (...) { if (!failure) failure = std::current_exception(); }
         }
+        surfaceWidth_ = surfaceHeight_ = 0;
+        if (failure) std::rethrow_exception(failure);
     }
 
 private:
@@ -189,6 +194,11 @@ private:
             pending_->width=std::max(1,int(rect.width*scale+.5f));
             pending_->height=std::max(1,int(rect.height*scale+.5f));
         }
+        if (surface_ && (surfaceWidth_ != pending_->width || surfaceHeight_ != pending_->height)) {
+            auto old = std::exchange(surface_, std::nullopt);
+            surfaceWidth_ = surfaceHeight_ = 0;
+            Destroy(r, old->Get());
+        }
         if (!surface_) {
             auto* target = r.New(kRender, false);
             int w=pending_->width, h=pending_->height, depth=0;
@@ -196,6 +206,8 @@ private:
             r.Invoke(r.Method(kRender, ".ctor", "System.Void",
                 {kInt, kInt, kInt, "UnityEngine.RenderTextureFormat"}), target, {&w, &h, &depth, &format});
             surface_.emplace(r, target);
+            surfaceWidth_ = w;
+            surfaceHeight_ = h;
         }
         auto* target = surface_->Get();
         pending_->aspect = rect.width / rect.height;
@@ -229,7 +241,9 @@ public:
         const auto width = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_width", kInt), request));
         const auto height = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_height", kInt), request));
         const auto size = r.Value<std::int32_t>(r.Invoke(r.Method(kRequest, "get_layerDataSize", kInt), request));
-        if (width != expectedWidth || height != expectedHeight || size != width * height * 4) return fail("pixel_format");
+        if (width <= 0 || height <= 0 || width != expectedWidth || height != expectedHeight ||
+            static_cast<std::int64_t>(size) != static_cast<std::int64_t>(width) * height * 4)
+            return fail("pixel_format");
         std::int32_t layer{};
         const auto pointer = r.Value<std::uintptr_t>(r.Invoke(r.Method(kRequest, "GetDataRaw", "System.IntPtr", {kInt}),
             request, {&layer}), "System.IntPtr");
@@ -243,6 +257,11 @@ public:
     }
 
 private:
+    static void Destroy(Runtime& r, Object* object) {
+        r.Invoke(r.Method("UnityEngine.Object", "Destroy", "System.Void", {"UnityEngine.Object"}, true),
+            nullptr, {object});
+    }
+
     template<class Receive>
     bool Advance(Runtime& r, Receive receive) {
         if (!pending_->image) {
@@ -274,11 +293,8 @@ private:
     }
 
     void ReleaseAsset(Runtime& r) {
-        if (!pending_) return;
-        if (pending_->object)
-            r.Invoke(r.Method("UnityEngine.Object", "Destroy", "System.Void", {"UnityEngine.Object"}, true),
-                nullptr, {pending_->object->Get()});
-        pending_.reset();
+        auto pending = std::exchange(pending_, std::nullopt);
+        if (pending && pending->object) Destroy(r, pending->object->Get());
     }
 
     void Finish(Runtime& r, const CabbirdTextureServiceV1& textures, HudIcon icon, Time now) {
@@ -306,6 +322,7 @@ private:
     std::map<std::string, Entry, std::less<>> entries_;
     std::optional<Pending> pending_;
     std::optional<native::Root> surface_;
+    int surfaceWidth_{}, surfaceHeight_{};
     std::string next_;
     std::size_t failures_{};
     const char* lastFailure_{"none"};
