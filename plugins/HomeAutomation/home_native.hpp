@@ -4,6 +4,7 @@
 // BindHomeMetadata, Farm, Ranch, Collect and Snapshot, AGPL-3.0-only
 #include "cabbird/plugin_support/native_runtime.hpp"
 #include "action_pacing.hpp"
+#include "harvest_voice_mute.hpp"
 #include "reward_mute.hpp"
 
 #include <algorithm>
@@ -139,11 +140,11 @@ inline std::string BuildingName(Runtime& r, Object* build, std::uint32_t id) {
     return std::to_string(id);
 }
 
-// Collection buildings, with the game's own switch for the reward window turned off.
+// Collection buildings, with independent control of reward windows and hero voice.
 template<class Claim>
-bool CollectQuietly(Runtime& r, Object* module, State& state, std::uint64_t now, bool force, const Claim& claim) {
+bool CollectAwaitingReplies(Runtime& r, Object* module, State& state, std::uint64_t now, bool force,
+                            bool showRewards, bool muteVoice, const Claim& claim) {
     unsigned sent{};
-    bool quiet = false;
     for (auto* key : r.Keys(Call(r, module, "GetAllCollection",
              "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeCollectBuildData>"), 256)) {
         if (sent >= 8) break;
@@ -156,15 +157,22 @@ bool CollectQuietly(Runtime& r, Object* module, State& state, std::uint64_t now,
                 "Lens.Gameplay.UI.Home.ECurrencyExceedState") != 0) continue;
         state.collected[guid] = now + 60000;
         claim();
-        Call(r, module, "ReqCollectTarget", "System.Void",
-            {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {&guid, nullptr, &quiet});
+        if (muteVoice) {
+            // DoReqCollect without a callback bypasses the automatic hero voice but keeps the reply.
+            Call(r, module, "DoReqCollect", "System.Void",
+                {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {&guid, nullptr, &showRewards});
+        } else {
+            // With voice enabled keep the game's original callback and reward-window switch.
+            Call(r, module, "ReqCollectTarget", "System.Void",
+                {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {&guid, nullptr, &showRewards});
+        }
         ++sent;
     }
     return sent != 0;
 }
 
 inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t now,
-                    bool farm, bool force, bool inventory, bool inspect, bool mute) {
+                    bool farm, bool force, bool inventory, bool inspect, bool muteRewards, bool muteVoice) {
     if (r.Value<bool>(Static(r, "Azur.Gameplay.Flows.GameFlow", "get_inLoading", "System.Boolean"))) return {};
     const auto owner = Owner(r);
     if (!owner) return {};
@@ -182,8 +190,13 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     const auto builds = r.Items(buildsObject, 4096);
     Reading result;
     result.valid = true;
-    // Before the request: the window stays closed even if this tick fails after sending it.
-    const auto claiming = [&] { result.claimed = true; if (mute) MuteWindow::Claim(); };
+    // Before the request: the windows stay closed even if this tick fails after sending it.
+    // Reward popups and hero voices have independent leases.
+    const auto claiming = [&] {
+        result.claimed = true;
+        if (muteRewards) MuteWindow::Claim();
+        if (muteVoice) VoiceMuteWindow::Claim();
+    };
     const bool harvestWaveOpen = settings.harvest && state.harvestWave.Due(now, farm);
     std::uint32_t seed{};
     bool seedLoaded{}, inventoryPlanted{};
@@ -284,21 +297,21 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
             claiming();
             Call(r, store, "ReqReceiveAllBuildingDataInHomeCenter", "System.Void", {"System.Action"}, {nullptr});
             // Let the reply arrive first, so the same building is not asked for twice.
-            if (mute && !force) state.collect = std::max(state.collect, now + 3000);
+            if ((muteRewards || muteVoice) && !force) state.collect = std::max(state.collect, now + 3000);
         }
         auto* module = Call(r, store, "get_HomeCollectModule", "Lens.Gameplay.UI.Home.HomeStoreModule_HomeCollect");
         if (module && (force || now >= state.collect) && Predicate(r, module, "OnHadCanReceiveReward")) {
             state.collect = now + 8000;
-            if (mute && !state.loudCollect) {
+            if ((muteRewards || muteVoice) && !state.loudCollect) {
                 try {
-                    CollectQuietly(r, module, state, now, force, claiming);
+                    CollectAwaitingReplies(r, module, state, now, force, !muteRewards, muteVoice, claiming);
                 } catch (const std::exception& error) {
-                    // A client without these methods still collects, with the reward windows muted as usual.
+                    // A client without these methods still collects, with the selected mutes applied to the fallback.
                     state.loudCollect = true;
-                    result.notice = std::string("quiet collection is unavailable, collecting all at once: ") + error.what();
+                    result.notice = std::string("per-building collection is unavailable, collecting all at once: ") + error.what();
                 }
             }
-            if (!mute || state.loudCollect) {
+            if (state.loudCollect || (!muteRewards && !muteVoice)) {
                 claiming();
                 Call(r, module, "ReqCollectAll", "System.Void");
             }
