@@ -63,6 +63,40 @@ public:
     static int PrimaryArea(Access& a, int scene, int area) {
         auto* game = a.Global("L_GameTpl"); return game ? CatalogArea(a, a.Call(game,"getWorldAreaTpl"), scene, area) : 0;
     }
+    // Zero means a known list without this marker. An unavailable catalogue
+    // cannot establish that a locked destination is outside exploration.
+    static std::optional<int> WaypointVisit(Access& a, int scene, int id) {
+        try {
+            auto* game = a.Global("L_GameTpl");
+            if (!game || !a.Get(game, "getExploreTpl")) return std::nullopt;
+            auto* explore = a.Call(game, "getExploreTpl");
+            if (!explore || !a.Get(explore, "getExploreTplByMapId")) return std::nullopt;
+            auto* store = a.StaticCall(kStore, "GetStore");
+            if (!store) return std::nullopt;
+            auto* info = a.Call(store, "GetExploreInfo", {a.Box<std::int32_t>(scene)});
+            // Subscenes share a map catalogue, but conditions still identify the scene.
+            const int map = a.Int(a.Get(info, "mapId"), scene);
+            bool listed{};
+            for (auto* row : a.Items(a.Call(explore, "getExploreTplByMapId", {a.Box<std::int32_t>(map)}))) {
+                if (a.Int(a.Get(row, "exploreType")) != 6) continue;
+                const auto parts = a.Ints(a.Get(row, "condition"));
+                if (parts.size() < 4 || parts[0] != 2500 || parts[1] != 26009 || parts[2] != scene) continue;
+                listed = true;
+                if (parts[3] != id) continue;
+                if (!a.Get(explore, "getId")) return std::nullopt;
+                const int mission = a.Int(a.Call(explore, "getId", {row}));
+                return mission > 0 ? std::optional<int>{mission} : std::nullopt;
+            }
+            return listed ? std::optional<int>{0} : std::nullopt;
+        } catch (const std::runtime_error&) {
+            // A failed template read is inconclusive. The route already bounds incomplete scans.
+            return std::nullopt;
+        }
+    }
+    static bool VisitCredited(Access& a, int mission) {
+        Entry entry; entry.id = mission; entry.areaTotal = 1;
+        return ReadProgress(a, a.StaticCall(kStore, "GetStore"), entry).complete.value_or(false);
+    }
     Json Snapshot(Access& a, Targets& targets, int selectedScene, MetricMask selectedMetrics, int collectionGroup, unsigned revision) {
         const int current = a.Scene(); if (!selectedScene) selectedScene = current == 201 ? 200 : current;
         auto* store = a.StaticCall(kStore, "GetStore");
@@ -162,7 +196,7 @@ public:
 private:
     static constexpr auto kStore = "Lens.Gameplay.UI.worldExplore.WorldExploreStore";
     struct Entry { int id{}, area{}, category{}; std::string name; ProgressMetric metric{}; std::optional<int> total, areaTotal; };
-    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; };
+    struct Detail { int id{}, area{}, entry{}, teleport{}, playable{}; std::string name, tag, kind; ProgressMetric metric{}; bool simple{}; };
     struct Config { int scene{}, map{}; unsigned revision{}; std::vector<Entry> entries; std::vector<Detail> details; Json areas = Json::array(), groups = Json::array(); };
     struct Progress { std::optional<int> count; std::optional<bool> complete; };
     struct Stat { std::optional<int> count{0}, total{0}; };
@@ -313,7 +347,7 @@ private:
             if (entry.metric == ProgressMetric::Waypoints) {
                 const auto parts = a.Ints(a.Get(row, "condition"));
                 if (parts.size() >= 4 && parts[0] == 2500 && parts[2] == scene) add({parts[3], entry.area, entry.id, parts[3], 0, entry.name,
-                    parts[1] == 26009 ? T("runtime.69", "Simple node") : T("runtime.70", "Star-vein node"), "waypoint", entry.metric});
+                    parts[1] == 26009 ? T("runtime.69", "Simple node") : T("runtime.70", "Star-vein node"), "waypoint", entry.metric, parts[1] == 26009});
             } else if (entry.metric == ProgressMetric::Starlinks || entry.metric == ProgressMetric::PhotoSpots || entry.metric == ProgressMetric::StrongEnemies) {
                 const auto name = EntryName(a, game, row, entry.metric, entry.name); std::string tag; int teleport{};
                 if (entry.metric == ProgressMetric::StrongEnemies) {
@@ -390,7 +424,8 @@ private:
             const auto mission = missions.find(detail.entry); const Progress progress = mission == missions.end() ? Progress{} : mission->second;
             std::optional<bool> complete;
             if (detail.kind == "waypoint") {
-                if (const auto found = unlocks.find(detail.id); found != unlocks.end()) complete = found->second;
+                if (const auto found = unlocks.find(detail.id); found != unlocks.end())
+                    complete = found->second && (!detail.simple || progress.complete.value_or(true));
                 else if (progress.complete.value_or(false)) complete = true;
                 else complete = Complete(a, detail.id);
             } else if (detail.kind == "challenge") {

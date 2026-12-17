@@ -1,4 +1,5 @@
 #pragma once
+#include "exploration_popups.hpp"
 #include "exploration_report.hpp"
 #include "cabbird/plugin_support/native_aura.hpp"
 #include "cabbird/plugin_support/native_reply.hpp"
@@ -20,6 +21,7 @@ public:
               cabbird::plugins::native_aura::Compatibility aura, std::vector<int> tips, std::uint32_t message) {
         text_ = &text; tips_ = std::move(tips); stateMessage_ = message; aura_.Configure(aura);
         using namespace cabbird::plugins::automation;
+        popupPages_.Bind(cabbird::plugins::Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID));
         player_ = cabbird::plugins::Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         teleport_ = cabbird::plugins::Query<CabbirdUnityPlayerTeleportServiceV1>(host, CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID);
         motion_ = cabbird::plugins::Query<CabbirdUnityPlayerMotionServiceV1>(host, CABBIRD_UNITY_PLAYER_MOTION_SERVICE_V1_ID);
@@ -74,6 +76,7 @@ public:
     void Stop(Access& a, bool releasePages = false) {
         running_ = pendingMove_ = false; state_ = State::Idle; current_.reset();
         tipName_ = {}; submittedClaims_.clear(); claimReadyAt_.clear();
+        popupPages_.Reset();
         pauseAt_ = retryAt_ = 0; popupAt_.fill(0); resultAt_.fill(0); lootAt_ = 0; rescan_ = false; books_.clear(); skippedGames_.clear(); closedCurrent_ = false;
         std::exception_ptr first;
         try { Leave(a); } catch (...) {} // the scene may already be gone
@@ -99,8 +102,11 @@ public:
     }
 private:
     enum class State { Idle, Pick, Moving, Poll, Await, Puzzle, Cool };
-    struct Spec { const char* kind; int phase; const char* key; const char* label; bool anchor{}, attack{}, playable{}, oculus{}; };
-    struct Node { Target target; const Spec* spec{}; };
+    struct Spec {
+        const char* kind; int phase; const char* key; const char* label; bool anchor{}, attack{}, playable{}, oculus{};
+        bool RequiresActive() const { return (phase == 1 && !anchor) || (phase == 3 && !playable); }
+    };
+    struct Node { Target target; const Spec* spec{}; int visitMission{}; };
     struct UnitRef { int id{}, worldmap{}; };
     static constexpr Spec kSpecs[]{
         {"STP",1,"runtime.12","Main star-vein waypoint",true}, {"TransferPointSmall",1,"runtime.13","Waypoint",true},
@@ -215,6 +221,7 @@ private:
         return ChallengeProgress{}.Read(a, a.Int(a.Get(unit, "id"))).value_or(false);
     }
     std::optional<bool> Completed(Access& a, const Node& node) const {
+        if (node.visitMission) return Report::VisitCredited(a, node.visitMission);
         if (node.spec->anchor) {
             const auto unlocks = TransferUnlocks(a, scene_); const auto found = unlocks.find(node.target.id);
             return found == unlocks.end() ? std::optional<bool>{} : found->second;
@@ -229,7 +236,10 @@ private:
             for (auto* unit : a.Items(a.Get(manager, "PlayableUnits")))
                 if (a.Int(a.Get(unit, "worldmapId")) == node.target.id && Settled(a, unit)) return true;
         }
-        auto* server = a.Call(a.Map(), "GetServerData", {a.Box<std::int32_t>(node.target.id)});
+        return ServerComplete(a, node.target.id);
+    }
+    static bool ServerComplete(Access& a, int id) {
+        auto* server = a.Call(a.Map(), "GetServerData", {a.Box<std::int32_t>(id)});
         return server && a.Boolean(a.Get(server, "complete"));
     }
     std::pair<int, bool> Append(Access& a, Targets& targets, Vec3 origin) {
@@ -244,18 +254,31 @@ private:
                 for (const auto& value : kSpecs) if (value.kind == row.kind && value.phase == phase) { spec = &value; break; }
                 if (!spec || (phase == 1 && !options_.waypoints) || (phase > 1 && options_.waypointsOnly) || (phase == 3 && !options_.puzzles)) continue;
                 if (phase == 2 && (row.kind == "Oculus" || row.kind == "Wumi" || row.kind == "KiboEgg" ? !options_.oculi : !options_.chests)) continue;
-                // Inactive mechanisms cannot be interacted with. Leave them unseen
+                // Inactive dungeon entrances and mechanisms cannot be interacted with. Leave them unseen
                 // so a puzzle or a later refresh can make them eligible again.
-                if (phase == 3 && !spec->playable && !row.active) continue;
+                if (spec->RequiresActive() && !row.active) continue;
                 if (spec->playable && challenges.Read(a, row.playable).value_or(false)) { seen_.insert(row.id); continue; }
+                Node node{row, spec};
                 if (spec->anchor) {
                     const auto found = unlocks.find(row.id);
                     if (found == unlocks.end()) { ready = false; continue; }
-                    if (found->second) { seen_.insert(row.id); continue; }
-                } else if (Completed(a, Node{row, spec}).value_or(false)) { seen_.insert(row.id); continue; }
+                    const bool simple = row.kind == "TransferPointSecondary";
+                    if (found->second) {
+                        if (!simple || Complete(a, row.id)) { seen_.insert(row.id); continue; }
+                        if (!Active(a, row.id)) continue;
+                        const auto mission = Report::WaypointVisit(a, scene_, row.id);
+                        if (!mission) { ready = false; continue; }
+                        if (*mission <= 0 || Report::VisitCredited(a, *mission)) { seen_.insert(row.id); continue; }
+                        node.visitMission = *mission;
+                    } else if (simple && Complete(a, row.id) && ServerComplete(a, row.id) && Report::WaypointVisit(a, scene_, row.id) == 0) {
+                        // Extra markers can remain locked after the object is complete.
+                        // With no visit mission, there is nothing left to interact with.
+                        seen_.insert(row.id); continue;
+                    }
+                } else if (Completed(a, node).value_or(false)) { seen_.insert(row.id); continue; }
                 Require(Finite(row.position) && std::abs(row.position.x) < 20000 && std::abs(row.position.z) < 20000 && row.position.y > -500 && row.position.y < 3000,
                     "World map target coordinates are invalid");
-                Node node{row, spec}; if (node.target.name.empty()) node.target.name = text_->Text(spec->key, spec->label);
+                if (node.target.name.empty()) node.target.name = text_->Text(spec->key, spec->label);
                 candidates.push_back(std::move(node)); seen_.insert(row.id);
             }
             while (!candidates.empty()) {
@@ -414,7 +437,7 @@ private:
         auto* ui = a.Global("L_UI"); bool blocked{};
         for (std::size_t i{}; i < 4; ++i) {
             if (!ui || !a.Get(ui,"checkPageOpen")) continue;
-            const bool opened = a.Boolean(a.Call(ui,"checkPageOpen",{a.String(kPages[i])}));
+            const bool opened = popupPages_.Open(a,ui,kPages[i],now);
             if (!opened) { popupAt_[i] = 0; continue; }
             blocked = true; if (now < popupAt_[i]) continue; popupAt_[i] = now + 500;
             try {
@@ -427,7 +450,7 @@ private:
         }
         for (std::size_t i{}; i < std::size(kResults); ++i) {
             if (!ui || !a.Get(ui,"checkPageOpen")) break;
-            if (!a.Boolean(a.Call(ui,"checkPageOpen",{a.String(kResults[i])}))) { resultAt_[i] = 0; continue; }
+            if (!popupPages_.Open(a,ui,kResults[i],now)) { resultAt_[i] = 0; continue; }
             blocked = true; if (now < resultAt_[i]) continue; resultAt_[i] = now + 500;
             try { Require(!a.False(a.Call(ui,"close",{a.String(kResults[i])})),"Result page could not close"); }
             catch (const std::exception& exception) { error_ = exception.what(); }
@@ -631,7 +654,7 @@ private:
                 if (*completed || (node.spec->playable && challenges.Read(a, node.target.playable).value_or(false))) {
                     ++index_; ++done_; continue;
                 }
-                if (node.spec->phase == 3 && !node.spec->playable && !Active(a, node.target.id)) {
+                if ((node.visitMission > 0 || node.spec->RequiresActive()) && !Active(a, node.target.id)) {
                     seen_.erase(node.target.id); ++index_; ++skipped_; continue;
                 }
                 if (node.spec->playable && Manual(a,node.target)) { ++index_; ++skipped_; ++manualSkipped_; continue; }
@@ -660,6 +683,8 @@ private:
             // Arrival of a correction must preserve interaction state/deadline
             correction_ = true; holdAt_ = now; return;
         }
+        // Proximity credits a visit. Never send an unlock interaction for an open node.
+        if (current_->visitMission) return;
         if (attackPending_) if (const auto reply = reply_.Poll(a.r)) {
             reply_.Reset(a.r); attackPending_ = false;
             Require(reply->code == 0,"Breakable state request was rejected by the game"); Interact(a,current_->target.id,true);
@@ -694,6 +719,7 @@ private:
     Handle errorSet_;
     std::vector<Handle> quitOptions_, exitPages_;
     std::array<bool,4> present_{};
+    PopupPages popupPages_;
     std::array<ULONGLONG,8> popupAt_{};
     std::array<ULONGLONG,std::size(kResults)> resultAt_{};
     ULONGLONG lootAt_{};
