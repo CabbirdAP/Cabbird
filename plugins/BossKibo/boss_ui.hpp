@@ -48,14 +48,6 @@ void DrawBosses(Context& c) {
     }
 }
 
-void DrawBossCards(Context& c, const Json& snap) {
-    auto& s = c.settings;
-    DrawCards(c, snap);
-    c.ui->separator(c.ui->user);
-    Check(c, c.w.Text("set.auto_craft", "Craft cards when the count is low"), s.autoCraft);
-    if (s.autoCraft) SliderInt(c, c.w.Text("set.craft_threshold", "Card threshold"), s.craftThreshold, 0, 999999);
-}
-
 void DrawBossSettings(Context& c) {
     auto& s = c.settings;
     Text(c, c.w.Text("boss.group.route", "Route"));
@@ -101,6 +93,6 @@ void DrawBossSettings(Context& c) {
 template <class Tab>
 void DrawBossTabs(Context& c, const Json& snap, Tab&& tab) {
     tab(c.w.Text("tab.bosses", "Bosses"), [&] { DrawBosses(c); });
-    tab(c.w.Text("group.cards", "Star knot cards"), [&] { DrawBossCards(c, snap); });
+    tab(c.w.Text("group.cards", "Star knot cards"), [&] { DrawCards(c, snap); });
     tab(c.w.Text("tab.settings", "Settings"), [&] { DrawBossSettings(c); });
 }

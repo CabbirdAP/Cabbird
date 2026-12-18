@@ -203,14 +203,6 @@ void DrawWorkOverview(Context& c, const Json& snap) {
     c.ui->end_table(c.ui->user);
 }
 
-void DrawWorkCards(Context& c, const Json& snap) {
-    auto& s = c.settings;
-    DrawCards(c, snap);
-    c.ui->separator(c.ui->user);
-    Check(c, c.w.Text("set.auto_craft", "Craft cards when the count is low"), s.autoCraft);
-    if (s.autoCraft) SliderInt(c, c.w.Text("set.craft_threshold", "Card threshold"), s.craftThreshold, 0, 999999);
-}
-
 void DrawWorkSettings(Context& c) {
     auto& s = c.settings;
     Text(c, c.w.Text("work.group.route", "Route"));
@@ -260,7 +252,7 @@ void DrawWorkSettings(Context& c) {
 template <class Tab>
 void DrawWorkTabs(Context& c, const Json& snap, Tab&& tab) {
     tab(c.w.Text("tab.work", "Work kibo"), [&] { DrawWork(c, snap); });
-    tab(c.w.Text("group.cards", "Star knot cards"), [&] { DrawWorkCards(c, snap); });
+    tab(c.w.Text("group.cards", "Star knot cards"), [&] { DrawCards(c, snap); });
     tab(c.w.Text("tab.settings", "Settings"), [&] { DrawWorkSettings(c); });
     tab(c.w.Text("tab.overview", "Overview"), [&] { DrawWorkOverview(c, snap); });
 }

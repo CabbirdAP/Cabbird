@@ -80,6 +80,7 @@ constexpr std::size_t kMaximumWorkPicks = 300;
 constexpr int kMaximumWorkPick = 99 * route_capture::kWorkPickStep;
 constexpr std::size_t kMaximumRouteFamilies = 64;
 constexpr std::size_t kMaximumBossSkip = 64;
+constexpr int kMaximumCraftThreshold = 999999;
 constexpr double kCoordinateLimit = 1000000.0;
 constexpr auto kTickInterval = 200ms;
 constexpr auto kScanInterval = 100ms;  // between the parts of a scan for deposits; a map has thousands of objects
@@ -149,7 +150,7 @@ Json Schema() {
         {"resumeTimer", ToggleSchema()},
         {"autoEnter", ToggleSchema()}, {"autoRelease", ToggleSchema()}, {"autoCraft", ToggleSchema()},
         {"idleMine", ToggleSchema()}, {"idleMineReturn", IntegerSchema(5, 120)},
-        {"releaseThreshold", IntegerSchema(0, 600)}, {"craftThreshold", IntegerSchema(0, 999999)},
+        {"releaseThreshold", IntegerSchema(0, 600)}, {"craftThreshold", IntegerSchema(0, kMaximumCraftThreshold)},
         {"releaseCommand", {{"type", "string"}, {"maxLength", 512}}},
         {"craftCommand", {{"type", "string"}, {"maxLength", 512}}},
         {"releaseTalents", {{"type", "string"}, {"maxLength", 32}}},
@@ -235,7 +236,7 @@ bool Valid(const Settings& s) {
         s.routeFamilies.size() > kMaximumRouteFamilies || s.killTargets.size() > kMaximumTargets ||
         s.routeAction < 0 || s.routeAction > 1 || s.idleMineReturn < 5 || s.idleMineReturn > 120 ||
         s.releaseThreshold < 0 || s.releaseThreshold > 600 || s.craftThreshold < 0 ||
-        s.craftThreshold > 999999 || s.releaseCommand.size() > 512 || s.craftCommand.size() > 512 ||
+        s.craftThreshold > kMaximumCraftThreshold || s.releaseCommand.size() > 512 || s.craftCommand.size() > 512 ||
         s.releaseTalents.size() > 32 || s.dexLimit < 1 || s.dexLimit > 20 ||
         s.spotAttempts < 1 || s.spotAttempts > 100 || !Range(s.spotStagger, 0.1, 10) ||
         s.waitPoints.size() > kMaximumSpots || s.targetFilter.size() >= kNameBytes || s.routeFilter.size() >= kNameBytes ||
@@ -2653,6 +2654,18 @@ void EditText(Context& c, const std::string& label, std::string& value, std::siz
     if (c.ui->input_text(c.ui->user, StringView(label), buffer.data(), maximum + 1, 0)) value = buffer.data();
 }
 
+void DrawAutoCraftThreshold(Context& c) {
+    auto& s = c.settings;
+    Check(c, c.w.Text("set.auto_craft", "Craft cards when the count is low"), s.autoCraft);
+    if (!s.autoCraft) return;
+    std::uint32_t threshold = static_cast<std::uint32_t>(s.craftThreshold);
+    c.ui->set_next_item_width(c.ui->user, 160);
+    // Negative input can wrap to a large unsigned value. Keep the last valid crafting goal.
+    if (c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.craft_threshold", "Card threshold")), &threshold, 1, 10) &&
+        threshold <= kMaximumCraftThreshold)
+        s.craftThreshold = static_cast<int>(threshold);
+}
+
 void DrawCards(Context& c, const Json& snap) {
     auto& s = c.settings;
     std::unordered_map<std::uint32_t, int> counts;
@@ -2690,6 +2703,10 @@ void DrawCards(Context& c, const Json& snap) {
                       "Use the prismatic card first on plain shiny kibo (experimental: untested, the developer never "
                       "meets shinies; no responsibility for any loss)"),
           s.shinyPrismatic);
+    if constexpr (kFixedRoute) {
+        c.ui->separator(c.ui->user);
+        DrawAutoCraftThreshold(c);
+    }
 }
 
 // How a change of map is done. Mining and the two-map rotation each have their own.
@@ -2850,9 +2867,8 @@ void DrawOther(Context& c) {
         EditText(c, c.w.Text("set.release_talents", "Talents to release"), s.releaseTalents, 32);
     }
     EditText(c, c.w.Text("set.release_command", "External release command"), s.releaseCommand);
-    Check(c, c.w.Text("set.auto_craft", "Craft cards when the count is low"), s.autoCraft);
+    DrawAutoCraftThreshold(c);
     if (s.autoCraft) {
-        SliderInt(c, c.w.Text("set.craft_threshold", "Card threshold"), s.craftThreshold, 0, 999999);
         Check(c, c.w.Text("set.craft_quick", "Use the game's quick production"), s.craftQuick);
         if (route_capture::QuickCraft(s)) {
             c.ui->set_next_item_width(c.ui->user, 160);
