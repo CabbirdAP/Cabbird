@@ -84,9 +84,17 @@ public:
     void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV1* service) {
         service_ = service;
         if (info_.handle.id) {
-            native::Require(sdk::Succeeded(service_->refresh(service_->user, info_.handle)), "The harvest sound hook changed");
-            enabled_.store(true, std::memory_order_release);
-            return;
+            if (!needsRelease_) {
+                bool refreshed{};
+                try { refreshed = sdk::Succeeded(service_->refresh(service_->user, info_.handle)); } catch (...) {}
+                if (refreshed) {
+                    enabled_.store(true, std::memory_order_release);
+                    return;
+                }
+                // A failed host refresh permanently retires this hook. Release it before another is made.
+                needsRelease_ = true;
+            }
+            native::Require(Stop(), "Cannot release the outdated harvest sound hook");
         }
         auto* resultClass = r.Class(kReturn);
         std::uint32_t alignment{};
@@ -105,18 +113,21 @@ public:
         active_.store(this, std::memory_order_release);
         const auto status = service_->create(service_->user, &request, &info_);
         if (!sdk::Succeeded(status)) {
+            enabled_.store(false, std::memory_order_release);
             if (status.code != CABBIRD_STATUS_V1_FAILED || !info_.handle.id) {
                 info_ = {sizeof(info_)};
                 active_.store(nullptr, std::memory_order_release);
+            } else {
+                needsRelease_ = true;
             }
             throw std::runtime_error("Cannot hook AudioManager.Play");
         }
+        needsRelease_ = false;
         enabled_.store(true, std::memory_order_release);
     }
     bool Live() const noexcept { return info_.handle.id != 0; }
-    void Enable() noexcept {
-        if (info_.handle.id) enabled_.store(true, std::memory_order_release);
-    }
+    bool Ready() const noexcept { return info_.handle.id != 0 && !needsRelease_; }
+    void Enable() noexcept { enabled_.store(true, std::memory_order_release); }
     void Disable() noexcept {
         enabled_.store(false, std::memory_order_release);
         VoiceMuteWindow::Close();
@@ -125,11 +136,13 @@ public:
         enabled_.store(false, std::memory_order_release);
         VoiceMuteWindow::Close();
         if (!info_.handle.id) return true;
+        needsRelease_ = true;
         try {
             const auto status = service_->release(service_->user, info_.handle);
             if (!sdk::Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return false;
             info_ = {sizeof(info_)};
             active_.store(nullptr, std::memory_order_release);
+            needsRelease_ = false;
             return true;
         } catch (...) { return false; }
     }
@@ -181,6 +194,7 @@ private:
     const CabbirdUnityMethodHookServiceV1* service_{};
     CabbirdUnityMethodHookInfoV1 info_{sizeof(info_)};
     const CabbirdMethodInfoV1* method_{};
+    bool needsRelease_{};
 };
 
 // Returns false only for the two harvest hero voices, before AliveVoiceManager plays them
@@ -197,9 +211,16 @@ public:
     void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV1* service) {
         service_ = service;
         if (info_.handle.id) {
-            native::Require(sdk::Succeeded(service_->refresh(service_->user, info_.handle)), "The harvest voice hook changed");
-            enabled_.store(true, std::memory_order_release);
-            return;
+            if (!needsRelease_) {
+                bool refreshed{};
+                try { refreshed = sdk::Succeeded(service_->refresh(service_->user, info_.handle)); } catch (...) {}
+                if (refreshed) {
+                    enabled_.store(true, std::memory_order_release);
+                    return;
+                }
+                needsRelease_ = true;
+            }
+            native::Require(Stop(), "Cannot release the outdated harvest voice hook");
         }
         method_ = r.Method(kType, kMethod, "System.Boolean", {kParams[0], kParams[1]}, true);
         CabbirdStringViewV1 params[kParams.size()]{sdk::StringView(kParams[0]), sdk::StringView(kParams[1])};
@@ -212,18 +233,21 @@ public:
         active_.store(this, std::memory_order_release);
         const auto status = service_->create(service_->user, &request, &info_);
         if (!sdk::Succeeded(status)) {
+            enabled_.store(false, std::memory_order_release);
             if (status.code != CABBIRD_STATUS_V1_FAILED || !info_.handle.id) {
                 info_ = {sizeof(info_)};
                 active_.store(nullptr, std::memory_order_release);
+            } else {
+                needsRelease_ = true;
             }
             throw std::runtime_error("Cannot hook AliveVoiceManager.CheckPlay");
         }
+        needsRelease_ = false;
         enabled_.store(true, std::memory_order_release);
     }
     bool Live() const noexcept { return info_.handle.id != 0; }
-    void Enable() noexcept {
-        if (info_.handle.id) enabled_.store(true, std::memory_order_release);
-    }
+    bool Ready() const noexcept { return info_.handle.id != 0 && !needsRelease_; }
+    void Enable() noexcept { enabled_.store(true, std::memory_order_release); }
     void Disable() noexcept {
         enabled_.store(false, std::memory_order_release);
         VoiceMuteWindow::Close();
@@ -232,11 +256,13 @@ public:
         enabled_.store(false, std::memory_order_release);
         VoiceMuteWindow::Close();
         if (!info_.handle.id) return true;
+        needsRelease_ = true;
         try {
             const auto status = service_->release(service_->user, info_.handle);
             if (!sdk::Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return false;
             info_ = {sizeof(info_)};
             active_.store(nullptr, std::memory_order_release);
+            needsRelease_ = false;
             return true;
         } catch (...) { return false; }
     }
@@ -283,6 +309,7 @@ private:
     const CabbirdUnityMethodHookServiceV1* service_{};
     CabbirdUnityMethodHookInfoV1 info_{sizeof(info_)};
     const CabbirdMethodInfoV1* method_{};
+    bool needsRelease_{};
 };
 
 class HarvestVoiceMute final {
@@ -301,6 +328,7 @@ public:
         if (failure) std::rethrow_exception(failure);
     }
     bool Live() const noexcept { return sound_.Live() || voice_.Live(); }
+    bool Ready() const noexcept { return sound_.Ready() && voice_.Ready(); }
     void Enable() noexcept { sound_.Enable(); voice_.Enable(); }
     void Disable() noexcept { sound_.Disable(); voice_.Disable(); }
     bool Stop() noexcept {
