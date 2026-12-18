@@ -349,6 +349,7 @@ struct Export final {
             {"is_lock", r.Read<bool>(pet, "isLock", "System.Boolean")}, {"can_not_release", r.Read<bool>(pet, "canNotRelease", "System.Boolean")},
             {"is_flash", boolean("GetIsFlash")}, {"is_color", boolean("GetIsColor")}, {"is_special", boolean("GetIsSpecial")},
             {"special", r.Read<std::int32_t>(pet, "special", "Protocal.Cs.PetSpecialType")}, {"color", r.Read<std::uint32_t>(pet, "color", "System.UInt32")},
+            {"color_mat_id", r.Read<std::uint32_t>(pet, "colorMatId", "System.UInt32")},
             {"box_index", index}, {"box_slot", box % 100}, {"box_name", index ? boxNames[index] : std::string{}},
             {"work_build_guid", std::to_string(build.guid ? build.guid : work)}, {"work_build_id", build.id}, {"work_block_id", build.block},
             {"work_status", workState}, {"work_pause", r.Read<bool>(pet, "workPause", "System.Boolean")},
