@@ -155,9 +155,12 @@ bool CollectAwaitingReplies(Runtime& r, Object* module, State& state, std::uint6
                             bool& deferred, unsigned& sent) {
     for (auto* key : r.Keys(Call(r, module, "GetAllCollection",
              "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeCollectBuildData>"), 256)) {
-        if (sent >= 8) break;
         auto guid = r.Value<std::uint32_t>(key);
         if (force && state.manualSent.count(guid)) continue;
+        if (sent >= 8) {
+            if (force) deferred = true;  // continue the rest of the manual batch on the next tick
+            break;
+        }
         if (!force && !Due(state.collected, guid, now)) continue;
         if (!r.Value<bool>(Call(r, module, "IsCanCollectCommonItemReward", "System.Boolean", {"System.UInt32"}, {&guid}))) continue;
         // Near the limit of a currency the game asks first, in a window of its own. That one stays with the player.
@@ -202,11 +205,20 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
         }
         state.manualCollectOpen = true;
     }
-    if (r.Value<bool>(Static(r, "Azur.Gameplay.Flows.GameFlow", "get_inLoading", "System.Boolean"))) return {};
+    if (r.Value<bool>(Static(r, "Azur.Gameplay.Flows.GameFlow", "get_inLoading", "System.Boolean"))) {
+        result.deferred = force;
+        return result;
+    }
     const auto owner = Owner(r);
-    if (!owner) return {};
+    if (!owner) {
+        result.deferred = force;
+        return result;
+    }
     auto* store = Static(r, HomeStore, "GetStore", HomeStore);
-    if (!store) return {};
+    if (!store) {
+        result.deferred = force;
+        return result;
+    }
     if (state.owner != owner) { state.Clear(); state.owner = owner; }
     if (force) state.manualCollectOpen = true;
     // Only a recorded request makes this a continuation. An interrupted tick may have opened
@@ -378,7 +390,9 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
             if (voiceUse == VoiceUse::Deferred) deferVoice();
             else {
                 state.collect = now + 8000;
-                const bool perBuilding = (muteRewards || voiceUse == VoiceUse::Muted) && !state.loudCollect;
+                // An open manual batch may still have a prefix to preserve after voice muting is
+                // turned off; keep collecting per building instead of resending that prefix via collect-all.
+                const bool perBuilding = (muteRewards || voiceUse == VoiceUse::Muted || manualPrefix) && !state.loudCollect;
                 unsigned collectSent{};
                 if (perBuilding) {
                     try {
@@ -414,7 +428,7 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
                 }
                 // If a partial per-building request was sent before a failure, leave the fallback for the
                 // next collection window instead of sending the same buildings again in this tick.
-                if ((state.loudCollect || !perBuilding) && !collectSent) {
+                if ((state.loudCollect || !perBuilding) && !collectSent && !result.deferred) {
                     const auto fallbackUse = authorize();
                     if (fallbackUse == VoiceUse::Deferred) deferVoice();
                     else {
