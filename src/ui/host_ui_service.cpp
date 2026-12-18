@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cctype>
@@ -741,20 +742,59 @@ int CABBIRD_CALL SliderFloat(
     return cabbird::glass::SliderFloat(text.c_str(), value, minimum, maximum) ? 1 : 0;
 }
 
+bool EditUInt32(const char* label, std::uint32_t& value) {
+    // InputScalar parses through %u, which can wrap before the host sees the number.
+    char buffer[64];
+    ImFormatString(buffer, sizeof(buffer), "%u", value);
+    if (!ImGui::InputText(label, buffer, sizeof(buffer), ImGuiInputTextFlags_AutoSelectAll)) return false;
+
+    ImStrTrimBlanks(buffer);
+    std::string_view digits(buffer);
+    if (digits.starts_with('+')) digits.remove_prefix(1);
+    std::uint32_t next{};
+    const auto end = digits.data() + digits.size();
+    const auto parsed = std::from_chars(digits.data(), end, next);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || next == value) return false;
+    value = next;
+    return true;
+}
+
 int CABBIRD_CALL InputUInt32(
     void*, CabbirdStringViewV1 label, std::uint32_t* value,
     std::uint32_t step, std::uint32_t step_fast) {
     if (value == nullptr) return 0;
     const std::string text = Copy(label);
-    ImU32 input = static_cast<ImU32>(*value);
-    const ImU32 small_step = static_cast<ImU32>(step);
-    const ImU32 fast_step = static_cast<ImU32>(step_fast);
-    const bool changed = ImGui::InputScalar(
-        text.c_str(), ImGuiDataType_U32, &input,
-        step == 0U ? nullptr : &small_step,
-        step_fast == 0U ? nullptr : &fast_step,
-        "%u");
-    if (changed) *value = static_cast<std::uint32_t>(input);
+    if (step == 0U) return EditUInt32(text.c_str(), *value) ? 1 : 0;
+
+    const auto& style = ImGui::GetStyle();
+    const float size = ImGui::GetFrameHeight();
+    const float gap = style.ItemInnerSpacing.x;
+    ImGui::BeginGroup();
+    ImGui::PushID(text.c_str());
+    ImGui::SetNextItemWidth((std::max)(1.0F, ImGui::CalcItemWidth() - 2.0F * (size + gap)));
+    bool changed = EditUInt32("", *value);
+
+    // Step from the last valid value, even when a button takes focus from invalid text.
+    const ImU32 delta = ImGui::GetIO().KeyCtrl && step_fast != 0U ? step_fast : step;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.y, style.FramePadding.y));
+    ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+    for (const char* op : {"-", "+"}) {
+        ImGui::SameLine(0.0F, gap);
+        if (ImGui::Button(op, ImVec2(size, size))) {
+            ImGui::DataTypeApplyOp(ImGuiDataType_U32, *op, value, value, &delta);
+            changed = true;
+        }
+    }
+    ImGui::PopItemFlag();
+    ImGui::PopStyleVar();
+    const char* const visible_end = ImGui::FindRenderedTextEnd(text.c_str());
+    if (visible_end != text.c_str()) {
+        ImGui::SameLine(0.0F, gap);
+        ImGui::TextUnformatted(text.c_str(), visible_end);
+    }
+    ImGui::PopID();
+    ImGui::EndGroup();
+    if (changed) ImGui::MarkItemEdited(ImGui::GetItemID());
     return changed ? 1 : 0;
 }
 

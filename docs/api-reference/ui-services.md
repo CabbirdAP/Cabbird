@@ -32,6 +32,9 @@
 **基本控件**：`text`、`button`、`button_enabled`、`checkbox`、`slider_float`、`input_uint32`、
 `input_double`、`input_text`、`color_edit4`、`text_link`、`combo`
 
+`input_uint32` 按十进制读取整个输入框的内容, 范围为 `0` 到 `4294967295`. 输入负数或超出上限时, 控件返回 `0` 并保留上一个有效值.
+`step` 为 `0` 时隐藏加减按钮. 按住 Ctrl 时优先使用非零的 `step_fast`. 加减按钮在上下限处停止.
+
 **容器**：`begin_table`、`table_next_row`、`table_next_column`、`end_table`、
 `begin_menu`、`end_menu`、`open_popup`、`begin_popup_modal`、`end_popup`、
 `close_current_popup`、`begin_tab_bar`、`begin_tab_item`、`end_tab_item`、`end_tab_bar`
