@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -22,56 +23,51 @@ namespace cabbird::plugins::home {
 // Voice and reward popups have separate leases: releasing either hook set must not cancel the other.
 class VoiceMuteWindow final {
 public:
+    enum class Policy {
+        Off,      // The player opted out: use the game's original requests.
+        Pending,  // Opted in, but a preference change or hook install is still in progress.
+        Ready,    // Capture a lease and open the window before each automatic request.
+    };
     struct Token {
-        std::uint32_t generation{};
+        std::uint64_t generation{};
         bool valid{};
         explicit operator bool() const noexcept { return valid; }
     };
+    struct Grant {
+        Policy policy{Policy::Off};
+        Token token{};
+    };
 
     static Token Capture() noexcept {
-        return {static_cast<std::uint32_t>(state_.load(std::memory_order_acquire) >> 32), true};
+        std::scoped_lock lock(mutex_);
+        return {generation_, true};
     }
     // A request may only open the window in the generation it was authorized in. Closing
     // advances the generation, so an in-flight Claim cannot reopen it after the user opts out.
     static bool Claim(Token token) noexcept {
         if (!token.valid) return false;
-        const auto now = Now() & kMask;
-        for (;;) {
-            auto current = state_.load(std::memory_order_acquire);
-            if (static_cast<std::uint32_t>(current >> 32) != token.generation) return false;
-            const std::uint64_t desired = (static_cast<std::uint64_t>(token.generation) << 32) |
-                kActiveBit | static_cast<std::uint64_t>((now + kClaimMs) & kMask);
-            if (state_.compare_exchange_weak(current, desired, std::memory_order_acq_rel, std::memory_order_acquire))
-                return true;
-        }
+        std::scoped_lock lock(mutex_);
+        if (generation_ != token.generation) return false;
+        until_.store(Now() + kClaimMs, std::memory_order_release);
+        return true;
     }
     static void Close() noexcept {
-        for (;;) {
-            auto current = state_.load(std::memory_order_acquire);
-            const std::uint64_t next = static_cast<std::uint64_t>(
-                static_cast<std::uint32_t>(current >> 32) + 1u) << 32;
-            if (state_.compare_exchange_weak(current, next, std::memory_order_acq_rel, std::memory_order_acquire))
-                return;
-        }
+        std::scoped_lock lock(mutex_);
+        ++generation_;
+        until_.store(0, std::memory_order_release);
     }
     static bool Active() noexcept {
-        const auto state = state_.load(std::memory_order_acquire);
-        if (!(state & kActiveBit)) return false;
-        const auto now = Now() & kMask;
-        const auto remaining = ((state & kMask) - now) & kMask;
-        return remaining != 0 && remaining < kHalfRange;
+        return Now() < until_.load(std::memory_order_acquire);
     }
 private:
-    static constexpr std::uint64_t kClaimMs{6000};
-    static constexpr std::uint64_t kMask{0x7fffffffu};
-    static constexpr std::uint64_t kActiveBit{0x80000000u};
-    static constexpr std::uint64_t kHalfRange{0x40000000u};
-    static std::uint64_t Now() noexcept {
-        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count());
+    static constexpr std::int64_t kClaimMs{6000};
+    static std::int64_t Now() noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
     }
-    // High 32 bits: generation. Low 32 bits: active flag and a wrapping 31-bit millisecond deadline.
-    inline static std::atomic<std::uint64_t> state_{};
+    inline static std::atomic<std::int64_t> until_{};
+    inline static std::mutex mutex_;
+    inline static std::uint64_t generation_{};
 };
 
 namespace voice_detail {

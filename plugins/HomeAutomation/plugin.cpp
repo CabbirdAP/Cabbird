@@ -242,12 +242,24 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         const bool collect = c.collectRequested.exchange(false);
         const bool farm = c.farmRequested.exchange(false);
         const bool inventory = c.inventoryRequested.exchange(false);
-        const auto voiceAllowed = [&c]() noexcept -> cabbird::plugins::home::VoiceMuteWindow::Token {
-            if ((c.voiceRevision.load() & 1u) || !c.voiceSetting.load() || !c.voiceMute.Ready()) return {};
-            return cabbird::plugins::home::VoiceMuteWindow::Capture();
+        const auto voiceAllowed = [&c]() noexcept -> cabbird::plugins::home::VoiceMuteWindow::Grant {
+            using VoiceWindow = cabbird::plugins::home::VoiceMuteWindow;
+            // Capture first: if opting out closes the window after this point, Claim rejects the lease.
+            const VoiceWindow::Token token = VoiceWindow::Capture();
+            const auto revision = c.voiceRevision.load();
+            if (revision & 1u) return {VoiceWindow::Policy::Pending, {}};
+            if (!c.voiceSetting.load()) return {VoiceWindow::Policy::Off, {}};
+            if (!c.voiceMute.Ready() || c.voiceRevision.load() != revision) return {VoiceWindow::Policy::Pending, {}};
+            return {VoiceWindow::Policy::Ready, token};
         };
         const auto reading = cabbird::plugins::home::Tick(runtime, c.native, settings,
             static_cast<std::uint64_t>(now), farm, collect, inventory, c.visible.load(), mute, voiceAllowed);
+        // Tick performs inventory and care work even while voice suppression is pending. Only the
+        // voice-sensitive manual requests are put back, so their button press is not lost.
+        if (reading.deferred) {
+            if (collect) c.collectRequested.store(true);
+            if (farm) c.farmRequested.store(true);
+        }
         if (!reading.notice.empty()) {
             const auto message = "HomeAutomation: " + reading.notice;
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
