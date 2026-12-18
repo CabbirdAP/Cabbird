@@ -40,7 +40,7 @@
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
 | 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 自动发现专属宿舍造型，确认拥有后外穿，特定造型支持衣物贴合与分部位不透明度 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
-| 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生、批量锁定或解锁仓库奇波，并导出包裹、家园与奇波数据 |
+| 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird / Sakuya | 按规则放生、批量锁定或解锁仓库奇波，并导出包裹、家园与奇波数据 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
 | 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
 | 简化输出循环（Easy Rotation） | `cabbird.easy-rotation` | Cabbird / Compeador | 法兰塔的普通攻击必定接上追击 |
