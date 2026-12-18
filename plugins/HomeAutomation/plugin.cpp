@@ -58,6 +58,7 @@ struct Context {
     std::string lastError, muteError, voiceError;
     std::chrono::steady_clock::time_point muteCheck{};  // when the hooks are looked at again
     std::chrono::steady_clock::time_point voiceCheck{};
+    std::chrono::steady_clock::time_point voiceReleaseCheck{};
 };
 
 void SetToggle(Context& c, bool Settings::* member, bool value, bool transient) {
@@ -84,7 +85,6 @@ void SetHarvestVoice(Context& c, bool value) {
     if (value) {
         c.voiceMute.Enable();
     } else {
-        c.voiceFailed.store(false);
         c.voiceMute.Disable();  // stops suppression immediately, before the worker releases the hooks
     }
     c.voiceSetting.store(value);
@@ -168,20 +168,25 @@ bool PrepareHarvestVoice(Context& c, cabbird::plugins::native::Runtime& runtime)
         if (revision & 1u) return false;  // a setting change is in progress
         const bool mute = c.voiceSetting.load();
         if (!mute) {
-            if (c.voiceMute.Live() && !c.voiceMute.Stop()) {
-                const char* detail = "cannot release automatic harvest voice hooks";
-                c.voiceFailed.store(true);
-                if (c.voiceError != detail) {
-                    c.voiceError = detail;
-                    const std::string message = std::string("HomeAutomation: ") + detail + "; check the log";
-                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
+            if (c.voiceMute.Live()) {
+                if (now < c.voiceReleaseCheck) return false;
+                if (!c.voiceMute.Stop()) {
+                    c.voiceReleaseCheck = now + std::chrono::seconds(2);
+                    const char* detail = "cannot release automatic harvest voice hooks";
+                    c.voiceFailed.store(true);
+                    if (c.voiceError != detail) {
+                        c.voiceError = detail;
+                        const std::string message = std::string("HomeAutomation: ") + detail + "; check the log";
+                        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
+                    }
+                    return false;
                 }
-                return false;
             }
             c.voiceMute.Disable();
             c.voiceFailed.store(false);
             c.voiceError.clear();
             c.voiceCheck = {};
+            c.voiceReleaseCheck = {};
             return true;
         }
         // Another claim may be needed before the next refresh (for example after a quick off/on).
@@ -196,6 +201,7 @@ bool PrepareHarvestVoice(Context& c, cabbird::plugins::native::Runtime& runtime)
             c.voiceMute.Install(runtime);
             c.voiceFailed.store(false);
             c.voiceError.clear();
+            c.voiceReleaseCheck = {};
             if (c.voiceRevision.load() != revision || !c.voiceSetting.load()) {
                 // A toggle raced with installation. Do not claim with a possibly disabled hook set.
                 c.voiceMute.Disable();
@@ -222,9 +228,6 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         cabbird::plugins::native::Runtime runtime(*api, &c.metadata);
         Settings settings;
         { std::scoped_lock lock(c.mutex); settings = c.effective; }
-        const bool collect = c.collectRequested.exchange(false);
-        const bool farm = c.farmRequested.exchange(false);
-        const bool inventory = c.inventoryRequested.exchange(false);
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         const bool mute = c.muteRewards.load();
@@ -232,10 +235,18 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         PrepareMute(c, runtime, mute);
         const bool voiceSynced = !(voiceRevision & 1u) && PrepareHarvestVoice(c, runtime);
         const bool voiceStable = c.voiceRevision.load() == voiceRevision;
-        if (voiceStable && voiceSynced) c.voiceHandled.store(voiceRevision);
-        const bool voiceActive = voiceStable && voiceSynced && c.voiceSetting.load() && c.voiceMute.Ready();
+        // A toggle can cross the preparation above. Do not send a wave with a half-applied
+        // choice: keep manual requests pending and retry once the revision is stable.
+        if (!voiceStable) return Ok();
+        if (voiceSynced) c.voiceHandled.store(voiceRevision);
+        const bool collect = c.collectRequested.exchange(false);
+        const bool farm = c.farmRequested.exchange(false);
+        const bool inventory = c.inventoryRequested.exchange(false);
+        const auto voiceAllowed = [&c]() noexcept {
+            return !(c.voiceRevision.load() & 1u) && c.voiceSetting.load() && c.voiceMute.Ready();
+        };
         const auto reading = cabbird::plugins::home::Tick(runtime, c.native, settings,
-            static_cast<std::uint64_t>(now), farm, collect, inventory, c.visible.load(), mute, voiceActive);
+            static_cast<std::uint64_t>(now), farm, collect, inventory, c.visible.load(), mute, voiceAllowed);
         if (!reading.notice.empty()) {
             const auto message = "HomeAutomation: " + reading.notice;
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));

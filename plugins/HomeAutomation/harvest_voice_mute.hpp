@@ -325,7 +325,12 @@ public:
         };
         install(sound_);
         install(voice_);
-        if (failure) std::rethrow_exception(failure);
+        if (failure) {
+            // A failed install is not a usable mute. Disable and release any half that did
+            // install instead of leaving its detours active until the retry or unload.
+            static_cast<void>(Stop());
+            std::rethrow_exception(failure);
+        }
     }
     bool Live() const noexcept { return sound_.Live() || voice_.Live(); }
     bool Ready() const noexcept { return sound_.Ready() && voice_.Ready(); }
