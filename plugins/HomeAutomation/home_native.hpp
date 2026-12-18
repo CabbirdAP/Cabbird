@@ -155,10 +155,10 @@ bool CollectAwaitingReplies(Runtime& r, Object* module, State& state, std::uint6
         if (r.Value<std::int32_t>(Call(r, module, "CheckCollectCurrencyExceedState",
                 "Lens.Gameplay.UI.Home.ECurrencyExceedState", {"System.UInt32"}, {&guid}),
                 "Lens.Gameplay.UI.Home.ECurrencyExceedState") != 0) continue;
-        const bool muteVoice = voiceAllowed();
+        const auto voice = voiceAllowed();
         state.collected[guid] = now + 60000;
-        claim(muteVoice);
-        if (muteVoice) {
+        claim(voice);
+        if (voice) {
             // DoReqCollect without a callback bypasses the automatic hero voice but keeps the reply.
             Call(r, module, "DoReqCollect", "System.Void",
                 {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {&guid, nullptr, &showRewards});
@@ -195,10 +195,10 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     result.valid = true;
     // Before the request: the windows stay closed even if this tick fails after sending it.
     // Reward popups and hero voices have independent leases.
-    const auto claiming = [&](bool muteVoice) {
+    const auto claiming = [&](auto voice) {
         result.claimed = true;
         if (muteRewards) MuteWindow::Claim();
-        if (muteVoice) VoiceMuteWindow::Claim();
+        if (voice) static_cast<void>(VoiceMuteWindow::Claim(voice));
         else VoiceMuteWindow::Close();
     };
     const bool harvestWaveOpen = settings.harvest && state.harvestWave.Due(now, farm);
@@ -298,16 +298,16 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     if (settings.collect || force) {
         if ((force || now >= state.buildings) && Predicate(r, store, "QueryCanReceiveAnyRewardInHomeCenter")) {
             state.buildings = now + 8000;
-            const bool muteVoice = voiceAllowed();
-            claiming(muteVoice);
+            const auto voice = voiceAllowed();
+            claiming(voice);
             Call(r, store, "ReqReceiveAllBuildingDataInHomeCenter", "System.Void", {"System.Action"}, {nullptr});
             // Let the reply arrive first, so the same building is not asked for twice.
-            if ((muteRewards || muteVoice) && !force) state.collect = std::max(state.collect, now + 3000);
+            if ((muteRewards || static_cast<bool>(voice)) && !force) state.collect = std::max(state.collect, now + 3000);
         }
         auto* module = Call(r, store, "get_HomeCollectModule", "Lens.Gameplay.UI.Home.HomeStoreModule_HomeCollect");
         if (module && (force || now >= state.collect) && Predicate(r, module, "OnHadCanReceiveReward")) {
             state.collect = now + 8000;
-            const bool perBuilding = (muteRewards || voiceAllowed()) && !state.loudCollect;
+            const bool perBuilding = (muteRewards || static_cast<bool>(voiceAllowed())) && !state.loudCollect;
             if (perBuilding) {
                 try {
                     CollectAwaitingReplies(r, module, state, now, force, !muteRewards, claiming, voiceAllowed);

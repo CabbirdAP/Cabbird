@@ -234,7 +234,7 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         const auto voiceRevision = c.voiceRevision.load();
         PrepareMute(c, runtime, mute);
         const bool voiceSynced = !(voiceRevision & 1u) && PrepareHarvestVoice(c, runtime);
-        const bool voiceStable = c.voiceRevision.load() == voiceRevision;
+        const bool voiceStable = !(voiceRevision & 1u) && c.voiceRevision.load() == voiceRevision;
         // A toggle can cross the preparation above. Do not send a wave with a half-applied
         // choice: keep manual requests pending and retry once the revision is stable.
         if (!voiceStable) return Ok();
@@ -242,8 +242,9 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         const bool collect = c.collectRequested.exchange(false);
         const bool farm = c.farmRequested.exchange(false);
         const bool inventory = c.inventoryRequested.exchange(false);
-        const auto voiceAllowed = [&c]() noexcept {
-            return !(c.voiceRevision.load() & 1u) && c.voiceSetting.load() && c.voiceMute.Ready();
+        const auto voiceAllowed = [&c]() noexcept -> cabbird::plugins::home::VoiceMuteWindow::Token {
+            if ((c.voiceRevision.load() & 1u) || !c.voiceSetting.load() || !c.voiceMute.Ready()) return {};
+            return cabbird::plugins::home::VoiceMuteWindow::Capture();
         };
         const auto reading = cabbird::plugins::home::Tick(runtime, c.native, settings,
             static_cast<std::uint64_t>(now), farm, collect, inventory, c.visible.load(), mute, voiceAllowed);

@@ -22,16 +22,56 @@ namespace cabbird::plugins::home {
 // Voice and reward popups have separate leases: releasing either hook set must not cancel the other.
 class VoiceMuteWindow final {
 public:
-    static void Claim() noexcept { until_.store(Now() + kClaim.count()); }
-    static void Close() noexcept { until_.store(0); }
-    static bool Active() noexcept { return Now() < until_.load(); }
-private:
-    static constexpr std::chrono::seconds kClaim{6};
-    static std::int64_t Now() noexcept {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+    struct Token {
+        std::uint32_t generation{};
+        bool valid{};
+        explicit operator bool() const noexcept { return valid; }
+    };
+
+    static Token Capture() noexcept {
+        return {static_cast<std::uint32_t>(state_.load(std::memory_order_acquire) >> 32), true};
     }
-    inline static std::atomic<std::int64_t> until_{};
+    // A request may only open the window in the generation it was authorized in. Closing
+    // advances the generation, so an in-flight Claim cannot reopen it after the user opts out.
+    static bool Claim(Token token) noexcept {
+        if (!token.valid) return false;
+        const auto now = Now() & kMask;
+        for (;;) {
+            auto current = state_.load(std::memory_order_acquire);
+            if (static_cast<std::uint32_t>(current >> 32) != token.generation) return false;
+            const std::uint64_t desired = (static_cast<std::uint64_t>(token.generation) << 32) |
+                kActiveBit | static_cast<std::uint64_t>((now + kClaimMs) & kMask);
+            if (state_.compare_exchange_weak(current, desired, std::memory_order_acq_rel, std::memory_order_acquire))
+                return true;
+        }
+    }
+    static void Close() noexcept {
+        for (;;) {
+            auto current = state_.load(std::memory_order_acquire);
+            const std::uint64_t next = static_cast<std::uint64_t>(
+                static_cast<std::uint32_t>(current >> 32) + 1u) << 32;
+            if (state_.compare_exchange_weak(current, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                return;
+        }
+    }
+    static bool Active() noexcept {
+        const auto state = state_.load(std::memory_order_acquire);
+        if (!(state & kActiveBit)) return false;
+        const auto now = Now() & kMask;
+        const auto remaining = ((state & kMask) - now) & kMask;
+        return remaining != 0 && remaining < kHalfRange;
+    }
+private:
+    static constexpr std::uint64_t kClaimMs{6000};
+    static constexpr std::uint64_t kMask{0x7fffffffu};
+    static constexpr std::uint64_t kActiveBit{0x80000000u};
+    static constexpr std::uint64_t kHalfRange{0x40000000u};
+    static std::uint64_t Now() noexcept {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+    // High 32 bits: generation. Low 32 bits: active flag and a wrapping 31-bit millisecond deadline.
+    inline static std::atomic<std::uint64_t> state_{};
 };
 
 namespace voice_detail {
