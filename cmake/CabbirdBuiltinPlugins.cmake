@@ -384,6 +384,12 @@ cabbird_add_plugin(KiboOrganize
 target_link_libraries(KiboOrganize PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(KiboOrganize PRIVATE /utf-8)
 
+cabbird_add_plugin(EquipHelper
+    SOURCES plugins/EquipHelper/plugin.cpp
+    MANIFEST plugins/EquipHelper/manifest.json
+    PACKAGE_NAME EquipHelper)
+target_link_libraries(EquipHelper PRIVATE nlohmann_json::nlohmann_json)
+
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
     # so plugins keep full control over Win32 header inclusion order).
