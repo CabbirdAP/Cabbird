@@ -35,7 +35,7 @@
 | 战斗工具（Combat Tools） | `cabbird.combat-tools` | Cabbird / Sakuya | 能量、隐身、捕捉冷却、脱战、怪物行为、无限冲刺和奇波擂台（对战 NPC） |
 | Buff 管理（Buff Tools） | `carolbicsi.buff-tools` | CarolBicsi | 原生 Buff 筛选、收藏、应用与停用 |
 | 试用奇波（Trial Kibo） | `wz.trial-kibo` | W//Z | 本地试用奇波、属性、因子、皮肤、预设、编队与骑乘 |
-| 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 小玉与米砂已拥有的专属宿舍造型、衣物贴合、原生骨骼动态及分部位不透明度 |
+| 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 自动发现专属宿舍造型，确认拥有后外穿，特定造型支持衣物贴合与分部位不透明度 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生仓库奇波，并导出包裹、家园与奇波数据 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
@@ -510,9 +510,9 @@ ABI 不一致、或该入口已被其他插件占用（BetterPose 也钩同一�
 
 ## 特殊宿舍服装（SpecialDormOutfit）
 
-只处理小玉与米砂已拥有的专属宿舍造型，普通宿舍睡衣不在选单中。游戏背包同步后必须检测到对应睡衣物品的实际数量大于零，且该物品的睡衣模型必须与选中造型匹配，才提供应用开关；未拥有或尚无法确认时不替换模型，已有显示模型也会恢复。展开角色条目并勾选是否应用后，点击窗口顶部“应用／重建已选造型”；重新加载插件后仍需手动应用。全局设置包括总开关、角色界面／PV 模型和衣物惯性，随应用按钮生效。
+按游戏表自动发现本机角色的专属宿舍造型，普通宿舍睡衣不在选单中。进入自己的宿舍后，以游戏同步的宿舍拥有记录逐项确认造型，已拥有的造型才提供应用开关。失去拥有状态或无法确认时，恢复已有的显示模型。展开角色条目并勾选是否应用后，点击窗口顶部“应用／重建已选造型”；重新加载插件后仍需手动应用。全局设置包括总开关、角色界面／PV 模型和衣物惯性，随应用按钮生效。
 
-已应用造型的衣物不透明度和本地肤色覆盖实时更新，不需要重新应用。小玉分为双层蕾丝袖子、外衣与装饰、内裤、丝袜四组；米砂分为外衣与装饰、内裤、丝袜三组，均为 0–100%，眼罩独立跟随头部且不参与透明度调整。设置由宿主保存，停用时恢复原模型。
+小玉、米砂的特定造型支持实时衣物不透明度和本地肤色覆盖。其他造型使用通用的骨骼映射。小玉分为双层蕾丝袖子、外衣与装饰、内裤、丝袜四组；米砂分为外衣与装饰、内裤、丝袜三组，均为 0–100%，眼罩独立跟随头部且不参与透明度调整。设置由宿主保存，停用时恢复原模型。
 
 通过原生绑定姿势校正独立显示模型，保留世界动画及次级骨骼映射，并为贴身衣料、裙摆和袖料处理接触与有界惯性。按受控角色身份隐藏下场角色，不修改服务器数据。各造型分别维护骨骼、网格、UV 与肤色参考资料。
 
@@ -653,7 +653,6 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 
 新宿主拒绝所有版本的 `cabbird.dorm-outfit`（源码保留在 `plugins/DormOutfit/`，以 `ARCHIVED.md` 标记归档）和
 `cabbird.appearance-tools`（源码已删除），不再构建或发布这两个包。
-`cabbird.combat-tools` 最低为 1.2.0，`cabbird.damage-replay` 与
-`cabbird.special-dorm-outfit` 最低为 1.1.0。
+`cabbird.combat-tools` 与 `cabbird.special-dorm-outfit` 最低为 1.2.0，`cabbird.damage-replay` 最低为 1.1.0。
 限制由宿主同时检查包 manifest 和 DLL 描述符，包版本与 DLL 版本必须一致，适用于首次加载与热重载。
 修改 manifest 版本或插件目录名不会使旧 DLL 获准加载。
