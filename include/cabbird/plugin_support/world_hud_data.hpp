@@ -25,13 +25,13 @@ static_assert(sizeof(Point) == 3 * sizeof(float));
 
 template<class T> T Get(Runtime& r, Object* o, std::string_view name, std::string_view type = native::ScalarName<T>(),
                         std::initializer_list<std::string_view> signature = {}, std::initializer_list<void*> args = {}) {
-    native::Require(o != nullptr, "World HUD object unavailable");
+    native::Require(o != nullptr, "World HUD object is unavailable");
     return r.Value<T>(r.Invoke(r.Method(r.Api().v1.il2cpp_object_get_class(o), name, type, signature), o, args), type);
 }
 
 inline Object* Ref(Runtime& r, Object* o, std::string_view name, std::string_view type,
                    std::initializer_list<std::string_view> signature = {}, std::initializer_list<void*> args = {}) {
-    native::Require(o != nullptr, "World HUD object unavailable");
+    native::Require(o != nullptr, "World HUD object is unavailable");
     return r.Invoke(r.Method(r.Api().v1.il2cpp_object_get_class(o), name, type, signature), o, args);
 }
 
@@ -63,7 +63,7 @@ inline std::vector<std::int32_t> TableIds(Runtime& r, std::string_view type) {
     std::vector<std::int32_t> ids;
     try {
         while (r.Value<bool>(r.Invoke(next, keys))) {
-            native::Require(ids.size() < 100000, "World HUD table keys exceed limit");
+            native::Require(ids.size() < 100000, "World HUD table exceeds its limit");
             ids.push_back(r.Value<std::int32_t>(r.Invoke(current, keys)));
         }
     } catch (...) {

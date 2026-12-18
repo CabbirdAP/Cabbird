@@ -104,6 +104,13 @@ cabbird_add_plugin(HomeAutomation
     SHARED_ASSET plugins/shared/assets/names.json)
 target_link_libraries(HomeAutomation PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(HomeAutomation PRIVATE /utf-8)
+cabbird_add_plugin(ModelSwap
+    SOURCES plugins/ModelSwap/plugin.cpp
+    MANIFEST plugins/ModelSwap/manifest.json
+    PACKAGE_NAME ModelSwap)
+target_link_libraries(ModelSwap PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(ModelSwap PRIVATE /utf-8)
+
 cabbird_add_plugin(SpecialDormOutfit
     SOURCES plugins/SpecialDormOutfit/plugin.cpp
     MANIFEST plugins/SpecialDormOutfit/manifest.json
@@ -155,6 +162,13 @@ cabbird_add_plugin(TrialKibo
     PACKAGE_NAME TrialKibo)
 target_link_libraries(TrialKibo PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(TrialKibo PRIVATE /utf-8)
+
+cabbird_add_plugin(CaptureBook
+    SOURCES plugins/CaptureBook/plugin.cpp
+    MANIFEST plugins/CaptureBook/manifest.json
+    PACKAGE_NAME CaptureBook)
+target_link_libraries(CaptureBook PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(CaptureBook PRIVATE /utf-8)
 
 cabbird_add_plugin(EntityOverlay
     SOURCES plugins/EntityOverlay/plugin.cpp
@@ -309,6 +323,13 @@ target_compile_definitions(Collectibles PRIVATE
     "CABBIRD_COLLECTIBLES_VERSION=\"${collectibles_version}\"")
 target_link_libraries(Collectibles PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(EggHud
+    SOURCES plugins/EggHud/plugin.cpp
+    MANIFEST plugins/EggHud/manifest.json
+    PACKAGE_NAME EggHud)
+target_link_libraries(EggHud PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(EggHud PRIVATE /utf-8)
+
 cabbird_add_plugin(KiboRelease
     SOURCES plugins/KiboRelease/plugin.cpp
             plugins/KiboRelease/release_assist.cpp
@@ -394,6 +415,12 @@ cabbird_add_plugin(KiboOrganize
     PACKAGE_NAME KiboOrganize)
 target_link_libraries(KiboOrganize PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(KiboOrganize PRIVATE /utf-8)
+
+cabbird_add_plugin(EquipHelper
+    SOURCES plugins/EquipHelper/plugin.cpp
+    MANIFEST plugins/EquipHelper/manifest.json
+    PACKAGE_NAME EquipHelper)
+target_link_libraries(EquipHelper PRIVATE nlohmann_json::nlohmann_json)
 
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
