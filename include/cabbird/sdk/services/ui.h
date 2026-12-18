@@ -294,6 +294,10 @@ typedef struct CabbirdUiServiceV1 {
     int (CABBIRD_CALL *button_selected)(
         void* user, CabbirdStringViewV1 label, float width, float height,
         int selected, int enabled);
+    /* Optional dropdown selection control. Item strings and the array are borrowed only for this call. */
+    int (CABBIRD_CALL *combo)(
+        void* user, CabbirdStringViewV1 label, const CabbirdStringViewV1* items,
+        size_t item_count, size_t* selected_index);
     // Optional on_draw query. Returns 1 only over the last visible item in the
     // current window. The horizontal fraction is measured from its left edge.
     int (CABBIRD_CALL *item_hover_fraction)(void* user, float* fraction);
