@@ -3,7 +3,10 @@
   "locale": "zh-CN",
   "messages": {
     "hotkeys.unavailable": "请选择其他快捷键",
-    "plugin.description": "解锁 Unity 帧率：启用时设置 Application.targetFrameRate 并关闭 QualitySettings.vSyncCount，目标帧率与开关状态重启后保留",
+    "plugin.description": "调整前台帧率，失焦或最小化时可单独限帧，切回游戏自动恢复",
+    "settings.background": "后台限帧",
+    "settings.background_fps": "后台帧率上限",
+    "settings.foreground_too": "前台也应用此上限",
     "window.title": "帧率解锁",
     "settings.enabled": "解锁帧率",
     "settings.fps": "目标帧率（0 表示无限）",
