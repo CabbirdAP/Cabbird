@@ -33,7 +33,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, groups, keyword, stay,
     auraFlash, auraColorful, auraIdle, auraRadius, auraInterval)
 inline Json Integer(int low, int high) { return {{"type", "integer"}, {"minimum", low}, {"maximum", high}}; }
 inline Json Schema() {
-    return ObjectSchema({{"groups", Integer(0, 30)}, {"keyword", {{"type", "string"}, {"maxLength", 63}}},
+    return ObjectSchema({{"groups", Integer(0, 126)}, {"keyword", {{"type", "string"}, {"maxLength", 63}}},
         {"stay", NumberSchema(1.5, 120)}, {"settle", NumberSchema(0.5, 10)}, {"pick", ToggleSchema()},
         {"pickItems", ToggleSchema()}, {"pickChests", ToggleSchema()}, {"pickOculus", ToggleSchema()},
         {"pickBreakable", ToggleSchema()}, {"pickIdle", ToggleSchema()}, {"pickMaxSends", Integer(1, 8)},
@@ -43,7 +43,7 @@ inline Json Schema() {
         {"auraInterval", NumberSchema(0.2, 2)}});
 }
 inline bool Valid(const Settings& s) {
-    return s.groups >= 0 && (s.groups & ~30) == 0 && s.keyword.size() <= 63 && Range(s.stay, 1.5, 120) &&
+    return s.groups >= 0 && (s.groups & ~126) == 0 && s.keyword.size() <= 63 && Range(s.stay, 1.5, 120) &&
         Range(s.settle, 0.5, 10) && Toggle(s.pick) && Toggle(s.pickItems) && Toggle(s.pickChests) && Toggle(s.pickOculus) &&
         Toggle(s.pickBreakable) && Toggle(s.pickIdle) && s.pickMaxSends >= 1 && s.pickMaxSends <= 8 &&
         Range(s.pickRange, 3, 70) && Range(s.pickInterval, 0.1, 3) && Toggle(s.aura) && Toggle(s.auraFlash) &&
@@ -217,12 +217,19 @@ public:
             if (ui->input_uint32(ui->user, sdk::StringView(text_->Text(key, english)), &value, 1, 1)) field = static_cast<int>(std::clamp(value, low, high));
         };
         if (page == Page::Collection) {
-            for (int group = 1; group <= 4; ++group) {
-                constexpr const char* keys[]{"", "collection.chests", "collection.puzzles", "collection.resources", "collection.eggs"};
-                constexpr const char* names[]{"", "Chests", "Puzzles and oculi", "Resources", "Kibo eggs"};
-                int selected = (desired_.groups >> group) & 1;
-                check(keys[group], names[group], selected);
-                desired_.groups = selected ? desired_.groups | (1 << group) : desired_.groups & ~(1 << group);
+            struct GroupOption { int bit; const char* key; const char* english; };
+            static constexpr GroupOption kGroupOptions[]{
+                {1, "collection.chests", "Chests"},
+                {2, "collection.puzzles", "Puzzles and oculi"},
+                {3, "collection.resources", "Resources"},
+                {5, "collection.wood", "Shrubs and wood"},
+                {6, "collection.ores", "Ores and stone"},
+                {4, "collection.eggs", "Kibo eggs"},
+            };
+            for (const auto& option : kGroupOptions) {
+                int selected = (desired_.groups >> option.bit) & 1;
+                check(option.key, option.english, selected);
+                desired_.groups = selected ? desired_.groups | (1 << option.bit) : desired_.groups & ~(1 << option.bit);
             }
             if (ui->input_text && ui->input_text(ui->user, sdk::StringView(text_->Text("farm.keyword", "Collection names or IDs (separate with spaces)")), keyword_.data(), keyword_.size(), 0)) desired_.keyword = keyword_.data();
             slider("farm.settle", "Settle after landing (s)", desired_.settle, 0.5f, 10);
@@ -309,7 +316,12 @@ private:
             const exploration::Target* selected{};double nearest=std::numeric_limits<double>::infinity();int remaining{};
             int skipGroup{},skipVisited{},skipComplete{},skipWorker{},skipInactive{},skipSpot{},skipKeyword{};
             for(const auto& target:candidates){
-                if(target.group<1||target.group>4||!(runGroups_&(1<<target.group))){++skipGroup;continue;}
+                int farmBit = target.group;
+                if (target.group == 3) {
+                    if (target.resourceKind == exploration::ResourceKind::WoodShrub) farmBit = 5;
+                    else if (target.resourceKind == exploration::ResourceKind::OreStone) farmBit = 6;
+                }
+                if(farmBit<1||farmBit>6||!(runGroups_&(1<<farmBit))){++skipGroup;continue;}
                 if(visited_[scene_].contains(target.id)){++skipVisited;continue;}
                 if(target.complete){++skipComplete;continue;}
                 if(std::find(active.begin(),active.end(),target.id)!=active.end()){++skipWorker;continue;}
