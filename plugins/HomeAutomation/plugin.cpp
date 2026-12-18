@@ -249,6 +249,9 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
             const auto revision = c.voiceRevision.load();
             if (revision & 1u) return {VoiceWindow::Policy::Pending, {}};
             if (!c.voiceSetting.load()) return {VoiceWindow::Policy::Off, {}};
+            // Muting is optional; a failed hook must not stop the underlying automation. Keep
+            // using the original requests and voice while the UI reports the failure and retries.
+            if (c.voiceFailed.load()) return {VoiceWindow::Policy::Off, {}};
             if (!c.voiceMute.Ready() || c.voiceRevision.load() != revision) return {VoiceWindow::Policy::Pending, {}};
             return {VoiceWindow::Policy::Ready, token};
         };

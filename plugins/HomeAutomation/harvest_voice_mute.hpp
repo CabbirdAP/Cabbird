@@ -1,9 +1,10 @@
 #pragma once
 
-// Silences the harvest sounds of requests sent by HomeAutomation without changing their results.
+// Silences harvest sounds during HomeAutomation reward collection without changing its results.
 // OnHarvest plays AK.Wwise.AudioManager.Play("Play_SFX_CHAR_Home_Ripe") and checks the crop
 // voice "Home_HarvestPerfect"; collecting buildings checks "Home_GatheringComplete".
-// The mutes are only active while a plugin request can be receiving its reply.
+// The game does not identify which request a reply belongs to. The short claim window therefore
+// matches these voice keys globally: a player's own harvest in that same window is muted too.
 #include "cabbird/plugin_support/native_runtime.hpp"
 #include "cabbird/sdk/cpp.hpp"
 #include "cabbird/sdk/services/unity_method_hook.h"
@@ -24,7 +25,7 @@ namespace cabbird::plugins::home {
 class VoiceMuteWindow final {
 public:
     enum class Policy {
-        Off,      // The player opted out: use the game's original requests.
+        Off,      // Opted out or mute unavailable: use the game's original requests.
         Pending,  // Opted in, but a preference change or hook install is still in progress.
         Ready,    // Capture a lease and open the window before each automatic request.
     };
