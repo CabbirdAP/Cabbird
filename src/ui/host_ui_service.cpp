@@ -772,16 +772,17 @@ int CABBIRD_CALL InputUInt32(
     ImGui::BeginGroup();
     ImGui::PushID(text.c_str());
     ImGui::SetNextItemWidth((std::max)(1.0F, ImGui::CalcItemWidth() - 2.0F * (size + gap)));
+    // InputText can replay an edit the plugin rejected when a step button takes focus.
+    const ImU32 step_base = *value;
     bool changed = EditUInt32("", *value);
 
-    // Step from the last valid value, even when a button takes focus from invalid text.
     const ImU32 delta = ImGui::GetIO().KeyCtrl && step_fast != 0U ? step_fast : step;
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.y, style.FramePadding.y));
     ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
     for (const char* op : {"-", "+"}) {
         ImGui::SameLine(0.0F, gap);
         if (ImGui::Button(op, ImVec2(size, size))) {
-            ImGui::DataTypeApplyOp(ImGuiDataType_U32, *op, value, value, &delta);
+            ImGui::DataTypeApplyOp(ImGuiDataType_U32, *op, value, &step_base, &delta);
             changed = true;
         }
     }
