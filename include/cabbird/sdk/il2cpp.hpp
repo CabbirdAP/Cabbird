@@ -1,3 +1,4 @@
+// AUTO-GENERATED from ABCFramework/sdk/templates/; edit the template instead.
 #pragma once
 #include "cabbird/sdk/services/il2cpp.h"
 #ifndef WIN32_LEAN_AND_MEAN

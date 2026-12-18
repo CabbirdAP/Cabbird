@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cabbird/config.hpp"
+
 #include <Windows.h>
 
 #include <filesystem>
@@ -7,7 +9,6 @@
 #include <string>
 
 namespace cabbird {
-struct AnalyzerConfig;
 struct PlatformDiagnostics;
 struct UnityProfileRuntimeOptions;
 class UnityProfileRuntime;

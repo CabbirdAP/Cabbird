@@ -12,6 +12,7 @@
 #include "cabbird/platform_settings.hpp"
 #include "cabbird/repository_coordinator.hpp"
 #include "cabbird/runtime_session.hpp"
+#include "cabbird/runtime_dispatchers.hpp"
 #include "cabbird/sdk/version.h"
 #include "cabbird/service_graph.hpp"
 #include "cabbird/service_graph_diagnostics.hpp"
@@ -35,6 +36,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
+#include <cstdlib>
 #include <cwctype>
 #include <exception>
 #include <filesystem>
@@ -56,6 +58,8 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 namespace {
 
 struct CoreContext {
+    std::shared_ptr<cabbird::ResourceLedger> hook_ledger;
+    std::shared_ptr<cabbird::HookManager> hooks;
     std::filesystem::path runtime_root;
     std::filesystem::path log_directory;
     unitymem::AnalyzerConfig config;
@@ -251,6 +255,8 @@ bool GameClientRefusesEmbeddedOverlay(HMODULE game_module) noexcept {
 
 DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
     if (stop_token.stop_requested()) return ERROR_CANCELLED;
+    context->hook_ledger = std::make_shared<cabbird::ResourceLedger>();
+    context->hooks = std::make_shared<cabbird::HookManager>(cabbird::CreateMinHookBackend(), context->hook_ledger);
 
     std::error_code error;
     std::filesystem::create_directories(context->runtime_root / L"plugins", error);
@@ -297,6 +303,18 @@ DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_toke
             << "pid=" << GetCurrentProcessId() << " structured_logger=disabled error="
             << logger_failure << '\n';
     }
+
+    context->hooks->SetErrorReporter([weak = std::weak_ptr<cabbird::StructuredLogger>(context->logger)](
+        const cabbird::HookBackendError& error) {
+        if (const auto logger = weak.lock()) {
+            cabbird::LogDetails details;
+            details.event_id = "hook.backend_failure";
+            details.fields = {{"code",std::to_string(static_cast<unsigned>(error.code))},
+                {"ip",std::to_string(error.ip)}};
+            static_cast<void>(logger->Log(error.code == cabbird::HookBackendError::Code::OwnershipLost
+                ? cabbird::LogLevel::Warning : cabbird::LogLevel::Error,"hook",error.detail,std::move(details)));
+        }
+    });
 
     auto crash_reporter = std::make_unique<cabbird::CrashReporter>(
         cabbird::CrashReporterOptions{
@@ -504,10 +522,8 @@ DWORD PrepareDiagnosticPipe(
     const auto pipe_name = context->config.pipe_prefix.empty()
         ? cabbird::BuildDerivedPipeName(image_path, GetCurrentProcessId())
         : unitymem::BuildPipeName(context->config.pipe_prefix, GetCurrentProcessId());
-    auto analyzer = std::make_shared<const unitymem::Analyzer>(
-        context->runtime_root,
-        context->config,
-        [context, services] {
+    abc::AnalyzerOptions analyzer_options;
+    analyzer_options.runtime_status = [context, services] {
             const auto graph = services.lock();
             std::string runtime = graph == nullptr
                 ? std::string("null")
@@ -686,17 +702,74 @@ DWORD PrepareDiagnosticPipe(
                 }() +
                 ",\"plugin_diagnostics\":" + plugin_diagnostics + '}';
             return runtime;
-        },
-        context->memory_services,
-        [context] {
+        };
+    analyzer_options.memory_services = context->memory_services;
+    analyzer_options.profile_status = [context] {
             return context->profile_runtime == nullptr
                 ? std::string("{\"ok\":true,\"state\":\"no-profile\",\"symbols\":[],\"features\":[]}")
                 : context->profile_runtime->DiagnosticsJson();
-        },
-        [](std::string_view arguments) {
+        };
+    analyzer_options.snapshot_key = "profile";
+    analyzer_options.help_commands = {"ping", "help", "status", "plugins", "modules", "sections <module|.>", "regions <module|.>", "unity", "profile", "scan <module|.> <section> <pattern>", "heap-scan <ascii|utf16> <text> [limit<=4096]", "il2cpp-objects <namespace|-> <class> [field|-] [limit<=256]", "xrefs <module|.> <target>", "read <address> <size<=1048576>", "write <address> <hex bytes>", "patch <address> <hex bytes>", "protect <address> <size> <r|rw|x|rx|rwx>", "alloc <size> [protection]", "free <address>", "chain <base> [offset ...]", "rip <instruction> <disp_offset> <instruction_size>", "ptr <address>", "f32 <address> [count]", "f64 <address> [count]", "snapshot [filename]"};
+    std::function<std::string(std::string_view)> reflection_query = [](std::string_view arguments) {
             static_cast<void>(arguments);
             return std::string{CABBIRD_TEXT("{\"ok\":false,\"error\":\"Use cabbird.il2cpp for Unity reflection queries\"}")};
-        });
+        };
+    analyzer_options.profile_unavailable_error = "Unity profile snapshot is unavailable: no profile status provider is connected";
+    analyzer_options.profile_failure_error = "Unity profile snapshot is unavailable: the profile status provider failed";
+    analyzer_options.commands.push_back({"unity",
+        [query = std::move(reflection_query)](const abc::Analyzer& analyzer, std::string_view arguments) {
+            if (arguments.empty()) return analyzer.ProfileSnapshot();
+            if (!query) return std::string{"{\"ok\":false,\"error\":\"Unity reflection queries are unavailable: no query provider is connected\"}"};
+            try { return query(arguments); }
+            catch (...) { return std::string{"{\"ok\":false,\"error\":\"Unity reflection query failed\"}"}; }
+        }});
+    analyzer_options.commands.push_back({"profile",
+        [](const abc::Analyzer& analyzer, std::string_view arguments) {
+            return arguments.empty() ? analyzer.ProfileSnapshot() :
+                std::string{"{\"ok\":false,\"error\":\"usage: profile\"}"};
+        }});
+    analyzer_options.commands.push_back({"plugins",
+        [](const abc::Analyzer& analyzer, std::string_view arguments) {
+            return arguments.empty() ? analyzer.PluginSnapshot() :
+                std::string{"{\"ok\":false,\"error\":\"usage: plugins\"}"};
+        }});
+    analyzer_options.commands.push_back({"heap-scan",
+        [](const abc::Analyzer& analyzer, std::string_view arguments) {
+            return analyzer.HeapScan(arguments);
+        }});
+    analyzer_options.commands.push_back({"il2cpp-objects",
+        [](const abc::Analyzer&, std::string_view arguments) {
+            const auto shift = [](std::string_view value) {
+                const auto first = value.find_first_not_of(" \t\r\n");
+                if (first == std::string_view::npos)
+                    return std::pair<std::string_view, std::string_view>{};
+                value.remove_prefix(first);
+                value = value.substr(0, value.find_last_not_of(" \t\r\n") + 1);
+                const auto split = value.find_first_of(" \t");
+                if (split == std::string_view::npos)
+                    return std::pair{value, std::string_view{}};
+                auto remaining = value.substr(split + 1);
+                const auto next = remaining.find_first_not_of(" \t\r\n");
+                remaining = next == std::string_view::npos ? std::string_view{} : remaining.substr(next);
+                return std::pair{value.substr(0, split), remaining};
+            };
+            const auto [namespaze, after_namespace] = shift(arguments);
+            const auto [class_name, after_class] = shift(after_namespace);
+            const auto [field_name, limit_text] = shift(after_class);
+            const std::string owned(limit_text);
+            char* parsed_end{};
+            const auto limit = limit_text.empty() ? 32ULL : _strtoui64(owned.c_str(), &parsed_end, 0);
+            if (namespaze.empty() || class_name.empty() ||
+                (!limit_text.empty() && (parsed_end == owned.c_str() || *parsed_end != '\0')))
+                return std::string{"{\"ok\":false,\"error\":\"usage: il2cpp-objects <namespace> <class> [field] [limit<=256]\"}"};
+            return cabbird::RequestUnityIl2CppObjectScan(
+                namespaze == "-" ? std::string_view{} : namespaze, class_name,
+                field_name == "-" ? std::string_view{} : field_name,
+                static_cast<std::size_t>(limit));
+        }});
+    auto analyzer = std::make_shared<const unitymem::Analyzer>(context->runtime_root,
+        context->config, std::move(analyzer_options));
     auto pipe = std::make_shared<cabbird::DiagnosticPipeService>(
         cabbird::PipeServiceOptions{std::move(analyzer), pipe_name});
     const DWORD result = pipe->Prepare();
@@ -744,9 +817,10 @@ DWORD PrepareUnityProfile(
     const std::shared_ptr<CoreContext>& context,
     std::stop_token stop_token) {
     if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    auto runtime = std::make_shared<cabbird::UnityProfileRuntime>(
-        cabbird::app::MakeUnityRuntimeOptions(
-            context->runtime_root, context->game_module, context->config));
+    auto options = cabbird::app::MakeUnityRuntimeOptions(
+        context->runtime_root, context->game_module, context->config);
+    options.hooks = context->hooks;
+    auto runtime = std::make_shared<cabbird::UnityProfileRuntime>(std::move(options));
     if (!runtime->Start(stop_token)) {
         return stop_token.stop_requested() ? ERROR_CANCELLED : ERROR_GEN_FAILURE;
     }
@@ -861,7 +935,7 @@ DWORD PreparePluginHost(
                 }
                 return static_cast<bool>(runtime->Dispatchers().Post(
                     domain, std::move(owner), generation, std::move(callback)));
-            });
+            }, context->hooks);
         plugins->SetTranslator(context->translator);
         plugins->SetCompatibilityMode(context->compatibility_mode);
         const auto profile_adapter = context->profile_runtime ? context->profile_runtime->Adapter() : nullptr;
@@ -991,6 +1065,11 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
     };
     cabbird::app::BindUnityDiagnostics(
         diagnostics, context->profile_runtime, context->config.game_id);
+    diagnostics.hook_manager = context->hooks;
+    diagnostics.hooks = [weak = std::weak_ptr<cabbird::HookManager>(context->hooks)] {
+        const auto hooks = weak.lock();
+        return hooks ? hooks->Snapshot() : std::vector<cabbird::HookRecordView>{};
+    };
     diagnostics.repository_snapshot =
         [weak = std::weak_ptr<cabbird::RepositoryCoordinator>(context->repository)] {
             const auto repository = weak.lock();

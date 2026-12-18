@@ -55,8 +55,7 @@
       "optional": true
     },
     {
-      "id": "cabbird.interop.hook",
-      "minVersion": 1,
+      "id": "cabbird.interop.hook", "minVersion": 2,
       "optional": true
     },
     {

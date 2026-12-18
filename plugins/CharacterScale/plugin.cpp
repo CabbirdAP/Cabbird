@@ -156,7 +156,7 @@ struct Context {
     const CabbirdUnityMetadataServiceV1* metadata{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
     const CabbirdInputServiceV1* input{};
     CabbirdGenerationHandleV1 window{}, cleanup{};
     std::atomic<CabbirdGenerationHandleV1> toggle_hotkey{};
@@ -184,7 +184,6 @@ struct Context {
     std::atomic_bool camera_unavailable{false};
     // A taken entry point is its own case: the user can fix it by disabling the plugin that
     // owns it, which is not true of a missing engine method.
-    std::atomic_bool camera_conflict{false};
     // Game domain only, including the stop cleanup callback.
     ScaleRecords records;
     std::chrono::steady_clock::time_point nextApply{};
@@ -559,7 +558,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                     LogOnce(c, c.camera_failure_logged, "log.camera_failed",
                             "Character scale could not enable camera follow.");
             }
-            c.camera_conflict.store(false);
             c.camera_unavailable.store(false);
         }
         if (!c.enabled.load()) {
@@ -642,12 +640,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         c.camera.SetOffset(offset);
         if (!c.follow_camera.load()) return;
         const auto camera_status = c.il2cpp->with_runtime(c.il2cpp->user, UpdateCamera, &c);
-        // Each failure is a different thing for the user, so each gets its own state:
-        //   * CONFLICT  -- another plugin owns RunAfterLateUpdate (BetterPose hooks it too);
-        //   * UNAVAILABLE -- this build lacks the engine method or the hook service;
-        //   * FAILED    -- the direct-call ABI check did not match.
         // A camera that has not spawned yet resolves on a later tick, so NOT_FOUND is not shown.
-        c.camera_conflict.store(camera_status.code == CABBIRD_STATUS_V1_CONFLICT);
         c.camera_unavailable.store(camera_status.code == CABBIRD_STATUS_V1_UNAVAILABLE ||
                                    camera_status.code == CABBIRD_STATUS_V1_FAILED);
         if (!Succeeded(camera_status) && camera_status.code == CABBIRD_STATUS_V1_FAILED)
@@ -773,10 +766,7 @@ void DrawContent(Context& c, Settings& s) {
     if (s.enabled && c.unavailable.load())
         ui->text(ui->user, StringView(c.text.Text("status.unavailable",
                                                   "Character scale services are unavailable")));
-    if (s.enabled && s.camera && c.camera_conflict.load())
-        ui->text(ui->user, StringView(c.text.Text("status.camera_conflict",
-                                                  "Camera follow is off: another plugin owns the post-LateUpdate hook")));
-    else if (s.enabled && s.camera && c.camera_unavailable.load())
+    if (s.enabled && s.camera && c.camera_unavailable.load())
         ui->text(ui->user, StringView(c.text.Text("status.camera_unavailable",
                                                   "Camera follow is unavailable on this build")));
 }
@@ -836,7 +826,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->transforms = Query<CabbirdUnityTransformServiceV1>(host, CABBIRD_UNITY_TRANSFORM_SERVICE_V1_ID);
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
-        c->hooks = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
+        c->hooks = cabbird::sdk::HookProvider(host).Service();
         c->input = Query<CabbirdInputServiceV1>(host, CABBIRD_INPUT_SERVICE_V1_ID);
         if (!c->ui || !c->ui->text || !c->ui->checkbox || !c->ui->slider_float || !c->ui->button ||
             !c->ui->input_double || !c->il2cpp || !c->il2cpp->with_runtime || !c->windows ||
@@ -859,7 +849,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (c->transforms && (!c->transforms->resolve || !c->transforms->position)) c->transforms = nullptr;
         if (c->metadata && (!c->metadata->resolve_method || !c->metadata->resolve_instance_field))
             c->metadata = nullptr;
-        if (c->hooks && (!c->hooks->create || !c->hooks->release || !c->hooks->begin_callback ||
+        if (c->hooks && (!c->hooks->create_v2 || !c->hooks->enable || !c->hooks->release || !c->hooks->begin_callback ||
                          !c->hooks->end_callback))
             c->hooks = nullptr;
         if (c->input && (!c->input->register_hotkey || !c->input->release_hotkey ||

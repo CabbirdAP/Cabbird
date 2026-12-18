@@ -1,36 +1,13 @@
 #pragma once
 
 #include "cabbird/repository_index.hpp"
-
-#include <cstdint>
-#include <filesystem>
-#include <string>
+#include <abc/update_transaction.hpp>
+#include <utility>
 
 namespace cabbird {
 
-enum class UpdateTransactionError : std::uint8_t {
-    None,
-    InvalidArtifact,
-    Withdrawn,
-    SignatureRejected,
-    SizeMismatch,
-    HashMismatch,
-    BundleRejected,
-    ManifestRejected,
-    ContentRejected,
-    StagingFailure,
-    CommitFailure,
-    RollbackUnavailable,
-    RecoveryFailure,
-};
-
-struct UpdateTransactionResult {
-    UpdateTransactionError error{UpdateTransactionError::None};
-    std::string message;
-    std::filesystem::path active_path;
-    std::filesystem::path rollback_path;
-    [[nodiscard]] bool Ok() const noexcept { return error == UpdateTransactionError::None; }
-};
+using abc::UpdateTransactionError;
+using abc::UpdateTransactionResult;
 
 struct UpdateTransactionOptions {
     std::filesystem::path runtime_root;
@@ -42,18 +19,30 @@ struct UpdateTransactionOptions {
 
 class RepositoryUpdateTransaction final {
 public:
-    RepositoryUpdateTransaction(
-        UpdateTransactionOptions options, const RepositoryTrustStore& trust);
+    RepositoryUpdateTransaction(UpdateTransactionOptions options, const RepositoryTrustStore& trust)
+        : shared_(Configure(std::move(options)), trust) {}
 
-    [[nodiscard]] UpdateTransactionResult RecoverInterrupted();
+    [[nodiscard]] UpdateTransactionResult RecoverInterrupted() { return shared_.RecoverInterrupted(); }
     [[nodiscard]] UpdateTransactionResult InstallPlugin(
-        const RepositoryArtifact& artifact,
-        const std::filesystem::path& downloaded_bundle);
-    [[nodiscard]] UpdateTransactionResult RollbackPlugin(std::string_view plugin_id);
+        const RepositoryArtifact& artifact, const std::filesystem::path& bundle) {
+        return shared_.InstallPlugin(artifact, bundle);
+    }
+    [[nodiscard]] UpdateTransactionResult RollbackPlugin(std::string_view id) {
+        return shared_.RollbackPlugin(id);
+    }
 
 private:
-    UpdateTransactionOptions options_;
-    const RepositoryTrustStore& trust_;
+    static abc::UpdateTransactionOptions Configure(UpdateTransactionOptions options) {
+        abc::UpdateTransactionOptions result;
+        result.runtime_root = std::move(options.runtime_root);
+        result.plugin_directory = std::move(options.plugin_directory);
+        result.staging_directory = std::move(options.staging_directory);
+        result.rollback_directory = std::move(options.rollback_directory);
+        result.journal_file = std::move(options.journal_file);
+        return result;
+    }
+
+    abc::RepositoryUpdateTransaction shared_;
 };
 
 }  // namespace cabbird

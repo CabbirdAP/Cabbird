@@ -1,3 +1,4 @@
+// AUTO-GENERATED from ABCFramework/sdk/templates/; edit the template instead.
 #pragma once
 #include "cabbird/sdk/base.h"
 #include <stdbool.h>
@@ -19,6 +20,9 @@ struct Il2CppImage;
 struct Il2CppType;
 struct FieldInfo;
 struct MethodInfo;
+struct Il2CppThread;
+struct PropertyInfo;
+struct EventInfo;
 }
 typedef cabbird::il2cpp::Il2CppObject CabbirdIl2CppObjectV1;
 typedef cabbird::il2cpp::Il2CppClass CabbirdIl2CppClassV1;

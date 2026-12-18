@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/cpp.hpp.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "cabbird/sdk/cabbird_sdk.h"
 #include <cstddef>

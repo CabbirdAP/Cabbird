@@ -1,4 +1,5 @@
 #pragma once
+#include <abc/unity/method_image_filter.hpp>
 
 #include <array>
 #include <chrono>
@@ -59,8 +60,7 @@ struct HostDumpStats {
 //
 // `text` is a borrowed, non-NUL-terminated view; `size` is its length in bytes.  A null
 // pointer or a zero size yields an empty vector, which the dumper reads as "every image".
-[[nodiscard]] std::vector<std::string> SplitMethodImageFilter(const char* text,
-                                                             std::uint32_t size);
+using abc::unity::SplitMethodImageFilter;
 
 }  // namespace cabbird
 

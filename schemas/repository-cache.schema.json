@@ -1,4 +1,5 @@
 {
+  "$comment": "AUTO-GENERATED from shared schemas/templates/repository-cache.schema.json.in - DO NOT EDIT DIRECTLY",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://cabbird.dev/schemas/repository-cache.schema.json",
   "title": "Cabbird Repository Cache State v1",

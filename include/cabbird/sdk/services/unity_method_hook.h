@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/unity_method_hook.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "cabbird/sdk/services/unity_metadata.h"
 #include "cabbird/sdk/services/il2cpp.h"
@@ -50,6 +51,56 @@ typedef struct CabbirdUnityMethodHookServiceV1 {
     CabbirdStatusV1 (CABBIRD_CALL *with_runtime)(void*, CabbirdGenerationHandleV1 callback_lease,
         CabbirdIl2CppCallbackV2, void* callback_user);
 } CabbirdUnityMethodHookServiceV1;
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID      CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID
+#define CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION 2u
+
+typedef struct CabbirdUnityMethodHookSpecV2 {
+    uint32_t struct_size;
+    uint32_t flags;        /* CabbirdHookFlagsV2 (default: disabled on creation!) */
+    int32_t  priority;     /* CabbirdHookPriorityV2, clamped to [-1000, 1000] */
+    uint32_t reserved;
+    CabbirdUnityMethodRequestV1 method;
+    void* detour;
+    CabbirdStringViewV1 label;
+    CabbirdStringViewV1 abi_evidence;
+} CabbirdUnityMethodHookSpecV2;
+
+typedef struct CabbirdUnityMethodHookInfoV2 {
+    uint32_t struct_size;
+    uint32_t flags;        /* CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED bitmask */
+    uint32_t chain_index;
+    uint32_t enabled;
+    uintptr_t resolved_target; /* AOT: canonical entry; Interpreted: MethodInfo* */
+    uintptr_t original;        /* Immutable host next_stub callable pointer */
+    CabbirdGenerationHandleV1 handle;
+} CabbirdUnityMethodHookInfoV2;
+
+typedef struct CabbirdUnityMethodHookServiceV2 {
+    /* V1 binary-compatible prefix */
+    uint32_t struct_size;
+    uint32_t service_version; /* 2u */
+    void* user;
+    CabbirdStatusV1 (CABBIRD_CALL *create)(void*, const CabbirdUnityMethodHookRequestV1*, CabbirdUnityMethodHookInfoV1*);
+    CabbirdStatusV1 (CABBIRD_CALL *refresh)(void*, CabbirdGenerationHandleV1);
+    CabbirdStatusV1 (CABBIRD_CALL *release)(void*, CabbirdGenerationHandleV1);
+    CabbirdStatusV1 (CABBIRD_CALL *begin_callback)(void*, CabbirdGenerationHandleV1, CabbirdGenerationHandleV1*);
+    CabbirdStatusV1 (CABBIRD_CALL *end_callback)(void*, CabbirdGenerationHandleV1);
+    CabbirdStatusV1 (CABBIRD_CALL *with_runtime)(void*, CabbirdGenerationHandleV1 callback_lease,
+        CabbirdIl2CppCallbackV2, void* callback_user);
+
+    /* V2 additions */
+    CabbirdStatusV1 (CABBIRD_CALL *create_v2)(void*, const CabbirdUnityMethodHookSpecV2*, CabbirdUnityMethodHookInfoV2*);
+    CabbirdStatusV1 (CABBIRD_CALL *enable)(void*, CabbirdGenerationHandleV1);
+    CabbirdStatusV1 (CABBIRD_CALL *disable)(void*, CabbirdGenerationHandleV1);
+} CabbirdUnityMethodHookServiceV2;
+
 #ifdef __cplusplus
 }
 #endif

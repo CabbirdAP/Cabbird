@@ -1,43 +1,32 @@
 #pragma once
 
-#include "cabbird/sdk/cabbird_sdk.h"
+#include <abc/host_ui_service.hpp>
+#include <abc/embedded_ui.hpp>
 #include "cabbird/platform_settings.hpp"
 
-#include <optional>
-#include <string>
-
 namespace cabbird {
-
-// Process-lifetime function table; calls are valid only while the current thread owns
-// an active ImGui frame and the UI service is published by the renderer.
-[[nodiscard]] const CabbirdUiServiceV1* HostUiServiceTable() noexcept;
-
-// Host-managed windows consume a pending collapse request together at the start
-// of a frame. ESP foreground drawing remains independent from this menu state.
-void SetHostUiMenusCollapsed(bool collapsed) noexcept;
-[[nodiscard]] bool HostUiMenusCollapsed() noexcept;
-// The startup notice suppresses plugin drawing and rejects collapse/hide requests
-// until the current session accepts it. Entering the gate reveals the UI.
-void SetHostUiPluginDrawSuppressed(bool suppressed) noexcept;
-[[nodiscard]] bool HostUiPluginDrawSuppressed() noexcept;
-// Independent from menu collapse: hide host/plugin windows and ordinary overlays.
-// Persistent overlays remain visible; saved window and menu states are unchanged.
-void SetHostUiAllHidden(bool hidden) noexcept;
-[[nodiscard]] bool HostUiAllHidden() noexcept;
-void RequestHostUiManagementExpansion() noexcept;
-[[nodiscard]] bool ConsumeHostUiManagementExpansionRequest() noexcept;
-[[nodiscard]] bool HostUiMenusCaptureMouse() noexcept;
-void SetHostUiInputCapturePolicy(PlatformInputCapturePolicy policy) noexcept;
-void SetHostUiDeveloperMode(bool enabled) noexcept;
-[[nodiscard]] bool HostUiDeveloperModeEnabled() noexcept;
-// UI link clicks are collected during Render and consumed by the Platform UI
-// after the frame, where the Lifecycle dispatcher owns the browser launch.
-[[nodiscard]] std::optional<std::string> ConsumeHostUiExternalUrlRequest() noexcept;
-// These resolve the top-level host window even when called from a child.
-// They are valid only while an active ImGui frame owns a current window.
-[[nodiscard]] bool HostUiCurrentWindowLocked() noexcept;
-void SetHostUiCurrentWindowLocked(bool locked) noexcept;
-void PrepareHostUiFrame() noexcept;
-[[nodiscard]] bool UpdateHostUiWindowState() noexcept;
-
+using abc::HostUiServiceTable;
+using abc::SetHostUiMenusCollapsed;
+using abc::HostUiMenusCollapsed;
+using abc::SetHostUiAllHidden;
+using abc::HostUiAllHidden;
+using abc::RequestHostUiManagementExpansion;
+using abc::ConsumeHostUiManagementExpansionRequest;
+using abc::HostUiMenusCaptureMouse;
+using abc::SetHostUiInputCapturePolicy;
+using abc::SetHostUiDeveloperMode;
+using abc::HostUiDeveloperModeEnabled;
+using abc::SetHostUiPluginDrawSuppressed;
+using abc::HostUiPluginDrawSuppressed;
+using abc::ConsumeHostUiExternalUrlRequest;
+using abc::HostUiCurrentWindowLocked;
+using abc::SetHostUiCurrentWindowLocked;
+using abc::PrepareHostUiFrame;
+using abc::UpdateHostUiWindowState;
 }  // namespace cabbird
+
+namespace cabbird::embedded {
+[[nodiscard]] inline const CabbirdUiServiceV1* EmbeddedUiServiceTable() noexcept {
+    return abc::EmbeddedUiServiceTable();
+}
+}  // namespace cabbird::embedded

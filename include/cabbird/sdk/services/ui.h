@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/ui.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "cabbird/sdk/base.h"
 
@@ -74,6 +75,25 @@ typedef enum CabbirdUiFrameStateV1 {
     CABBIRD_UI_FRAME_V1_WANT_CAPTURE_KEYBOARD = 1u << 4u,
     CABBIRD_UI_FRAME_V1_WANT_TEXT_INPUT = 1u << 5u
 } CabbirdUiFrameStateV1;
+
+#if 0
+// Current child/table content area and scaled widget geometry, valid during on_draw.
+typedef struct CabbirdUiLayoutMetricsV1 {
+    uint32_t struct_size;
+    uint32_t reserved;
+    float available_width;
+    float available_height;
+    float cursor_x;
+    float font_size;
+    float frame_height;
+    float item_spacing_x;
+    float item_spacing_y;
+    float frame_padding_x;
+    float cell_padding_x;
+    float cell_padding_y;
+    float tab_bar_trailing_height;
+} CabbirdUiLayoutMetricsV1;
+#endif
 
 typedef enum CabbirdUiTextInputFlagsV1 {
     CABBIRD_UI_TEXT_INPUT_V1_NONE = 0,
@@ -283,7 +303,7 @@ typedef struct CabbirdUiServiceV1 {
     int (CABBIRD_CALL *overlay_glass_ring_sector)(
         void* user, float center_x, float center_y, float inner_radius, float outer_radius,
         float angle_start, float angle_end, const CabbirdUiGlassStyleV1* style);
-    // Appends a batch below host plugin windows. Valid only during on_draw.
+    // Appends a batch below host plugin windows. Valid during plugin rendering callbacks.
     int (CABBIRD_CALL *draw_screen_primitives)(
         void* user, const CabbirdUiScreenPrimitiveV1* primitives,
         size_t count);
@@ -294,10 +314,25 @@ typedef struct CabbirdUiServiceV1 {
     int (CABBIRD_CALL *button_selected)(
         void* user, CabbirdStringViewV1 label, float width, float height,
         int selected, int enabled);
-    /* Optional dropdown selection control. Item strings and the array are borrowed only for this call. */
+#if 0
+    // Optional append-only. Returns zero for an undersized output structure.
+    int (CABBIRD_CALL *get_layout_metrics)(void* user, CabbirdUiLayoutMetricsV1* metrics);
+    // Text on the same background layer as draw_screen_primitives, below plugin windows.
+    void (CABBIRD_CALL *draw_screen_text)(
+        void* user, float x, float y, CabbirdStringViewV1 text,
+        uint32_t color_rgba, float font_size);
+#endif
+#if 0
+    // Optional on_draw opt-in for a non-interactive item (e.g. a texture).
+    // Claims its rectangle without drawing or advancing layout. The caller
+    // supplies a stable ID unique in the current window. Returns 1 on press.
+    int (CABBIRD_CALL *button_over_last_item)(void* user, CabbirdStringViewV1 id);
+#endif
+#if 1
     int (CABBIRD_CALL *combo)(
-        void* user, CabbirdStringViewV1 label, const CabbirdStringViewV1* items,
-        size_t item_count, size_t* selected_index);
+        void* user, CabbirdStringViewV1 label,
+        const CabbirdStringViewV1* items, size_t item_count, size_t* selected_index);
+#endif
 } CabbirdUiServiceV1;
 
 #ifdef __cplusplus

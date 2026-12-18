@@ -1,3 +1,4 @@
+#include "cabbird/hook_manager.hpp"
 #pragma once
 
 #include "cabbird/adapter_service_registry.hpp"
@@ -30,6 +31,7 @@ class PluginManager;
 // name, and the factory's return type is a `std::unique_ptr`, which the standard library
 // supports for incomplete types at the point of declaration.
 class DispatchTickHook;
+
 
 // Demand-driven sampling intervals in game ticks; 1 samples every active tick.
 // Entity cadence controls set/class/label bookkeeping. The camera, direct positions
@@ -75,7 +77,8 @@ public:
      */
     UnityAdapter(std::filesystem::path frame_clock_profile,
                  std::shared_ptr<PluginManager> plugins,
-                 UnitySnapshotSamplingOptions snapshot_sampling = {});
+                 UnitySnapshotSamplingOptions snapshot_sampling = {},
+                 std::shared_ptr<HookManager> hooks = {});
     ~UnityAdapter();
 
     UnityAdapter(const UnityAdapter&) = delete;

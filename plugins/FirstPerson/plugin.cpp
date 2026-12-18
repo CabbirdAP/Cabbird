@@ -2,6 +2,7 @@
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/unity_method_hook.h"
+#include "cabbird/sdk/hook.hpp"
 
 namespace {
 using namespace cabbird::plugins;
@@ -53,11 +54,11 @@ struct Context {
     const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdUnityPlayerServiceV1* player{};
     const CabbirdUnityTransformServiceV1* transforms{};
-    const CabbirdUnityMethodHookServiceV1* hooks{};
+    const CabbirdUnityMethodHookServiceV2* hooks{};
     CabbirdGenerationHandleV1 window{}, cleanup{};
-    CabbirdUnityMethodHookInfoV1 hook{sizeof(hook)};
-    CabbirdUnityMethodHookInfoV1 fade_hook{sizeof(fade_hook)};
-    const Method *push_state{}, *apply_fade{};
+    cabbird::sdk::UnityMethodHook<void(Object*,void*,const Method*)> hook;
+    cabbird::sdk::UnityMethodHook<std::int32_t(Object*,float,std::int32_t,const Method*)> fade_hook;
+    bool hook_attempted{}, fade_attempted{};
     std::mutex settings_mutex;
     Settings settings, game_settings;
     std::atomic_bool enabled{true}, running{false};
@@ -70,7 +71,7 @@ struct Context {
     std::uint64_t logged_head_revision{};
     native::Cache cache;
     firstperson::CameraRuntime camera;
-    Clock::time_point next_hook_attempt{}, next_fade_attempt{}, idle_since{};
+    Clock::time_point idle_since{};
     std::uint64_t applied_frames{}, observed_frames{}; // Game domain only.
     std::uint32_t idle_frames{};
     std::atomic_uint64_t camera_callbacks{}, game_callbacks{}, identity_mismatches{};
@@ -80,8 +81,8 @@ struct Context {
     std::string camera_details;
 };
 std::atomic<Context*> active{};
-std::uintptr_t original{}; // Published by the host before it enables the detour.
-std::uintptr_t original_fade{};
+std::atomic<PushCameraState> original{};
+std::atomic<ApplyFade> original_fade{};
 
 void LogOnce(Context& c, std::atomic_bool& logged, std::string_view key, std::string_view english) noexcept {
     if (logged.exchange(true) || !c.core || !c.core->log) return;
@@ -153,29 +154,25 @@ CabbirdStatusV1 CABBIRD_CALL ApplyAfterCameraState(void* raw, const CabbirdIl2Cp
 }
 void CABBIRD_CALL AfterCameraState(Object* brain, void* camera_state, const Method* method) noexcept {
     try {
-        const auto passthrough = reinterpret_cast<PushCameraState>(original);
+        const auto passthrough = original.load(std::memory_order_acquire);
         auto* c = active.load(std::memory_order_acquire);
         if (!c) { if (passthrough) passthrough(brain, camera_state, method); return; }
-        CabbirdGenerationHandleV1 lease{};
-        if (!Succeeded(c->hooks->begin_callback(c->hooks->user, c->hook.handle, &lease))) {
+        auto lease = c->hook.EnterCallback();
+        if (!lease) {
             if (passthrough) passthrough(brain, camera_state, method);
             return;
         }
-        struct End {
-            Context& c; CabbirdGenerationHandleV1 lease;
-            ~End() { static_cast<void>(c.hooks->end_callback(c.hooks->user, lease)); }
-        } end{*c, lease};
         try {
             c->camera_callbacks.fetch_add(1, std::memory_order_relaxed);
             // Let Cinemachine write its natural transform and lens first.
             if (passthrough) passthrough(brain, camera_state, method);
             if (!c->running.load() || !c->enabled.load() || c->issue.load() == Issue::Hook) return;
-            if ((c->hook.flags & CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED) && method != c->push_state) {
+            if (!c->hook.MatchesMethod(method)) {
                 c->identity_mismatches.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
             CameraWork work{*c, brain};
-            const auto status = c->hooks->with_runtime(c->hooks->user, lease, ApplyAfterCameraState, &work);
+            const auto status = c->hook.WithRuntime(lease, ApplyAfterCameraState, &work);
             c->runtime_status.store(status.code);
             if (!Succeeded(status)) c->issue.store(Issue::Runtime);
         } catch (...) { c->issue.store(Issue::Runtime); }
@@ -205,22 +202,18 @@ CabbirdStatusV1 CABBIRD_CALL FilterModelFade(void* raw, const CabbirdIl2CppApiV2
 }
 std::int32_t CABBIRD_CALL BeforeModelFade(Object* owner, float value, std::int32_t layer, const Method* method) noexcept {
     try {
-        const auto passthrough = reinterpret_cast<ApplyFade>(original_fade);
+        const auto passthrough = original_fade.load(std::memory_order_acquire);
         auto* c = active.load(std::memory_order_acquire);
         if (!c) return passthrough ? passthrough(owner, value, layer, method) : 0;
-        CabbirdGenerationHandleV1 lease{};
-        if (!Succeeded(c->hooks->begin_callback(c->hooks->user, c->fade_hook.handle, &lease))) {
+        auto lease = c->fade_hook.EnterCallback();
+        if (!lease) {
             return passthrough ? passthrough(owner, value, layer, method) : 0;
         }
-        struct End {
-            Context& c; CabbirdGenerationHandleV1 lease;
-            ~End() { static_cast<void>(c.hooks->end_callback(c.hooks->user, lease)); }
-        } end{*c, lease};
         try {
             if (c->running.load() && c->enabled.load() && !c->visibility_unavailable.load() &&
-                (!(c->fade_hook.flags & CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED) || method == c->apply_fade)) {
+                c->fade_hook.MatchesMethod(method)) {
                 FadeWork work{*c, owner, layer, value};
-                if (Succeeded(c->hooks->with_runtime(c->hooks->user, lease, FilterModelFade, &work))) value = work.value;
+                if (Succeeded(c->fade_hook.WithRuntime(lease, FilterModelFade, &work))) value = work.value;
             }
         } catch (...) {}
         return passthrough ? passthrough(owner, value, layer, method) : 0;
@@ -228,55 +221,53 @@ std::int32_t CABBIRD_CALL BeforeModelFade(Object* owner, float value, std::int32
 }
 
 CabbirdStatusV1 ReleaseHook(Context& c) {
-    if (c.fade_hook.handle.id) {
-        const auto status = c.hooks->release(c.hooks->user, c.fade_hook.handle);
+    if (c.fade_hook.IsCreated()) {
+        const auto status = c.fade_hook.Release();
         if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
-        c.fade_hook = {sizeof(c.fade_hook)};
     }
-    if (c.hook.handle.id) {
-        const auto status = c.hooks->release(c.hooks->user, c.hook.handle);
+    if (c.hook.IsCreated()) {
+        const auto status = c.hook.Release();
         if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
-        c.hook = {sizeof(c.hook)};
     }
     active.store(nullptr, std::memory_order_release);
-    c.next_hook_attempt = c.next_fade_attempt = c.idle_since = {};
+    c.hook_attempted = c.fade_attempted = false;
+    c.idle_since = {};
     c.idle_frames = 0;
     c.visibility_unavailable.store(false);
     return Ok();
 }
-bool InstallHook(Context& c, Runtime& r) {
-    if (c.hook.handle.id) {
-        const bool available = Succeeded(c.hooks->refresh(c.hooks->user, c.hook.handle));
+bool InstallHook(Context& c) {
+    if (c.hook.IsCreated()) {
+        const bool available = Succeeded(c.hook.Refresh());
         c.issue.store(available ? Issue::None : Issue::Hook);
         return available;
     }
-    const auto now = Clock::now();
-    if (now < c.next_hook_attempt) return false;
-    // An owner can release a conflicting hook while this plugin remains
-    // enabled. Retry that known failure without requiring a setting change.
-    c.next_hook_attempt = now + std::chrono::seconds(1);
+    if (c.hook_attempted) return false;
     // Verified in the shipped CN dump and GameAssembly: CameraManager's late
     // update calls Brain.ManualUpdate -> ProcessActiveCamera -> this final write.
     // The general SRP notification only observes the UI camera on this game.
-    c.push_state = r.Method("Cinemachine.CinemachineBrain", "PushStateToUnityCamera", "System.Void",
-        {"Cinemachine.CameraState&"});
     const CabbirdStringViewV1 parameters[]{StringView("Cinemachine.CameraState&")};
-    CabbirdUnityMethodHookRequestV1 request{sizeof(request)};
+    CabbirdUnityMethodHookSpecV2 request{sizeof(request)};
     request.method = {sizeof(request.method), CABBIRD_UNITY_METHOD_V1_INSTANCE, StringView("GameAssembly.dll"),
         StringView("Cinemachine.CinemachineBrain"), StringView("PushStateToUnityCamera"), StringView("System.Void"),
         parameters, std::size(parameters)};
     request.detour = reinterpret_cast<void*>(AfterCameraState);
-    request.passthrough = &original;
     request.label = StringView("cabbird.first-person.camera-state");
-    active.store(&c, std::memory_order_release);
-    const auto status = c.hooks->create(c.hooks->user, &request, &c.hook);
+    c.hook_attempted = true;
+    auto status = c.hook.Reset(c.hooks,request);
+    if (Succeeded(status)) {
+        original.store(c.hook.OriginalDisposeSafe(),std::memory_order_release);
+        active.store(&c,std::memory_order_release);
+        status = c.hook.Enable();
+    }
     if (!Succeeded(status)) {
         active.store(nullptr, std::memory_order_release);
         c.issue.store(Issue::Hook);
         if (status.message.data && status.message.size) {
             const std::string detail(status.message.data, status.message.size);
             LogDetail(c, c.hook_logged, detail.c_str());
-        } else LogOnce(c, c.hook_logged, "log.hook", "First Person: native camera state hook is unavailable or already owned");
+        } else LogOnce(c, c.hook_logged, "log.hook", "First Person: native camera state hook is unavailable");
+        static_cast<void>(c.hook.Release());
     } else c.issue.store(Issue::None);
     return Succeeded(status);
 }
@@ -286,38 +277,42 @@ void InstallVisibilityHook(Context& c, Runtime& r) {
         c.visibility_unavailable.store(false);
         return;
     }
-    if (c.fade_hook.handle.id) {
-        c.visibility_unavailable.store(!Succeeded(c.hooks->refresh(c.hooks->user, c.fade_hook.handle)));
+    if (c.fade_hook.IsCreated()) {
+        c.visibility_unavailable.store(!Succeeded(c.fade_hook.Refresh()));
         return;
     }
-    const auto now = Clock::now();
-    if (now < c.next_fade_attempt) return;
-    c.next_fade_attempt = now + std::chrono::seconds(1);
+    if (c.fade_attempted) return;
     c.visibility_unavailable.store(true);
     try {
         // CameraColliderMain's request path does not cover the final render
         // layer state. Intercept the setter on the controlled agent itself.
         constexpr const char* type = "Lens.Framework.Avatar.RenderBevAgent";
-        c.apply_fade = r.Method(type, "ApplyFade", "Lens.Gameplay.Managers.ESetterStatus", {"System.Single", "Lens.Gameplay.Managers.ERenderLayer"});
-        const auto* result_type = r.Api().v1.il2cpp_method_get_return_type(c.apply_fade);
+        const auto* method = r.Method(type, "ApplyFade", "Lens.Gameplay.Managers.ESetterStatus", {"System.Single", "Lens.Gameplay.Managers.ERenderLayer"});
+        const auto* result_type = r.Api().v1.il2cpp_method_get_return_type(method);
         std::uint32_t alignment{};
         native::Require(r.Matches(result_type, "@enum32") &&
             r.Api().il2cpp_class_value_size(r.Api().il2cpp_class_from_type(result_type), &alignment) == sizeof(std::int32_t),
             "Fade setter result requires a 32-bit enum");
         const CabbirdStringViewV1 parameters[]{StringView("System.Single"), StringView("Lens.Gameplay.Managers.ERenderLayer")};
-        CabbirdUnityMethodHookRequestV1 request{sizeof(request)};
+        CabbirdUnityMethodHookSpecV2 request{sizeof(request)};
         request.method = {sizeof(request.method), CABBIRD_UNITY_METHOD_V1_INSTANCE, StringView("GameAssembly.dll"),
             StringView(type), StringView("ApplyFade"), StringView("Lens.Gameplay.Managers.ESetterStatus"), parameters, std::size(parameters)};
         request.detour = reinterpret_cast<void*>(BeforeModelFade);
-        request.passthrough = &original_fade;
         request.label = StringView("cabbird.first-person.model-visibility");
-        const auto status = c.hooks->create(c.hooks->user, &request, &c.fade_hook);
+        c.fade_attempted = true;
+        auto status = c.fade_hook.Reset(c.hooks,request);
+        if (Succeeded(status)) {
+            original_fade.store(c.fade_hook.OriginalDisposeSafe(),std::memory_order_release);
+            status = c.fade_hook.Enable();
+        }
         c.visibility_unavailable.store(!Succeeded(status));
-        if (!Succeeded(status))
-            LogOnce(c, c.visibility_logged, "log.visibility_hook", "First Person: model visibility hook is unavailable or already owned");
+        if (!Succeeded(status)) {
+            LogOnce(c, c.visibility_logged, "log.visibility_hook", "First Person: model visibility hook is unavailable");
+            static_cast<void>(c.fade_hook.Release());
+        }
     } catch (const std::exception& error) { LogDetail(c, c.visibility_logged, error.what()); }
     catch (...) {
-        LogOnce(c, c.visibility_logged, "log.visibility_hook", "First Person: model visibility hook is unavailable or already owned");
+        LogOnce(c, c.visibility_logged, "log.visibility_hook", "First Person: model visibility hook is unavailable");
     }
 }
 
@@ -337,7 +332,7 @@ CabbirdStatusV1 CABBIRD_CALL Frame(void* raw, const CabbirdIl2CppApiV2* api) noe
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
             }
         }
-        if (!InstallHook(c, r)) { c.camera.Restore(r); c.idle_since = {}; return Ok(); }
+        if (!InstallHook(c)) { c.camera.Restore(r); c.idle_since = {}; return Ok(); }
         InstallVisibilityHook(c, r);
         const auto now = Clock::now();
         if (!PlayerValid(ReadPlayer(c.player)) || c.applied_frames != c.observed_frames || c.idle_since == Clock::time_point{}) {
@@ -479,13 +474,13 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->il2cpp = runtime && runtime->struct_size >= sizeof(*runtime.get()) ? runtime.get() : nullptr;
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         c->transforms = Query<CabbirdUnityTransformServiceV1>(host, CABBIRD_UNITY_TRANSFORM_SERVICE_V1_ID);
-        c->hooks = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
+        c->hooks = cabbird::sdk::Host(host).Query<CabbirdUnityMethodHookServiceV2>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID,2).get();
         if (!c->ui || !c->ui->checkbox || !c->ui->slider_float || !c->ui->button || !c->ui->text ||
             !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
             !c->windows->begin || !c->windows->end || !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
             !c->lifecycle->unregister_stop_cleanup || !c->il2cpp || !c->il2cpp->with_runtime_v2 ||
             !c->player || !c->player->snapshot || !c->transforms || !c->transforms->resolve ||
-            !c->hooks || !c->hooks->create || !c->hooks->refresh || !c->hooks->release ||
+            !c->hooks || c->hooks->struct_size < sizeof(*c->hooks) || !c->hooks->create_v2 || !c->hooks->enable || !c->hooks->refresh || !c->hooks->release ||
             !c->hooks->begin_callback || !c->hooks->end_callback || !c->hooks->with_runtime)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         auto status = c->config.Bind(host, "first-person-settings", Schema());

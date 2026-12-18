@@ -1,32 +1,46 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/localization.hpp.in - DO NOT EDIT DIRECTLY */
 #pragma once
+// C++ convenience layer over the `cabbird.localization` service
+// (docs/api-reference/lifecycle-and-core.md#cabbirdlocalization). It is not part of the
+// C ABI: it only wraps the service table so a plugin can ask for text by catalog key.
+//
+// A localized string is a (key, English fallback, arguments) triple. The host resolves
+// `key` from the catalog the plugin ships next to its manifest
+// (`locales/<locale>.json`, see docs/developer-guide/plugin-development.md), and only
+// uses that message when its `{0}..{7}` placeholders are exactly the ones the fallback
+// declares; every other case yields the English fallback. The active language is fixed
+// for the lifetime of the process, so text may be resolved where it is produced.
 
 #include "cabbird/sdk/cpp.hpp"
 
 #include <array>
+#include <cstddef>
 #include <span>
 #include <string>
 #include <string_view>
 
 namespace cabbird::sdk {
 
-// Plugin-side convenience wrapper. The host owns the table and loads the
-// plugin's locales/<locale>.json; no catalog or host implementation is linked.
 class Localizer final {
 public:
     Localizer() noexcept = default;
 
     explicit Localizer(const CabbirdHostApiV1* host) noexcept {
         const auto queried = Host(host).Query<CabbirdLocalizationServiceV1>(
-            CABBIRD_LOCALIZATION_SERVICE_V1_ID, CABBIRD_LOCALIZATION_SERVICE_V1_VERSION);
+            CABBIRD_LOCALIZATION_SERVICE_V1_ID,
+            CABBIRD_LOCALIZATION_SERVICE_V1_VERSION);
         const auto* service = queried.get();
-        constexpr std::size_t required_size = offsetof(CabbirdLocalizationServiceV1, translate) +
+        constexpr std::size_t kTranslateSize =
+            offsetof(CabbirdLocalizationServiceV1, translate) +
             sizeof(decltype(CabbirdLocalizationServiceV1::translate));
-        if (service != nullptr && service->struct_size >= required_size &&
-            service->translate != nullptr) service_ = service;
+        if (service != nullptr && service->struct_size >= kTranslateSize &&
+            service->translate != nullptr) {
+            service_ = service;
+        }
     }
 
     [[nodiscard]] std::string Text(
-        std::string_view key, std::string_view english_fallback) const {
+        const std::string_view key, const std::string_view english_fallback) const {
         return Format(key, english_fallback, {});
     }
 
@@ -34,16 +48,14 @@ public:
         std::array<char, kInlineBytes> buffer{};
         std::size_t size = buffer.size();
         if (service_ != nullptr && service_->locale != nullptr &&
-            Succeeded(service_->locale(service_->user, buffer.data(), &size)) &&
-            size > 1U && size <= buffer.size() && buffer[size - 1U] == '\0') {
-            return {buffer.data(), size - 1U};
-        }
+            service_->locale(service_->user, buffer.data(), &size).code == CABBIRD_STATUS_V1_OK &&
+            size > 1U && size <= buffer.size() && buffer[size - 1U] == '\0') return {buffer.data(), size - 1U};
         return "en-US";
     }
 
     [[nodiscard]] std::string Format(
-        std::string_view key, std::string_view english_fallback,
-        std::span<const std::string_view> arguments) const {
+        const std::string_view key, const std::string_view english_fallback,
+        const std::span<const std::string_view> arguments) const {
         if (service_ == nullptr || arguments.size() > kMaximumArguments) {
             return FormatFallback(english_fallback, arguments);
         }
@@ -51,61 +63,92 @@ public:
         for (std::size_t index = 0; index < arguments.size(); ++index) {
             views[index] = StringView(arguments[index]);
         }
-        const auto translate = [&](char* destination, std::size_t* size) {
-            return service_->translate(service_->user, StringView(key),
-                StringView(english_fallback), views.data(), arguments.size(), destination, size);
-        };
-        std::array<char, kInlineBytes> buffer{};
-        std::size_t size = buffer.size();
-        const auto status = translate(buffer.data(), &size);
-        if (Succeeded(status) && size >= 1U && size <= buffer.size() &&
-            buffer[size - 1U] == '\0') return {buffer.data(), size - 1U};
-        if (status.code == CABBIRD_STATUS_V1_BUFFER_TOO_SMALL &&
-            size > buffer.size() && size <= kMaximumBytes) {
+        char buffer[kInlineBytes];
+        std::size_t size = sizeof(buffer);
+        CabbirdStatusV1 status = Translate(key, english_fallback, views, arguments.size(),
+                                           buffer, &size);
+        if (status.code == CABBIRD_STATUS_V1_BUFFER_TOO_SMALL && size > sizeof(buffer) &&
+            size <= kMaximumBytes) {
+            // The service reports the required byte count (NUL included) for the retry.
             std::string sized(size, '\0');
-            std::size_t required = sized.size();
-            if (Succeeded(translate(sized.data(), &required)) && required >= 1U &&
+            std::size_t required = size;
+            status = Translate(key, english_fallback, views, arguments.size(), sized.data(),
+                               &required);
+            if (status.code == CABBIRD_STATUS_V1_OK && required >= 1U &&
                 required <= sized.size() && sized[required - 1U] == '\0') {
-                sized.resize(required - 1U);
-                return sized;
+                return std::string(sized.data(), required - 1U);
             }
+            return FormatFallback(english_fallback, arguments);
+        }
+        if (status.code == CABBIRD_STATUS_V1_OK && size != 0 && size <= sizeof(buffer) && buffer[size - 1U] == '\0') {
+            return std::string(buffer, size - 1U);
         }
         return FormatFallback(english_fallback, arguments);
     }
 
-    // A translated widget title keeps its identity across text changes.
-    [[nodiscard]] std::string Label(std::string_view key, std::string_view english_fallback,
-                                    std::string_view stable_id) const {
-        std::string result = Text(key, english_fallback);
-        result.append("###").append(stable_id);
-        return result;
+    // Widget labels that can change while the UI is alive need a stable ImGui identity;
+    // the host compares the text before the `###` separator, so the id keeps the state.
+    [[nodiscard]] std::string Label(
+        const std::string_view key, const std::string_view english_fallback,
+        const std::string_view stable_id) const {
+        std::string label = Text(key, english_fallback);
+        label.append("###").append(stable_id);
+        return label;
     }
 
 private:
     static constexpr std::size_t kMaximumArguments = 8;
     static constexpr std::size_t kInlineBytes = 512;
+    // A catalog may not exceed one megabyte, so any longer message is a service fault and
+    // is served from the English fallback instead of a guessed allocation.
     static constexpr std::size_t kMaximumBytes = 64U * 1024U;
 
+    [[nodiscard]] CabbirdStatusV1 Translate(
+        const std::string_view key, const std::string_view english_fallback,
+        const std::array<CabbirdStringViewV1, kMaximumArguments>& views,
+        const std::size_t argument_count, char* const destination,
+        std::size_t* const inout_size) const noexcept {
+        return service_->translate(service_->user, StringView(key),
+                                   StringView(english_fallback), views.data(),
+                                   argument_count, destination, inout_size);
+    }
+
     [[nodiscard]] static std::string FormatFallback(
-        std::string_view pattern, std::span<const std::string_view> arguments) {
+        const std::string_view pattern,
+        const std::span<const std::string_view> arguments) {
         std::string result;
         result.reserve(pattern.size());
         for (std::size_t index = 0; index < pattern.size();) {
-            if (index + 1U < pattern.size() &&
-                ((pattern[index] == '{' && pattern[index + 1U] == '{') ||
-                 (pattern[index] == '}' && pattern[index + 1U] == '}'))) {
-                result.push_back(pattern[index]);
+            if (index + 1U < pattern.size() && pattern[index] == '{' &&
+                pattern[index + 1U] == '{') {
+                result.push_back('{');
                 index += 2U;
-            } else if (index + 2U < pattern.size() && pattern[index] == '{' &&
-                       pattern[index + 2U] == '}' && pattern[index + 1U] >= '0' &&
-                       pattern[index + 1U] <= '7') {
-                const auto argument = static_cast<std::size_t>(pattern[index + 1U] - '0');
-                if (argument < arguments.size()) result.append(arguments[argument]);
-                else result.append(pattern.substr(index, 3U));
-                index += 3U;
-            } else {
-                result.push_back(pattern[index++]);
+                continue;
             }
+            if (index + 1U < pattern.size() && pattern[index] == '}' &&
+                pattern[index + 1U] == '}') {
+                result.push_back('}');
+                index += 2U;
+                continue;
+            }
+            if (index + 2U < pattern.size() && pattern[index] == '{' &&
+                pattern[index + 2U] == '}' && pattern[index + 1U] >= '0' &&
+                pattern[index + 1U] <= '7') {
+                const std::size_t argument =
+                    static_cast<std::size_t>(pattern[index + 1U] - '0');
+                if (argument >= arguments.size()) {
+#if 1
+                    result.append(pattern.substr(index, 3U));
+#else
+                    return std::string(pattern);
+#endif
+                } else {
+                    result.append(arguments[argument]);
+                }
+                index += 3U;
+                continue;
+            }
+            result.push_back(pattern[index++]);
         }
         return result;
     }

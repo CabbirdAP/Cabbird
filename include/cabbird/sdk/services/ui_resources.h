@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/ui_resources.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 
 #include "cabbird/sdk/base.h"
@@ -8,6 +9,10 @@
 #define CABBIRD_FONT_SERVICE_V1_VERSION 1u
 #define CABBIRD_TEXTURE_SERVICE_V1_ID "cabbird.texture"
 #define CABBIRD_TEXTURE_SERVICE_V1_VERSION 1u
+#if 0
+#define CABBIRD_GPU_TEXTURE_SERVICE_V1_ID "cabbird.texture.gpu"
+#define CABBIRD_GPU_TEXTURE_SERVICE_V1_VERSION 1u
+#endif
 #define CABBIRD_INPUT_SERVICE_V1_ID "cabbird.input"
 #define CABBIRD_INPUT_SERVICE_V1_VERSION 1u
 
@@ -161,7 +166,11 @@ typedef enum CabbirdHotkeyFlagsV1 {
     // By default modifiers match exactly. This permits additional modifiers.
     CABBIRD_HOTKEY_V1_ALLOW_EXTRA_MODIFIERS = 1u << 0u,
     CABBIRD_HOTKEY_V1_ALLOW_WHILE_UI_CAPTURED = 1u << 1u,
-    CABBIRD_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED = 1u << 2u
+    CABBIRD_HOTKEY_V1_ONLY_WHILE_UI_CAPTURED = 1u << 2u,
+#if 0
+    // While the host UI is open, reserve matching key messages instead of forwarding them to the game.
+    CABBIRD_HOTKEY_V1_CONSUME_GAME_INPUT = 1u << 3u
+#endif
 } CabbirdHotkeyFlagsV1;
 
 typedef void (CABBIRD_CALL *CabbirdHotkeyCallbackV1)(
@@ -222,6 +231,41 @@ typedef struct CabbirdTextureServiceV1 {
         void* user, CabbirdGenerationHandleV1 handle, float x, float y, float width,
         float height, uint32_t tint_rgba);
 } CabbirdTextureServiceV1;
+
+#if 0
+// Imports a shader-readable D3D12 texture on the current graphics
+// adapter. No pixels cross the CPU and no GPU completion wait is performed.
+// The producer must order writes before sampling on the host graphics queue,
+// restoring the pixel-shader-readable state after every update. Cross-queue
+// synchronization is the producer's responsibility. The Host duplicates the borrowed NT handle
+// during this call, owns the imported texture until release, and retires GPU
+// descriptors behind the submission fence. The returned handle belongs to the
+// cabbird.texture domain: use that service's state/draw/release functions.
+typedef struct CabbirdGpuTextureServiceV1 {
+    uint32_t struct_size;
+    uint32_t service_version;
+    void* user;
+    CabbirdStatusV1 (CABBIRD_CALL *request_shared_d3d12)(
+        void* user, uint64_t shared_nt_handle, uint32_t width, uint32_t height, uint32_t flags,
+        CabbirdGenerationHandleV1* handle);
+    // Optional append-only. Worker only: read one scoped texture into tightly
+    // packed RGBA8. GPU copying is submitted by Render; waits and pixel copying
+    // occur on Worker. Cancellation follows the plugin scope. The destination
+    // must hold width * height * 4 bytes (maximum 2048 * 2048 * 4).
+    CabbirdStatusV1 (CABBIRD_CALL *read_rgba8)(
+        void* user, CabbirdGenerationHandleV1 handle, CabbirdMutableByteSpanV1 destination,
+        uint32_t* width, uint32_t* height);
+    uint32_t maximum_readback_width;
+    uint32_t maximum_readback_height;
+} CabbirdGpuTextureServiceV1;
+typedef enum CabbirdGpuTextureFlagsV1 {
+    CABBIRD_GPU_TEXTURE_V1_NONE = 0,
+    CABBIRD_GPU_TEXTURE_V1_FORCE_OPAQUE = 1u << 0u,
+    // Producer leaves this texture readable by both pixel and compute shaders.
+    CABBIRD_GPU_TEXTURE_V1_ALL_SHADER_STAGES = 1u << 1u
+} CabbirdGpuTextureFlagsV1;
+
+#endif
 
 typedef struct CabbirdInputServiceV1 {
     uint32_t struct_size;

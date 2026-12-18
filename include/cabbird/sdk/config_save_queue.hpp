@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/config_save_queue.hpp.in - DO NOT EDIT DIRECTLY */
 #pragma once
 
 #include "cabbird/sdk/cpp.hpp"
@@ -20,9 +21,11 @@ public:
         config_ = config;
         id_ = id;
         version_ = version;
+#if 1
         const auto core = sdk::Host(host).Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID);
         if (core && core->struct_size >= offsetof(CabbirdCoreServiceV1, log) + sizeof(core->log))
             core_ = core.get();
+#endif
         const auto scheduler = sdk::Host(host).Query<CabbirdSchedulerServiceV1>(
             CABBIRD_SCHEDULER_SERVICE_V1_ID, CABBIRD_SCHEDULER_SERVICE_V1_VERSION);
         if (scheduler && scheduler->struct_size >= sizeof(*scheduler.get()) && scheduler->schedule)
@@ -50,8 +53,10 @@ public:
         scheduled_ = false;
         config_ = nullptr;
         scheduler_ = nullptr;
+#if 1
         core_ = nullptr;
         write_failed_ = false;
+#endif
     }
 
 private:
@@ -85,10 +90,13 @@ private:
             status = config_->write_atomic(config_->user, sdk::StringView(id_), version_,
                 {reinterpret_cast<const std::uint8_t*>(document->data()), document->size()});
             if (sdk::Succeeded(status)) {
+#if 1
                 write_failed_ = false;
+#endif
                 return true;
             }
         } catch (...) {}
+#if 1
         if (!std::exchange(write_failed_, true) && core_ && core_->log) {
             try {
                 // Service/schema identifiers and ABI status codes are diagnostic data.
@@ -101,6 +109,7 @@ private:
                 core_->log(core_->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, sdk::StringView(message));
             } catch (...) {}
         }
+#endif
         std::scoped_lock lock(mutex_);
         if (!pending_) pending_ = std::move(document);
         if (debounce) ScheduleLocked(500);
@@ -118,14 +127,18 @@ private:
 
     const CabbirdConfigServiceV1* config_{};
     const CabbirdSchedulerServiceV1* scheduler_{};
+#if 1
     const CabbirdCoreServiceV1* core_{};
+#endif
     std::string id_;
     std::uint32_t version_{};
     std::mutex mutex_, io_mutex_;
     std::optional<std::string> pending_;
     Clock::time_point changed_at_{};
     bool scheduled_{};
+#if 1
     bool write_failed_{};
+#endif
 };
 
 } // namespace cabbird::sdk

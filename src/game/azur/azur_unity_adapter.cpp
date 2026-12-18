@@ -4,6 +4,7 @@
 
 #include "cabbird/unity_adapter.hpp"
 #include "cabbird/dispatch_tick_hook.hpp"
+#include "cabbird/hook_manager.hpp"
 #include "cabbird/unity_build_profile.hpp"
 #include "cabbird/azur_player_binding.hpp"
 #include "cabbird/unity_metadata.hpp"
@@ -90,12 +91,13 @@ std::atomic<std::uint64_t> g_adapter_generation_sequence{1};
 class UnityAdapterServices final : public std::enable_shared_from_this<UnityAdapterServices> {
 public:
     explicit UnityAdapterServices(std::weak_ptr<void> state, std::filesystem::path profile_path,
-                                  UnitySnapshotSamplingOptions sampling)
-        : state_lifetime_(std::move(state)), profile_path_(std::move(profile_path)), sampling_(sampling) {
+                                  UnitySnapshotSamplingOptions sampling, std::shared_ptr<HookManager> hooks)
+        : state_lifetime_(std::move(state)), profile_path_(std::move(profile_path)), sampling_(sampling), hooks_(std::move(hooks)) {
         sampling_.player_tick_interval = (std::max)(1U, sampling_.player_tick_interval);
         sampling_.entity_tick_interval = (std::max)(1U, sampling_.entity_tick_interval);
     }
     [[nodiscard]] const UnitySnapshotSamplingOptions& Sampling() const noexcept { return sampling_; }
+    const std::shared_ptr<HookManager>& Hooks() const noexcept { return hooks_; }
     ~UnityAdapterServices();
     UnityAdapterServices(const UnityAdapterServices&) = delete;
     UnityAdapterServices& operator=(const UnityAdapterServices&) = delete;
@@ -120,9 +122,8 @@ public:
     // Component state is allocated by the adapter owner and is destroyed with that owner.  The
     // internal components define their concrete state types; they do not
     // own process-lifetime singleton state.
-    template <typename T>
-    T& Component(UnityAdapterComponent component) {
-        static_assert(std::is_default_constructible_v<T>);
+    template <typename T, typename... Args>
+    T& Component(UnityAdapterComponent component, Args&&... args) {
         const auto index = static_cast<std::size_t>(component);
         // Entry points retain an admission lease until their last component access;
         // Stop drains those leases before resetting storage. Cache hits therefore
@@ -132,7 +133,7 @@ public:
         }
         std::scoped_lock lock(component_mutex_);
         auto& slot = components_[index];
-        if (!slot) slot = std::make_shared<T>();
+        if (!slot) slot = std::make_shared<T>(std::forward<Args>(args)...);
         component_views_[index].store(slot.get(), std::memory_order_release);
         return *static_cast<T*>(slot.get());
     }
@@ -154,6 +155,7 @@ private:
     std::filesystem::path profile_path_;
     UnityBuildProfile build_profile_;
     UnitySnapshotSamplingOptions sampling_;
+    std::shared_ptr<HookManager> hooks_;
     std::atomic<std::shared_ptr<ServiceEndpoint>> endpoint_;
     std::atomic<bool> started_{};
     std::atomic<std::uint64_t> generation_{};
@@ -194,6 +196,7 @@ struct UnityAdapter::State final {
     // Owned here rather than by the host: resolving the game's dispatcher is a fact about the
     // game, and the host should not have to know that this game has one.
     std::unique_ptr<DispatchTickHook> dispatch_hook;
+    std::shared_ptr<HookManager> hooks;
     bool dispatch_hook_active{false};
 
     // The install-retry thread.  See `Start` for why the clock has to be retried at all, and
@@ -858,7 +861,7 @@ bool UnityAdapter::Start(TickCallback update, std::chrono::milliseconds frame_cl
     // `DispatchTickHook`.
     const auto build_clock = [&]() -> std::unique_ptr<DispatchTickHook> {
         if (clock_factory) return clock_factory(state->profile_path, frame_callback);
-        return std::make_unique<DispatchTickHook>(state->profile_path, frame_callback);
+        return std::make_unique<DispatchTickHook>(state->profile_path, frame_callback, state->hooks);
     };
 
     // THE INSTALL IS RETRIED, AND THAT IS THE WHOLE POINT.
@@ -1017,9 +1020,10 @@ UnityAdapter::State::~State() {
 
 UnityAdapter::UnityAdapter(std::filesystem::path frame_clock_profile,
                            std::shared_ptr<PluginManager> plugins,
-                           UnitySnapshotSamplingOptions snapshot_sampling)
+                           UnitySnapshotSamplingOptions snapshot_sampling, std::shared_ptr<HookManager> hooks)
     : state_(std::make_shared<State>()) {
     state_->profile_path = std::move(frame_clock_profile);
+    state_->hooks = hooks ? std::move(hooks) : std::make_shared<HookManager>(CreateMinHookBackend());
     // Captured as text at construction so the accessor can return a reference to stable storage
     // rather than build a string per call.
     state_->profile_path_text = state_->profile_path.string();
@@ -1028,7 +1032,7 @@ UnityAdapter::UnityAdapter(std::filesystem::path frame_clock_profile,
     // render-domain pump serialize against the same lock object for this adapter's lifetime.
     state_->plugin_mutex = std::make_shared<std::mutex>();
     state_->services = std::make_shared<UnityAdapterServices>(
-        state_, state_->profile_path, snapshot_sampling);
+        state_, state_->profile_path, snapshot_sampling, state_->hooks);
 }
 
 UnityAdapter::~UnityAdapter() {
@@ -1088,7 +1092,7 @@ namespace {
 
 bool UnityAdapterServices::Start() {
     if (started_ || Endpoint()) return false;
-    build_profile_ = UnityBuildProfile::LoadFromFile(profile_path_, nullptr);
+    build_profile_ = UnityBuildProfile::LoadFromFile(profile_path_, nullptr, hooks_);
     LoadUnityMethodHookProfile(profile_path_);
     // Validate recorded executable entries on Lifecycle, before any feature is
     // used or installs a hook. The frame clock reports its own installation.
@@ -7703,7 +7707,10 @@ CabbirdStatusV1 MetadataQuery(const Request* request, Result* result, Query quer
 }
 CabbirdStatusV1 CABBIRD_CALL MetadataMethod(void*, const CabbirdUnityMethodRequestV1* request,
                                             CabbirdUnityMethodResultV1* result) {
-    return MetadataQuery(request, result, ResolveUnityMetadataMethod);
+    return MetadataQuery(request, result, [](const auto* method_request, auto* method_result) {
+        const auto* owner = UnityAdapterServices::Current();
+        return ResolveUnityMetadataMethod(method_request, method_result, owner ? owner->Hooks().get() : nullptr);
+    });
 }
 CabbirdStatusV1 CABBIRD_CALL MetadataField(void*, const CabbirdUnityFieldRequestV1* request,
                                            CabbirdUnityFieldResultV1* result) {
@@ -9845,7 +9852,8 @@ const CabbirdUnityTransformServiceV1* UnityTransformServiceTable() {
 // The component implementations above never publish independent service objects.
 namespace cabbird {
 static azur::PlayerMotionCoordinator& PlayerMotionOwner() {
-    return UnityAdapterServices::Current()->Component<azur::PlayerMotionCoordinator>(UnityAdapterComponent::Motion);
+    auto* services = UnityAdapterServices::Current();
+    return services->Component<azur::PlayerMotionCoordinator>(UnityAdapterComponent::Motion, services->Hooks());
 }
 namespace {
 

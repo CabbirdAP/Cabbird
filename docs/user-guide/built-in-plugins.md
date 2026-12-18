@@ -698,8 +698,7 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 
 ## 旧插件限制
 
-新宿主拒绝所有版本的 `cabbird.dorm-outfit`（源码保留在 `plugins/DormOutfit/`，以 `ARCHIVED.md` 标记归档）和
-`cabbird.appearance-tools`（源码已删除），不再构建或发布这两个包。
+宿主拒绝所有版本的 `cabbird.dorm-outfit` 和 `cabbird.appearance-tools`，两个包的源码已移除，也不再构建或发布。
 `cabbird.combat-tools` 与 `cabbird.special-dorm-outfit` 最低为 1.2.0，`cabbird.damage-replay` 最低为 1.1.0。
 限制由宿主同时检查包 manifest 和 DLL 描述符，包版本与 DLL 版本必须一致，适用于首次加载与热重载。
 修改 manifest 版本或插件目录名不会使旧 DLL 获准加载。

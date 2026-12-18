@@ -1,4 +1,5 @@
 {
+  "$comment": "AUTO-GENERATED from shared schemas/templates/plugin-enablement.schema.json.in - DO NOT EDIT DIRECTLY",
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://cabbird.dev/schemas/plugin-enablement.schema.json",
   "title": "Cabbird Plugin Enablement State v1",

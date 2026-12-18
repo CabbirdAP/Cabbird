@@ -6,15 +6,9 @@ if(POLICY CMP0168)
 endif()
 include(FetchContent)
 
-if(NOT CABBIRD_DEPS_SOURCE_DIR)
-    get_filename_component(_cabbird_sibling "${CMAKE_SOURCE_DIR}/.." ABSOLUTE)
-    set(_cabbird_candidate "${_cabbird_sibling}/Anomaly/.build/windows-vs2022/_deps")
-    if(EXISTS "${_cabbird_candidate}/nlohmann_json-src/include/nlohmann/json.hpp")
-        set(CABBIRD_DEPS_SOURCE_DIR "${_cabbird_candidate}")
-        message(STATUS
-            "Cabbird: reusing locally cached dependency sources from "
-            "pre-fetched dependencies at ${CABBIRD_DEPS_SOURCE_DIR}")
-    endif()
+set(ABC_DEPS_SOURCE_DIR "$ENV{ABC_DEPS_SOURCE_DIR}" CACHE PATH "Optional dependency source cache")
+if(NOT CABBIRD_DEPS_SOURCE_DIR AND ABC_DEPS_SOURCE_DIR)
+    set(CABBIRD_DEPS_SOURCE_DIR "${ABC_DEPS_SOURCE_DIR}")
 endif()
 
 if(CABBIRD_DEPS_SOURCE_DIR)
@@ -62,6 +56,7 @@ FetchContent_MakeAvailable(imgui)
 FetchContent_Declare(
     minhook
     URL https://github.com/TsudaKageyu/minhook/archive/refs/tags/v1.3.4.zip
+    URL_HASH SHA256=172708123daa0c98d20d3a980b16a50be14af243dc95dee6f79c24193ad010e4
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(minhook)
@@ -104,6 +99,5 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(miniz)
 
-add_library(cabbird_miniz STATIC "${miniz_SOURCE_DIR}/miniz.c")
-target_include_directories(cabbird_miniz PUBLIC "${miniz_SOURCE_DIR}")
-target_compile_options(cabbird_miniz PRIVATE /w)
+add_library(cabbird_miniz INTERFACE)
+target_link_libraries(cabbird_miniz INTERFACE abc_miniz)

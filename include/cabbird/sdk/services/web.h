@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/web.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 
 #include "cabbird/sdk/base.h"

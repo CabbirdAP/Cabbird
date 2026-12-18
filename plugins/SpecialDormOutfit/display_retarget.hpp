@@ -5,6 +5,7 @@
 #include "tail_math.hpp"
 #include "skirt_motion.hpp"
 #include "cabbird/sdk/services/unity_method_hook.h"
+#include "cabbird/sdk/hook.hpp"
 #include <array>
 #include <cmath>
 #include <functional>
@@ -144,13 +145,12 @@ class DisplayRetarget {
     struct BoneInfo {Object* transform{};std::string path;Matrix modelRest;};
     std::map<int,Actor> actors_;
     bool refreshSources_{};std::uint64_t lastControlled_{};
-    const CabbirdUnityMethodHookServiceV1* hooks_{};
+    const CabbirdUnityMethodHookServiceV2* hooks_{};
     const CabbirdIl2CppServiceV2* il2cpp_{};
-    CabbirdUnityMethodHookInfoV1 hook_{sizeof(hook_)};
-    const CabbirdMethodInfoV1* method_{};
+    cabbird::sdk::UnityMethodHook<void(const CabbirdMethodInfoV1*)> hook_;
     cabbird::plugins::native::Cache metadata_;
     inline static std::atomic<DisplayRetarget*> active_{};
-    inline static std::uintptr_t original_{};
+    inline static std::atomic<void(CABBIRD_CALL*)(const CabbirdMethodInfoV1*)> original_{};
     static constexpr auto kPool="Lens.Gameplay.Modules.BigWorld.ModelManager.Pool";
     static constexpr auto kModel="Lens.Gameplay.Modules.BigWorld.IModel";
     static constexpr auto kAvatar="Lens.Gameplay.Managers.CostumeChangeManager.BiologyAvatar";
@@ -798,34 +798,33 @@ class DisplayRetarget {
         catch(...){return {CABBIRD_STATUS_V1_FAILED};}
     }
     static void CABBIRD_CALL AfterLate(const CabbirdMethodInfoV1* method) {
-        auto original=reinterpret_cast<void(CABBIRD_CALL*)(const CabbirdMethodInfoV1*)>(original_);
+        const auto original=original_.load(std::memory_order_acquire);
         auto* owner=active_.load();
         if(!owner){if(original)original(method);return;}
-        CabbirdGenerationHandleV1 lease{};
-        if(!cabbird::sdk::Succeeded(owner->hooks_->begin_callback(owner->hooks_->user,owner->hook_.handle,&lease))){if(original)original(method);return;}
-        struct End {
-            const CabbirdUnityMethodHookServiceV1* service;CabbirdGenerationHandleV1 lease;
-            ~End(){static_cast<void>(service->end_callback(service->user,lease));}
-        } end{owner->hooks_,lease};
+        auto lease=owner->hook_.EnterCallback();
         if(original)original(method);
-        if(!owner->actors_.empty()&&!((owner->hook_.flags&CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED)&&method!=owner->method_))
-            static_cast<void>(owner->hooks_->with_runtime(owner->hooks_->user,lease,PoseRuntime,owner));
+        if(lease&&!owner->actors_.empty()&&owner->hook_.MatchesMethod(method))
+            static_cast<void>(owner->hook_.WithRuntime(lease,PoseRuntime,owner));
     }
     void Install(Runtime& r) {
-        if(hook_.handle.id){Require(cabbird::sdk::Succeeded(hooks_->refresh(hooks_->user,hook_.handle)),"Display callback binding changed");return;}
+        if(hook_.IsCreated()){Require(cabbird::sdk::Succeeded(hook_.Refresh()),"Display callback binding changed");return;}
         using cabbird::sdk::StringView;
         r.Invoke(r.Method("Lens.Framework.UpdateSource","EnsureAfterLateUpdateRunner","System.Void",{},true));
-        method_=r.Method("Lens.Framework.UpdateSource","RunAfterLateUpdate","System.Void",{},true);
-        CabbirdUnityMethodHookRequestV1 request{sizeof(request)};
+        CabbirdUnityMethodHookSpecV2 request{sizeof(request)};
         request.method={sizeof(request.method),CABBIRD_UNITY_METHOD_V1_STATIC,StringView("GameAssembly.dll"),StringView("Lens.Framework.UpdateSource"),
             StringView("RunAfterLateUpdate"),StringView("System.Void"),nullptr,0};
-        request.detour=reinterpret_cast<void*>(AfterLate);request.passthrough=&original_;request.label=StringView("cabbird.special-dorm-outfit.display-pose");
-        active_.store(this);
-        const auto status=hooks_->create(hooks_->user,&request,&hook_);
+        request.detour=reinterpret_cast<void*>(AfterLate);request.label=StringView("cabbird.special-dorm-outfit.display-pose");
+        auto status=hook_.Reset(hooks_,request);
+        if(cabbird::sdk::Succeeded(status)){
+            original_.store(hook_.OriginalDisposeSafe(),std::memory_order_release);
+            active_.store(this,std::memory_order_release);
+            status=hook_.Enable();
+        }
         if(!cabbird::sdk::Succeeded(status)){
             active_.store(nullptr);
             std::string reason="Post-animation display callback unavailable (status "+std::to_string(status.code)+")";
             if(status.message.data&&status.message.size)reason+=": "+std::string(status.message.data,status.message.size);
+            static_cast<void>(hook_.Release());
             Require(false,reason);
         }
     }
@@ -836,9 +835,9 @@ public:
     std::function<std::uint64_t(Runtime&)> activeEntity;
     std::function<void(Runtime&)> beforeRelease;
     std::function<void(const std::string&)> log;
-    void Bind(const CabbirdUnityMethodHookServiceV1* hooks,const CabbirdIl2CppServiceV2* il2cpp){hooks_=hooks;il2cpp_=il2cpp;}
+    void Bind(const CabbirdUnityMethodHookServiceV2* hooks,const CabbirdIl2CppServiceV2* il2cpp){hooks_=hooks;il2cpp_=il2cpp;}
     std::size_t Count()const{return actors_.size();}
-    bool RequiresCleanup()const{return !actors_.empty()||hook_.handle.id!=0;}
+    bool RequiresCleanup()const{return !actors_.empty()||hook_.IsCreated();}
     bool BindingDirty()const{return refreshSources_;}
     bool Pending()const{for(const auto& [slot,a]:actors_)if(a.rebindRequired||(!a.ready&&!a.failed))return true;return false;}
     std::set<Object*> OwnedAvatars(Runtime& r) {
@@ -885,10 +884,9 @@ public:
     // hook from a normal Game update that might itself be inside its original call.
     void Shutdown(Runtime& r) {
         CleanupBatch cleanup;cleanup.Step([&]{Reconcile(r,{});});
-        cleanup.Step([&]{if(hook_.handle.id) {
-            const auto status=hooks_->release(hooks_->user,hook_.handle);
+        cleanup.Step([&]{if(hook_.IsCreated()) {
+            const auto status=hook_.Release();
             Require(cabbird::sdk::Succeeded(status)||status.code==CABBIRD_STATUS_V1_NOT_FOUND,"Display callback release pending");
-            hook_={sizeof(hook_)};
         }
         active_.store(nullptr);});
         cleanup.Finish();

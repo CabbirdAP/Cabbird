@@ -82,6 +82,7 @@ public:
     explicit Impl(UnityProfileRuntimeOptions options)
         : options_(std::move(options)) {
         options_.runtime_root = std::filesystem::absolute(options_.runtime_root);
+        if (!options_.hooks) options_.hooks = std::make_shared<HookManager>(CreateMinHookBackend());
     }
 
     bool Start(std::stop_token stop_token) {
@@ -111,7 +112,7 @@ public:
             // GameAssembly can arrive after Core; no managed calls are needed.
             for (;;) {
                 const auto matching = MatchingUnityBuildProfilePath(
-                    options_.runtime_root, &unity_profile_error_);
+                    options_.runtime_root, &unity_profile_error_, options_.hooks);
                 if (!matching.empty()) { unity_profile_path_ = matching; break; }
                 if (stop_token.stop_requested()) return false;
                 if (std::chrono::steady_clock::now() >= startup_deadline) {
@@ -124,7 +125,7 @@ public:
         {
             std::string unity_profile_error;
             auto unity_profile =
-                UnityBuildProfile::LoadFromFile(unity_profile_path_, &unity_profile_error);
+                UnityBuildProfile::LoadFromFile(unity_profile_path_, &unity_profile_error, options_.hooks);
             if (unity_profile.Valid()) {
                 unity_profile_hash_ = Sha256FileHex(unity_profile_path_);
                 unity_profile_ = std::move(unity_profile);
@@ -143,7 +144,7 @@ public:
         // it runs on every tick.
         auto adapter = std::make_shared<UnityAdapter>(
             unity_profile_path_, nullptr,
-            options_.snapshot_sampling);
+            options_.snapshot_sampling, options_.hooks);
         if (!adapter->StartServices()) {
             diagnostics_.push_back("adapter service publication failed");
             return false;
@@ -210,12 +211,7 @@ public:
     }
 
     std::vector<HookRecordView> Hooks() const {
-        std::scoped_lock lock(mutex_);
-        // No hook is registered by this layer: the frame clock owns the one hook the runtime
-        // installs, and it reports through the adapter.  The accessor stays because it is part
-        // of the framework contract src/app/core_main.cpp consumes.
-        static_cast<void>(lock);
-        return {};
+        return options_.hooks->Snapshot();
     }
 
 
