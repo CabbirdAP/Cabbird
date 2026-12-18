@@ -890,6 +890,9 @@ struct Context {
     std::atomic<std::int32_t> pickupRunSkipped{0};
     // How many things the run walks.
     std::atomic<std::int32_t> pickupRunTotal{0};
+    // Keep closing trailing egg/reward popup pages briefly after a pickup run.
+    std::atomic<ULONGLONG> popupCloseUntil{0};
+    ULONGLONG popupCheckAt_{0};
     // The step the run is at.
     PickupStep pickupStep_{PickupStep::Idle};
     // The clock of the current step.
@@ -6151,6 +6154,32 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     }
 }
 
+void ClosePickupPopups(cabbird::plugins::native::Runtime& native, Context& c) noexcept {
+    const auto now = GetTickCount64();
+    if (now < c.popupCheckAt_) return;
+    c.popupCheckAt_ = now + 200;
+    try {
+        cabbird::plugins::xlua::Values lua(native);
+        auto* ui = lua.GetGlobal("L_UI");
+        if (!ui || !lua.IsTable(ui)) return;
+        auto* checkOpen = lua.Get(ui, "checkPageOpen");
+        auto* closePage = lua.Get(ui, "close");
+        if (!checkOpen || !closePage || !lua.IsFunction(checkOpen) || !lua.IsFunction(closePage)) return;
+        static constexpr const char* kPopups[]{"pageGetPetEgg", "pageCommonRewardsTip"};
+        for (const char* name : kPopups) {
+            try {
+                const auto openRes = lua.Call(checkOpen, {ui, lua.String(name)});
+                if (openRes.empty() || !openRes.front()) continue;
+                if (native.TypeName(openRes.front()) == "System.Boolean" &&
+                    !native.Value<bool>(openRes.front(), "System.Boolean")) {
+                    continue;
+                }
+                static_cast<void>(lua.Call(closePage, {ui, lua.String(name)}));
+            } catch (...) {}
+        }
+    } catch (...) {}
+}
+
 CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
@@ -6291,7 +6320,13 @@ CabbirdStatusV1 CABBIRD_CALL RuntimeWork(void* raw, const CabbirdIl2CppApiV2* ap
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
             }
         }
-        if (c.pickupRunActive.load()) RunPickup(runtime, native, c);
+        if (c.pickupRunActive.load()) {
+            c.popupCloseUntil.store(GetTickCount64() + 6000);
+            RunPickup(runtime, native, c);
+        }
+        if (c.pickupRunActive.load() || GetTickCount64() < c.popupCloseUntil.load()) {
+            ClosePickupPopups(native, c);
+        }
         // A window of the game that is in the way is closed when the plugin
         // begins, so that the player is not stuck behind it.
         if (!c.popupsClosed_) {
@@ -6727,7 +6762,8 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         // read when the player asks for them.
         if (c.phase_ == Phase::Binding || c.phase_ == Phase::Scanning || c.tracedRequested.load() ||
             c.crossMapBusy.load() || c.crossMapRequested.load() ||
-            c.pickupRunActive.load() || c.pickupRunRequested.load()) {
+            c.pickupRunActive.load() || c.pickupRunRequested.load() ||
+            GetTickCount64() < c.popupCloseUntil.load()) {
             const auto status = c.il2cppV2->with_runtime_v2(c.il2cppV2->user, RuntimeWork, &c);
             if (!Succeeded(status)) {
                 c.phase_ = Phase::Unavailable;
