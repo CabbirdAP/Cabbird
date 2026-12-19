@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 2,
+  "id": "cabbird.object-inspector",
+  "name": "Object Inspector",
+  "description": "Inspect Unity scenes, IL2CPP objects, fields, properties, and methods with 3D model/UI picking and interactive 3D transform gizmo axes",
+  "author": "Cabbird",
+  "license": "AGPL-3.0-only",
+  "audience": "developer",
+  "version": "1.0.0",
+  "entry": "plugin.dll",
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "ap"
+  ],
+  "builds": [
+    "ap-*"
+  ],
+  "loadPhase": "game-ready",
+  "services": [
+    {
+      "id": "cabbird.core",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.input",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
+    },
+    {
+      "id": "cabbird.unity.player",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.unity.player-teleport",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.web",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.game-lifecycle",
+      "minVersion": 1
+    }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "ui-overlay",
+    "input",
+    "configuration",
+    "scheduler",
+    "unity-il2cpp",
+    "unity-player-snapshot",
+    "unity-player-teleport",
+    "web"
+  ]
+}

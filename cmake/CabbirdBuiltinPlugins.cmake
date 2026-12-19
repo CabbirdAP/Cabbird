@@ -461,6 +461,17 @@ target_include_directories(KiboSkillAuto PRIVATE
 target_sources(KiboSkillAuto PRIVATE "${kibo_skill_auto_header}")
 target_compile_options(KiboSkillAuto PRIVATE /utf-8)
 
+cabbird_add_plugin(ObjectInspector
+    SOURCES plugins/ObjectInspector/plugin.cpp
+    MANIFEST plugins/ObjectInspector/manifest.json
+    PACKAGE_NAME ObjectInspector)
+target_link_libraries(ObjectInspector PRIVATE nlohmann_json::nlohmann_json)
+get_target_property(object_inspector_compile_options ObjectInspector COMPILE_OPTIONS)
+list(REMOVE_ITEM object_inspector_compile_options /EHsc /W4)
+set_property(TARGET ObjectInspector PROPERTY COMPILE_OPTIONS "${object_inspector_compile_options}")
+target_compile_options(ObjectInspector PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:/W4 /utf-8 /EHa>)
+set_property(TARGET ObjectInspector PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
     # so plugins keep full control over Win32 header inclusion order).
