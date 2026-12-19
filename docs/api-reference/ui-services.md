@@ -32,6 +32,9 @@
 **基本控件**：`text`、`button`、`button_enabled`、`checkbox`、`slider_float`、`input_uint32`、
 `input_double`、`input_text`、`color_edit4`、`text_link`、`combo`
 
+`input_uint32` 按十进制读取整个输入框的内容, 范围为 `0` 到 `4294967295`. 输入负数或超出上限时, 控件返回 `0` 并保留上一个有效值.
+`step` 为 `0` 时隐藏加减按钮. 按住 Ctrl 时优先使用非零的 `step_fast`. 加减以插件本帧传入的值为准, 到达上下限时停止.
+
 **容器**：`begin_table`、`table_next_row`、`table_next_column`、`end_table`、
 `begin_menu`、`end_menu`、`open_popup`、`begin_popup_modal`、`end_popup`、
 `close_current_popup`、`begin_tab_bar`、`begin_tab_item`、`end_tab_item`、`end_tab_bar`
@@ -40,7 +43,7 @@
 
 **世界空间绘制**：`draw_entity_bbox`、`draw_entity_box3d`、`draw_entity_label`
 
-`combo` 是追加的下拉选择控件，Windows x64 下位于偏移 464，完整表为 472 字节。
+`combo` 是追加的下拉选择控件，Windows x64 下位于偏移 464，完整表为 496 字节。
 
 | 可选入口 | 合同 |
 |---|---|
@@ -56,6 +59,10 @@
 | `checkbox_square` | 方形复选框，值变化时返回 1 |
 | `button_selected` | 带选中状态和禁用状态的按钮；标签可换行，高度为 0 时按内容确定 |
 | `combo` | 下拉选择；选项数组和每个字符串视图仅借用至本次调用结束，`selected_index` 在合法选择变化时回写 |
+| `item_hover_fraction` | 可选，在 on_draw 绘制控件或纹理后立即调用。鼠标悬停在该项时返回 1，并写入从左至右 0 到 1 的位置。调用前检查 struct_size 和函数指针 |
+| `draw_item_primitives` | 可选，紧跟控件绘制，在当前窗口内按上一控件左上角的相对像素坐标批量绘制，裁剪至控件和窗口的交集，图元格式同 `draw_screen_primitives` |
+| `item_pointer` | 可选，悬停时返回 1 并输出控件内相对像素坐标及鼠标左键本帧按下标记，仅在 `on_draw` 中使用，调用上述追加接口前检查各自的 `struct_size` 和函数指针 |
+
 访问每个可选尾字段前，必须同时检查 `struct_size` 和函数指针，不能要求旧宿主提供新表的 `sizeof`：
 
 ```c

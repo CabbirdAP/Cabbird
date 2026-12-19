@@ -4,12 +4,14 @@
 // BindHomeMetadata, Farm, Ranch, Collect and Snapshot, AGPL-3.0-only
 #include "cabbird/plugin_support/native_runtime.hpp"
 #include "action_pacing.hpp"
+#include "harvest_voice_mute.hpp"
 #include "reward_mute.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -30,6 +32,7 @@ struct Reading {
     };
     bool valid{}, failed{};
     bool claimed{};  // something whose reward window may open was requested in this tick
+    bool deferred{};  // a voice-sensitive manual request was withheld or interrupted; resume it next tick
     std::string notice;  // a warning for the log, given once
     std::array<std::uint64_t, 4> crops{};
     std::uint64_t nextCrop{}, ranchDrops{}, eggs{};
@@ -49,10 +52,16 @@ struct State {
     std::map<std::tuple<std::uint32_t, std::uint32_t, bool>, std::uint64_t> drops;
     std::uint64_t buildings{}, collect{}, inventory{};
     bool loudCollect{};  // the quiet collection failed on this client: the game's own "collect all" is used
+    bool manualCollectOpen{};  // a manual batch sent requests, then stopped; its continuation must not resend them
+    bool manualCenterSent{};  // the current manual batch already requested the home-center rewards
+    std::set<std::uint32_t> manualSent;  // building requests already sent by the open manual batch
+    std::uint8_t collectRetryFailures{};  // one per-building retry, then use the game's own "collect all"
     home_pacing::WaveTimer harvestWave, ranchWave;
 
     void Clear() { *this = {}; }
 };
+
+enum class VoiceUse { Loud, Muted, Deferred };
 
 inline Object* Static(Runtime& r, const char* owner, const char* method, const char* result) {
     return r.Invoke(r.Method(owner, method, result, {}, true));
@@ -139,38 +148,82 @@ inline std::string BuildingName(Runtime& r, Object* build, std::uint32_t id) {
     return std::to_string(id);
 }
 
-// Collection buildings, with the game's own switch for the reward window turned off.
-template<class Claim>
-bool CollectQuietly(Runtime& r, Object* module, State& state, std::uint64_t now, bool force, const Claim& claim) {
-    unsigned sent{};
-    bool quiet = false;
+// Collection buildings, with independent control of reward windows and hero voice.
+template<class Claim, class Authorize>
+bool CollectAwaitingReplies(Runtime& r, Object* module, State& state, std::uint64_t now, bool force,
+                            bool showRewards, const Claim& claim, const Authorize& authorize,
+                            bool& deferred, unsigned& sent) {
     for (auto* key : r.Keys(Call(r, module, "GetAllCollection",
              "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeCollectBuildData>"), 256)) {
-        if (sent >= 8) break;
         auto guid = r.Value<std::uint32_t>(key);
+        if (force && state.manualSent.count(guid)) continue;
+        if (sent >= 8) {
+            if (force) deferred = true;  // continue the rest of the manual batch on the next tick
+            break;
+        }
         if (!force && !Due(state.collected, guid, now)) continue;
         if (!r.Value<bool>(Call(r, module, "IsCanCollectCommonItemReward", "System.Boolean", {"System.UInt32"}, {&guid}))) continue;
         // Near the limit of a currency the game asks first, in a window of its own. That one stays with the player.
         if (r.Value<std::int32_t>(Call(r, module, "CheckCollectCurrencyExceedState",
                 "Lens.Gameplay.UI.Home.ECurrencyExceedState", {"System.UInt32"}, {&guid}),
                 "Lens.Gameplay.UI.Home.ECurrencyExceedState") != 0) continue;
+        const auto voice = authorize();
+        if (voice == VoiceUse::Deferred) {
+            deferred = true;
+            break;
+        }
         state.collected[guid] = now + 60000;
         claim();
-        Call(r, module, "ReqCollectTarget", "System.Void",
-            {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {&guid, nullptr, &quiet});
+        if (voice == VoiceUse::Muted) {
+            // DoReqCollect without a callback bypasses the automatic hero voice but keeps the reply.
+            Call(r, module, "DoReqCollect", "System.Void",
+                {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {&guid, nullptr, &showRewards});
+        } else {
+            // With voice enabled keep the game's original callback and reward-window switch.
+            Call(r, module, "ReqCollectTarget", "System.Void",
+                {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {&guid, nullptr, &showRewards});
+        }
+        if (force) state.manualSent.insert(guid);
         ++sent;
     }
     return sent != 0;
 }
 
-inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t now,
-                    bool farm, bool force, bool inventory, bool inspect, bool mute) {
-    if (r.Value<bool>(Static(r, "Azur.Gameplay.Flows.GameFlow", "get_inLoading", "System.Boolean"))) return {};
+template<class VoiceAllowed>
+inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64_t now,
+                        bool farm, bool force, bool inventory, bool inspect, bool muteRewards,
+                        const VoiceAllowed& voiceAllowed, Reading& result, bool& manualNeedsUser) {
+    // A restored manual batch continues after the prefix it already sent. A new click starts
+    // afresh and may still bypass the usual collection cooldowns. Open it before any game read
+    // can throw: the outer Tick keeps it resumable if this tick does not finish.
+    const bool resumeCollect = force && state.manualCollectOpen;
+    if (force) {
+        if (!resumeCollect) {
+            state.manualCenterSent = false;
+            state.manualSent.clear();
+            state.collectRetryFailures = 0;
+        }
+        state.manualCollectOpen = true;
+    }
+    if (r.Value<bool>(Static(r, "Azur.Gameplay.Flows.GameFlow", "get_inLoading", "System.Boolean"))) {
+        result.deferred = force;
+        return result;
+    }
     const auto owner = Owner(r);
-    if (!owner) return {};
+    if (!owner) {
+        result.deferred = force;
+        return result;
+    }
     auto* store = Static(r, HomeStore, "GetStore", HomeStore);
-    if (!store) return {};
+    if (!store) {
+        result.deferred = force;
+        return result;
+    }
     if (state.owner != owner) { state.Clear(); state.owner = owner; }
+    if (force) state.manualCollectOpen = true;
+    // Only a recorded request makes this a continuation. An interrupted tick may have opened
+    // the batch before sending anything, and must still be able to use the fallback path.
+    bool manualPrefix = resumeCollect && (state.manualCenterSent || !state.manualSent.empty());
     const bool autoRanch = settings.ranch;
     // Stagger only the first automatic ranch wave. A manual collect bypasses it below.
     if (autoRanch && !force && !state.ranchWave.Scheduled()) {
@@ -180,10 +233,29 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     if (force) settings.ranch = true;
     auto* buildsObject = Call(r, store, "GetBuildDatas", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeBuildData>");
     const auto builds = r.Items(buildsObject, 4096);
-    Reading result;
     result.valid = true;
-    // Before the request: the window stays closed even if this tick fails after sending it.
-    const auto claiming = [&] { result.claimed = true; if (mute) MuteWindow::Claim(); };
+    // Capture before checking the preference: opting out closes this lease, so an authorization
+    // obtained before a concurrent toggle cannot open a voice window afterwards.
+    const auto voice = voiceAllowed();
+    bool voiceDeferred{};
+    const auto authorize = [&]() noexcept -> VoiceUse {
+        if (voice.policy == VoiceMuteWindow::Policy::Off) return VoiceUse::Loud;
+        if (voice.policy != VoiceMuteWindow::Policy::Ready || !VoiceMuteWindow::Claim(voice.token)) {
+            return VoiceUse::Deferred;
+        }
+        return VoiceUse::Muted;
+    };
+    // Before the request: the windows stay closed even if this tick fails after sending it.
+    // Reward popups and hero voices have independent leases.
+    const auto claimRewards = [&]() {
+        result.claimed = true;
+        if (muteRewards) MuteWindow::Claim();
+    };
+    const auto deferVoice = [&]() noexcept {
+        voiceDeferred = true;
+        result.deferred = true;
+        if (force && manualPrefix) state.manualCollectOpen = true;
+    };
     const bool harvestWaveOpen = settings.harvest && state.harvestWave.Due(now, farm);
     std::uint32_t seed{};
     bool seedLoaded{}, inventoryPlanted{};
@@ -212,9 +284,12 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
         const auto id = r.Read<std::uint32_t>(build, "guid", "System.UInt32");
         bool quiet = false;
         if (settings.harvest && harvestWaveOpen && current == 4 && Due(state.harvest, id, now)) {
+            if (voiceDeferred) { deferVoice(); continue; }
             if (harvestSent >= home_pacing::kAutoHarvestWave) { harvestOverflow = true; continue; }
+            const auto voiceUse = authorize();
+            if (voiceUse == VoiceUse::Deferred) { deferVoice(); continue; }
             state.harvest[id] = now + 5000;
-            claiming();
+            claimRewards();
             Call(r, crop, "Req_Harvest", "System.Void", {"Azur.Gameplay.Core.Net.OnNetMsgCallback", "System.Boolean"}, {nullptr, &quiet}); ++harvestSent;
         } else if (settings.water && thirsty && Due(state.water, id, now)) {
             if (careSent >= careLimit) continue;
@@ -240,7 +315,9 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
     }
     // Only a fully drained wave earns the minute of quiet. A capped scan retries shortly so its
     // tail cannot starve behind the harvest cap. Care work has its own quota and never holds it up.
-    if (harvestWaveOpen) state.harvestWave.Finish(now, home_pacing::kAutoHarvestPeriodMs, harvestOverflow);
+    if (harvestWaveOpen && !voiceDeferred) {
+        state.harvestWave.Finish(now, home_pacing::kAutoHarvestPeriodMs, harvestOverflow);
+    }
     if (settings.ranch || inspect) {
         const auto ranches = r.Items(Call(r, store, "get_HomeRanchDataDic", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchData>"), 4096);
         unsigned ranchSent{};
@@ -250,11 +327,16 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
             if (!ranch) continue;
             auto id = r.Read<std::uint32_t>(ranch, "blockId", "System.UInt32");
             if (ranchWaveOpen && Due(state.ranch, id, now) && Predicate(r, ranch, "CanReward")) {
-                if (ranchSent >= home_pacing::kAutoRanchWave) ranchOverflow = true;
+                if (voiceDeferred) deferVoice();
+                else if (ranchSent >= home_pacing::kAutoRanchWave) ranchOverflow = true;
                 else {
-                    state.ranch[id] = now + 6000;
-                    claiming();
-                    Call(r, store, "ReqRanchStoredRewards", "System.Void", {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}, {&id, nullptr}); ++ranchSent;
+                    const auto voiceUse = authorize();
+                    if (voiceUse == VoiceUse::Deferred) deferVoice();
+                    else {
+                        state.ranch[id] = now + 6000;
+                        claimRewards();
+                        Call(r, store, "ReqRanchStoredRewards", "System.Void", {"System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}, {&id, nullptr}); ++ranchSent;
+                    }
                 }
             }
             for (bool egg : {false, true}) {
@@ -269,63 +351,155 @@ inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t n
                     auto guid = r.Read<std::uint32_t>(drop, "guid", "System.UInt32");
                     const auto key = std::make_tuple(id, guid, egg);
                     if (!Due(state.drops, key, now)) continue;
+                    if (voiceDeferred) { deferVoice(); continue; }
                     if (ranchSent >= home_pacing::kAutoRanchWave) { ranchOverflow = true; continue; }
+                    const auto voiceUse = authorize();
+                    if (voiceUse == VoiceUse::Deferred) { deferVoice(); continue; }
                     state.drops[key] = now + 5000;
-                    claiming();
+                    claimRewards();
                     Call(r, store, "Req_PickRanchDrop", "System.Void", {"System.UInt32", "System.UInt32", "System.Boolean", "System.Action"}, {&id, &guid, &egg, nullptr}); ++ranchSent;
                 }
             }
         }
-        if (ranchWaveOpen) state.ranchWave.Finish(now, home_pacing::kAutoRanchPeriodMs, ranchOverflow);
+        if (ranchWaveOpen && !voiceDeferred) {
+            state.ranchWave.Finish(now, home_pacing::kAutoRanchPeriodMs, ranchOverflow);
+        }
     }
     if (settings.collect || force) {
-        if ((force || now >= state.buildings) && Predicate(r, store, "QueryCanReceiveAnyRewardInHomeCenter")) {
-            state.buildings = now + 8000;
-            claiming();
-            Call(r, store, "ReqReceiveAllBuildingDataInHomeCenter", "System.Void", {"System.Action"}, {nullptr});
-            // Let the reply arrive first, so the same building is not asked for twice.
-            if (mute && !force) state.collect = std::max(state.collect, now + 3000);
-        }
-        auto* module = Call(r, store, "get_HomeCollectModule", "Lens.Gameplay.UI.Home.HomeStoreModule_HomeCollect");
-        if (module && (force || now >= state.collect) && Predicate(r, module, "OnHadCanReceiveReward")) {
-            state.collect = now + 8000;
-            if (mute && !state.loudCollect) {
-                try {
-                    CollectQuietly(r, module, state, now, force, claiming);
-                } catch (const std::exception& error) {
-                    // A client without these methods still collects, with the reward windows muted as usual.
-                    state.loudCollect = true;
-                    result.notice = std::string("quiet collection is unavailable, collecting all at once: ") + error.what();
+        if (!voiceDeferred && !(resumeCollect && state.manualCenterSent) && (force || now >= state.buildings) &&
+            Predicate(r, store, "QueryCanReceiveAnyRewardInHomeCenter")) {
+            const auto voiceUse = authorize();
+            if (voiceUse == VoiceUse::Deferred) deferVoice();
+            else {
+                state.buildings = now + 8000;
+                claimRewards();
+                Call(r, store, "ReqReceiveAllBuildingDataInHomeCenter", "System.Void", {"System.Action"}, {nullptr});
+                if (force) {
+                    state.manualCenterSent = true;
+                    manualPrefix = true;
+                }
+                // Let the reply arrive first, so the same building is not asked for twice.
+                if ((muteRewards || voiceUse == VoiceUse::Muted) && !force) {
+                    state.collect = std::max(state.collect, now + 3000);
                 }
             }
-            if (!mute || state.loudCollect) {
-                claiming();
-                Call(r, module, "ReqCollectAll", "System.Void");
+        }
+        auto* module = Call(r, store, "get_HomeCollectModule", "Lens.Gameplay.UI.Home.HomeStoreModule_HomeCollect");
+        if (module && !voiceDeferred && (force || now >= state.collect) && Predicate(r, module, "OnHadCanReceiveReward")) {
+            const auto voiceUse = authorize();
+            if (voiceUse == VoiceUse::Deferred) deferVoice();
+            else {
+                state.collect = now + 8000;
+                // An open manual batch may still have a prefix to preserve after voice muting is
+                // turned off; keep collecting per building instead of resending that prefix via collect-all.
+                const bool perBuilding = (muteRewards || voiceUse == VoiceUse::Muted || manualPrefix) && !state.loudCollect;
+                unsigned collectSent{};
+                if (perBuilding) {
+                    try {
+                        CollectAwaitingReplies(r, module, state, now, force, !muteRewards, claimRewards,
+                            authorize, result.deferred, collectSent);
+                        state.collectRetryFailures = 0;
+                        if (collectSent) manualPrefix = true;
+                        if (result.deferred) {
+                            voiceDeferred = true;
+                            if (force && manualPrefix) state.manualCollectOpen = true;
+                        }
+                    } catch (const std::exception& error) {
+                        manualPrefix = manualPrefix || collectSent != 0;
+                        if (force && manualPrefix) {
+                            state.manualCollectOpen = true;
+                            result.deferred = true;
+                            if (!state.collectRetryFailures) {
+                                // Transient failures get one continuation that skips the sent prefix.
+                                // A persistent failure after a partial batch falls back on the next tick.
+                                state.collectRetryFailures = 1;
+                                result.notice = std::string("per-building collection stopped; retrying the remaining rewards: ") + error.what();
+                            } else {
+                                state.collectRetryFailures = 0;
+                                state.loudCollect = true;
+                                result.notice = std::string("per-building collection is unavailable, collecting all at once: ") + error.what();
+                            }
+                        } else {
+                            // A client without these methods still collects, with the selected mutes applied to the fallback.
+                            state.loudCollect = true;
+                            result.notice = std::string("per-building collection is unavailable, collecting all at once: ") + error.what();
+                        }
+                    }
+                }
+                // If a partial per-building request was sent before a failure, leave the fallback for the
+                // next collection window instead of sending the same buildings again in this tick.
+                if ((state.loudCollect || !perBuilding) && !collectSent && !result.deferred) {
+                    const auto fallbackUse = authorize();
+                    if (fallbackUse == VoiceUse::Deferred) deferVoice();
+                    else {
+                        state.collectRetryFailures = 0;
+                        claimRewards();
+                        try {
+                            Call(r, module, "ReqCollectAll", "System.Void");
+                            state.manualCollectOpen = false;
+                            result.deferred = false;
+                        } catch (const std::exception& error) {
+                            // The fallback may have reached the game before throwing. Keep the manual
+                            // batch open for the player's next click, but do not retry it every tick.
+                            manualNeedsUser = force;
+                            result.deferred = false;
+                            result.failed = true;
+                            result.notice = std::string("collect all failed; click Collect again to retry: ") + error.what();
+                        }
+                    }
+                }
             }
         }
+        if (force && !result.deferred && !manualNeedsUser) state.manualCollectOpen = false;
     }
-    if (inspect) for (auto* build : builds) {
-        if (!build) continue;
-        const auto claim = Predicate(r, build, "CanReward");
-        const auto products = r.Items(r.Ref(build, "products", "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeBuildProductData>"), 256);
-        if (products.empty() && !claim) continue;
-        const auto name = BuildingName(r, build, r.Read<std::uint32_t>(build, "guid", "System.UInt32"));
-        const auto before = result.production.size();
-        for (auto* product : products) {
-            if (!product) continue;
-            const auto id = r.Read<std::uint32_t>(product, "productId", "System.UInt32");
-            const auto total = r.Read<std::uint32_t>(product, "totalCount", "System.UInt32");
-            if (!id && !total && !claim) continue;
-            const auto amount = r.Read<std::uint32_t>(product, "finishCount", "System.UInt32");
-            auto finish = r.Read<std::uint32_t>(product, "totalFinishTime", "System.UInt32");
-            if (!finish) finish = r.Read<std::uint32_t>(product, "finishTime", "System.UInt32");
-            result.production.push_back({name, amount, total, finish, claim || (total && amount >= total)});
+    if (inspect) try {
+        for (auto* build : builds) {
+            if (!build) continue;
+            const auto claim = Predicate(r, build, "CanReward");
+            const auto products = r.Items(r.Ref(build, "products", "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeBuildProductData>"), 256);
+            if (products.empty() && !claim) continue;
+            const auto name = BuildingName(r, build, r.Read<std::uint32_t>(build, "guid", "System.UInt32"));
+            const auto before = result.production.size();
+            for (auto* product : products) {
+                if (!product) continue;
+                const auto id = r.Read<std::uint32_t>(product, "productId", "System.UInt32");
+                const auto total = r.Read<std::uint32_t>(product, "totalCount", "System.UInt32");
+                if (!id && !total && !claim) continue;
+                const auto amount = r.Read<std::uint32_t>(product, "finishCount", "System.UInt32");
+                auto finish = r.Read<std::uint32_t>(product, "totalFinishTime", "System.UInt32");
+                if (!finish) finish = r.Read<std::uint32_t>(product, "finishTime", "System.UInt32");
+                result.production.push_back({name, amount, total, finish, claim || (total && amount >= total)});
+            }
+            if (claim && result.production.size() == before) result.production.push_back({name, 0, 0, 0, true});
         }
-        if (claim && result.production.size() == before) result.production.push_back({name, 0, 0, 0, true});
+    } catch (const std::exception& error) {
+        // A snapshot is read-only. Never let it discard requests that were already decided.
+        result.failed = true;
+        if (result.notice.empty()) result.notice = std::string("home snapshot failed: ") + error.what();
     }
     std::stable_sort(result.production.begin(), result.production.end(), [](const auto& a, const auto& b) {
         return a.claimable != b.claimable ? a.claimable > b.claimable : a.finish < b.finish;
     });
+    return result;
+}
+
+template<class VoiceAllowed>
+inline Reading Tick(Runtime& r, State& state, Settings settings, std::uint64_t now,
+                    bool farm, bool force, bool inventory, bool inspect, bool muteRewards,
+                    const VoiceAllowed& voiceAllowed) {
+    Reading result;
+    bool manualNeedsUser{};
+    try {
+        return TickBody(r, state, settings, now, farm, force, inventory, inspect, muteRewards,
+            voiceAllowed, result, manualNeedsUser);
+    } catch (const std::exception& error) {
+        result.failed = true;
+        result.notice = std::string("home actions stopped: ") + error.what();
+    } catch (...) {
+        result.failed = true;
+        result.notice = "home actions stopped";
+    }
+    if (force && state.manualCollectOpen && !manualNeedsUser) result.deferred = true;
     return result;
 }
 } // namespace cabbird::plugins::home

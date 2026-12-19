@@ -115,6 +115,8 @@ struct Pet final {
     bool isColor{};
     bool isFlash{};
     bool isSpecial{};
+    // The colour of a starlit pet, 1001 to 1015, or zero.
+    int colorMatId{};
     // The game itself says that the pet cannot be given away.
     bool canNotRelease{};
     // Whether something about the pet could not be read.  A pet of which
@@ -159,7 +161,15 @@ struct Reason final {
 
 // What the rules say of one pet.
 struct Verdict final {
+    // The tier the release goes by: a locked pet is of the hard tier, for
+    // the game does not give a locked pet away.
     Tier tier{Tier::SafeRelease};
+    // The tier of the pet as if it were not locked, for the player is to
+    // see what a locked pet is worth.
+    Tier evaluation{Tier::SafeRelease};
+    bool locked{};
+    // The reasons of the evaluation.  A pet of the hard tier has the reasons
+    // of its worth after the ones that make it hard.
     std::vector<Reason> reasons;
 };
 
@@ -179,6 +189,10 @@ struct Tables final {
     // its evolution: (the pet, the species).
     std::vector<std::pair<int, int>> speciesOf;
 };
+
+// The letter of a grade of the game, F to SSS, by the name the scan read
+// for it, or by its place when the scan has none.
+std::string GradeLetter(const Tables& tables, int rank);
 
 // The work of a talent: the first four digits of the talent tell it.  The
 // game does not say it, and the names of the talents cannot be read for it,

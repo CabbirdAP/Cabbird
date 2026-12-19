@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cctype>
@@ -26,6 +27,7 @@ namespace {
 
 std::atomic_bool g_menus_collapsed{};
 std::atomic_bool g_all_hidden{};
+std::atomic_bool g_presented_window{};
 std::atomic_bool g_menu_state_pending{true};
 std::atomic_bool g_management_expansion_requested{};
 std::atomic_bool g_developer_mode{};
@@ -53,6 +55,7 @@ constexpr float kPluginWindowActionRightInset = 12.0F;
 
 struct PluginWindowChromeState {
     bool manually_collapsed{};
+    bool presented{};
     bool host_collapsed{};
     bool pinned{};
     bool auto_fit_after_expand{};
@@ -111,7 +114,7 @@ bool SynchronizePluginWindowHostCollapse(
     const bool was_collapsed = IsPluginWindowCollapsed(state);
     const bool host_was_collapsed = state.host_collapsed;
     state.host_collapsed =
-        g_frame_menus_collapsed.Get() && !state.pinned && !IsWindowLocked(window.ID);
+        g_frame_menus_collapsed.Get() && !state.presented && !state.pinned && !IsWindowLocked(window.ID);
     const bool collapsed = IsPluginWindowCollapsed(state);
     if (!host_was_collapsed && state.host_collapsed && !state.manually_collapsed) {
         state.auto_fit_after_expand = CapturePluginWindowExpandedSize(state, window);
@@ -436,11 +439,26 @@ int CABBIRD_CALL BeginWindow(
         text += id;
     }
     const bool management_shell = IsManagementShellTitle(text);
-    ImGuiWindowFlags window_flags = static_cast<ImGuiWindowFlags>(flags);
+    const bool present = (flags & kPresentHostWindow) != 0;
+    ImGuiWindowFlags window_flags = static_cast<ImGuiWindowFlags>(flags & ~kPresentHostWindow);
     const bool glass_body = (window_flags & ImGuiWindowFlags_NoBackground) == 0;
     if (glass_body && cabbird::glass::Active()) window_flags |= ImGuiWindowFlags_NoBackground;
     ImGuiWindow* const existing = ImGui::FindWindowByName(text.c_str());
     if (!management_shell) {
+        auto& request = g_plugin_window_chrome[ImHashStr(text.c_str())];
+        if (!g_all_hidden.load() && (g_apply_menu_state.Get() || !g_frame_menus_collapsed.Get()))
+            request.presented = false;
+        if (present) {
+            request.presented = true;
+            request.manually_collapsed = false;
+            ImGui::SetNextWindowFocus();
+            const auto* viewport = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, ImVec2(.5f, .5f));
+            if (requested_size.x > 0 && requested_size.y > 0)
+                ImGui::SetNextWindowSize(ImVec2((std::min)(requested_size.x, viewport->Size.x * .94f),
+                    (std::min)(requested_size.y, viewport->Size.y * .92f)), ImGuiCond_Always);
+        }
+        if (g_all_hidden.load() && request.presented) g_presented_window.store(true);
         window_flags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar |
             ImGuiWindowFlags_NoScrollWithMouse;
         if (existing == nullptr) {
@@ -741,20 +759,60 @@ int CABBIRD_CALL SliderFloat(
     return cabbird::glass::SliderFloat(text.c_str(), value, minimum, maximum) ? 1 : 0;
 }
 
+bool EditUInt32(const char* label, std::uint32_t& value) {
+    // InputScalar parses through %u, which can wrap before the host sees the number.
+    char buffer[64];
+    ImFormatString(buffer, sizeof(buffer), "%u", value);
+    if (!ImGui::InputText(label, buffer, sizeof(buffer), ImGuiInputTextFlags_AutoSelectAll)) return false;
+
+    ImStrTrimBlanks(buffer);
+    std::string_view digits(buffer);
+    if (digits.starts_with('+')) digits.remove_prefix(1);
+    std::uint32_t next{};
+    const auto end = digits.data() + digits.size();
+    const auto parsed = std::from_chars(digits.data(), end, next);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || next == value) return false;
+    value = next;
+    return true;
+}
+
 int CABBIRD_CALL InputUInt32(
     void*, CabbirdStringViewV1 label, std::uint32_t* value,
     std::uint32_t step, std::uint32_t step_fast) {
     if (value == nullptr) return 0;
     const std::string text = Copy(label);
-    ImU32 input = static_cast<ImU32>(*value);
-    const ImU32 small_step = static_cast<ImU32>(step);
-    const ImU32 fast_step = static_cast<ImU32>(step_fast);
-    const bool changed = ImGui::InputScalar(
-        text.c_str(), ImGuiDataType_U32, &input,
-        step == 0U ? nullptr : &small_step,
-        step_fast == 0U ? nullptr : &fast_step,
-        "%u");
-    if (changed) *value = static_cast<std::uint32_t>(input);
+    if (step == 0U) return EditUInt32(text.c_str(), *value) ? 1 : 0;
+
+    const auto& style = ImGui::GetStyle();
+    const float size = ImGui::GetFrameHeight();
+    const float gap = style.ItemInnerSpacing.x;
+    ImGui::BeginGroup();
+    ImGui::PushID(text.c_str());
+    ImGui::SetNextItemWidth((std::max)(1.0F, ImGui::CalcItemWidth() - 2.0F * (size + gap)));
+    // InputText can replay an edit the plugin rejected when a step button takes focus.
+    const ImU32 step_base = *value;
+    bool changed = EditUInt32("", *value);
+
+    const ImU32 delta = ImGui::GetIO().KeyCtrl && step_fast != 0U ? step_fast : step;
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.y, style.FramePadding.y));
+    ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+    for (const char* op : {"-", "+"}) {
+        ImGui::SameLine(0.0F, gap);
+        if (ImGui::Button(op, ImVec2(size, size))) {
+            ImGui::DataTypeApplyOp(ImGuiDataType_U32, *op, value, &step_base, &delta);
+            changed = true;
+        }
+    }
+    ImGui::PopItemFlag();
+    ImGui::PopStyleVar();
+    const char* const visible_end = ImGui::FindRenderedTextEnd(text.c_str());
+    if (visible_end != text.c_str()) {
+        ImGui::SameLine(0.0F, gap);
+        ImGui::TextUnformatted(text.c_str(), visible_end);
+    }
+    ImGui::PopID();
+    ImGui::EndGroup();
+    if (changed) ImGui::MarkItemEdited(ImGui::GetItemID());
     return changed ? 1 : 0;
 }
 
@@ -1420,12 +1478,10 @@ void CABBIRD_CALL OverlayText(void*, float x, float y, CabbirdStringViewV1 value
         value.data, value.data + value.size);
 }
 
-int CABBIRD_CALL DrawScreenPrimitives(
-    void*, const CabbirdUiScreenPrimitiveV1* primitives, const std::size_t count) {
+int DrawPrimitives(ImDrawList* draw_list, const ImVec2 origin, const CabbirdUiScreenPrimitiveV1* primitives, const std::size_t count) {
     constexpr std::size_t kMaximumPrimitives = 1U << 20U;
     if (primitives == nullptr || count == 0 || count > kMaximumPrimitives)
         return 0;
-    ImDrawList* draw_list = ImGui::GetBackgroundDrawList();
     for (std::size_t index{}; index != count; ++index) {
         const auto& primitive = primitives[index];
         if (primitive.struct_size < sizeof(primitive) ||
@@ -1433,10 +1489,10 @@ int CABBIRD_CALL DrawScreenPrimitives(
             !std::isfinite(primitive.width) || !std::isfinite(primitive.height) ||
             !std::isfinite(primitive.thickness))
             return 0;
-        const ImVec2 first(primitive.x, primitive.y);
+        const ImVec2 first(origin.x + primitive.x, origin.y + primitive.y);
         if (primitive.kind == CABBIRD_UI_SCREEN_PRIMITIVE_V1_LINE) {
             draw_list->AddLine(
-                first, ImVec2(primitive.width, primitive.height),
+                first, ImVec2(origin.x + primitive.width, origin.y + primitive.height),
                 primitive.color_rgba,
                 primitive.thickness > 0.0F ? primitive.thickness : 1.0F);
         } else if (primitive.kind == CABBIRD_UI_SCREEN_PRIMITIVE_V1_FILLED_RECT) {
@@ -1460,6 +1516,39 @@ int CABBIRD_CALL DrawScreenPrimitives(
             return 0;
         }
     }
+    return 1;
+}
+
+int CABBIRD_CALL DrawScreenPrimitives(
+    void*, const CabbirdUiScreenPrimitiveV1* primitives, std::size_t count) {
+    return DrawPrimitives(ImGui::GetBackgroundDrawList(), {}, primitives, count);
+}
+
+int CABBIRD_CALL DrawItemPrimitives(
+    void*, const CabbirdUiScreenPrimitiveV1* primitives, std::size_t count) {
+    if (!ImGui::IsItemVisible()) return 0;
+    auto* list = ImGui::GetWindowDrawList();
+    const auto origin = ImGui::GetItemRectMin();
+    list->PushClipRect(origin, ImGui::GetItemRectMax(), true);
+    struct Pop { ImDrawList* list; ~Pop() { list->PopClipRect(); } } pop{list};
+    return DrawPrimitives(list, origin, primitives, count);
+}
+
+int CABBIRD_CALL ItemPointer(void*, float* x, float* y, std::int32_t* pressed) {
+    if (!x || !y || !pressed || !ImGui::IsItemHovered()) return 0;
+    const auto origin = ImGui::GetItemRectMin();
+    const auto mouse = ImGui::GetMousePos();
+    *x = mouse.x - origin.x;
+    *y = mouse.y - origin.y;
+    *pressed = ImGui::IsMouseClicked(ImGuiMouseButton_Left) ? 1 : 0;
+    return 1;
+}
+
+int CABBIRD_CALL ItemHoverFraction(void*, float* fraction) {
+    if (!fraction || !ImGui::IsItemHovered()) return 0;
+    const auto width = ImGui::GetItemRectSize().x;
+    if (!(width > 0)) return 0;
+    *fraction = std::clamp((ImGui::GetMousePos().x - ImGui::GetItemRectMin().x) / width, 0.f, 1.f);
     return 1;
 }
 
@@ -1517,7 +1606,7 @@ const CabbirdUiServiceV1 kUiService{
     TextWrapped, BeginChildAutoFitY, SliderFloatEnabled, SetNextItemWidth,
     OverlayViewportSize, OverlayGlass, OverlayRectFilled, OverlayLine, OverlayCircle,
     OverlayRingSector, OverlayMeasureText, OverlayText, OverlayGlassRingSector,
-    DrawScreenPrimitives, CheckboxSquare, ButtonSelected, Combo};
+    DrawScreenPrimitives, CheckboxSquare, ButtonSelected, Combo, ItemHoverFraction, DrawItemPrimitives, ItemPointer};
 
 }  // namespace
 
@@ -1539,6 +1628,7 @@ void SetHostUiAllHidden(bool hidden) noexcept {
 }
 
 bool HostUiAllHidden() noexcept { return g_all_hidden.load(); }
+bool HostUiHasPresentedWindow() noexcept { return g_presented_window.load(); }
 
 void RequestHostUiManagementExpansion() noexcept {
     g_management_expansion_requested.store(true);
@@ -1601,6 +1691,7 @@ bool HostUiPluginDrawSuppressed() noexcept {
 }
 
 void PrepareHostUiFrame() noexcept {
+    g_presented_window.store(false);
     g_apply_menu_state.Set(!g_all_hidden.load() && g_menu_state_pending.exchange(false));
     g_frame_menus_collapsed.Set(g_menus_collapsed.load());
 }

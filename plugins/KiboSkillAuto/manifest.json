@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 2,
+  "id": "mayuzumi.kibo-skill-auto",
+  "name": "Kibo Skill Auto",
+  "description": "Reads Kibo catalog active-skill tasks and cottage storage, builds a 3-slot farming workflow (supports duplicate species), and automates active-skill casts via Daily Entrust Lv1 or Abyss Suliu I (independent formation + one-click retry) until 50 casts are complete.",
+  "author": "mayuzumi",
+  "license": "AGPL-3.0-only",
+  "version": "1.0.0",
+  "entry": "plugin.dll",
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "ap"
+  ],
+  "builds": [
+    "ap-*"
+  ],
+  "loadPhase": "game-ready",
+  "services": [
+    {
+      "id": "cabbird.core",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.json",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.storage",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
+    },
+    {
+      "id": "cabbird.game-lifecycle",
+      "minVersion": 1
+    }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "configuration",
+    "json",
+    "scheduler",
+    "storage",
+    "unity-il2cpp"
+  ]
+}

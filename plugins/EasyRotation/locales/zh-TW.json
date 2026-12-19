@@ -3,9 +3,21 @@
   "locale": "zh-TW",
   "messages": {
     "window.title": "簡化輸出循環",
-    "plugin.description": "簡化部分角色操作，目前僅有讓法蘭塔的普通攻擊必定追擊",
+    "plugin.description": "簡化部分角色操作：\n- 法蘭塔普攻必定追擊\n- 源千代自動閃A (懂的都懂)\n- 快速蓄力攻擊 (可針對特定角色取消)\n- 敵人攻擊時自動格擋或閃避 (不保證避開所有傷害，無標示地形傷害需自行走位躲避；會打斷普攻，貪刀者勿用)",
     "toggle.faranta": "法蘭塔 - 普攻必定追擊",
+    "toggle.chiyo": "源千代 - 快速閃A三段",
+    "toggle.quick-charge": "快速蓄力攻擊",
     "toggle.logging": "記錄技能狀態",
-    "error.lua": "Lua 模組執行失敗，詳見執行日誌"
+    "error.lua": "Lua 模組執行失敗，詳見執行日誌",
+    "toggle.auto-parry": "自動閃避／彈反",
+    "slider.parry-lead": "格擋提前（tick）",
+    "slider.dodge-lead": "閃避提前（tick）",
+    "slider.projectile-distance": "子彈判定距離（公尺）",
+    "slider.marker-fill": "標記填滿（%）",
+    "toggle.dodge-range": "閃避：完美閃避範圍",
+    "toggle.dodge-projectiles": "閃避：子彈",
+    "toggle.dodge-rings": "閃避：無法彈反的攻擊",
+    "toggle.dodge-markers": "閃避：地面標記",
+    "toggle.interrupt": "允許打斷技能"
   }
 }

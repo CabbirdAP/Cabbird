@@ -298,6 +298,15 @@ typedef struct CabbirdUiServiceV1 {
     int (CABBIRD_CALL *combo)(
         void* user, CabbirdStringViewV1 label, const CabbirdStringViewV1* items,
         size_t item_count, size_t* selected_index);
+    // Optional on_draw query. Returns 1 only over the last visible item in the
+    // current window. The horizontal fraction is measured from its left edge.
+    int (CABBIRD_CALL *item_hover_fraction)(void* user, float* fraction);
+    // Optional on_draw extensions. Coordinates are pixels relative to the last
+    // item's top left. Drawing is clipped to both the item and current window.
+    int (CABBIRD_CALL *draw_item_primitives)(
+        void* user, const CabbirdUiScreenPrimitiveV1* primitives, size_t count);
+    // Returns 1 only while hovered. pressed is the left-button down edge.
+    int (CABBIRD_CALL *item_pointer)(void* user, float* x, float* y, int32_t* pressed);
 } CabbirdUiServiceV1;
 
 #ifdef __cplusplus

@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "cabbird.easy-rotation",
   "name": "Easy Rotation",
-  "description": "Makes Faranta's normal attacks always chain into her follow-up.",
+  "description": "Simplifies some character controls:\n- Faranta's normal attacks always follow up\n- Chiyo's dodge cancel into her third normal attack\n- Quick charge attacks (can be switched off per hero)\n- Blocks or dodges enemy attacks automatically (not every hit is avoided; step out of unmarked terrain damage yourself; it interrupts normal attacks, so it is not for players who greed extra hits)",
   "author": "Cabbird / Compeador",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entry": "plugin.dll",
   "api": { "major": 1, "minMinor": 0, "maxMinor": 0 },
   "games": ["ap"],
@@ -18,7 +18,8 @@
     { "id": "cabbird.localization", "minVersion": 1 },
     { "id": "cabbird.config", "minVersion": 1 },
     { "id": "cabbird.scheduler", "minVersion": 1 },
-    { "id": "cabbird.unity.il2cpp", "minVersion": 1 }
+    { "id": "cabbird.unity.il2cpp", "minVersion": 1 },
+    { "id": "cabbird.game-lifecycle", "minVersion": 1 }
   ],
   "capabilities": ["ui", "ui-window", "configuration", "scheduler", "unity-il2cpp"]
 }
