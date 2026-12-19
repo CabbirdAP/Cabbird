@@ -44,12 +44,11 @@
 
 關閉遊戲後，完整替換 Cabbird/plugins 下的同 ID 舊插件資料夾，僅保留一份 SpecialAppearanceandOpacity。不要同時保留 SpecialDormOutfit、SpecialOutfit 或另一個同 ID 變體。插件 ID cabbird.special-dorm-outfit、設定 ID special-dorm-outfit-settings、視窗 ID special-dorm-outfit 維持不變，沿用既有設定，並遷移 #255 的佩佩動態設定鍵
 
-專屬宿舍外觀須以原皮套用，商城外觀則以該外觀使用即可。
-本插件分為付費、免費兩個部分，需要持有對應皮膚後才可使用。
+專屬宿舍外觀須以原皮套用，商城外觀則以該外觀使用即可
+本插件分為付費、免費兩個部分，需要持有對應皮膚後才可使用
 如發現建模有扭曲、異常等問題，請先停用對應造型，並於 Cabbird DC 群組聯繫 DC/@1yuz3._，
-並附上啟動器所在資料夾下的 `Cabbird\logs\cabbird-runtime.jsonl` 及問題發生之位置和情況。
+並附上啟動器所在資料夾下的 `Cabbird\logs\cabbird-runtime.jsonl` 及問題發生之位置和情況
 
-以上疑難排解依使用者指定保留中文句號，與專案文案檢查的禁止中文句號規則存在明確例外；不能把本地化檢查記為全部通過
 
 ## 來源、授權與驗證邊界
 

@@ -21,7 +21,7 @@
     "opacity.underwear": "内裤不透明度",
     "opacity.stockings": "丝袜不透明度",
     "troubleshooting.title": "疑难排解",
-    "troubleshooting.help": "专属宿舍外观须以原皮套用，商城外观则以该外观使用即可。\n本插件分为付费、免费两个部分，需要持有对应皮肤后才可使用。\n如发现建模有扭曲、异常等问题，请先停用对应造型，并于 Cabbird DC 群组联系 DC/@1yuz3._，\n并附上启动器所在文件夹下的 Cabbird\\logs\\cabbird-runtime.jsonl 及问题发生之位置和情况。",
+    "troubleshooting.help": "专属宿舍外观须以原皮套用，商城外观则以该外观使用即可\n本插件分为付费、免费两个部分，需要持有对应皮肤后才可使用\n如发现建模有扭曲、异常等问题，请先停用对应造型，并于 Cabbird DC 群组联系 DC/@1yuz3._，\n并附上启动器所在文件夹下的 Cabbird\\logs\\cabbird-runtime.jsonl 及问题发生之位置和情况",
     "character.chiyo": "源千代",
     "outfit.chiyo-dorm": "专属宿舍外观",
     "outfit.original": "原始服装",

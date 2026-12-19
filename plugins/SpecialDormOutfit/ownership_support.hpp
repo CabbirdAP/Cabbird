@@ -100,8 +100,9 @@ public:
   if(!dormRead_)ReadDorm(r);
  }
  void Clear(Runtime&){
+  active_.store(nullptr);
   if(hook_.handle.id){auto status=hooks_->release(hooks_->user,hook_.handle);Require(cabbird::sdk::Succeeded(status)||status.code==CABBIRD_STATUS_V1_NOT_FOUND,"Ownership session callback release pending");hook_={sizeof(hook_)};}
-  active_.store(nullptr);Invalidate();player_={};
+  Invalidate();player_={};
  }
 };
 }
