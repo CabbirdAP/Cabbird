@@ -50,6 +50,7 @@
 | 抓工作奇波（Work Kibo） | `lienchu.work-kibo` | Sakuya / Lienchu | 按工种勾选奇波并规划路线捕捉，检查工种评分，可选放生未达标的个体 |
 | 首领巡回（Boss Kibo） | `sakuya.boss-kibo` | Sakuya | 两张大地图的首领点轮流传送，捕捉勾选的特殊个体首领，击杀其余首领，按轮数重复 |
 | 装备助手（Equip Helper） | `sakuya.equip-helper` | Sakuya | 按规则批量锁定饰品与灵子，二次确认后熔炼或分解其余物品 |
+| 抽卡记录（Gacha Tracker） | `sakuya.gacha-tracker` | Sakuya | 抽卡历史、保底计数、出率与歪卡统计，自动补记与 JSON/CSV 导出 |
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
 | 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
@@ -133,6 +134,7 @@
 | 抓工作奇波 | `config-work-kibo-settings.json` |
 | 首领巡回 | `config-boss-kibo-settings.json` |
 | 装备助手 | `config-equip-helper-settings.json` |
+| 抽卡记录 | `config-gacha-tracker-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -695,6 +697,20 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 停止、结束或账号切换后会重新读取背包，重新读完前不能发起新操作；停止时若还有请求在途，等回执超时后再读。每批熔炼或分解成功后游戏会弹出一次奖励窗口。
 
 保存项：四组规则、四个饰品保护开关、锁定间隔（默认 0.8 秒）、熔炼与分解间隔（默认 1.5 秒）、回执超时（默认 12 秒）和每次熔炼与分解件数（默认 100，最多 500）。
+
+## 抽卡记录（Gacha Tracker）
+
+不打开游戏的抽卡记录界面也能查看历史与保底。窗口按卡池类型分页，每页显示当前卡池的保底计数、总抽数、SSR 与 SR 数量、
+距上次 SSR 与 SR 的抽数、平均每个 SSR 的抽数和 UP 池歪卡数，下面是每一抽的记录，可筛选全部、SR 以上或只看 SSR，每页 100 行。
+
+「同步」经游戏自己的抽卡记录请求逐页读取，遇到已保存的记录即停；「全部重新同步」读完每种卡池的全部记录。
+翻页间隔（默认 1.5 秒）和回执超时（默认 8 秒）可调；游戏的抽卡记录界面打开时暂停，关闭后继续。
+开启「自动补记」时插件每 2 秒读一次各卡池的已抽次数，次数增加就只同步该卡池类型的新记录。
+
+角色、灵子、卡池与保底说明的名称可在「游戏原文」「简中」「繁中」间切换，未选择时跟随界面语言（中文界面显示对应的中文名称，其余显示游戏原文）；名称表随插件附带，游戏新增的内容在名称表更新前仍显示原文。
+记录与导出文件保存在插件状态目录，以账号的加盐哈希命名，不写入账号 ID。「导出」生成 `exports/<哈希>-gacha.json` 与 `.csv`，CSV 使用当前名称语言。
+
+保存项：翻页间隔、回执超时、自动补记开关和名称语言。
 
 ## 旧插件限制
 

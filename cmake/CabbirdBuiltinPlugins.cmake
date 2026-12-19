@@ -410,6 +410,11 @@ cabbird_add_plugin(EquipHelper
     MANIFEST plugins/EquipHelper/manifest.json
     PACKAGE_NAME EquipHelper)
 target_link_libraries(EquipHelper PRIVATE nlohmann_json::nlohmann_json)
+cabbird_add_plugin(GachaTracker
+    SOURCES plugins/GachaTracker/plugin.cpp
+    MANIFEST plugins/GachaTracker/manifest.json
+    PACKAGE_NAME GachaTracker)
+target_link_libraries(GachaTracker PRIVATE nlohmann_json::nlohmann_json bcrypt)
 
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
