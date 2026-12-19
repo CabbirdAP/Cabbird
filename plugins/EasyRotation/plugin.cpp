@@ -1,10 +1,12 @@
 // Easy Rotation: makes Faranta's normal attacks always chain into her follow-up. When a click asks
 // for the next normal attack after her Attack-slot skill or a follow-up hit, the next follow-up hit
-// is queued instead. Auto evade/parry presses the hero's real block and dodge skills: block the
+// is queued instead. Chiyo's first two normal attacks are cut short with her back dodge, which keeps her
+// chain, so the third comes sooner. Quick charge runs a charge skill's opening step forward to full charge
+// for the heroes the module finds in the game's hero table. Auto evade/parry presses the hero's real block and dodge skills: block the
 // lead slider's number of ticks before each parryable enemy hit (read from the attack's skill
-// timeline or a projectile's course), dodge red-ring hits, unparryable projectiles, ground markers and
-// the game's own perfect-evade pre-check. The hero's Skill1/Skill2/Ultimate is interrupted only with
-// that option on.
+// timeline or a projectile's course), dodge the hits the game does not let the hero parry, unparryable
+// projectiles, ground markers and the game's own perfect-evade pre-check. The hero's
+// Skill1/Skill2/Ultimate is interrupted only with that option on.
 // Developer mode adds a log of actions and misses.
 // Game work lives in the game's own Lua VM (assets/easy_rotation.lua, installed through LuaBridge);
 // this file owns settings, the window and log forwarding. Lua is only entered inside with_runtime.
@@ -14,13 +16,19 @@
 #include "cabbird/plugin_support/automation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace {
 using namespace cabbird::sdk;
@@ -31,7 +39,10 @@ using Clock = std::chrono::steady_clock;
 constexpr std::size_t kMaximumModule = 256 * 1024;
 constexpr auto kInstallRetry = std::chrono::seconds(5);
 constexpr int kMinimumParryLead = 1;
-constexpr int kMaximumParryLead = 30;  // ticks (1/60 s of game time): the block skill's parry window lasts 30
+// Ticks (1/60 s of game time) the block skill's parry window lasts, from the live log. A block cast earlier
+// than this before a hit has closed by then, so it is also the longest lead; the module gets it through configure.
+constexpr int kParryWindowTicks = 30;
+constexpr int kMaximumParryLead = kParryWindowTicks;
 constexpr int kDefaultParryLead = 4;
 // Dodge options: lead in ticks, projectile distance in tenths of a metre, marker fill in percent.
 constexpr int kMinimumDodgeLead = 0, kMaximumDodgeLead = 15, kDefaultDodgeLead = 2;
@@ -43,12 +54,39 @@ constexpr float kSubOptionIndent = 28.0f;
 // Faranta (hero 111001): her follow-up skill 11100105 has three hits, indexes 0 to 2.
 struct FollowUp { std::int32_t hero, skill, hits; };
 constexpr FollowUp kFaranta{111001, 11100105, 3};
+// Chiyo (hero 104001, 源千代 in the game's hero table): her dodge does not reset her normal-attack chain.
+constexpr std::int32_t kChiyoHero = 104001;
+
+// Quick charge: the module finds the heroes it can act on in the game's hero table; the user switches single
+// heroes off. Hero config IDs, 0 for an unused slot: a fixed array so copying the settings each frame allocates nothing.
+constexpr std::size_t kMaximumChargeOff = 64;
+using ChargeOff = std::array<std::int32_t, kMaximumChargeOff>;
+constexpr std::size_t kMaximumChargeHeroes = 256;                 // bound on the module's list
+constexpr auto kChargeListPoll = std::chrono::milliseconds(500);  // between two asks for that list
+struct ChargeHero { std::int32_t id; std::string label; };        // label: the game's name, ###, the widget ID
+using ChargeHeroes = std::vector<ChargeHero>;
+
+bool IsChargeOff(const ChargeOff& off, std::int32_t hero) { return std::ranges::find(off, hero) != off.end(); }
+// False when the hero cannot be switched off because every slot is taken.
+bool SetChargeOff(ChargeOff& off, std::int32_t hero, bool value) {
+    const auto found = std::ranges::find(off, hero);
+    if (!value) {
+        if (found != off.end()) *found = 0;
+        return true;
+    }
+    if (found != off.end()) return true;
+    const auto unused = std::ranges::find(off, 0);
+    if (unused == off.end()) return false;
+    *unused = hero;
+    return true;
+}
 
 struct Settings {
-    bool faranta{}, autoParry{}, logging{};
+    bool faranta{}, chiyo{}, quickCharge{}, autoParry{}, logging{};
     int parryLead{kDefaultParryLead};
     int dodgeLead{kDefaultDodgeLead}, reach{kDefaultReach}, markerFill{kDefaultMarkerFill};
     bool dodgeRange{true}, dodgeProjectiles{true}, dodgeRings{true}, dodgeMarkers{true}, interrupt{};
+    ChargeOff chargeOff{};  // heroes quickCharge leaves alone
     bool operator==(const Settings&) const = default;
 };
 
@@ -65,16 +103,20 @@ struct Context {
     CabbirdGenerationHandleV1 cleanup{};
     std::string module;                 // read once in Load, immutable afterwards
     LuaBridge lua;                      // Game-owned
-    bool installed{};                   // Game-owned
+    bool installed{};                   // Game-owned: cleared to have the module installed again
+    bool loaded{};                      // Game-owned: this generation put a module in the VM and has not released it
     bool ticked{};                      // Game-owned: the module was ticked on the last update
     bool configured{};                  // Game-owned: the module holds `sent`
+    bool listed{};                      // Game-owned: this install's quick-charge hero list has been read
+    Clock::time_point pollList{};       // Game-owned: when to ask for that list again
     Settings sent;                      // Game-owned: settings last passed to the module; logging is the effective flag
     Clock::time_point retryInstall{};   // Game-owned
     std::string lastFailure;            // Game-owned, suppresses repeated identical warnings
     std::atomic_bool running{};
     std::atomic_bool failed{};          // the Lua module could not be installed or ticked
-    std::mutex mutex;                   // guards settings
+    std::mutex mutex;                   // guards settings and chargeHeroes
     Settings settings;
+    std::shared_ptr<const ChargeHeroes> chargeHeroes;  // the module's list, replaced whole; null until it is read
 };
 
 void Log(Context& c, std::uint32_t level, std::string_view message) noexcept {
@@ -112,8 +154,16 @@ std::string ConfigureChunk(const Settings& settings) {
     chunk += ",markerFill=" + std::to_string(settings.markerFill) + "/100,area=" + flag(settings.dodgeRange);
     chunk += std::string(",bullets=") + flag(settings.dodgeProjectiles) + ",rings=" + flag(settings.dodgeRings);
     chunk += std::string(",markers=") + flag(settings.dodgeMarkers) + ",interrupt=" + flag(settings.interrupt);
-    return chunk + "})";
+    chunk += ",parryWindow=" + std::to_string(kParryWindowTicks);
+    chunk += ",cancelHero=" + std::to_string(settings.chiyo ? kChiyoHero : 0);
+    chunk += std::string(",quickCharge=") + flag(settings.quickCharge) + ",chargeOff={";
+    for (const auto hero : settings.chargeOff)
+        if (hero != 0) chunk += "[" + std::to_string(hero) + "]=true,";
+    return chunk + "}})";
 }
+
+constexpr std::string_view kChargeHeroes =
+    "local m = rawget(_G, \"CabbirdEasyRotation\") if not m then return \"missing\" end return m.chargeHeroes()";
 
 void Fail(Context& c, std::string message, bool visible) {
     if (message != c.lastFailure) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, message);
@@ -134,6 +184,23 @@ void Forward(Context& c, std::string_view lines) {
         if (end == lines.npos) break;
         lines.remove_prefix(end + 1);
     }
+}
+
+// lines: the module's "id=name" lines, the names being game data in the client's language.
+void StoreChargeHeroes(Context& c, std::string_view lines) {
+    auto heroes = std::make_shared<ChargeHeroes>();
+    while (!lines.empty() && heroes->size() < kMaximumChargeHeroes) {
+        const auto end = lines.find('\n');
+        const auto line = lines.substr(0, end);
+        std::int32_t id{};
+        if (const auto split = line.find('='); split != line.npos &&
+                std::from_chars(line.data(), line.data() + split, id).ec == std::errc{} && id > 0)
+            heroes->push_back({id, std::string(line.substr(split + 1)) + "###quick-charge-" + std::to_string(id)});
+        if (end == lines.npos) break;
+        lines.remove_prefix(end + 1);
+    }
+    std::scoped_lock lock(c.mutex);
+    c.chargeHeroes = std::move(heroes);
 }
 
 struct Tick { Context& context; Settings settings; };  // settings.logging is the effective flag
@@ -161,7 +228,10 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV1* api) 
                 return Status(CABBIRD_STATUS_V1_FAILED);
             }
             c.installed = true;
+            c.loaded = true;
             c.configured = false;
+            c.listed = false;
+            c.pollList = now;
             Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "Lua module installed");
         }
         if (!c.configured || !(c.sent == tick.settings)) {
@@ -197,6 +267,17 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV1* api) 
         c.ticked = true;
         c.lastFailure.clear();
         c.failed.store(false);
+        // The module scans the hero table over many ticks, and only with a hero in the scene.
+        if (tick.settings.quickCharge && !c.listed && now >= c.pollList) {
+            c.pollList = now + kChargeListPoll;
+            if (!c.lua.Evaluate(runtime, kChargeHeroes, values, error)) {
+                c.listed = true;  // not asked again for this install
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "quick charge hero list not read: " + error);
+            } else if (values.size() == 2 && values.front() == "listed") {
+                c.listed = true;
+                StoreChargeHeroes(c, values[1]);
+            }
+        }
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -218,6 +299,7 @@ CabbirdStatusV1 CABBIRD_CALL ReleaseWork(void* raw, const CabbirdIl2CppApiV1* ap
         }
         if (values.size() == 2) Forward(c, values[1]);
         c.installed = false;
+        c.loaded = false;
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
@@ -226,7 +308,8 @@ CabbirdStatusV1 CABBIRD_CALL ReleaseWork(void* raw, const CabbirdIl2CppApiV1* ap
 CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     auto& c = *static_cast<Context*>(raw);
     c.running.store(false);
-    if (!c.installed) return Ok();
+    // Not `installed`: a failed configure or tick clears that while the module, its UI hook and a held block remain.
+    if (!c.loaded) return Ok();
     return c.il2cpp->with_runtime(c.il2cpp->user, ReleaseWork, &c);
 }
 
@@ -238,10 +321,13 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         const bool developer = c.ui->developer_mode_enabled && c.ui->developer_mode_enabled(c.ui->user) != 0;
         settings.logging = settings.logging && developer;
         Tick tick{c, settings};
-        const bool active = settings.faranta || settings.autoParry || settings.logging;
+        const bool active = settings.faranta || settings.chiyo || settings.quickCharge || settings.autoParry || settings.logging;
         // One more tick after everything is switched off lets the module release a block it is holding.
         if (c.running.load() && (active || c.ticked)) static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, GameWork, &tick));
-        if (!active) c.ticked = false;
+        if (!active) {
+            c.ticked = false;
+            c.failed.store(false);  // nothing is switched on, so no failure is left to show
+        }
     } catch (...) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "update failed"); }
 }
 
@@ -253,20 +339,39 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         const WindowFrame frame(c.windows, c.window);
         if (!frame) return;
         Settings settings;
-        { std::scoped_lock lock(c.mutex); settings = c.settings; }
+        std::shared_ptr<const ChargeHeroes> chargeHeroes;
+        { std::scoped_lock lock(c.mutex); settings = c.settings; chargeHeroes = c.chargeHeroes; }
         bool changed = false;
-        int faranta = settings.faranta ? 1 : 0, autoParry = settings.autoParry ? 1 : 0, logging = settings.logging ? 1 : 0;
+        const auto indent = [&] { if (ui->set_cursor_pos_x) ui->set_cursor_pos_x(ui->user, kSubOptionIndent); };
+        int faranta = settings.faranta ? 1 : 0, chiyo = settings.chiyo ? 1 : 0, autoParry = settings.autoParry ? 1 : 0;
+        int quickCharge = settings.quickCharge ? 1 : 0;
+        int logging = settings.logging ? 1 : 0;
         if (ui->checkbox(ui->user, StringView(c.text.Text("toggle.faranta", "Faranta - Normal attacks always follow up")),
                 &faranta)) {
             settings.faranta = faranta != 0;
             changed = true;
         }
+        if (ui->checkbox(ui->user, StringView(c.text.Text("toggle.chiyo", "Chiyo - Dodge-cancel into the third normal attack")),
+                &chiyo)) {
+            settings.chiyo = chiyo != 0;
+            changed = true;
+        }
+        if (ui->checkbox(ui->user, StringView(c.text.Text("toggle.quick-charge", "Quick charge attack")), &quickCharge)) {
+            settings.quickCharge = quickCharge != 0;
+            changed = true;
+        }
+        if (settings.quickCharge && chargeHeroes)
+            for (const auto& hero : *chargeHeroes) {
+                int shown = IsChargeOff(settings.chargeOff, hero.id) ? 0 : 1;
+                indent();
+                if (ui->checkbox(ui->user, StringView(hero.label), &shown) && SetChargeOff(settings.chargeOff, hero.id, shown == 0))
+                    changed = true;
+            }
         if (ui->checkbox(ui->user, StringView(c.text.Text("toggle.auto-parry", "Auto evade/parry")), &autoParry)) {
             settings.autoParry = autoParry != 0;
             changed = true;
         }
         if (settings.autoParry) {
-            const auto indent = [&] { if (ui->set_cursor_pos_x) ui->set_cursor_pos_x(ui->user, kSubOptionIndent); };
             // value counts whole steps of `unit` (ticks, tenths of a metre, percent); the slider shows value * unit.
             const auto slider = [&](std::string_view key, std::string_view fallback, int& value, int minimum, int maximum,
                                     float unit) {
@@ -275,6 +380,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 indent();
                 if (!ui->slider_float(ui->user, StringView(c.text.Text(key, fallback)), &shown,
                         static_cast<float>(minimum) * unit, static_cast<float>(maximum) * unit)) return;
+                if (!std::isfinite(shown)) return;  // typed input such as 1e999
                 const int steps = std::clamp(static_cast<int>(std::lround(shown / unit)), minimum, maximum);
                 if (steps != value) {
                     value = steps;
@@ -295,7 +401,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             slider("slider.marker-fill", "Marker fill (%)", settings.markerFill, kMinimumMarkerFill, kMaximumMarkerFill, 1.0f);
             toggle("toggle.dodge-range", "Dodge: perfect-evade range", settings.dodgeRange);
             toggle("toggle.dodge-projectiles", "Dodge: projectiles", settings.dodgeProjectiles);
-            toggle("toggle.dodge-rings", "Dodge: red-ring attacks", settings.dodgeRings);
+            toggle("toggle.dodge-rings", "Dodge: unparryable attacks", settings.dodgeRings);
             toggle("toggle.dodge-markers", "Dodge: ground markers", settings.dodgeMarkers);
             toggle("toggle.interrupt", "Allow interrupting skills", settings.interrupt);
         }
@@ -307,7 +413,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         if (changed) {
             std::scoped_lock lock(c.mutex);
             c.settings = settings;
-            c.config.Queue(Json{{"faranta", settings.faranta}, {"autoParry", settings.autoParry},
+            Json chargeOff = Json::array();
+            for (const auto hero : settings.chargeOff)
+                if (hero != 0) chargeOff.push_back(hero);
+            c.config.Queue(Json{{"faranta", settings.faranta}, {"chiyo", settings.chiyo}, {"quickCharge", settings.quickCharge},
+                {"quickChargeOff", std::move(chargeOff)}, {"autoParry", settings.autoParry},
                 {"parryLead", settings.parryLead}, {"logging", settings.logging}, {"dodgeLead", settings.dodgeLead},
                 {"projectileDistance", settings.reach / 10.0}, {"markerFill", settings.markerFill},
                 {"dodgeRange", settings.dodgeRange}, {"dodgeProjectiles", settings.dodgeProjectiles},
@@ -350,6 +460,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         }
         status = c->config.Bind(host, "easy-rotation-settings", ObjectSchema({
             {"faranta", {{"type", "boolean"}}},
+            {"chiyo", {{"type", "boolean"}}},
+            {"quickCharge", {{"type", "boolean"}}},
+            {"quickChargeOff", {{"type", "array"}, {"maxItems", kMaximumChargeOff}, {"uniqueItems", true},
+                {"items", {{"type", "integer"}, {"minimum", 1}, {"maximum", std::numeric_limits<std::int32_t>::max()}}}}},
             {"autoParry", {{"type", "boolean"}}},
             {"parryLead", {{"type", "integer"}, {"minimum", kMinimumParryLead}, {"maximum", kMaximumParryLead}}},
             {"logging", {{"type", "boolean"}}},
@@ -368,6 +482,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                 Settings read;
                 read.faranta = saved->at("faranta").get<bool>();
                 read.logging = saved->at("logging").get<bool>();
+                read.chiyo = saved->value("chiyo", false);
+                read.quickCharge = saved->value("quickCharge", false);
+                if (const auto off = saved->find("quickChargeOff"); off != saved->end())
+                    for (const auto& hero : *off) SetChargeOff(read.chargeOff, hero.get<std::int32_t>(), true);
                 read.autoParry = saved->value("autoParry", false);
                 read.parryLead = std::clamp(saved->value("parryLead", kDefaultParryLead), kMinimumParryLead, kMaximumParryLead);
                 read.dodgeLead = std::clamp(saved->value("dodgeLead", kDefaultDodgeLead), kMinimumDodgeLead, kMaximumDodgeLead);
