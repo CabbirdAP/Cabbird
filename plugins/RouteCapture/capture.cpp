@@ -518,7 +518,11 @@ struct Context {
     azur::Vec3 goto_target{};
     // Between rounds: `home` is the map whose round ended (0 = a round is running), `due` the next round of each map.
     // mining: the wait has gone to another map to mine, so the way back is part of the mining.
-    struct Plan { std::int32_t home{}; bool mining{}; std::map<std::int32_t, Clock::time_point> due; } plan;
+    struct Plan {
+        std::int32_t home{};
+        bool mining{}, standby_pending{};
+        std::map<std::int32_t, Clock::time_point> due;
+    } plan;
     // A transfer to another map on the way to a round or to mining. Only while capturing is on.
     struct Journey {
         std::int32_t target{};
@@ -1214,6 +1218,17 @@ void LogMined(Context& c, native::Runtime& r) {
     c.mine_rest = false;
 }
 
+std::optional<azur::Vec3> StandbyPoint(const Settings& s, std::int32_t world) {
+    for (const auto& point : s.waitPoints)
+        if (point.scene == world) return azur::Vec3{float(point.x), float(point.y), float(point.z)};
+    return std::nullopt;
+}
+
+void GoToWaitPoint(Context& c, const azur::Managed& m, azur::Vec3 point) {
+    if (!c.ground.Bound()) c.ground.Bind(m, c.collision_mask);
+    c.ground.Start(m, c.mover, c.hold, point, true, 200.f, c.s.tpLoadSeconds);
+}
+
 void ReturnFromMining(Context& c, const azur::Managed& m, native::Runtime& r) {
     LogMined(c, r);
     c.mining.Cancel();
@@ -1221,8 +1236,7 @@ void ReturnFromMining(Context& c, const azur::Managed& m, native::Runtime& r) {
     c.mining_target = c.mining_scan = false;
     c.mining_exhausted = true;
     if (c.mining_active && c.wait_position_valid && c.local.world == c.wait_world) {
-        if (!c.ground.Bound()) c.ground.Bind(m, c.collision_mask);
-        c.ground.Start(m, c.mover, c.hold, c.wait_position, true, 200.f, c.s.tpLoadSeconds);
+        GoToWaitPoint(c, m, c.wait_position);
         c.mining_returning = true;
     }
     c.mining_active = false;
@@ -1458,6 +1472,15 @@ bool WaitTick(Context& c, const azur::Managed& m, native::Runtime& r, std::int32
         return true;
     }
     if (now < c.round_wait_until) {
+        // Only the map we actually wait on gets a standby trip, once per round.
+        if (c.local.has_position && std::exchange(c.plan.standby_pending, false) && !c.s.idleMine && !c.ground.Active()) {
+            const auto point = StandbyPoint(c.s, world);
+            const auto& p = c.local.position;
+            if (point && std::hypot(p.x - point->x, p.y - point->y, p.z - point->z) > kArriveRadius) {
+                try { GoToWaitPoint(c, m, *point); }
+                catch (const std::exception& error) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, error.what()); }
+            }
+        }
         const auto left = std::chrono::duration_cast<std::chrono::seconds>(c.round_wait_until - now).count();
         const auto minutes = std::to_string(left / 60), seconds = (left % 60 < 10 ? "0" : "") + std::to_string(left % 60);
         c.local.phase = "wait";
@@ -1534,6 +1557,7 @@ void Directive(Context& c, const azur::Managed& m, native::Runtime& r, const std
         c.round_wait_until = now + std::chrono::seconds(seconds);
         c.plan.home = c.local.world;
         c.plan.mining = false;
+        c.plan.standby_pending = !kFixedRoute && SpotLike(Mode(c));
         c.plan.due[c.local.world] = c.round_wait_until;
         c.wait_position = c.local.position;
         c.wait_world = c.local.world;
@@ -2617,8 +2641,16 @@ void DrawSpots(Context& c) {
         c.settings.waitPoints.push_back({v.world, v.position.x, v.position.y, v.position.z});
     }
     SameLine(c);
-    if (Button(c, c.w.Text("routes.wait_clear", "Clear standby point")))
+    const auto standby = StandbyPoint(c.settings, v.world);
+    if (Button(c, c.w.Text("routes.wait_clear", "Clear standby point"), standby.has_value()))
         std::erase_if(c.settings.waitPoints, [&](const Spot& p) { return p.scene == v.world; });
+    else if (standby) {
+        if (Traversal(c.settings.mode) == 5 && c.settings.idleMine)
+            Wrapped(c, c.w.Text("routes.wait_mining", "Turn off mining while waiting in the Mining tab to use the standby point"));
+        else
+            Wrapped(c, c.w.Format("routes.wait_position", "Standby point on this map: {0}, {1}, {2}",
+                                  {Fixed(standby->x, 1), Fixed(standby->y, 1), Fixed(standby->z, 1)}));
+    }
     if (count == 0) return;
     // Design 04: the stop list scrolls inside a fixed-height child so the buttons stay in view.
     const bool child = c.ui->begin_child(c.ui->user, StringView("spots-child"), 0, 180, 0);
@@ -2755,7 +2787,7 @@ void DrawSettings(Context& c) {
         Text(c, c.w.Text("group.route", "Route and respawn (route mode)"));
         std::uint32_t respawn = static_cast<std::uint32_t>(s.respawnSeconds);
         c.ui->set_next_item_width(c.ui->user, 160);
-        c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.respawn_seconds", "Respawn wait after a round (s)")),
+        c.ui->input_uint32(c.ui->user, StringView(c.w.Text("set.respawn_seconds", "Round interval from the first stop (s)")),
                            &respawn, 30, 60);
         s.respawnSeconds = static_cast<int>(std::min<std::uint32_t>(respawn, 7200));
         SliderInt(c, c.w.Text("set.spot_settle_seconds", "Wait for kibo to load (s)"), s.spotSettleSeconds, 2, 60);
