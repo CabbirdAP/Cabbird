@@ -54,6 +54,7 @@
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
 | 稀有度扫描（Rarity Scan） | `carolbicsi.rarity-scan` | CarolBicsi | 全地图扫描、分组巡回、去重与按条件捕捉 |
 | 保留一滴血（Keep One HP） | `laoyb114514.keep-one-hp` | laoyb114514 | 用游戏自带血量锁把敌对怪物压在一滴血，含快捷键、刷新间隔与 BOSS/变体筛选 |
+| 部件显隐（Parts Hide） | `cabbird.parts-hide` | Nemophila | 通用角色配件显隐编辑：按骨骼权重自动划分部件组（旧 101029 造型沿用离线精确分组表），列表选件、按钮隐藏/显示与一键重置，每个角色装扮自动保存隐藏状态 |
 
 ## 作者与移植来源
 
@@ -72,6 +73,7 @@
 | TrialKibo | W//Z；CarolBicsi 集成到 fork | [CarolBcsi/Cabbird `8664560`](https://github.com/CarolBcsi/Cabbird/tree/8664560/plugins/TrialKibo) 中的原始署名 |
 | RouteCapture、探索工具中的 AutoCollect 移植 | Sakuya | [LA-Sakuya/Cabbird `5b90939` 的 AzurPlugins](https://github.com/LA-Sakuya/Cabbird/tree/5b90939/AzurPlugins) |
 | 探索页改版、官方探索进度与资源分类 | sunxiaoshou | [CarolBcsi/Kibo `db74441`](https://github.com/CarolBcsi/Kibo/commit/db74441) |
+| PartsHide（AzurLua 模组移植） | AzurLua PartsHide 贡献者、horizon8964（原始 Lua 模组）；Cabbird 移植：Nemophila | AzurLua `parts.hide` 0.8.4（MIT，见 `plugins/PartsHide/NOTICE`） |
 | Kibo 捕捉流程、规则与批量击杀扩展 | 1136665827 | [CarolBcsi/Kibo `4c3eb0a`](https://github.com/CarolBcsi/Kibo/commit/4c3eb0a)、[`c54d089`](https://github.com/CarolBcsi/Kibo/commit/c54d089) |
 | 定点捕捉／击杀扩展、放生与制作脚本 | teki0815 | [CarolBcsi/Kibo `d9301dd`](https://github.com/CarolBcsi/Kibo/commit/d9301dd)、[`2d1c854`](https://github.com/CarolBcsi/Kibo/commit/2d1c854) |
 | 日服维护与后续功能修复 | CarolBicsi | [Cabbird `3ab4e4d`](https://github.com/CarolBcsi/Cabbird/commit/3ab4e4d)、[Kibo `7070de6`](https://github.com/CarolBcsi/Kibo/commit/7070de6) |
