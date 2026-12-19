@@ -113,7 +113,12 @@ inline int ApplyHiddenConfig(Runtime& r, ModelState& state, const std::map<std::
                 throw;
             }
             DestroyCut(r, item);
-            item.cut = GcRef(r, clone);
+            try {
+                item.cut = GcRef(r, clone);
+            } catch (...) {
+                DestroyObject(r, clone);
+                throw;
+            }
             item.cutAddr = reinterpret_cast<std::uintptr_t>(clone);
             item.cutSig = sig;
         }

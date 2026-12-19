@@ -6,6 +6,7 @@
 #include "editor_runtime.hpp"
 #include "preview.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -32,6 +33,7 @@ struct ProfileSettings {
 };
 struct Settings {
     std::map<std::string, ProfileSettings> profiles;
+    bool uvIslands{false}; // true = also split fallback triangles by UV island
 };
 
 Json GroupsToJson(const std::map<std::string, bool>& groups) {
@@ -50,12 +52,13 @@ Json ToJson(const Settings& s) {
     Json profiles = Json::object();
     for (const auto& [key, profile] : s.profiles)
         profiles[key] = Json{{"groups", GroupsToJson(profile.groups)}};
-    return Json{{"profiles", profiles}};
+    return Json{{"profiles", profiles}, {"uvIslands", s.uvIslands}};
 }
 Settings FromJson(const Json& input) {
     Settings s;
     try {
         if (!input.is_object()) return s;
+        s.uvIslands = input.value("uvIslands", false);
         const auto& profiles = input.value("profiles", Json::object());
         if (profiles.is_object()) {
             for (auto it = profiles.begin(); it != profiles.end(); ++it) {
@@ -75,7 +78,8 @@ Json BuildSchema() {
                     {"required", Json::array({"groups"})},
                     {"additionalProperties", false}};
     return {{"type", "object"},
-            {"properties", {{"profiles", {{"type", "object"}, {"additionalProperties", profile}}}}},
+            {"properties", {{"profiles", {{"type", "object"}, {"additionalProperties", profile}}},
+                            {"uvIslands", {{"type", "boolean"}}}}},
             {"required", Json::array({"profiles"})},
             {"additionalProperties", false}};
 }
@@ -100,19 +104,20 @@ public:
 };
 
 enum class UiAction {
-    None, ToggleEditor, Select, ToggleSelected, ResetEdits, PagePrev, PageNext, Exit
+    None, ToggleEditor, Select, ToggleSelected, ResetEdits, SetFilter, ToggleUvIslands, Exit
 };
 struct UiOps {
     UiAction action{UiAction::None};
     std::string key;
     std::string text;
 };
-struct UiRow { std::string key, label; bool hidden{}; };
+struct UiRow { std::string key, label; bool hidden{}; int category{1}; };
 struct UiSnap {
     bool editor{}, modelReady{}, typing{};
     int groupCount{};
     std::vector<UiRow> rows;
-    int page{1}, pages{1};
+    int filter{-1}; // -1 = all, 0/1/2 = category filter
+    bool uvIslands{false};
     std::string selectedKey, selectedLabel;
     bool hasSelection{}, selectedHidden{};
     std::string message;
@@ -147,7 +152,7 @@ struct Context {
 
     struct EditorState {
         bool active{};
-        int page{1};
+        int filter{-1}; // -1 = all, 0/1/2 = category filter
         std::string selected;
         std::string feedback;
         std::string message;
@@ -305,7 +310,6 @@ bool OpenEditor(partshide::Runtime& r, Context& c) {
             return false;
         }
         c.editor.active = true;
-        c.editor.page = 1;
         c.editor.selected.clear();
         c.editor.feedback.clear();
         RefreshEditorPreview(c, r);
@@ -334,15 +338,6 @@ void SelectKey(partshide::Runtime& r, Context& c, const std::string& key) {
     c.editor.message = key.empty() ? c.text.Text("message.nothing_selected", "Nothing selected")
                                    : c.text.Text("message.selected", "Part selected");
     c.preview.Rebuild(r, c.model, c.cfg, c.editor.selected, c.editor.feedback);
-    // Keep page in sync when selection came from a world click.
-    if (!key.empty()) {
-        for (std::size_t i = 0; i < c.model.groups.size(); ++i) {
-            if (c.model.groups[i].key == key) {
-                c.editor.page = static_cast<int>(i) / 8 + 1;
-                break;
-            }
-        }
-    }
     c.snapDirty = true;
 }
 
@@ -380,14 +375,14 @@ void PublishSnapshot(Context& c, const partshide::Runtime* runtimeForSelected) {
     snap.editor = c.editor.active;
     snap.modelReady = c.modelValid;
     snap.groupCount = static_cast<int>(c.model.groups.size());
+    snap.filter = c.editor.filter;
+    snap.uvIslands = c.settings.uvIslands;
     if (c.editor.active) {
         snap.rows.reserve(c.model.groups.size());
         for (const auto& group : c.model.groups) {
             const auto found = c.cfg.find(group.key);
-            snap.rows.push_back({group.key, group.display, found != c.cfg.end() && found->second});
+            snap.rows.push_back({group.key, group.display, found != c.cfg.end() && found->second, group.category});
         }
-        snap.pages = std::max(1, (static_cast<int>(snap.rows.size()) + 7) / 8);
-        snap.page = std::clamp(c.editor.page, 1, snap.pages);
     }
     snap.hasSelection = !c.editor.selected.empty();
     snap.selectedKey = c.editor.selected;
@@ -436,7 +431,7 @@ void EnsureModel(partshide::Runtime& r, Context& c) {
     if (c.modelValid && ModelStillMatches(r, c.model, root)) return;
     if (c.modelValid || static_cast<bool>(c.model.model)) DropModel(r, c);
     try {
-        partshide::BuildModelState(r, root, c.model);
+        partshide::BuildModelState(r, root, c.model, c.settings.uvIslands);
         bool workSaved = false;
         c.cfg = EffectiveConfig(c, c.model, workSaved);
         c.modelValid = true;
@@ -509,15 +504,21 @@ void HandleAction(partshide::Runtime& r, Context& c, const UiOps& op) {
                 c.snapDirty = true;
             }
             break;
-        case UiAction::PagePrev:
-            if (c.editor.active) { c.editor.page = std::max(1, c.editor.page - 1); c.snapDirty = true; }
-            break;
-        case UiAction::PageNext:
+        case UiAction::SetFilter:
             if (c.editor.active) {
-                const int pages = std::max(1, (static_cast<int>(c.model.groups.size()) + 7) / 8);
-                c.editor.page = std::min(pages, c.editor.page + 1);
+                try {
+                    const int cat = std::stoi(op.key);
+                    c.editor.filter = (cat >= 0 && cat <= 2 && c.editor.filter != cat) ? cat : -1;
+                } catch (...) {}
                 c.snapDirty = true;
             }
+            break;
+        case UiAction::ToggleUvIslands:
+            if (c.editor.active) CloseEditor(r, c);
+            c.settings.uvIslands = !c.settings.uvIslands;
+            SaveSettings(c);
+            DropModel(r, c);
+            c.snapDirty = true;
             break;
         default:
             break;
@@ -591,10 +592,6 @@ CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw, const CabbirdIl2CppApiV2*
     }
 }
 
-// ---------------------------------------------------------------------------
-// Render callback
-// ---------------------------------------------------------------------------
-
 void CABBIRD_CALL Update(void* raw, double dt) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
@@ -616,11 +613,14 @@ void SendOp(Context& c, UiAction action, std::string key = {}, std::string text 
     c.wake.store(true, std::memory_order_release);
 }
 
+// ---------------------------------------------------------------------------
+// Render callback
+// ---------------------------------------------------------------------------
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         if (!ui || !c.windows || !c.window.id) return;
-        constexpr auto required = offsetof(CabbirdUiServiceV1, text_wrapped) + sizeof(ui->text_wrapped);
+        constexpr auto required = offsetof(CabbirdUiServiceV1, button_selected) + sizeof(ui->button_selected);
         if (ui->struct_size < required || !ui->text || !ui->text_wrapped || !ui->button_enabled || !ui->button_selected ||
             !ui->separator || !ui->same_line)
             return;
@@ -651,8 +651,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         if (!snap.editor) {
             if (!snap.modelReady) text(c.text.Text("status.no_model", "No editable character model is ready yet"));
             else text(FormatText(c.text, "status.ready", "Editable part groups on this model: {0}", {std::to_string(snap.groupCount)}));
-            if (button(c.text.Text("action.enter", "Enter part editor") + "###enter-editor", 260.f, true))
+            if (button(c.text.Text("action.enter", "Enter part editor") + "###enter-editor", 260.f, snap.modelReady))
                 SendOp(c, UiAction::ToggleEditor);
+            sameLine(8.f);
+            const std::string uvLabel = (snap.uvIslands
+                ? c.text.Text("uv.on", "Subdivide all parts: ON")
+                : c.text.Text("uv.off", "Subdivide all parts: OFF")) + "###uv-toggle";
+            if (selectedButton(uvLabel, 190.f, snap.uvIslands, true)) SendOp(c, UiAction::ToggleUvIslands);
             if (!snap.message.empty()) ui->text_wrapped(ui->user, StringView(snap.message));
             return;
         }
@@ -675,20 +680,38 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             SendOp(c, UiAction::ResetEdits);
         separator();
 
-        const int begin = (snap.page - 1) * 8;
-        const int end = std::min(begin + 8, static_cast<int>(snap.rows.size()));
-        if (snap.rows.empty()) text(c.text.Text("list.empty", "No editable accessories were recognized on this model"));
-        for (int i = begin; i < end; ++i) {
-            const auto& row = snap.rows[static_cast<std::size_t>(i)];
-            const std::string label = row.label + "###row-" + row.key;
-            if (selectedButton(label, 340.f, row.key == snap.selectedKey, true)) SendOp(c, UiAction::Select, row.key);
+        // Category filter buttons: click to show only that part group, click again to show all.
+        static const std::array<std::pair<const char*, const char*>, 3> categories{{
+            {"category.head", "Head"},
+            {"category.upper", "Upper body"},
+            {"category.lower", "Lower body"},
+        }};
+        for (int cat = 0; cat < 3; ++cat) {
+            if (cat) sameLine(6.f);
+            const std::string label = c.text.Text(categories[static_cast<std::size_t>(cat)].first,
+                                                   categories[static_cast<std::size_t>(cat)].second) + "###filter-" + std::to_string(cat);
+            if (selectedButton(label, 108.f, snap.filter == cat, true))
+                SendOp(c, UiAction::SetFilter, std::to_string(cat));
         }
-        if (snap.pages > 1) {
-            if (button(c.text.Text("page.prev", "Previous page") + "###page-prev", 140.f, snap.page > 1)) SendOp(c, UiAction::PagePrev);
-            sameLine(8.f);
-            if (button(c.text.Text("page.next", "Next page") + "###page-next", 140.f, snap.page < snap.pages)) SendOp(c, UiAction::PageNext);
-            sameLine(8.f);
-            text(FormatText(c.text, "page.label", "{0} / {1}", {std::to_string(snap.page), std::to_string(snap.pages)}));
+        separator();
+
+        if (snap.rows.empty()) text(c.text.Text("list.empty", "No editable accessories were recognized on this model"));
+        for (int cat = 0; cat < 3; ++cat) {
+            if (snap.filter >= 0 && snap.filter != cat) continue;
+            bool any = false;
+            for (const auto& row : snap.rows)
+                if (row.category == cat) { any = true; break; }
+            if (!any) continue;
+            if (snap.filter < 0) {
+                separator();
+                ui->text(ui->user, StringView(c.text.Text(categories[static_cast<std::size_t>(cat)].first,
+                                                          categories[static_cast<std::size_t>(cat)].second)));
+            }
+            for (const auto& row : snap.rows) {
+                if (row.category != cat) continue;
+                const std::string label = row.label + "###row-" + row.key;
+                if (selectedButton(label, 340.f, row.key == snap.selectedKey, true)) SendOp(c, UiAction::Select, row.key);
+            }
         }
         separator();
         if (!snap.message.empty()) ui->text_wrapped(ui->user, StringView(snap.message));
@@ -800,8 +823,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
                    StringView("cabbird.parts-hide"), StringView("Parts Hide"), StringView("Nemophila (port of AzurLua PartsHide)"),
-                   StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
+                   StringView("1.1.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
 } // namespace
-

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
-    "plugin.description": "通用角色配件显隐编辑：按骨骼权重自动分组，在面板列表选中部件后用按钮隐藏 / 显示，支持一键重置当前编辑；每个角色与装扮自动保存隐藏状态。",
+    "plugin.description": "通用角色部件显隐编辑：可按骨骼权重自动分组，也可细分所有部件后逐个隐藏 / 显示，支持头部 / 上半身 / 下半身分类筛选与一键重置当前编辑；每个角色与装扮自动保存隐藏状态",
     "window.title": "部件显隐编辑",
     "status.no_model": "当前没有可编辑的角色模型",
     "action.enter": "进入部件编辑",
@@ -12,8 +12,6 @@
     "state.hidden": "【已隐藏】",
     "state.shown": "【显示中】",
     "list.empty": "未在此模型上识别到可编辑配件",
-    "page.prev": "上一页",
-    "page.next": "下一页",
     "message.no_model": "当前角色模型尚未就绪",
     "message.select_hint": "在列表中选中部件，再点上方的按钮切换隐藏 / 显示",
     "message.nothing_selected": "未选中部件",
@@ -26,8 +24,12 @@
     "hint.editor": "列表选件 → 上方按钮切换隐藏 / 显示；重置会把当前角色的所有部件恢复为显示",
     "status.ready": "当前角色可编辑部件分组：{0}",
     "selected.line": "当前选中：{0}",
-    "page.label": "{0} / {1}",
     "action.reset": "重置当前编辑",
-    "message.reset": "已重置当前编辑"
+    "message.reset": "已重置当前编辑",
+    "category.head": "头部",
+    "category.upper": "上半身",
+    "category.lower": "下半身",
+    "uv.on": "细分所有部件：开",
+    "uv.off": "细分所有部件：关"
   }
 }

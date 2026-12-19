@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <regex>
 #include <set>
@@ -38,6 +39,8 @@ struct PartItem {
     std::vector<GroupTri> groups;
     std::map<std::string, int> groupByKey;
     std::vector<int> pickGroup;
+    // Vertex positions (x,y,z per vertex) for part classification by height.
+    std::vector<std::array<float, 4>> positions;
     // Last cut mesh generated from the original for this renderer.
     GcRef cut;
     std::uint64_t cutAddr{};
@@ -49,6 +52,7 @@ struct UiGroupInfo {
     std::string raw;
     std::string display;
     bool editable{};
+    int category{1}; // 0 = head, 1 = upper body, 2 = lower body
 };
 
 struct ModelState {
@@ -229,6 +233,107 @@ inline bool ReadSkinWeights(Runtime& r, Object* mesh, int vertexCount, std::vect
     return true;
 }
 
+// Reads one vertex attribute channel into per-vertex float tuples (best effort; false when absent).
+inline bool ReadVertexChannel(Runtime& r, Object* mesh, int vertexCount, const char* attribute, int minDimension,
+                              std::vector<std::array<float, 4>>& out) {
+    out.assign(static_cast<std::size_t>(vertexCount), {0, 0, 0, 0});
+    const int attr = r.Enum("UnityEngine.Rendering.VertexAttribute", attribute);
+    if (!r.Value<bool>(Call(r, mesh, "HasVertexAttribute", "System.Boolean", {"UnityEngine.Rendering.VertexAttribute"}, {&attr})))
+        return false;
+    const int dimension = r.Value<int>(Call(r, mesh, "GetVertexAttributeDimension", "System.Int32", {"UnityEngine.Rendering.VertexAttribute"}, {&attr}));
+    const int format = r.Value<int>(Call(r, mesh, "GetVertexAttributeFormat", "UnityEngine.Rendering.VertexAttributeFormat", {"UnityEngine.Rendering.VertexAttribute"}, {&attr}));
+    const int stream = r.Value<int>(Call(r, mesh, "GetVertexAttributeStream", "System.Int32", {"UnityEngine.Rendering.VertexAttribute"}, {&attr}));
+    const int offset = r.Value<int>(Call(r, mesh, "GetVertexAttributeOffset", "System.Int32", {"UnityEngine.Rendering.VertexAttribute"}, {&attr}));
+    const int stride = r.Value<int>(Call(r, mesh, "GetVertexBufferStride", "System.Int32", {"System.Int32"}, {&stream}));
+    if (dimension < minDimension || dimension > 4 || offset < 0 || stride <= 0) return false;
+    const int width = ComponentWidth(format);
+    if (offset + dimension * width > stride) return false;
+    const auto bytes = ReadGpuBuffer(r, GetVertexBuffer(r, mesh, stream));
+    if (bytes.size() < static_cast<std::size_t>(vertexCount) * static_cast<std::size_t>(stride)) return false;
+    for (int i = 0; i < vertexCount; ++i) {
+        for (int k = 0; k < dimension; ++k)
+            out[static_cast<std::size_t>(i)][static_cast<std::size_t>(k)] =
+                ComponentValue(bytes.data(), static_cast<std::size_t>(i) * stride + offset + k * width, format);
+    }
+    return true;
+}
+
+// Connected UV islands: triangles sharing an edge are joined when both ends weld to the same
+// position + UV0 (duplicated seam vertices collapse back together). Returns per-triangle island
+// root ids, or -1 when positions / UV0 are unavailable (grouping then stays label-based).
+inline std::vector<int> ComputeUvIslands(Runtime& r, Object* mesh, const MeshGeometry& geometry) {
+    const int ntri = static_cast<int>(geometry.triangles.size());
+    std::vector<int> island(static_cast<std::size_t>(std::max(ntri, 0)), -1);
+    if (ntri <= 0 || ntri > 300000 || geometry.vertexCount <= 0) return island;
+    try {
+        std::vector<std::array<float, 4>> positions, uvs;
+        if (!ReadVertexChannel(r, mesh, geometry.vertexCount, "Position", 3, positions)) return island;
+        if (!ReadVertexChannel(r, mesh, geometry.vertexCount, "TexCoord0", 2, uvs)) return island;
+        std::map<std::array<long long, 5>, int> weld;
+        std::vector<int> welded(static_cast<std::size_t>(geometry.vertexCount), -1);
+        auto quant = [](float value, double scale) -> long long {
+            const double scaled = static_cast<double>(value) * scale;
+            if (!std::isfinite(scaled) || scaled < -9e15 || scaled > 9e15) return 0x7fffffffffffLL;
+            return static_cast<long long>(std::llround(scaled));
+        };
+        for (int i = 0; i < geometry.vertexCount; ++i) {
+            const auto& p = positions[static_cast<std::size_t>(i)];
+            const auto& t = uvs[static_cast<std::size_t>(i)];
+            std::array<long long, 5> key{{quant(p[0], 1024.0), quant(p[1], 1024.0), quant(p[2], 1024.0),
+                                          quant(t[0], 4096.0), quant(t[1], 4096.0)}};
+            auto [it, inserted] = weld.emplace(key, static_cast<int>(weld.size()));
+            welded[static_cast<std::size_t>(i)] = it->second;
+        }
+        struct UnionFind {
+            std::vector<int> parent, rank;
+            explicit UnionFind(int n) : parent(static_cast<std::size_t>(n)), rank(static_cast<std::size_t>(n), 0) {
+                for (int i = 0; i < n; ++i) parent[static_cast<std::size_t>(i)] = i;
+            }
+            int Find(int x) {
+                while (parent[static_cast<std::size_t>(x)] != x) {
+                    parent[static_cast<std::size_t>(x)] = parent[static_cast<std::size_t>(parent[static_cast<std::size_t>(x)])];
+                    x = parent[static_cast<std::size_t>(x)];
+                }
+                return x;
+            }
+            void Unite(int a, int b) {
+                a = Find(a); b = Find(b);
+                if (a == b) return;
+                if (rank[static_cast<std::size_t>(a)] < rank[static_cast<std::size_t>(b)]) std::swap(a, b);
+                parent[static_cast<std::size_t>(b)] = a;
+                if (rank[static_cast<std::size_t>(a)] == rank[static_cast<std::size_t>(b)]) ++rank[static_cast<std::size_t>(a)];
+            }
+        } uf(ntri);
+        std::map<std::tuple<int, int, int>, int> edges;
+        for (int t = 0; t < ntri; ++t) {
+            const auto& tri = geometry.triangles[static_cast<std::size_t>(t)];
+            int w[3];
+            bool ok = true;
+            for (int k = 0; k < 3; ++k) {
+                const int v = tri.vertex[static_cast<std::size_t>(k)];
+                if (v < 0 || v >= geometry.vertexCount || welded[static_cast<std::size_t>(v)] < 0) { ok = false; break; }
+                w[k] = welded[static_cast<std::size_t>(v)];
+            }
+            if (!ok) continue;
+            island[static_cast<std::size_t>(t)] = t;
+            const int sub = geometry.submeshOfTri[static_cast<std::size_t>(t)];
+            for (int k = 0; k < 3; ++k) {
+                int a = w[k], b = w[(k + 1) % 3];
+                if (a == b) continue;
+                if (a > b) std::swap(a, b);
+                const auto key = std::make_tuple(sub, a, b);
+                auto [it, inserted] = edges.emplace(key, t);
+                if (!inserted) uf.Unite(t, it->second);
+            }
+        }
+        for (int t = 0; t < ntri; ++t)
+            if (island[static_cast<std::size_t>(t)] >= 0) island[static_cast<std::size_t>(t)] = uf.Find(t);
+    } catch (...) {
+        island.assign(static_cast<std::size_t>(std::max(ntri, 0)), -1);
+    }
+    return island;
+}
+
 inline std::string MeshName(Runtime& r, Object* mesh) { return NameOf(r, mesh); }
 
 } // namespace detail
@@ -293,10 +398,52 @@ inline std::string StripPathPrefix(const std::string& raw, const std::string& pa
     return raw;
 }
 
+// UV-island split groups keep a trailing " #<n>" piece number that the word translator would
+// otherwise drop; translate the base label first and append the number verbatim.
+inline std::string GroupDisplayLabel(std::string_view raw) {
+    const auto pos = raw.rfind(" #");
+    if (pos != std::string_view::npos && pos + 2 < raw.size() && raw.size() - pos <= 6) {
+        bool digits = true;
+        for (std::size_t i = pos + 2; i < raw.size(); ++i)
+            if (!std::isdigit(static_cast<unsigned char>(raw[i]))) { digits = false; break; }
+        if (digits) {
+            std::string base = PartNames::Label(std::string(raw.substr(0, pos)));
+            // The word parser appends the dot + main suffix to dot-labels without a slash; a split piece is a
+            // concrete accessory island, so drop that synthetic tail before appending " #n".
+            const std::string mainTail = std::string(data::kZhDot) + std::string(data::kZhMain);
+            if (base.size() > mainTail.size() && base.ends_with(mainTail)) base.erase(base.size() - mainTail.size());
+            return base + std::string(raw.substr(pos));
+        }
+    }
+    return PartNames::Label(std::string(raw));
+}
+
 inline std::string DisplayLabelForKey(const std::string& key, const std::string& raw) {
     const auto& legacy = LegacyLabel(key);
     if (!legacy.empty()) return legacy;
-    return PartNames::Label(raw);
+    return GroupDisplayLabel(raw);
+}
+
+// Classifies a part into 0 = head, 1 = upper body, 2 = lower body.
+// Priority: bone-branch / renderer-name keywords first (English), then the part's average
+// vertex height normalized over the whole model. `raw` is the plain label (may hold an English
+// bone branch after " / "); `renderer` is the source SkinnedMeshRenderer name (English).
+inline int ClassifyPart(const std::string& raw, const std::string& renderer, float t) {
+    const std::string lower = LowerAscii(raw) + "|" + LowerAscii(renderer);
+    const auto has = [&](const char* word) { return lower.find(word) != std::string::npos; };
+    if (has("hair") || has("ear") || has("hat") || has("face") || has("head") || has("bang") ||
+        has("fringe") || has("eye") || has("brow") || has("ponytail") || has("twin"))
+        return 0;
+    if (has("tail") || has("skirt") || has("boot") || has("shoe") || has("foot") || has("leg") ||
+        has("sock") || has("toe") || has("heel") || has("thigh") || has("calf") || has("knee") ||
+        has("ankle") || has("hip") || has("pelvis") || has("pant") || has("trouser"))
+        return 2;
+    if (has("sleeve") || has("ribbon") || has("cape") || has("bow") || has("belt") || has("pendant") ||
+        has("chest") || has("breast") || has("shoulder") || has("collar") || has("scarf") || has("arm"))
+        return 1;
+    if (t >= 0.78f) return 0;
+    if (t >= 0.50f) return 1;
+    return 2;
 }
 
 // Renderer discovery order and path generation used by the universal profile signature.
@@ -316,7 +463,7 @@ inline std::vector<Object*> CollectSkinnedRenderers(Runtime& r, Object* model) {
 }
 
 // Builds the universal part model: grouping, legacy precise masks for 101029, side pairing and UI groups.
-inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
+inline void BuildModelState(Runtime& r, Object* model, ModelState& state, bool uvIslands = false) {
     state.Reset();
     Require(model != nullptr && Alive(r, model), "Current controlled model is unavailable");
     state.model = GcRef(r, model);
@@ -380,6 +527,8 @@ inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
         candidates.push_back(std::move(candidate));
     }
     Require(!candidates.empty(), "No editable character renderers");
+    float modelMinY = std::numeric_limits<float>::max();
+    float modelMaxY = std::numeric_limits<float>::lowest();
     std::string joined;
     for (std::size_t i = 0; i < signature.size(); ++i) {
         if (i) joined += '\n';
@@ -402,6 +551,14 @@ inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
         item.legacy = candidate.legacy;
         anyLegacyItem = anyLegacyItem || candidate.legacy;
         Require(ReadMeshGeometry(r, candidate.orig, item.geometry), "Character mesh indices are unavailable");
+        if (detail::ReadVertexChannel(r, candidate.orig, candidate.vertexCount, "Position", 3, item.positions)) {
+            for (const auto& p : item.positions) {
+                if (p[1] < modelMinY) modelMinY = p[1];
+                if (p[1] > modelMaxY) modelMaxY = p[1];
+            }
+        } else {
+            item.positions.clear();
+        }
         const int ntri = static_cast<int>(item.geometry.triangles.size());
         std::vector<std::array<int, 3>> unusedSlots;
         (void)unusedSlots;
@@ -427,17 +584,17 @@ inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
             if (mask.ntri == ntri) precise = &mask;
         }
 
+        // Pass 1: precise-mask membership and bone-branch voting for the remaining triangles.
+        std::vector<std::vector<std::string>> preciseOf(static_cast<std::size_t>(ntri));
+        std::vector<std::string> branchOf(static_cast<std::size_t>(ntri));
         for (int tri = 0; tri < ntri; ++tri) {
-            bool matched = false;
             if (precise) {
                 for (const auto& [name, bits] : precise->groups) {
-                    if (tri < static_cast<int>(bits.size()) && bits[static_cast<std::size_t>(tri)]) {
-                        addTri(name, name, tri);
-                        matched = true;
-                    }
+                    if (tri < static_cast<int>(bits.size()) && bits[static_cast<std::size_t>(tri)])
+                        preciseOf[static_cast<std::size_t>(tri)].push_back(name);
                 }
+                if (!preciseOf[static_cast<std::size_t>(tri)].empty()) continue;
             }
-            if (matched) continue;
             std::map<std::string, double> scores;
             if (hasWeights) {
                 for (int k = 0; k < 3; ++k) {
@@ -463,10 +620,57 @@ inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
                 }
             }
             if (score < 1.5) selected.clear();
+            branchOf[static_cast<std::size_t>(tri)] = selected;
+        }
+
+        // Pass 1.5 (optional): split fallback triangles (no bone branch) by UV island. Labels that
+        // resolve to one island keep their original label/key; multi-island labels get a " #n" piece
+        // number ordered by each island's first triangle so the mapping stays deterministic.
+        std::map<std::pair<std::string, int>, std::string> islandSuffix;
+        std::vector<int> uvIsland;
+        if (uvIslands) {
+            uvIsland = detail::ComputeUvIslands(r, candidate.orig, item.geometry);
+            std::map<std::string, std::map<int, int>> buckets;
+            for (int tri = 0; tri < ntri; ++tri) {
+                if (!preciseOf[static_cast<std::size_t>(tri)].empty()) continue;
+                if (!branchOf[static_cast<std::size_t>(tri)].empty()) continue;
+                const int root = uvIsland[static_cast<std::size_t>(tri)];
+                if (root < 0) continue;
+                const int sub = item.geometry.submeshOfTri[static_cast<std::size_t>(tri)];
+                const std::string& baseLabel = fallback[static_cast<std::size_t>(sub >= 0 && sub < subMeshCount ? sub : 0)];
+                auto& roots = buckets[baseLabel];
+                auto [it, inserted] = roots.emplace(root, tri);
+                if (!inserted && tri < it->second) it->second = tri;
+            }
+            for (const auto& [baseLabel, roots] : buckets) {
+                if (roots.size() <= 1) continue;
+                std::vector<std::pair<int, int>> ordered;
+                ordered.reserve(roots.size());
+                for (const auto& [root, minTri] : roots) ordered.emplace_back(minTri, root);
+                std::sort(ordered.begin(), ordered.end());
+                for (std::size_t i = 0; i < ordered.size(); ++i)
+                    islandSuffix.emplace(std::make_pair(baseLabel, ordered[i].second), " #" + std::to_string(i + 1));
+            }
+        }
+
+        // Pass 2: emit groups.
+        for (int tri = 0; tri < ntri; ++tri) {
+            const auto& preciseNames = preciseOf[static_cast<std::size_t>(tri)];
+            if (!preciseNames.empty()) {
+                for (const auto& name : preciseNames) addTri(name, name, tri);
+                continue;
+            }
             const int sub = item.geometry.submeshOfTri[static_cast<std::size_t>(tri)];
             const std::string baseLabel = fallback[static_cast<std::size_t>(sub >= 0 && sub < subMeshCount ? sub : 0)];
-            std::string plain = baseLabel + (selected.empty() ? std::string{} : " / " + selected);
-            std::string full = candidate.path + data::kZhDot + plain;
+            std::string plain = baseLabel;
+            const std::string& branch = branchOf[static_cast<std::size_t>(tri)];
+            if (!branch.empty()) {
+                plain += " / " + branch;
+            } else if (uvIslands) {
+                const auto suffix = islandSuffix.find({baseLabel, uvIsland[static_cast<std::size_t>(tri)]});
+                if (suffix != islandSuffix.end()) plain += suffix->second;
+            }
+            const std::string full = candidate.path + data::kZhDot + plain;
             addTri(GroupHash(full, "g_"), plain, tri);
         }
         // Whole-renderer group (never editable; listed with the whole suffix).
@@ -483,7 +687,7 @@ inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
             group.tris = std::move(raw.tris);
             group.size = 0;
             for (auto v : group.tris) group.size += v ? 1 : 0;
-            const std::string display = PartNames::Label(group.raw);
+            const std::string display = GroupDisplayLabel(group.raw);
             const auto detailPos = display.find(data::kZhDot);
             const std::string detail = detailPos == std::string::npos ? std::string{} : display.substr(detailPos + std::string_view(data::kZhDot).size());
             std::string armRemainder;
@@ -516,7 +720,7 @@ inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
         auto& item = state.items[ii];
         for (auto& group : item.groups) {
             if (!group.editable) continue;
-            const std::string display = PartNames::Label(group.raw);
+            const std::string display = GroupDisplayLabel(group.raw);
             const auto left = display.find(data::kZhLeft);
             const auto right = display.find(data::kZhRight);
             const bool hasLeft = left != std::string::npos, hasRight = right != std::string::npos;
@@ -593,7 +797,31 @@ inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
         }
     }
 
-    // Global editable group list for UI (sorted by translated label).
+    // Average height of each editable group (for part classification) and its source renderer name.
+    std::map<std::string, float> groupY;
+    std::map<std::string, std::string> groupRenderer;
+    for (const auto& item : state.items) {
+        if (item.positions.empty()) continue;
+        for (const auto& group : item.groups) {
+            if (!group.editable) continue;
+            double sum = 0.0;
+            long count = 0;
+            for (int tri = 0; tri < static_cast<int>(group.tris.size()); ++tri) {
+                if (!group.tris[static_cast<std::size_t>(tri)]) continue;
+                const auto& t = item.geometry.triangles[static_cast<std::size_t>(tri)];
+                for (int k = 0; k < 3; ++k) {
+                    const int v = t.vertex[static_cast<std::size_t>(k)];
+                    if (v < 0 || v >= item.geometry.vertexCount) continue;
+                    sum += item.positions[static_cast<std::size_t>(v)][1];
+                    ++count;
+                }
+            }
+            if (count > 0) groupY[group.key] = static_cast<float>(sum / static_cast<double>(count));
+            groupRenderer[group.key] = item.rendererName;
+        }
+    }
+
+    // Global editable group list for UI (sorted by part category, then translated label).
     std::map<std::string, bool> editableAny;
     for (const auto& item : state.items)
         for (const auto& group : item.groups)
@@ -607,9 +835,15 @@ inline void BuildModelState(Runtime& r, Object* model, ModelState& state) {
         info.raw = labelIt->second;
         info.display = DisplayLabelForKey(key, info.raw);
         info.editable = true;
+        float t = 0.5f;
+        if (const auto y = groupY.find(key); y != groupY.end() && modelMaxY > modelMinY)
+            t = (y->second - modelMinY) / (modelMaxY - modelMinY);
+        const std::string renderer = [&] { auto it = groupRenderer.find(key); return it != groupRenderer.end() ? it->second : std::string{}; }();
+        info.category = ClassifyPart(info.raw, renderer, t);
         state.groups.push_back(std::move(info));
     }
     std::sort(state.groups.begin(), state.groups.end(), [](const UiGroupInfo& a, const UiGroupInfo& b) {
+        if (a.category != b.category) return a.category < b.category;
         if (a.display != b.display) return a.display < b.display;
         return a.key < b.key;
     });

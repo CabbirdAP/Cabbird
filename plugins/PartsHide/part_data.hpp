@@ -363,25 +363,25 @@ shoulder_deco 16185-16978,20665-20728
 )MASK1";
 inline constexpr const char* kMaskL2 = R"MASK2(
 #tri 3294
-ribbon_arm 
-midribbon 
-ribbon_h 
+ribbon_arm
+midribbon
+ribbon_h
 ribbon_defg 2958-3293
-ribbon_bc 
-ribbon_a 
-shoes 
-foot_deco 
-ears_top 
-ears_side 
-hairback 
-hairfront 
+ribbon_bc
+ribbon_a
+shoes
+foot_deco
+ears_top
+ears_side
+hairback
+hairfront
 tail 2-549
-neck_deco 
+neck_deco
 head_deco 0-1,550-2957
-waist_hips 
-waist_low 
-waist_breast 
-shoulder_deco 
+waist_hips
+waist_low
+waist_breast
+shoulder_deco
 )MASK2";
 inline constexpr const char* kZhMain = "\u4E3B\u4F53";
 inline constexpr const char* kZhOther = "\u5176\u4ED6\u90E8\u4EF6";

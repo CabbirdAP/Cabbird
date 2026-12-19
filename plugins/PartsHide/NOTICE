@@ -1,4 +1,4 @@
-PartsHide (Cabbird) v1.0.0
+PartsHide (Cabbird) v1.1.0
 Native C++/IL2CPP port of AzurLua PartsHide 0.8.4 for the Cabbird SDK.
 Author of the Cabbird port: Nemophila
 License of the Cabbird plugin implementation: AGPL-3.0-only (repository root LICENSE)

@@ -184,9 +184,14 @@ public:
                 PreviewLayer layer;
                 layer.itemIndex = index;
                 auto* fill = InstantiateMesh(r, orig, "azlua_cut_universal_fill_" + std::to_string(item.rrAddr));
-                std::vector<std::uint8_t> empty(item.geometry.triangles.size(), 0);
-                PatchMeshIndices(r, fill, item.geometry, empty, item.geometry.stride);
-                layer.fill = GcRef(r, fill);
+                try {
+                    std::vector<std::uint8_t> empty(item.geometry.triangles.size(), 0);
+                    PatchMeshIndices(r, fill, item.geometry, empty, item.geometry.stride);
+                    layer.fill = GcRef(r, fill);
+                } catch (...) {
+                    DestroyObject(r, fill);
+                    throw;
+                }
                 layer.fillAddr = reinterpret_cast<std::uintptr_t>(fill);
                 layer.base = MakePreview(r, state, item, shader, "Body");
                 layer.visible = MakePreview(r, state, item, shader, "Visible");

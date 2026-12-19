@@ -103,12 +103,19 @@ inline bool ReadMeshGeometry(Runtime& r, Object* mesh, MeshGeometry& geometry) {
     const int trianglesTopology = r.Enum("UnityEngine.MeshTopology", "Triangles");
     Object* buffer = GetIndexBuffer(r, mesh);
     if (!buffer) return false;
+    // Native GraphicsBuffer must be disposed on every exit path, including exceptions.
+    struct BufferGuard {
+        Runtime& r;
+        Object* buffer;
+        ~BufferGuard() {
+            if (buffer) {
+                try { InvokeVoid(r, buffer, "Dispose"); } catch (...) {}
+            }
+        }
+    } guard{r, buffer};
     const int count = r.Value<int>(Call(r, buffer, "get_count", "System.Int32"));
     const int stride = r.Value<int>(Call(r, buffer, "get_stride", "System.Int32"));
-    if (count <= 0 || (stride != 2 && stride != 4) || count > 40000000) {
-        InvokeVoid(r, buffer, "Dispose");
-        return false;
-    }
+    if (count <= 0 || (stride != 2 && stride != 4) || count > 40000000) return false;
     geometry.stride = stride;
     auto* bytes = r.Array(r.Class("System.Byte"), static_cast<std::size_t>(count) * static_cast<std::size_t>(stride));
     InvokeVoid(r, buffer, "GetData", {"System.Array"}, {bytes});
@@ -126,7 +133,6 @@ inline bool ReadMeshGeometry(Runtime& r, Object* mesh, MeshGeometry& geometry) {
             std::memcpy(geometry.indices.data(), raw, static_cast<std::size_t>(count) * 4);
         }
     }
-    InvokeVoid(r, buffer, "Dispose");
 
     for (int sub = 0; sub < geometry.subMeshCount; ++sub) {
         auto* desc = Call(r, mesh, "GetSubMesh", "UnityEngine.Rendering.SubMeshDescriptor", {"System.Int32"}, {&sub});
@@ -139,12 +145,14 @@ inline bool ReadMeshGeometry(Runtime& r, Object* mesh, MeshGeometry& geometry) {
         for (int slot = info.indexStart; slot + 2 < info.indexStart + info.indexCount; slot += 3) {
             TriRef tri{};
             tri.slot = slot;
+            bool valid = true;
             for (int k = 0; k < 3; ++k) {
                 const auto index = static_cast<int>(geometry.indices[static_cast<std::size_t>(slot + k)]);
                 const int vertex = index + info.baseVertex;
-                if (vertex < 0 || vertex >= geometry.vertexCount) continue;
+                if (vertex < 0 || vertex >= geometry.vertexCount) { valid = false; break; }
                 tri.vertex[k] = vertex;
             }
+            if (!valid) continue; // never keep a triangle with a zeroed out-of-range corner
             geometry.triangles.push_back(tri);
             geometry.submeshOfTri.push_back(sub);
         }
@@ -191,7 +199,7 @@ inline void PatchMeshIndices(Runtime& r, Object* mesh, const MeshGeometry& geome
     try {
         InvokeVoid(r, buffer, "SetData", {"System.Array"}, {typed});
     } catch (...) {
-        InvokeVoid(r, buffer, "Dispose");
+        try { InvokeVoid(r, buffer, "Dispose"); } catch (...) {}
         throw;
     }
     InvokeVoid(r, buffer, "Dispose");
