@@ -131,6 +131,21 @@ constexpr std::array<int, 14> kStarterForms = {
     500356,                   // the wolf that came down, which has none either
 };
 
+// The pets a hero or the story gives: the rewards of the bond with a hero in
+// the table char_kibo, the wolf a hero brings in the story, which is the pet
+// of that hero in the same table, and the same wolf when the wolf god comes
+// down, which a step of the main story gives (task 106022, drop 11026).
+// There is only one of each, none of them can be caught or hatched, and
+// nothing gives it again, so they are never given away.
+constexpr std::array<int, 15> kBondGiftForms = {
+    500091, 500296, 500309, 500490, 500544, 500747, 500748,
+    500750, 500751, 500752, 500753, 500754, 500755, 500072, 500356,
+};
+
+bool IsBondGift(const Pet& pet) {
+    return std::find(kBondGiftForms.begin(), kBondGiftForms.end(), pet.petId) != kBondGiftForms.end();
+}
+
 // Whether the pet is of a line of the first pets of the game.
 bool IsStarter(const Pet& pet) {
     for (const auto form : kStarterForms)
@@ -170,6 +185,14 @@ std::string_view TierName(Tier tier) {
 int LaborOfTalent(int talentId) {
     const auto found = kLaborOfTalentPrefix.find(talentId / 10000);
     return found == kLaborOfTalentPrefix.end() ? 0 : found->second;
+}
+
+std::string GradeLetter(const Tables& tables, int rank) {
+    const auto* name = FindName(tables.rankNames, rank);
+    if (name && !name->empty()) return *name;
+    static constexpr std::array<const char*, 9> kLetters{"F", "E", "D", "C", "B", "A", "S", "SS", "SSS"};
+    if (rank >= 1) return kLetters[static_cast<std::size_t>(rank - 1) % kLetters.size()];
+    return "?";
 }
 
 const int kStarterIds[] = {500258, 500244, 500261, 500020, 500072, 500356};
@@ -262,7 +285,10 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
                  const std::map<int, const Pet*>& fastest,
                  const std::unordered_set<int>& whitelist) {
     Verdict verdict;
-    auto& reasons = verdict.reasons;
+    // The lock is not a reason of the worth of a pet.  It is told apart, and
+    // the pet is judged as if it were not locked.
+    verdict.locked = pet.isLock;
+    std::vector<Reason> reasons;
 
     // The first level: the pet is in use, or the player has put something
     // into it.
@@ -272,7 +298,6 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     if (pet.showBuildGuid > 0) reasons.push_back({"release.reason.show", {}});
     if (pet.heroId != 0) reasons.push_back({"release.reason.hero", {}});
     if (pet.mountRoulettePos > 0) reasons.push_back({"release.reason.roulette", {}});
-    if (pet.isLock) reasons.push_back({"release.reason.locked", {}});
     if (pet.special > 0 || pet.isColor || pet.isFlash || pet.isSpecial)
         reasons.push_back({"release.reason.special", {}});
     // A pet that was caught in the wild and grew has a rank of its own, and
@@ -300,17 +325,14 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     if (config.protectStarters && IsStarter(pet))
         reasons.push_back({"release.reason.starter", {}});
     if (whitelist.count(pet.petId)) reasons.push_back({"release.reason.whitelist", {}});
-    if (!reasons.empty()) {
-        verdict.tier = Tier::HardProtect;
-        return verdict;
-    }
+    if (IsBondGift(pet)) reasons.push_back({"release.reason.gift", {}});
+    // The worth of a pet of the hard tier is still told, after the reasons
+    // that make it hard.
+    const auto hard = !reasons.empty();
 
     // The second level: the pet is worth keeping.
-    if (pet.gradeRank >= config.minGradeRank) {
-        const auto* name = FindName(tables.rankNames, pet.gradeRank);
-        reasons.push_back({"release.reason.grade",
-                           {name && !name->empty() ? *name : std::to_string(pet.gradeRank)}});
-    }
+    if (pet.gradeRank >= config.minGradeRank)
+        reasons.push_back({"release.reason.grade", {GradeLetter(tables, pet.gradeRank)}});
     int strong = 0;
     int good = 0;
     for (const auto level : pet.comprehensionLevels) {
@@ -369,8 +391,9 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
                 reasons.push_back({"release.reason.fastest", {}});
         }
     }
-    if (!reasons.empty()) {
-        verdict.tier = Tier::ValueProtect;
+    if (hard || !reasons.empty()) {
+        verdict.evaluation = hard ? Tier::HardProtect : Tier::ValueProtect;
+        verdict.reasons = std::move(reasons);
         return verdict;
     }
 
@@ -379,7 +402,8 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
         if (level == 7) { reasons.push_back({"release.reason.one_s", {}}); break; }
     for (const auto& text : optional) reasons.emplace_back(text);
     if (!reasons.empty()) {
-        verdict.tier = Tier::FodderOptional;
+        verdict.evaluation = Tier::FodderOptional;
+        verdict.reasons = std::move(reasons);
         return verdict;
     }
 
@@ -389,7 +413,8 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     // worth keeping come in more than one, and one is not worth keeping.
     // The note of it is kept, for the player is to see why the pet is here.
     if (gold.size() == 1) reasons.push_back({"release.reason.one_gold", {}});
-    verdict.tier = Tier::SafeRelease;
+    verdict.evaluation = Tier::SafeRelease;
+    verdict.reasons = std::move(reasons);
     return verdict;
 }
 
@@ -404,8 +429,11 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
     for (const auto id : config.whitelistSpeciesIds) whitelist.insert(id);
     std::vector<Verdict> verdicts;
     verdicts.reserve(pets.size());
-    for (const auto& pet : pets)
-        verdicts.push_back(JudgeOne(config, tables, pet, topLabor, topTalent, fastest, whitelist));
+    for (const auto& pet : pets) {
+        auto verdict = JudgeOne(config, tables, pet, topLabor, topTalent, fastest, whitelist);
+        verdict.tier = verdict.locked ? Tier::HardProtect : verdict.evaluation;
+        verdicts.push_back(std::move(verdict));
+    }
 
     if (config.keepOnePerSpecies) {
         std::map<int, std::vector<std::size_t>> bySpecies;
@@ -413,17 +441,25 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
             bySpecies[pets[index].petId].push_back(index);
         for (const auto& group : bySpecies) {
             bool kept = false;
-            for (const auto index : group.second)
-                if (verdicts[index].tier == Tier::HardProtect ||
-                    verdicts[index].tier == Tier::ValueProtect) { kept = true; break; }
+            bool locked = false;
+            for (const auto index : group.second) {
+                if (verdicts[index].evaluation == Tier::HardProtect ||
+                    verdicts[index].evaluation == Tier::ValueProtect) kept = true;
+                if (verdicts[index].locked) locked = true;
+            }
             if (kept) continue;
             // The best one of the species is the one that is kept, so the
             // one that is better than the one that is kept takes its place.
             std::size_t best = group.second.front();
             for (const auto index : group.second)
                 if (Better(pets[index], pets[best])) best = index;
+            // A locked pet keeps its species already.  The best one is only
+            // told to be the last of it when it is the locked one, so no pet
+            // that is not locked is kept for it.
+            if (locked && !verdicts[best].locked) continue;
+            verdicts[best].evaluation = Tier::HardProtect;
             verdicts[best].tier = Tier::HardProtect;
-            verdicts[best].reasons.push_back({"release.reason.last_of_species", {}});
+            verdicts[best].reasons.insert(verdicts[best].reasons.begin(), {"release.reason.last_of_species", {}});
         }
     }
     return verdicts;

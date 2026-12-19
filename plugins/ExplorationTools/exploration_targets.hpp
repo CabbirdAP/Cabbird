@@ -17,6 +17,7 @@ struct Handle {
         value = next;
     }
 };
+enum class ResourceKind : std::uint8_t { Other = 0, WoodShrub = 1, OreStone = 2 };
 struct Target {
     int id{}, world{}, group{}, spawner{}, area{}, eggTier{}, eggElement{};
     Vec3 position{};
@@ -27,6 +28,7 @@ struct Target {
     // A wild group can mix species, so every kibo it can stand for is kept, not just the
     // first one that resolves: a starlink entry for the second species would find no match.
     std::vector<int> pets;
+    ResourceKind resourceKind{ResourceKind::Other};
 };
 inline double Distance(Vec3 a, Vec3 b) {
     const double x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
@@ -256,6 +258,7 @@ public:
                 buildingReady_ = false; continue;
             }
             target.name = target.spawner > 0 ? a.Name(a.Table("TDWorldSpawnerTable", target.spawner)) : std::string{};
+            if (target.group == 3) target.resourceKind = ClassifyResource(a, target.spawner, target.name);
             if (spec.group == 6) {
                 const auto found = unlocks_.find(id); target.known = found != unlocks_.end();
                 target.complete = target.known && found->second;
@@ -412,6 +415,65 @@ private:
             else if (egg.tier == old->second.tier && egg.element != old->second.element) old->second.element = 0;
         }
     }
+    ResourceKind ClassifyResource(Access& a, int spawnerId, std::string_view name) {
+        if (spawnerId > 0) {
+            if (const auto found = resourceKinds_.find(spawnerId); found != resourceKinds_.end()) return found->second;
+        }
+        auto finish = [&](ResourceKind kind) {
+            if (spawnerId > 0) resourceKinds_[spawnerId] = kind;
+            return kind;
+        };
+        switch (spawnerId) {
+        case 11190: case 11200: case 11201: case 11210: case 11220: case 11230:
+            return finish(ResourceKind::WoodShrub);
+        case 11000: case 11001: case 11002: case 11003: case 11020: case 11030: case 11110: case 11596:
+            return finish(ResourceKind::Other);
+        default:
+            break;
+        }
+        if (spawnerId > 0) {
+            try {
+                if (!pickaxeToolChecked_) {
+                    pickaxeToolChecked_ = true;
+                    constexpr auto toolEnum = "Azur.Gameplay.World.DropItems.EDropSourceToolType";
+                    if (a.r.TryField(toolEnum, "ToolPickaxe", toolEnum, true))
+                        pickaxeTool_ = a.r.Enum(toolEnum, "ToolPickaxe");
+                }
+                auto* spawner = a.Table("TDWorldSpawnerTable", spawnerId);
+                const int resourceId = spawner ? a.Int(a.Get(spawner, "resourceId")) : 0;
+                auto* item = resourceId > 0 ? a.Table("TDWorldItemTable", resourceId) : nullptr;
+                const int templateId = item ? a.Int(a.Get(item, "templateId")) : 0;
+                auto* templ = templateId > 0 ? a.Table("TDWorldBreakableTemplateTable", templateId) : nullptr;
+                if (templ) {
+                    int tool = a.Int(a.Get(templ, "toolTypeID"));
+                    const int overwriteId = a.Int(a.Get(item, "overwriteId"));
+                    if (overwriteId > 0) {
+                        if (auto* overwrite = a.Table("TDWorldBreakableOverwriteTable", overwriteId)) {
+                            const int replacement = a.Int(a.Get(overwrite, "toolTypeID"));
+                            if (replacement != 0) tool = replacement;
+                        }
+                    }
+                    if (tool > 0) {
+                        if (pickaxeTool_ && tool == *pickaxeTool_) return finish(ResourceKind::OreStone);
+                        if (tool <= 2) return finish(ResourceKind::WoodShrub);
+                    }
+                }
+            } catch (...) {}
+        }
+        std::string lower;
+        lower.reserve(name.size());
+        for (const unsigned char ch : name) lower.push_back(ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
+        for (const char* marker : {"\xE7\x9F\xBF", "\xE9\x91\x9B", "\xE5\xB0\x98\xE7\x9F\xB3", "\xE5\xA1\xB5\xE7\x9F\xB3",
+                                   "\xE5\x9D\x9A\xE5\xB2\xA9", "\xE5\xA0\x85\xE5\xB2\xA9", "\xE7\x99\xBD\xE8\x8B\xB1\xE7\x9F\xB3",
+                                   "ore", "mineral", "dust stone", "hard rock", "quartz"}) {
+            if (lower.find(marker) != std::string::npos) return finish(ResourceKind::OreStone);
+        }
+        for (const char* marker : {"\xE7\x81\x8C\xE6\x9C\xA8", "\xE6\x9C\xA8\xE6\x9D\x90", "\xE6\x9C\xA8\xE5\xA4\xB4", "\xE6\x9C\xA8\xE9\xA0\xAD",
+                                   "shrub", "bush", "timber", "lumber"}) {
+            if (lower.find(marker) != std::string::npos) return finish(ResourceKind::WoodShrub);
+        }
+        return finish(ResourceKind::Other);
+    }
     void EggInfo(Access& a, Target& target) {
         if (target.group != 4) return;
         auto* spawner = target.spawner > 0 ? a.Table("TDWorldSpawnerTable", target.spawner) : nullptr;
@@ -459,6 +521,9 @@ private:
     std::set<int> seen_;
     std::map<int, bool> unlocks_;
     std::map<int, Egg> eggs_;
+    std::map<int, ResourceKind> resourceKinds_;
+    bool pickaxeToolChecked_{};
+    std::optional<int> pickaxeTool_;
     std::map<int, std::vector<Target>> candidates_;
 };
 } // namespace exploration

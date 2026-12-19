@@ -12,6 +12,8 @@
     "settings.ranch": "自动收取牧场",
     "settings.collect": "自动领取家园奖励",
     "settings.mute": "领奖时不弹窗（含经验提示）",
+    "settings.harvest-voice": "关闭自动收获语音",
+    "voice.failed": "无法关闭自动收获语音，请查看日志",
     "mute.failed": "无法隐藏奖励弹窗或经验提示，请查看日志",
     "mute.count": "已隐藏奖励弹窗：{0} 次",
     "mute.exp_count": "已隐藏家园经验提示：{0} 次",

@@ -2,11 +2,11 @@
   "schemaVersion": 2,
   "id": "cabbird.kibo-release",
   "name": "Kibo Release",
-  "author": "Cabbird",
+  "author": "Cabbird / Sakuya",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "entry": "plugin.dll",
-  "description": "Releases warehouse pets using safety rules and exports inventory and home data as JSON.",
+  "description": "Releases, locks and unlocks warehouse pets using safety rules and exports inventory and home data as JSON.",
   "api": {
     "major": 1,
     "minMinor": 0,
@@ -55,6 +55,11 @@
     {
       "id": "cabbird.game-lifecycle",
       "minVersion": 1
+    },
+    {
+      "id": "cabbird.texture",
+      "minVersion": 1,
+      "optional": true
     }
   ],
   "capabilities": [
@@ -62,6 +67,7 @@
     "ui-window",
     "configuration",
     "unity-il2cpp",
-    "scheduler"
+    "scheduler",
+    "ui-texture"
   ]
 }

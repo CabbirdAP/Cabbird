@@ -1,0 +1,189 @@
+#pragma once
+
+// Game access for GachaTracker. Every function runs inside one Game with_runtime_v2 callback and
+// returns plain values. History pages are asked for through the game's own GachaManager, the same
+// call its history page makes: ReqGachaHistory(type, cursor of the previous page, 5).
+#include "cabbird/plugin_support/inventory_native.hpp"
+#include "cabbird/plugin_support/native_reply.hpp"
+#include "gacha_data.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace gachatracker::game {
+using cabbird::plugins::native::Object;
+using cabbird::plugins::native::Runtime;
+namespace inventory = cabbird::plugins::inventory;
+
+constexpr auto kManager = "Azur.Gameplay.PlayerModule.GachaManager";
+constexpr auto kLangString = "Lens.Gameplay.Modules.BigWorld.Config.LangString";
+// The history page asks for five records a page; the tracker asks the same.
+constexpr std::int32_t kPageSize = 5;
+// Gacha type ids probed in the type table; the JP client uses 1, 2, 8, 9 and 10.
+constexpr std::int32_t kMaxGachaType = 32;
+
+inline bool TablesReady(Runtime& r) {
+    return r.Value<bool>(r.Invoke(r.Method("Azur.Gameplay.Core.Table.TableMgr", "TableLoadReady", "System.Boolean", {}, true)));
+}
+inline Object* Manager(Runtime& r) { return inventory::Static(r, inventory::World, "get_GachaMgr", kManager); }
+
+// The game keeps the history reply in its manager and reads it again frames later; it must not be
+// a pooled protocol object that is recycled after the network callback.
+inline void RequireRetainedReply(Runtime& r) {
+    for (const auto* id : {"CSProtoGachaHistory", "CSProtoGachaHistoryNtf"})
+        cabbird::plugins::native::RequireUnpooledReply(r, r.Enum("Protocal.ProtoID.CSProtoIDType", id));
+}
+
+// True while the game's own gacha detail and history page is open; it uses the same reply slot.
+inline bool HistoryPageOpen(Runtime& r) {
+    auto* name = r.Static<Object*>(r.Field("Gameplay.Manager.UIManager.UIPageName", "pageGachaInfo", "System.String", true));
+    cabbird::plugins::native::Require(name != nullptr, "Gacha page identifier unavailable");
+    return r.Value<bool>(r.Invoke(r.Method("Azur.Gameplay.UI.UIManager", "IsPageOpeningOrOpened", "System.Boolean",
+        {"System.String"}, true), nullptr, {name}));
+}
+
+template<class T> T Get(Runtime& r, Object* object, const char* getter) {
+    return r.Value<T>(inventory::Call(r, object, getter, cabbird::plugins::native::ScalarName<T>().data()));
+}
+
+struct Pity {
+    std::uint32_t id{}, count{};
+    bool completed{};
+};
+struct Pool {
+    std::uint32_t id{}, draws{};
+    std::vector<Pity> pities;
+};
+// The pools the server reported at login and after every pull, with their pity counters.
+inline std::vector<Pool> Pools(Runtime& r, Object* manager) {
+    std::vector<Pool> result;
+    auto* info = inventory::Call(r, manager, "GetGachaInfo", "Protocal.Cs.SCGetGachaInfo");
+    if (!info) return result;
+    for (auto* entry : r.Items(inventory::Call(r, info, "get_gachaPools", "@ref"), 256)) {
+        auto* pool = entry ? inventory::Call(r, entry, "get_gachaPool", "Protocal.Cs.GachaPool") : nullptr;
+        if (!pool) continue;
+        Pool value{Get<std::uint32_t>(r, pool, "get_poolId"), Get<std::uint32_t>(r, pool, "get_poolDrawCount")};
+        for (auto* pity : r.Items(inventory::Call(r, entry, "get_pities", "@ref"), 64))
+            if (pity) value.pities.push_back({Get<std::uint32_t>(r, pity, "get_pityId"), Get<std::uint32_t>(r, pity, "get_pityCount"),
+                Get<bool>(r, pity, "get_isCompleted")});
+        result.push_back(std::move(value));
+    }
+    return result;
+}
+
+// Empties the manager's history slot, as the history page does when it switches tabs.
+inline void Clear(Runtime& r, Object* manager) { inventory::Call(r, manager, "ClearGachaHistory", "System.Void"); }
+
+inline void Request(Runtime& r, Object* manager, std::uint32_t type, std::uint64_t cursor) {
+    Clear(r, manager);
+    auto gachaType = static_cast<std::int32_t>(type);
+    auto at = static_cast<std::int64_t>(cursor);
+    auto size = kPageSize;
+    inventory::Call(r, manager, "ReqGachaHistory", "System.Void", {"System.Int32", "System.Int64", "System.Int32"},
+        {&gachaType, &at, &size});
+}
+
+struct Page {
+    Records records;
+    std::uint64_t nextCursor{};
+    bool hasMore{};
+};
+// The reply to the last request, or nothing while it is still on its way.
+inline std::optional<Page> Reply(Runtime& r, Object* manager, std::uint32_t type) {
+    auto* reply = inventory::Call(r, manager, "GetGachaHistory", "Protocal.Cs.SCGachaHistoryNtf");
+    if (!reply) return std::nullopt;
+    Page page;
+    page.nextCursor = Get<std::uint64_t>(r, reply, "get_nextCursor");
+    page.hasMore = Get<bool>(r, reply, "get_hasMore");
+    for (auto* entry : r.Items(inventory::Call(r, reply, "get_items", "@ref"), 1000)) {
+        if (!entry) continue;
+        Record record{type, Get<std::uint64_t>(r, entry, "get_recordId"), Get<std::uint32_t>(r, entry, "get_poolId"),
+            Get<std::uint64_t>(r, entry, "get_gachaTime")};
+        for (auto* item : r.Items(inventory::Call(r, entry, "get_items", "@ref"), 100))
+            if (item) record.items.push_back({Get<std::uint32_t>(r, item, "get_itemType"), Get<std::uint32_t>(r, item, "get_itemId"),
+                Get<std::uint32_t>(r, item, "get_itemNum")});
+        page.records.push_back(std::move(record));
+    }
+    return page;
+}
+
+// Table rows by id. These tables are global (the gacha and reward pages read them anywhere), so
+// GetData runs without a scene check; a row whose key does not answer back is treated as missing.
+class Tables final {
+public:
+    // Fills in what `infos` does not know yet about the given records and pools.
+    void Resolve(Runtime& r, Infos& infos, const Records& records, const std::vector<Pool>& pools) {
+        if (!typesRead_) {
+            for (std::int32_t id = 1; id <= kMaxGachaType; ++id)
+                if (auto* row = Row(r, "TDGachaTypeTable", "TDGachaType", id, "get_id")) infos.types[static_cast<std::uint32_t>(id)] = Name(r, row, "get_name");
+            typesRead_ = true;
+        }
+        for (const auto& pool : pools) {
+            ResolvePool(r, infos, pool.id);
+            for (const auto& pity : pool.pities) ResolveGuarantee(r, infos, pity.id);
+        }
+        for (const auto& record : records) {
+            ResolvePool(r, infos, record.poolId);
+            for (const auto& item : record.items) ResolveItem(r, infos, item);
+        }
+    }
+    void Clear() { typesRead_ = false; }
+
+private:
+    void ResolvePool(Runtime& r, Infos& infos, std::uint32_t id) {
+        if (infos.pools.contains(id)) return;
+        PoolInfo info;
+        if (auto* row = Row(r, "TDGachaTable", "TDGacha", static_cast<std::int32_t>(id), "get_gachaId")) {
+            info.name = Name(r, row, "get_gachaName");
+            info.gachaType = static_cast<std::uint32_t>(Get<std::int32_t>(r, row, "get_gachaType"));
+        }
+        if (auto* row = Row(r, "TDGachaPoolTable", "TDGachaPool", static_cast<std::int32_t>(id), "get_gachaId")) {
+            // Each entry is [item type, item id, count].
+            for (const auto* getter : {"get_uP_hero_SSR", "get_uP_soulessence_SSR"})
+                for (auto* entry : r.Items(inventory::Call(r, row, getter, "System.Collections.Generic.List<System.Collections.Generic.List<System.Int32>>"), 64)) {
+                    const auto values = r.Ints(entry, 8);
+                    if (values.size() >= 2) info.up.insert(Key(static_cast<std::uint32_t>(values[0]), static_cast<std::uint32_t>(values[1])));
+                }
+        }
+        infos.pools.emplace(id, std::move(info));
+    }
+    void ResolveGuarantee(Runtime& r, Infos& infos, std::uint32_t id) {
+        if (infos.guarantees.contains(id)) return;
+        GuaranteeInfo info;
+        if (auto* row = Row(r, "TDGachaGuaranteeTable", "TDGachaGuarantee", static_cast<std::int32_t>(id), "get_guaranteeId")) {
+            info.desc = Name(r, row, "get_desc");
+            info.count = Get<std::int32_t>(r, row, "get_guaranteeCount");
+            info.kind = Get<std::int32_t>(r, row, "get_guaranteeType");
+        }
+        infos.guarantees.emplace(id, std::move(info));
+    }
+    void ResolveItem(Runtime& r, Infos& infos, const Item& item) {
+        const auto key = Key(item.type, item.id);
+        if (infos.items.contains(key)) return;
+        ItemInfo info;
+        const char* table = item.type == kHero ? "TDHeroTable" : item.type == kSoul ? "TDSoulessenceTable" : nullptr;
+        if (table) {
+            if (auto* row = Row(r, table, item.type == kHero ? "TDHero" : "TDSoulessence", static_cast<std::int32_t>(item.id), "get_id")) {
+                info.name = Name(r, row, "get_name");
+                info.rarity = Get<std::int32_t>(r, row, "get_rarity");
+            }
+        }
+        infos.items.emplace(key, std::move(info));
+    }
+    static std::string Name(Runtime& r, Object* row, const char* getter) {
+        auto* text = inventory::Call(r, row, getter, kLangString);
+        return text ? inventory::ReadText(r, inventory::Call(r, text, "get_value", "System.String")) : std::string{};
+    }
+    static Object* Row(Runtime& r, std::string_view table, std::string_view row, std::int32_t id, const char* key) {
+        // GetData answers a missing id with an all-zero row, whose key 0 would echo an id of 0.
+        if (id <= 0) return nullptr;
+        bool errors = false;
+        auto* value = r.Invoke(r.Method("Azur.Gameplay.Table." + std::string(table), "GetData",
+            "Azur.Gameplay.Table." + std::string(row), {"System.Int32", "System.Boolean"}, true), nullptr, {&id, &errors});
+        return value && Get<std::int32_t>(r, value, key) == id ? value : nullptr;
+    }
+    bool typesRead_{};
+};
+} // namespace gachatracker::game

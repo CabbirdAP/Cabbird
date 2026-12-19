@@ -213,6 +213,15 @@ cabbird_add_plugin(DamageReplay
 
 target_link_libraries(DamageReplay PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(DamageStats
+    SOURCES plugins/DamageStats/plugin.cpp plugins/DamageStats/encounter.cpp plugins/DamageStats/report_image.cpp
+            plugins/DamageStats/report_video.cpp
+    MANIFEST plugins/DamageStats/manifest.json
+    PACKAGE_NAME DamageStats)
+target_link_libraries(DamageStats PRIVATE nlohmann_json::nlohmann_json cabbird_miniz gdiplus mfplat mfreadwrite mfuuid delayimp)
+target_link_options(DamageStats PRIVATE /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
+target_compile_options(DamageStats PRIVATE /utf-8)
+
 cabbird_add_plugin(MoveSpeed
     SOURCES plugins/MoveSpeed/plugin.cpp
     MANIFEST plugins/MoveSpeed/manifest.json
@@ -271,6 +280,17 @@ cabbird_add_plugin(SpecialKiboMarkers
     MANIFEST plugins/SpecialKiboMarkers/manifest.json
     PACKAGE_NAME SpecialKiboMarkers)
 target_link_libraries(SpecialKiboMarkers PRIVATE nlohmann_json::nlohmann_json)
+
+cabbird_add_plugin(Radar
+    SOURCES plugins/Radar/plugin.cpp
+    MANIFEST plugins/Radar/manifest.json
+    PACKAGE_NAME Radar)
+target_link_libraries(Radar PRIVATE nlohmann_json::nlohmann_json)
+get_target_property(radar_compile_options Radar COMPILE_OPTIONS)
+list(REMOVE_ITEM radar_compile_options /EHsc)
+set_property(TARGET Radar PROPERTY COMPILE_OPTIONS "${radar_compile_options}")
+target_compile_options(Radar PRIVATE /utf-8 /EHa)
+set_property(TARGET Radar PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
 
 cabbird_add_plugin(MapMarkers
     SOURCES plugins/MapMarkers/plugin.cpp
@@ -410,6 +430,11 @@ cabbird_add_plugin(EquipHelper
     MANIFEST plugins/EquipHelper/manifest.json
     PACKAGE_NAME EquipHelper)
 target_link_libraries(EquipHelper PRIVATE nlohmann_json::nlohmann_json)
+cabbird_add_plugin(GachaTracker
+    SOURCES plugins/GachaTracker/plugin.cpp
+    MANIFEST plugins/GachaTracker/manifest.json
+    PACKAGE_NAME GachaTracker)
+target_link_libraries(GachaTracker PRIVATE nlohmann_json::nlohmann_json bcrypt)
 
 cabbird_add_plugin(KiboSkillAuto
     SOURCES plugins/KiboSkillAuto/plugin.cpp

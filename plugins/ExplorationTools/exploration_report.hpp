@@ -4,6 +4,7 @@
 #include "cabbird/sdk/localization.hpp"
 #include <algorithm>
 #include <array>
+#include <unordered_map>
 
 namespace exploration {
 // The ordinal values match the legacy single-category setting.
@@ -147,7 +148,8 @@ public:
             // The collection UI joins real static, dynamic, remote and loaded
             // records. Farm's candidate/dwell flag is not a display filter
             auto merged = targets.RouteRows();
-            std::map<int,std::size_t> indices;
+            std::unordered_map<int, std::size_t> indices;
+            indices.reserve(merged.size() + 64);
             for (std::size_t i{};i<merged.size();++i) indices.emplace(merged[i].id,i);
             for (auto row : targets.FarmRows(a)) {
                 if (row.source == "candidate" || row.world != current) continue;
@@ -166,7 +168,7 @@ public:
             std::array<Count, std::size(routeMetrics)> counts{};
             for (const auto& row : merged) {
                 if (row.world != current) continue;
-                if (collection && row.group > 0) rows.push_back(TargetJson(row));
+                if (collection && row.group > 0 && (collectionGroup == 0 || row.group == collectionGroup)) rows.push_back(TargetJson(row));
                 if (row.group != 3 && row.group != 4) continue;
                 const auto index = row.group - 3;
                 const auto metric = routeMetrics[index];
