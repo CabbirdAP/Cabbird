@@ -130,8 +130,9 @@ public:
         if (!Stop(r, settings)) return false;
         Resume(); history_ = Json::array(); logs_ = Json::array(); mine_logs_ = Json::array(); teleport_log_ = Json::array();
         attempts_total_ = caught_total_ = failed_total_ = kill_total_ = teleport_total_ = 0; upkeep_.ClearWork(); last_error_.clear(); kill_names_.clear();
-        dex_.clear(); empty_stops_.clear(); rows_.clear(); rows_started_ = {}; fresh_ = false; fresh_until_ = {}; return true;
+        dex_.clear(); ForgetEmptyStops(); rows_.clear(); rows_started_ = {}; fresh_ = false; fresh_until_ = {}; return true;
     }
+    void ForgetEmptyStops() noexcept { empty_stops_.clear(); }
     [[nodiscard]] bool RewardMuting(Clock::time_point now) const noexcept { return upkeep_.Muting(now); }
     // Log lines added since the last call, for the host log.
     // Mining has a log of its own.

@@ -1982,6 +1982,10 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         {
             std::scoped_lock guard(c.lock);
             if (c.seen_revision != c.revision) {
+                // A stop with no listed kibo may have one on the new list.
+                if (c.s.targets != c.published.targets || c.s.killTargets != c.published.killTargets ||
+                    c.s.workPicks != c.published.workPicks)
+                    c.engine.ForgetEmptyStops();
                 c.s = c.published;
                 c.seen_revision = c.revision;
             }
