@@ -1,6 +1,6 @@
 -- KiboSkillAuto 核心 Lua 模块 (安装到 _G.KiboSkillAuto)
--- 全部游戏接口基于 probe_report v1~v4 实机探针确认。
--- 支持通过 Cabbird 插件热重载或放置 state/plugins/kibo.skill-auto/override.lua 覆盖。
+-- 全部游戏接口基于实机探针确认
+-- 支持通过 Cabbird 插件热重载或放置 state/plugins/mayuzumi.kibo-skill-auto/override.lua 覆盖
 
 local M = {}
 
@@ -717,6 +717,46 @@ local function build_workflow_from_list()
     state.summary.totalRuns = total_runs
 end
 
+-- 从 entry.tasks 中选取最新/最高进度的 13081 主动技能任务（避免多阶段哈希表遍历命中旧阶段）
+local function pick_active_skill_task(entry, task_tpl)
+    if type(entry) ~= "table" or type(entry.tasks) ~= "table" or not task_tpl then
+        return nil, nil
+    end
+    local best_t, best_row = nil, nil
+    local best_done = false
+    local best_cnt = -1
+    local best_tid = -1
+    for _, t in next, entry.tasks do
+        if type(t) == "table" and t.task_id then
+            local row = pget(function() return task_tpl:getTplById(t.task_id) end)
+            local cond = row and pget(function() return row.taskcondition end) or nil
+            local c1 = cond and pget(function() return cond[1] end) or nil
+            if c1 == ACTIVE_SKILL_COND_ID then
+                local cnt = tonumber(t.count) or 0
+                local tid = tonumber(t.task_id) or 0
+                local next_tid = pget(function() return row.nextTaskId end) or 0
+                local tgt = read_task_chain_target(task_tpl, t.task_id)
+                local done = (cnt >= tgt) or (t.complete == true and next_tid == 0)
+                local better = false
+                if best_t == nil then
+                    better = true
+                elseif done ~= best_done then
+                    better = done
+                elseif cnt ~= best_cnt then
+                    better = (cnt > best_cnt)
+                elseif tid > best_tid then
+                    better = true
+                end
+                if better then
+                    best_t, best_row = t, row
+                    best_done, best_cnt, best_tid = done, cnt, tid
+                end
+            end
+        end
+    end
+    return best_t, best_row
+end
+
 function M.scan(quiet)
     local cstore = gget("L_CatalogStore")
     local pstore = gget("L_PetStore")
@@ -789,20 +829,7 @@ function M.scan(quiet)
 
     for pid, entry in next, cstore.data.petCatalog do
         if type(entry) == "table" and type(entry.tasks) == "table" then
-            local skill_task = nil
-            local skill_row = nil
-            for _, t in next, entry.tasks do
-                if type(t) == "table" and t.task_id then
-                    local row = pget(function() return task_tpl:getTplById(t.task_id) end)
-                    local cond = row and pget(function() return row.taskcondition end) or nil
-                    local c1 = cond and pget(function() return cond[1] end) or nil
-                    if c1 == ACTIVE_SKILL_COND_ID then
-                        skill_task = t
-                        skill_row = row
-                        break
-                    end
-                end
-            end
+            local skill_task, skill_row = pick_active_skill_task(entry, task_tpl)
             if skill_task and skill_row then
                 local cur_count = tonumber(skill_task.count) or 0
                 local target_count = read_task_chain_target(task_tpl, skill_task.task_id)
@@ -901,19 +928,13 @@ local function refresh_pet_counts(pids)
         local entry = pc[pid]
         local item = state.catalogMap[pid]
         if entry and entry.tasks and item then
-            for _, t in next, entry.tasks do
-                if type(t) == "table" and t.task_id then
-                    local row = pget(function() return task_tpl:getTplById(t.task_id) end)
-                    local cond = row and pget(function() return row.taskcondition end) or nil
-                    if cond and pget(function() return cond[1] end) == ACTIVE_SKILL_COND_ID then
-                        item.count = tonumber(t.count) or 0
-                        item.taskId = t.task_id
-                        local next_tid = pget(function() return row.nextTaskId end) or 0
-                        item.isDone = (item.count >= item.target) or (t.complete == true and next_tid == 0)
-                        item.remaining = item.isDone and 0 or math.max(0, item.target - item.count)
-                        break
-                    end
-                end
+            local t, row = pick_active_skill_task(entry, task_tpl)
+            if t and row then
+                item.count = tonumber(t.count) or 0
+                item.taskId = t.task_id
+                local next_tid = pget(function() return row.nextTaskId end) or 0
+                item.isDone = (item.count >= item.target) or (t.complete == true and next_tid == 0)
+                item.remaining = item.isDone and 0 or math.max(0, item.target - item.count)
             end
         end
     end
@@ -1964,29 +1985,18 @@ local function step_wait_world(in_dungeon, loading_done, ctrl_valid)
         end
         state.runsCompleted = state.runsCompleted + 1
 
-        -- 核对本轮图鉴进度增长与熔断
-        local pids = {}
-        local seen = {}
-        if state.activeBatch then
-            for _, sl in ipairs(state.activeBatch.slots) do
-                if not seen[sl.petId] then
-                    seen[sl.petId] = true
-                    pids[#pids + 1] = sl.petId
-                end
-            end
-        end
-        refresh_pet_counts(pids)
+        -- 核对本轮图鉴进度增长与熔断（复用 evaluate_batch_progress）
+        local gained, any_done = evaluate_batch_progress(true)
 
-        local gained = 0
-        local any_done = false
-        for _, pid in ipairs(pids) do
-            local it = state.catalogMap[pid]
-            if it then
-                local before = state.preRunCounts[pid] or it.count
-                if it.count > before then gained = gained + (it.count - before) end
-                if it.isDone then any_done = true end
-                state.preRunCounts[pid] = it.count
+        if any_done then
+            state.stallCount = 0
+            add_log(string.format("第%d轮完成：图鉴计数 +%d（本批已有奇波满50，切换下一批）", state.runsCompleted, gained))
+            if not prepare_next_batch() then
+                M.stop("恭喜！全部可刷奇波的图鉴主动技能任务已完成！")
+                return
             end
+            set_phase("SWAP", "更换已完成槽位的奇波")
+            return
         end
 
         if gained > 0 then
@@ -2002,24 +2012,16 @@ local function step_wait_world(in_dungeon, loading_done, ctrl_valid)
             end
         end
 
-        if any_done then
-            if not prepare_next_batch() then
-                M.stop("恭喜！全部可刷奇波的图鉴主动技能任务已完成！")
-                return
+        -- 更新 activeBatch 显示计数
+        if state.activeBatch then
+            for _, sl in ipairs(state.activeBatch.slots) do
+                local it = state.catalogMap[sl.petId]
+                if it then sl.cur = it.count end
             end
-            set_phase("SWAP", "更换已完成槽位的奇波")
-        else
-            -- 更新 activeBatch 显示计数
-            if state.activeBatch then
-                for _, sl in ipairs(state.activeBatch.slots) do
-                    local it = state.catalogMap[sl.petId]
-                    if it then sl.cur = it.count end
-                end
-            end
-            state.enterAttemptModeIdx = 1
-            state.enterModeList = build_enter_mode_list()
-            set_phase("ENTER", "继续下一轮副本")
         end
+        state.enterAttemptModeIdx = 1
+        state.enterModeList = build_enter_mode_list()
+        set_phase("ENTER", "继续下一轮副本")
     elseif state.phaseTimer >= 25.0 then
         M.stop("等待大世界加载超时")
     end
@@ -2206,17 +2208,22 @@ end
 local function step_abyss_check(in_abyss)
     if state.phaseTimer < 0.25 then return end
     local gained, any_done = evaluate_batch_progress(false)
+    if any_done then
+        evaluate_batch_progress(true)
+        state.runsCompleted = state.runsCompleted + 1
+        state.stallCount = 0
+        state.abyssPendingCheck = false
+        add_log(string.format("深渊第%d轮完成：图鉴计数 +%d（本批已有奇波满50，退出换下一批）", state.runsCompleted, gained))
+        set_phase("ABYSS_QUIT", "本批奇波已完成，退出深渊换下一批")
+        return
+    end
     if gained > 0 then
         evaluate_batch_progress(true)
         state.runsCompleted = state.runsCompleted + 1
         state.stallCount = 0
         state.abyssPendingCheck = false
         add_log(string.format("深渊第%d轮完成：图鉴计数 +%d", state.runsCompleted, gained))
-        if any_done then
-            set_phase("ABYSS_QUIT", "本批奇波已完成，退出深渊换下一批")
-        else
-            set_phase("ABYSS_RETRY", "同批奇波继续：一键重新挑战")
-        end
+        set_phase("ABYSS_RETRY", "同批奇波继续：一键重新挑战")
     elseif state.phaseTimer >= 1.20 then
         -- 计数同步可能滞后，延迟到重开就绪后再复核一次（保留 preRunCounts）
         state.abyssPendingCheck = true
@@ -2273,13 +2280,14 @@ local function step_abyss_wait_retry(in_abyss, loading_done, ctrl_valid)
             local gained, any_done = evaluate_batch_progress(true)
             state.abyssPendingCheck = false
             state.runsCompleted = state.runsCompleted + 1
-            if gained > 0 then
+            if any_done then
+                state.stallCount = 0
+                add_log(string.format("深渊第%d轮完成（重开后核对）：图鉴计数 +%d（本批已有奇波满50，退出换下一批）", state.runsCompleted, gained))
+                set_phase("ABYSS_QUIT", "本批奇波已完成，退出深渊换下一批")
+                return
+            elseif gained > 0 then
                 state.stallCount = 0
                 add_log(string.format("深渊第%d轮完成（重开后核对）：图鉴计数 +%d", state.runsCompleted, gained))
-                if any_done then
-                    set_phase("ABYSS_QUIT", "本批奇波已完成，退出深渊换下一批")
-                    return
-                end
             else
                 state.stallCount = state.stallCount + 1
                 add_log(string.format("深渊第%d轮未增长（连续停滞 %d/%d）",
@@ -2291,6 +2299,13 @@ local function step_abyss_wait_retry(in_abyss, loading_done, ctrl_valid)
             end
         else
             snapshot_batch_counts()
+            local _, any_done = evaluate_batch_progress(false)
+            if any_done then
+                state.stallCount = 0
+                add_log("检测到本批奇波已满50，退出深渊换下一批")
+                set_phase("ABYSS_QUIT", "本批奇波已完成，退出深渊换下一批")
+                return
+            end
         end
         set_phase("ABYSS_ACTIVATE", "前往中场激活战斗")
     elseif state.phaseTimer >= 25.0 then

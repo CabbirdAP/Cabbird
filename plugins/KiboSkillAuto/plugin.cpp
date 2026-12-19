@@ -100,14 +100,29 @@ std::string EscapeLuaString(std::string_view sv) {
     return out;
 }
 
+template <class Fn>
+struct ScopeExit final {
+    Fn fn;
+    bool active{true};
+    explicit ScopeExit(Fn f) noexcept : fn(std::move(f)) {}
+    ~ScopeExit() noexcept {
+        if (active) fn();
+    }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+};
+
+template <class Fn>
+ScopeExit<Fn> MakeScopeExit(Fn f) noexcept {
+    return ScopeExit<Fn>(std::move(f));
+}
+
 std::string SerializeSettings(const Settings& s) {
-    char buf[704]{};
     const std::string kw = EscapeJsonString(s.dungeonKeyword);
-    std::snprintf(
-        buf, sizeof(buf),
-        R"({"farmMode":%d,"dungeonKeyword":"%s","dungeonIdOverride":%u,"enterMode":%d,"excludeWorking":%d,"allowDuplicateSpecies":%d,"swapDelay":%.2f,"enterWait":%.2f,"castDelay":%.2f,"exitWait":%.2f,"stallLimit":%u,"showDebugTab":%d})",
-        s.farmMode ? 1 : 0,
-        kw.c_str(),
+    char tail[384]{};
+    const int n = std::snprintf(
+        tail, sizeof(tail),
+        R"(","dungeonIdOverride":%u,"enterMode":%d,"excludeWorking":%d,"allowDuplicateSpecies":%d,"swapDelay":%.2f,"enterWait":%.2f,"castDelay":%.2f,"exitWait":%.2f,"stallLimit":%u,"showDebugTab":%d})",
         static_cast<unsigned>(s.dungeonIdOverride),
         std::clamp(s.enterMode, 0, 3),
         s.excludeWorking ? 1 : 0,
@@ -118,7 +133,15 @@ std::string SerializeSettings(const Settings& s) {
         std::clamp(s.exitWait, 0.20f, 20.0f),
         static_cast<unsigned>(std::clamp(s.stallLimit, 1u, 20u)),
         s.showDebugTab ? 1 : 0);
-    return buf;
+    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(tail)) {
+        return "{}";
+    }
+    std::string out;
+    out.reserve(40 + kw.size() + static_cast<std::size_t>(n));
+    out.append(s.farmMode ? R"({"farmMode":1,"dungeonKeyword":")" : R"({"farmMode":0,"dungeonKeyword":")");
+    out.append(kw);
+    out.append(tail, static_cast<std::size_t>(n));
+    return out;
 }
 
 class JsonHandle final {
@@ -378,8 +401,9 @@ struct Context {
     std::string filterKw;
     std::atomic_bool table_dirty{true};
 
-    // UI-thread buffers for input_text
+    // UI-thread buffers for input_text and collapsible guide
     bool ui_buffers_init{false};
+    bool show_guide{false};
     std::array<char, 128> dungeon_kw_buf{};
     std::array<char, 128> filter_kw_buf{};
 
@@ -396,6 +420,7 @@ struct Context {
     bool lua_using_override{false};
     double refresh_timer{0.0};
     double idle_tick_timer{0.0};
+    double lua_check_timer{0.0};
     double install_retry_timer{0.0};
     DisplaySnapshot game_disp;
 };
@@ -466,7 +491,7 @@ void PushConfigToLua(Context& c, const CabbirdIl2CppApiV2& api) {
     static_cast<void>(c.lua.DoString(api, buf, "ksa_cfg"));
 }
 
-bool EnsureLuaInstalled(Context& c, const CabbirdIl2CppApiV2& api, bool force_reload) {
+bool EnsureLuaInstalled(Context& c, const CabbirdIl2CppApiV2& api, bool force_reload, bool verify_alive = true) {
     if (!c.lua.IsLuaStarted(api)) {
         c.game_disp.luaStarted = false;
         c.game_disp.luaInstalled = false;
@@ -476,6 +501,9 @@ bool EnsureLuaInstalled(Context& c, const CabbirdIl2CppApiV2& api, bool force_re
     c.game_disp.luaStarted = true;
 
     if (!force_reload && c.lua_installed) {
+        if (!verify_alive) {
+            return true;
+        }
         const auto probe = c.lua.DoString(api, "return rawget(_G,'KiboSkillAuto')~=nil and 'yes' or 'no'", "ksa_chk");
         if (probe.ok && probe.value == "yes") {
             return true;
@@ -597,7 +625,12 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
         if (!c.lua_installed && c.install_retry_timer > 0.0) {
             return Ok();
         }
-        if (!EnsureLuaInstalled(c, *api, false)) {
+        c.lua_check_timer += dt;
+        const bool verify_alive = !c.lua_installed || c.lua_check_timer >= 1.0;
+        if (verify_alive) {
+            c.lua_check_timer = 0.0;
+        }
+        if (!EnsureLuaInstalled(c, *api, false, verify_alive)) {
             c.install_retry_timer = 1.0;
             std::scoped_lock lock(c.display_mutex);
             c.display = c.game_disp;
@@ -825,16 +858,29 @@ void DrawControlTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnaps
         c.ui_buffers_init = true;
     }
 
-    // Quick-start guide at the top of the first tab.
-    ui->text(ui->user, StringView(c.text.Text("guide.title", "Quick Start")));
-    ui->text_wrapped(ui->user, StringView(c.text.Text("guide.step1",
-        "1. Click 'Scan Catalog & Kibo' to read unfinished active-skill tasks (< 50 casts) and idle Kibos")));
-    ui->text_wrapped(ui->user, StringView(c.text.Text("guide.step2",
-        "2. Choose a farming mode below: Daily Entrust Lv1 (earliest unlock, temporarily swaps overworld Kibos) or Abyss Suliu I (story unlock, independent formation, 1-click fast retry)")));
-    ui->text_wrapped(ui->user, StringView(c.text.Text("guide.step3",
-        "3. Click 'Start Auto': Daily mode loops swap -> enter -> cast 3 -> exit; Abyss mode loops enter -> activate -> cast 3 -> fast retry, quitting only to rotate batches")));
-    ui->text_wrapped(ui->user, StringView(c.text.Text("guide.note",
-        "Tip: Homestead working Kibos are excluded by default; duplicate species are allowed for faster runs; click 'Stop' anytime")));
+    // Collapsible quick-start guide at the top of the first tab.
+    {
+        const std::string guide_btn = c.text.Label("guide.title", "Quick Start", "ksa_guide");
+        bool toggled = false;
+        if (ui->button_selected) {
+            toggled = ui->button_selected(ui->user, StringView(guide_btn), 0, 0, c.show_guide ? 1 : 0, 1) != 0;
+        } else {
+            toggled = ui->button_enabled(ui->user, StringView(guide_btn), 0, 0, 1) != 0;
+        }
+        if (toggled) {
+            c.show_guide = !c.show_guide;
+        }
+        if (c.show_guide) {
+            ui->text_wrapped(ui->user, StringView(c.text.Text("guide.step1",
+                "1. Click 'Scan Catalog & Kibo' to read unfinished active-skill tasks (< 50 casts) and idle Kibos")));
+            ui->text_wrapped(ui->user, StringView(c.text.Text("guide.step2",
+                "2. Choose a farming mode below: Daily Entrust Lv1 (earliest unlock, temporarily swaps overworld Kibos) or Abyss Suliu I (story unlock, independent formation, 1-click fast retry)")));
+            ui->text_wrapped(ui->user, StringView(c.text.Text("guide.step3",
+                "3. Click 'Start Auto': Daily mode loops swap -> enter -> cast 3 -> exit; Abyss mode loops enter -> activate -> cast 3 -> fast retry, quitting only to rotate batches")));
+            ui->text_wrapped(ui->user, StringView(c.text.Text("guide.note",
+                "Tip: Homestead working Kibos are excluded by default; duplicate species are allowed for faster runs; click 'Stop' anytime")));
+        }
+    }
     ui->separator(ui->user);
 
     const std::string lua_vm = d.luaStarted
@@ -1023,13 +1069,13 @@ void DrawControlTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnaps
     ui->text(ui->user, StringView(c.text.Text("log.title", "Recent Logs:")));
     if (ui->begin_child && ui->end_child) {
         const int child_open = ui->begin_child(ui->user, StringView("##ksa_logs"), 0.0f, 160.0f, 0);
+        auto end_child_guard = MakeScopeExit([ui]() noexcept { ui->end_child(ui->user); });
         if (child_open != 0) {
             const std::size_t start = d.logs.size() > 40 ? d.logs.size() - 40 : 0;
             for (std::size_t i = start; i < d.logs.size(); ++i) {
                 ui->text_wrapped(ui->user, StringView(d.logs[i]));
             }
         }
-        ui->end_child(ui->user);
     }
 }
 
@@ -1061,6 +1107,7 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
     ui->text(ui->user, StringView(c.text.Text("wf.preview_title", "Workflow Preview (first 60 batches):")));
     if (ui->begin_table && ui->table_next_row && ui->table_next_column && ui->end_table) {
         if (ui->begin_table(ui->user, StringView("##ksa_wf_tbl"), 5, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0.0f, 180.0f)) {
+            auto end_table_guard = MakeScopeExit([ui]() noexcept { ui->end_table(ui->user); });
             ui->table_next_row(ui->user);
             if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.batch", "Batch")));
             if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.slot1", "Slot 1")));
@@ -1076,7 +1123,6 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
                 if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(r.slot3));
                 if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(r.runs));
             }
-            ui->end_table(ui->user);
         }
     }
 
@@ -1117,6 +1163,7 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
 
     if (ui->begin_table && ui->table_next_row && ui->table_next_column && ui->end_table) {
         if (ui->begin_table(ui->user, StringView("##ksa_cat_tbl"), 6, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0.0f, 220.0f)) {
+            auto end_table_guard = MakeScopeExit([ui]() noexcept { ui->end_table(ui->user); });
             ui->table_next_row(ui->user);
             if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.kibo", "Kibo")));
             if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.id", "ID")));
@@ -1134,7 +1181,6 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
                 if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(r.idle));
                 if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(r.working));
             }
-            ui->end_table(ui->user);
         }
     }
 }
@@ -1224,6 +1270,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
         int visible = 0;
         if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0, &visible))) return;
+        auto end_win_guard = MakeScopeExit([&c]() noexcept { c.windows->end(c.windows->user, c.window); });
         if (visible != 0) {
             DisplaySnapshot d;
             {
@@ -1238,26 +1285,25 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
             if (ui->begin_tab_bar && ui->begin_tab_item && ui->end_tab_item && ui->end_tab_bar) {
                 if (ui->begin_tab_bar(ui->user, StringView("##ksa_tabs"), 0)) {
+                    auto end_bar_guard = MakeScopeExit([ui]() noexcept { ui->end_tab_bar(ui->user); });
                     if (ui->begin_tab_item(ui->user, StringView(c.text.Text("tab.control", "Overview & Control")), nullptr, 0, 1)) {
+                        auto end_item_guard = MakeScopeExit([ui]() noexcept { ui->end_tab_item(ui->user); });
                         DrawControlTab(c, ui, d);
-                        ui->end_tab_item(ui->user);
                     }
                     if (ui->begin_tab_item(ui->user, StringView(c.text.Text("tab.workflow", "Catalog & Workflow")), nullptr, 0, 1)) {
+                        auto end_item_guard = MakeScopeExit([ui]() noexcept { ui->end_tab_item(ui->user); });
                         DrawWorkflowTab(c, ui, d);
-                        ui->end_tab_item(ui->user);
                     }
                     if (show_debug != 0 &&
                         ui->begin_tab_item(ui->user, StringView(c.text.Text("tab.debug", "Step Test & Script")), nullptr, 0, 1)) {
+                        auto end_item_guard = MakeScopeExit([ui]() noexcept { ui->end_tab_item(ui->user); });
                         DrawDebugTab(c, ui, d);
-                        ui->end_tab_item(ui->user);
                     }
-                    ui->end_tab_bar(ui->user);
                 }
             } else {
                 DrawControlTab(c, ui, d);
             }
         }
-        c.windows->end(c.windows->user, c.window);
     } catch (...) {}
 }
 
@@ -1334,7 +1380,13 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         if (!Succeeded(win_res)) return win_res;
 
         const auto clean_res = c.lifecycle->register_stop_cleanup(c.lifecycle->user, Cleanup, &c, &c.cleanup);
-        if (!Succeeded(clean_res)) return clean_res;
+        if (!Succeeded(clean_res)) {
+            if (c.window.id && c.windows && c.windows->release_window) {
+                static_cast<void>(c.windows->release_window(c.windows->user, c.window));
+                c.window = {};
+            }
+            return clean_res;
+        }
 
         c.running.store(true);
         return Ok();

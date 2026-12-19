@@ -172,7 +172,17 @@ public:
             return out;
         }
 
-        // xLua DoString returns System.Object[].
+        // xLua DoString returns System.Object[]; verify array API and runtime type before indexing.
+        if (!api.v1.il2cpp_array_length || !api.v1.il2cpp_object_get_class || !api.v1.il2cpp_class_get_type) {
+            out.error = "IL2CPP array inspection API unavailable";
+            return out;
+        }
+        auto* ret_cls = api.v1.il2cpp_object_get_class(ret);
+        const std::string ret_type = ret_cls ? ctx.TypeName(api.v1.il2cpp_class_get_type(ret_cls)) : std::string{};
+        if (ret_type.size() < 2 || ret_type.compare(ret_type.size() - 2, 2, "[]") != 0) {
+            out.ok = true;
+            return out;
+        }
         const auto len = api.v1.il2cpp_array_length(ret);
         if (len == 0) {
             out.ok = true;
