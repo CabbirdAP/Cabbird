@@ -1,0 +1,44 @@
+name: Build HomeAutomation PR 174
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout PR #174
+        uses: actions/checkout@v4
+        with:
+          repository: CabbirdAP/Cabbird
+          ref: refs/pull/174/head
+
+      - name: Configure and Build
+        shell: pwsh
+        run: |
+          cmake -B build -A x64
+          cmake --build build --config RelWithDebInfo
+
+      - name: Collect HomeAutomation Plugin
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/HomeAutomation | Out-Null
+          $dll = Get-ChildItem -Path build -Recurse -Filter "plugin.dll" |
+            Where-Object { $_.FullName -match "HomeAutomation" } |
+            Select-Object -First 1
+          if (-not $dll) {
+            throw "找不到 HomeAutomation 的 plugin.dll，請確認 CMake 輸出目錄"
+          }
+          Copy-Item -Path $dll.FullName -Destination dist/HomeAutomation/
+          Copy-Item -Path plugins/HomeAutomation/manifest.json -Destination dist/HomeAutomation/
+          foreach ($dir in @("assets", "locales")) {
+            if (Test-Path "plugins/HomeAutomation/$dir") {
+              Copy-Item -Path "plugins/HomeAutomation/$dir" -Destination "dist/HomeAutomation/$dir" -Recurse
+            }
+          }
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HomeAutomation-pr174
+          path: dist/HomeAutomation
