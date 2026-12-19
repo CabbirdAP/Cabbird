@@ -1,4 +1,4 @@
-SpecialDormOutfit v1.2.0
+SpecialAppearanceandOpacity v1.2.1
 Copyright (C) 2026 Lazarites
 Author and maintainer: Lazarites
 License for the plugin implementation: AGPL-3.0-only
@@ -19,3 +19,6 @@ Runtime mesh data are read from the installed game and are not redistributed
 Compact fitting and partition references are derived from Azur Promilia client assets
 Game asset names and rights remain with their respective owners
 The plugin software license does not claim ownership of the game's assets
+
+Dynamic exclusive-dorm discovery, synchronized scene-item ownership and ASCII section markers are adapted from CabbirdAP/Cabbird PR #255, commit 3df0e972e0d82744120fbea273e1c293765a270c, under AGPL-3.0-only
+Source: https://github.com/CabbirdAP/Cabbird/pull/255

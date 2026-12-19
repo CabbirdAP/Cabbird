@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "id": "cabbird.special-dorm-outfit",
-  "name": "Special Dorm Outfit",
+  "name": "Special Appearance & Opacity",
   "author": "Lazarites",
   "license": "AGPL-3.0-only",
-  "version": "1.2.0",
-  "description": "Wear owned special dorm outfits outside the dorm, with extra fitting and opacity controls for supported looks.",
+  "version": "1.2.1",
+  "description": "Exclusive dorm appearances, per-part opacity, and equipped store costume visibility controls.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

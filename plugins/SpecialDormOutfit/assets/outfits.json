@@ -5,7 +5,10 @@
       "key": "xiaoyu",
       "hero": 101010,
       "unit": 104030,
-      "item": 10101001,
+      "characterKey": "character.xiaoyu",
+      "character": "Tushan Xiaoyu",
+      "outfitKey": "outfit.special",
+      "outfit": "Exclusive dorm appearance",
       "garment": "garment-motion.cbor",
       "partition": "xiaoyu-mesh-partitions.cbor",
       "skin": "local-skin-tone.cbor",
@@ -26,13 +29,17 @@
         1,
         2,
         3
-      ]
+      ],
+      "item": 10101001
     },
     {
       "key": "misha",
       "hero": 107002,
       "unit": 105008,
-      "item": 10700201,
+      "characterKey": "character.misha",
+      "character": "Misha",
+      "outfitKey": "outfit.special",
+      "outfit": "Exclusive dorm appearance",
       "garment": "misha-garment-motion.cbor",
       "partition": "misha-mesh-partitions.cbor",
       "skin": "misha-skin-tone.cbor",
@@ -49,7 +56,64 @@
         1,
         2,
         3
-      ]
+      ],
+      "item": 10700201
+    },
+    {
+      "key": "peipei",
+      "hero": 101008,
+      "unit": 101008,
+      "item": 10100801,
+      "characterKey": "character.peipei",
+      "character": "Peipei",
+      "outfitKey": "outfit.special",
+      "outfit": "Exclusive dorm appearance",
+      "opacityGroups": {},
+      "groups": [],
+      "skinControl": false,
+      "generalFree": true
+    },
+    {
+      "key": "chiyo",
+      "hero": 104001,
+      "unit": 104044,
+      "characterKey": "character.chiyo",
+      "character": "Minamoto Chiyo",
+      "outfitKey": "outfit.chiyo-dorm",
+      "outfit": "Exclusive dorm appearance",
+      "garment": "chiyo-garment-motion.cbor",
+      "partition": "chiyo-mesh-partitions.cbor",
+      "skin": "chiyo-skin-tone.cbor",
+      "opacityGroups": {
+        "mesh_clothtrans": 1,
+        "mesh_clothtrans01": 1,
+        "mesh_chiyo_bra": 4
+      },
+      "groups": [
+        1,
+        4,
+        3
+      ],
+      "item": 10400101
+    },
+    {
+      "key": "chiyo-crimson",
+      "hero": 104001,
+      "unit": 104045,
+      "characterKey": "character.chiyo",
+      "character": "Minamoto Chiyo",
+      "outfitKey": "outfit.crimson",
+      "outfit": "Store purchase appearance",
+      "garment": "chiyo-crimson-garment-motion.cbor",
+      "partition": "chiyo-crimson-mesh-partitions.cbor",
+      "skin": "chiyo-crimson-skin-tone.cbor",
+      "opacityGroups": {
+        "mesh_clothtrans": 1
+      },
+      "groups": [],
+      "allowSameUnit": true,
+      "skinControl": false,
+      "ownership": "clothing"
     }
   ]
 }

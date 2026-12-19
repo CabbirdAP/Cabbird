@@ -8,7 +8,7 @@ class MeshPartitions {
  using Ref=ManagedRef;
  struct Part {Ref mesh,go,renderer,head;int blendShapes{};};
  struct SkinPoint {Vec3 position,normal;std::array<int,4> bones{};std::array<float,4> weights{};std::vector<Vec3> shapes;};
- struct ContactVertex {int index{};SkinPoint cloth;std::array<SkinPoint,3> skin;std::array<float,3> bary{};float margin{};};
+ struct ContactVertex {int index{};SkinPoint cloth;std::array<SkinPoint,3> skin;std::array<float,3> bary{};float margin{},maxPush{.015f},reach{};};
  struct Contact {
   Ref renderer,mesh,body;std::map<int,Ref> bones;std::vector<Matrix> binds,matrices;
   std::vector<Vec3> positions,scratch;std::vector<ContactVertex> vertices;
@@ -47,12 +47,53 @@ class MeshPartitions {
   for(int k=0;k<4;++k){point.weights[k]=w.weights[k];point.bones[k]=w.indices[k];if(point.weights[k]>0){Require(point.bones[k]>=0&&static_cast<std::size_t>(point.bones[k])<remap.size()&&remap[point.bones[k]]>=0,"Torso contact palette differs from native skin");point.bones[k]=remap[point.bones[k]];}}
   for(const auto& shape:shapes){auto it=shape.find(index);point.shapes.push_back(it==shape.end()?Vec3{}:it->second);}return point;
  }
+ static FittingRule FitBody(const NativeMeshData& cloth,const std::vector<int>& faces,const NativeMeshData& skin){
+  using namespace garment_math;FittingRule f;f.margin=.008f;f.reach=.08f;constexpr float cell=.06f;
+  auto key=[](Vec3 v){return std::array<int,3>{int(std::floor(v.x/cell)),int(std::floor(v.y/cell)),int(std::floor(v.z/cell))};};
+  std::map<std::array<int,3>,std::vector<std::size_t>> grid;
+  for(std::size_t i=0;i<skin.triangles.size();i+=3){auto a=skin.positions[skin.triangles[i]],b=skin.positions[skin.triangles[i+1]],c=skin.positions[skin.triangles[i+2]];grid[key(Scale(Add(Add(a,b),c),1.f/3))].push_back(i);}
+  std::set<int> vertices(faces.begin(),faces.end());
+  for(int index:vertices){auto point=cloth.positions.at(index);auto origin=key(point);float nearest=.18f*.18f;std::size_t best=skin.triangles.size();Vec3 closest;
+   for(int x=-2;x<=2;++x)for(int y=-2;y<=2;++y)for(int z=-2;z<=2;++z){auto it=grid.find({origin[0]+x,origin[1]+y,origin[2]+z});if(it==grid.end())continue;for(auto offset:it->second){auto a=skin.positions[skin.triangles[offset]],b=skin.positions[skin.triangles[offset+1]],c=skin.positions[skin.triangles[offset+2]];auto q=Closest(point,a,b,c);auto delta=Sub(point,q);float distance=Dot(delta,delta);if(distance<nearest){nearest=distance;best=offset;closest=q;}}}
+   if(best==skin.triangles.size())continue;std::array<int,3> t{skin.triangles[best],skin.triangles[best+1],skin.triangles[best+2]};auto a=skin.positions[t[0]],ab=Sub(skin.positions[t[1]],a),ac=Sub(skin.positions[t[2]],a),ap=Sub(closest,a);float aa=Dot(ab,ab),bb=Dot(ab,ac),cc=Dot(ac,ac),den=aa*cc-bb*bb;if(std::abs(den)<1e-12f)continue;float b=(cc*Dot(ap,ab)-bb*Dot(ap,ac))/den,c=(aa*Dot(ap,ac)-bb*Dot(ap,ab))/den;
+   f.indices.push_back(index);f.triangles.push_back(t);f.barycentric.push_back({1-b-c,b,c});f.maxPush.push_back(point.y<1.05f?.30f:.12f);
+  }return f;
+ }
+ // One continuous, symmetric field moves all native upper-shirt layers,
+ // including UV seams and folded collars. Skin weights and topology stay native.
+ // Normals/tangents and blend-shape deltas follow the same deformation once at
+ // activation; the frame loop retains its existing pinned position buffer.
+ static void UpperShell(NativeMeshData& data,float clearance){
+  if(clearance<=0)return;using namespace garment_math;
+  auto smooth=[](float v){v=std::clamp(v,0.f,1.f);return v*v*(3-2*v);};
+  auto point=[&](Vec3 p){
+   float weight=smooth((.34f-std::abs(p.x))/.08f)*smooth((p.y-1.12f)/.10f)*smooth((1.50f-p.y)/.05f);
+   // Keep the front close to its native contour. The larger clearance is
+   // concentrated at the chest sides and shoulder folds, with smooth joins.
+   float side=smooth((std::abs(p.x)-.065f)/.065f);
+   float shoulder=smooth((p.y-1.365f)/.045f);
+   float local=.24f+.54f*side+.11f*(1-side)*smooth((p.z-.005f)/.035f);
+   local=local+(1.10f-local)*shoulder;
+   Vec3 outward{p.x*.65f,std::max(p.y-1.32f,0.f)*1.4f,(p.z-.005f)*1.25f};
+   return Add(p,Scale(Normal(outward),clearance*weight*local));
+  };
+  auto jacobian=[&](Vec3 p){constexpr float h=.0001f;std::array<Vec3,3> j;for(int k=0;k<3;++k){Vec3 a=p,b=p;if(k==0){a.x+=h;b.x-=h;}else if(k==1){a.y+=h;b.y-=h;}else{a.z+=h;b.z-=h;}j[k]=Scale(Sub(point(a),point(b)),.5f/h);}return j;};
+  auto normal=[](const std::array<Vec3,3>& j,Vec3 n){auto bc=Cross(j[1],j[2]),ca=Cross(j[2],j[0]),ab=Cross(j[0],j[1]);float det=Dot(j[0],bc);Require(det>1e-6f,"Upper shirt shell folded its tangent frame");return Normal(Add(Add(Scale(bc,n.x),Scale(ca,n.y)),Scale(ab,n.z)));};
+  auto tangent=[](const std::array<Vec3,3>& j,Vec3 t,Vec3 n){auto v=Add(Add(Scale(j[0],t.x),Scale(j[1],t.y)),Scale(j[2],t.z));return Normal(Sub(v,Scale(n,Dot(n,v))));};
+  const auto positions=data.positions,normals=data.normals;const auto tangents=data.tangents;
+  for(std::size_t i=0;i<positions.size();++i){auto p=positions[i];auto q=point(p);if(Dot(Sub(p,q),Sub(p,q))<1e-14f)continue;auto j=jacobian(p);data.positions[i]=q;data.normals[i]=normal(j,normals[i]);
+   if(!tangents.empty()){const auto& t=tangents[i];auto v=tangent(j,{t[0],t[1],t[2]},data.normals[i]);data.tangents[i]={v.x,v.y,v.z,t[3]};}
+  }
+  for(auto& frame:data.frames)for(std::size_t k=0;k<frame.indices.size();++k){auto i=static_cast<std::size_t>(frame.indices[k]);auto p=positions.at(i),shaped=Add(p,frame.positions[k]);if(Dot(Sub(point(p),p),Sub(point(p),p))+Dot(Sub(point(shaped),shaped),Sub(point(shaped),shaped))<1e-14f)continue;auto j=jacobian(shaped);auto n=normal(j,Add(normals.at(i),frame.normals[k]));frame.positions[k]=Sub(point(shaped),data.positions[i]);frame.normals[k]=Sub(n,data.normals[i]);
+   if(!tangents.empty()){auto t=tangents[i];auto v=tangent(j,Add({t[0],t[1],t[2]},frame.tangents[k]),n);const auto& base=data.tangents[i];frame.tangents[k]=Sub(v,{base[0],base[1],base[2]});}
+  }
+ }
  static Contact BuildContact(Runtime& r,Object* renderer,Object* mesh,Object* body,const NativeMeshData& data,const NativeMeshData& skin,const FittingRule& fitting){
   Contact c;c.renderer=Ref(r,renderer);c.mesh=Ref(r,mesh);c.body=Ref(r,body);c.positions=data.positions;c.scratch=c.positions;c.upload.Initialize(r,c.positions.size());
   auto bones=r.Items(Invoke(r,body,"get_bones","UnityEngine.Transform[]"),2048),clothBones=r.Items(Invoke(r,renderer,"get_bones","UnityEngine.Transform[]"),2048);Require(bones.size()==skin.bindposes.size(),"Torso skin palette count differs");std::map<Object*,int> lookup;
-  std::vector<int> identity,remap;for(int i=0;i<static_cast<int>(bones.size());++i){lookup[bones[i]]=i;identity.push_back(i);Matrix m;std::copy(skin.bindposes[i].begin(),skin.bindposes[i].end(),m.v);c.binds.push_back(m);}for(auto* bone:clothBones){auto it=lookup.find(bone);remap.push_back(it==lookup.end()?-1:it->second);}
+  std::vector<int> identity,remap;for(int i=0;i<static_cast<int>(bones.size());++i){lookup[bones[i]]=i;identity.push_back(i);Matrix m;std::copy(skin.bindposes[i].begin(),skin.bindposes[i].end(),m.v);c.binds.push_back(m);}Require(clothBones.size()==data.bindposes.size(),"Cloth bind reference count differs");for(std::size_t i=0;i<clothBones.size();++i){auto* bone=clothBones[i];auto it=lookup.find(bone);bool same=it!=lookup.end();if(same)for(int k=0;k<16;++k)same=same&&std::abs(c.binds[it->second].v[k]-data.bindposes[i][k])<1e-6f;if(!same){int index=static_cast<int>(bones.size());lookup[bone]=index;bones.push_back(bone);Matrix m;std::copy(data.bindposes[i].begin(),data.bindposes[i].end(),m.v);c.binds.push_back(m);remap.push_back(index);}else remap.push_back(it->second);}
   auto skinShapes=ShapeData(skin),clothShapes=ShapeData(data);c.bodyWeights.resize(skinShapes.size());c.clothWeights.resize(clothShapes.size());c.matrices.resize(c.binds.size());std::set<int> used;
-  for(std::size_t i=0;i<fitting.indices.size();++i){ContactVertex v;v.index=fitting.indices[i];v.cloth=PointData(data,v.index,clothShapes,remap);auto tri=fitting.triangles[i];v.bary=fitting.barycentric[i];v.margin=v.cloth.position.y<1.32f?.0035f:.0025f;if(fitting.decoration)v.margin+=.001f;
+  for(std::size_t i=0;i<fitting.indices.size();++i){ContactVertex v;v.index=fitting.indices[i];v.reach=fitting.reach;v.cloth=PointData(data,v.index,clothShapes,remap);auto tri=fitting.triangles[i];v.bary=fitting.barycentric[i];v.margin=v.cloth.position.y<1.32f?.0035f:.0025f;if(fitting.decoration)v.margin+=.001f;if(fitting.margin>0)v.margin=fitting.margin;if(!fitting.margins.empty())v.margin=fitting.margins[i];if(!fitting.maxPush.empty())v.maxPush=fitting.maxPush[i];
    for(int k=0;k<3;++k)v.skin[k]=PointData(skin,tri[k],skinShapes,identity);
    auto collect=[&](const SkinPoint& p){for(int k=0;k<4;++k)if(p.weights[k]>0)used.insert(p.bones[k]);};collect(v.cloth);for(const auto& p:v.skin)collect(p);c.vertices.push_back(std::move(v));
   }
@@ -67,7 +108,7 @@ class MeshPartitions {
   for(auto& [i,ref]:c.bones){auto* bone=ref.Get(r);auto it=world.find(bone);if(it==world.end())it=world.emplace(bone,World(r,bone)).first;c.matrices[i]=Multiply(it->second,c.binds[i]);}
   auto weights=[&](Object* source,std::vector<float>& dest){for(int i=0;i<static_cast<int>(dest.size());++i)dest[i]=r.Value<float>(Invoke(r,source,"GetBlendShapeWeight","System.Single",{"System.Int32"},{&i}));};weights(body,c.bodyWeights);weights(renderer,c.clothWeights);
   std::copy(c.positions.begin(),c.positions.end(),c.scratch.begin());bool changed=false;
-  for(const auto& v:c.vertices){std::array<Vec3,3> skin;Vec3 guide{};for(int k=0;k<3;++k){auto m=Blend(v.skin[k],c.matrices);skin[k]=Point(m,Shaped(v.skin[k],c.bodyWeights));guide=Add(guide,Scale(Point(m,v.skin[k].normal,0),v.bary[k]));}auto m=Blend(v.cloth,c.matrices);auto current=Point(m,Shaped(v.cloth,c.clothWeights));auto push=SurfaceCorrection(current,skin[0],skin[1],skin[2],guide,v.margin);
+  for(const auto& v:c.vertices){std::array<Vec3,3> skin;Vec3 guide{};for(int k=0;k<3;++k){auto m=Blend(v.skin[k],c.matrices);skin[k]=Point(m,Shaped(v.skin[k],c.bodyWeights));guide=Add(guide,Scale(Point(m,v.skin[k].normal,0),v.bary[k]));}auto m=Blend(v.cloth,c.matrices);auto current=Point(m,Shaped(v.cloth,c.clothWeights));auto push=SurfaceCorrection(current,skin[0],skin[1],skin[2],guide,v.margin,v.maxPush,v.reach);
    if(Dot(push,push)>1e-12f){c.scratch[v.index]=Add(v.cloth.position,InversePush(m,push));changed=true;}
   }
   if(changed||c.changed)c.upload.Upload(r,c.mesh.Get(r),c.scratch);c.changed=changed;
@@ -95,17 +136,23 @@ public:
  void Update(Runtime& r,const std::map<int,std::pair<Object*,int>>& displays,const std::function<void()>& beforeSplit){
   struct Wanted{Object* renderer;Object* avatar;const PartitionRule* rule;};std::map<int,Wanted> wanted;bool inactive=true;
   for(const auto& [slot,target]:displays)if(profiles.contains(target.second)&&Alive(r,target.first)){auto* go=Invoke(r,target.first,"get_gameObject","UnityEngine.GameObject");auto* list=Invoke(r,go,"GetComponentsInChildren","UnityEngine.Component[]",{"System.Type","System.Boolean"},{r.SystemType("UnityEngine.SkinnedMeshRenderer"),&inactive});
-   for(auto* renderer:r.Items(list,128)){auto name=r.View().ReadString(Invoke(r,renderer,"get_name","System.String")).value_or("");for(const auto& rule:profiles.at(target.second).rules)if(name==rule.renderer)wanted[r.Value<int>(Invoke(r,renderer,"GetInstanceID","System.Int32"))]={renderer,target.first,&rule};}
+   for(auto* renderer:r.Items(list,128)){
+    auto name=r.View().ReadString(Invoke(r,renderer,"get_name","System.String")).value_or("");const auto& rules=profiles.at(target.second).rules;const PartitionRule* selected=nullptr;int variants=0;
+    for(const auto& rule:rules)if(name==rule.renderer){selected=&rule;++variants;}
+    if(!selected)continue;int id=r.Value<int>(Invoke(r,renderer,"GetInstanceID","System.Int32"));
+    if(variants>1){auto* mesh=entries_.contains(id)?entries_.at(id).original.Get(r):Invoke(r,renderer,"get_sharedMesh","UnityEngine.Mesh");int count=r.Value<int>(Invoke(r,mesh,"get_vertexCount","System.Int32"));selected=nullptr;for(const auto& rule:rules)if(name==rule.renderer&&count==rule.vertexCount){selected=&rule;break;}Require(selected,"Active outfit mesh has no matching native variant");}
+    wanted[id]={renderer,target.first,selected};
+   }
   }
   CleanupBatch cleanup;for(auto it=entries_.begin();it!=entries_.end();){auto w=wanted.find(it->first);if(w!=wanted.end()&&w->second.renderer==it->second.renderer.Get(r)&&Invoke(r,w->second.renderer,"get_sharedMesh","UnityEngine.Mesh")==it->second.keep.Get(r)){++it;continue;}bool done=false;cleanup.Step([&]{Release(r,it->second);done=true;});if(done)it=entries_.erase(it);else ++it;}cleanup.Finish();error.clear();
   std::map<int,NativeMeshData> captured;
-  auto native=[&](int id,const Wanted& w)->const NativeMeshData&{auto it=captured.find(id);if(it!=captured.end())return it->second;Object* mesh=entries_.contains(id)?entries_.at(id).original.Get(r):Invoke(r,w.renderer,"get_sharedMesh","UnityEngine.Mesh");auto data=ReadableMesh::Capture(r,mesh);Require(data.positions.size()==static_cast<std::size_t>(w.rule->vertexCount)&&data.triangles.size()==static_cast<std::size_t>(w.rule->indexCount),"Active outfit mesh differs from partition rule");return captured.emplace(id,std::move(data)).first->second;};
+  auto native=[&](int id,const Wanted& w)->const NativeMeshData&{auto it=captured.find(id);if(it!=captured.end())return it->second;Object* mesh=entries_.contains(id)?entries_.at(id).original.Get(r):Invoke(r,w.renderer,"get_sharedMesh","UnityEngine.Mesh");auto data=ReadableMesh::Capture(r,mesh);Require(!w.rule->uvClasses.empty()||(data.positions.size()==static_cast<std::size_t>(w.rule->vertexCount)&&data.triangles.size()==static_cast<std::size_t>(w.rule->indexCount)),"Active outfit mesh differs from partition rule: "+w.rule->renderer+" vertices="+std::to_string(data.positions.size())+" indices="+std::to_string(data.triangles.size())+" expected="+std::to_string(w.rule->vertexCount)+"/"+std::to_string(w.rule->indexCount));return captured.emplace(id,std::move(data)).first->second;};
   for(const auto& [id,w]:wanted)if(!entries_.contains(id)){
    // Register the owner before allocating Unity resources, including partial parts.
-   auto& e=entries_.try_emplace(id).first->second;e.renderer=Ref(r,w.renderer);auto* original=Invoke(r,w.renderer,"get_sharedMesh","UnityEngine.Mesh");e.original=Ref(r,original);const auto& rule=*w.rule;
+   auto& e=entries_.try_emplace(id).first->second;e.renderer=Ref(r,w.renderer);auto* original=Invoke(r,w.renderer,"get_sharedMesh","UnityEngine.Mesh");e.original=Ref(r,original);auto rule=*w.rule;
    try{
     Require(r.Value<int>(Invoke(r,original,"get_subMeshCount","System.Int32"))==1,"Special outfit submesh layout differs");
-    auto data=native(id,w);rule.edits.Apply(data);beforeSplit();e.keep=Ref(r,ReadableMesh::Create(r,original,data));Triangles(r,e.keep.Get(r),rule.keep.Resolve(data.triangles));
+    auto data=native(id,w);rule.Classify(data);rule.edits.Apply(data);UpperShell(data,rule.upperShell);beforeSplit();e.keep=Ref(r,ReadableMesh::Create(r,original,data));Triangles(r,e.keep.Get(r),rule.keep.Resolve(data.triangles));
     auto* parent=Invoke(r,Invoke(r,w.renderer,"get_transform","UnityEngine.Transform"),"get_parent","UnityEngine.Transform");bool keep=false;
     std::vector<NativeMeshData> partData;partData.reserve(rule.parts.size());
     for(const auto& spec:rule.parts){auto& p=e.parts.emplace_back();partData.push_back(spec.nativeBase?native(id,w):data);auto& part=partData.back();spec.edits.Apply(part);
@@ -116,11 +163,11 @@ public:
     }
     if(!rule.bones.empty()){e.originalBones=Ref(r,Invoke(r,w.renderer,"get_bones","UnityEngine.Transform[]"));Invoke(r,w.renderer,"set_bones","System.Void",{"UnityEngine.Transform[]"},{Palette(r,w.avatar,rule.bones)});}
     Invoke(r,w.renderer,"set_sharedMesh","System.Void",{"UnityEngine.Mesh"},{e.keep.Get(r)});
-    auto skin=std::find_if(wanted.begin(),wanted.end(),[&](const auto& row){return row.second.avatar==w.avatar&&row.second.rule->renderer=="mesh_cloth";});
-    if(rule.fitting||std::any_of(rule.parts.begin(),rule.parts.end(),[](const auto& part){return part.fitting.has_value();})){
-     Require(skin!=wanted.end(),"Torso contact skin unavailable");auto body=native(skin->first,skin->second);skin->second.rule->edits.Apply(body);
+    auto skin=std::find_if(wanted.begin(),wanted.end(),[&](const auto& row){return row.second.avatar==w.avatar&&row.second.rule->renderer==rule.skinRenderer;});
+    if(rule.fitting||std::any_of(rule.parts.begin(),rule.parts.end(),[](const auto& part){return part.fitting.has_value()||part.fitBody;})){
+     Require(skin!=wanted.end(),"Torso contact skin unavailable");auto body=native(skin->first,skin->second);skin->second.rule->edits.Apply(body);body.triangles=skin->second.rule->keep.Resolve(body.triangles);
      if(rule.fitting)e.contacts.push_back(BuildContact(r,w.renderer,e.keep.Get(r),skin->second.renderer,data,body,*rule.fitting));
-     for(std::size_t i=0;i<e.parts.size();++i)if(rule.parts[i].fitting)e.contacts.push_back(BuildContact(r,e.parts[i].renderer.Get(r),e.parts[i].mesh.Get(r),skin->second.renderer,partData[i],body,*rule.parts[i].fitting));
+     for(std::size_t i=0;i<e.parts.size();++i){const auto& spec=rule.parts[i];if(spec.fitting)e.contacts.push_back(BuildContact(r,e.parts[i].renderer.Get(r),e.parts[i].mesh.Get(r),skin->second.renderer,partData[i],body,*spec.fitting));else if(spec.fitBody){auto fitting=FitBody(partData[i],spec.faces.Resolve(data.triangles),body);e.contacts.push_back(BuildContact(r,e.parts[i].renderer.Get(r),e.parts[i].mesh.Get(r),skin->second.renderer,partData[i],body,fitting));}}
     }
    }catch(const std::exception& ex){error=ex.what();try{Release(r,e);entries_.erase(id);}catch(...){error+="; partial partition cleanup pending";}if(log)log("Mesh partition: "+error);throw;}
   }
