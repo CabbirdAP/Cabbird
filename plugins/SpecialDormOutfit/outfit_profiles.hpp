@@ -14,15 +14,15 @@ struct GarmentHelper {
 struct GarmentProfile {
  std::map<std::string,std::string> aliases;
  std::map<std::string,std::vector<std::string>> candidates;
- std::vector<GarmentHelper> helpers;
+ std::vector<GarmentHelper> helpers;std::string bodyPrefab;std::map<std::string,std::string> bodyAliases;std::vector<int> bodyExcluded;
  struct Capsule{std::string start,end;float radius;};std::vector<Capsule> capsules;
- struct SoleAlignment{std::string sourceRenderer,targetRenderer;};std::optional<SoleAlignment> soleAlignment;
- bool externalMotion{true};
- static GarmentProfile Parse(const Json& j){GarmentProfile p;
+ struct SoleAlignment{std::string sourceRenderer,targetRenderer;float offset{};};std::optional<SoleAlignment> soleAlignment;
+ bool externalMotion{true},adjustedLegCapsules{};float legCapsuleScale{1};
+ static GarmentProfile Parse(const Json& j){GarmentProfile p;p.bodyPrefab=j.value("bodyPrefab",std::string{});if(j.contains("bodyAliases"))p.bodyAliases=j.at("bodyAliases").get<decltype(p.bodyAliases)>();if(j.contains("bodyExcluded"))p.bodyExcluded=j.at("bodyExcluded").get<std::vector<int>>();
   if(j.contains("boneAliases"))p.aliases=j.at("boneAliases").get<decltype(p.aliases)>();
   if(j.contains("anchorCandidates"))p.candidates=j.at("anchorCandidates").get<decltype(p.candidates)>();
-  p.externalMotion=j.value("externalMotion",true);
-  if(j.contains("soleAlignment")){const auto& a=j.at("soleAlignment");p.soleAlignment=SoleAlignment{a.at("sourceRenderer"),a.at("targetRenderer")};}
+  p.externalMotion=j.value("externalMotion",true);p.adjustedLegCapsules=j.value("adjustedLegCapsules",false);p.legCapsuleScale=j.value("legCapsuleScale",1.f);
+  if(j.contains("soleAlignment")){const auto& a=j.at("soleAlignment");p.soleAlignment=SoleAlignment{a.at("sourceRenderer"),a.at("targetRenderer"),a.value("offset",0.f)};}
   for(const auto& h:j.at("helpers")){GarmentHelper g;g.bone=h.at("bone");g.kind=h.at("kind");g.scale=ProfileVector(h.at("scale"));g.weights=h.at("weights").get<decltype(g.weights)>();
    if(h.contains("free"))g.free=h.at("free").get<bool>();g.frontPanel=h.value("frontPanel",false);g.preserveRestGap=h.value("preserveRestGap",false);
    if(h.contains("dynamics")){const auto& d=h.at("dynamics");g.dynamics=GarmentHelper::Dynamics{d.at("stiffness"),d.at("damping"),d.at("maxOffset"),d.at("waistFollow")};}
@@ -70,26 +70,31 @@ struct FacePlan {
  }
 };
 struct FittingRule {
- std::vector<int> indices;std::vector<std::array<int,3>> triangles;std::vector<std::array<float,3>> barycentric;bool decoration{};
- static FittingRule Parse(const Json& j){FittingRule f{j.at("indices").get<std::vector<int>>(),j.at("skinTriangles").get<std::vector<std::array<int,3>>>(),j.at("barycentric").get<std::vector<std::array<float,3>>>(),j.value("decoration",false)};Require(f.indices.size()==f.triangles.size()&&f.indices.size()==f.barycentric.size(),"Contact reference lengths differ");return f;}
+ std::vector<int> indices;std::vector<std::array<int,3>> triangles;std::vector<std::array<float,3>> barycentric;bool decoration{};float margin{};std::vector<float> maxPush;float reach{};std::vector<float> margins;
+ static FittingRule Parse(const Json& j){FittingRule f{j.at("indices").get<std::vector<int>>(),j.at("skinTriangles").get<std::vector<std::array<int,3>>>(),j.at("barycentric").get<std::vector<std::array<float,3>>>(),j.value("decoration",false),j.value("margin",0.f),j.value("maxPush",std::vector<float>{}),j.value("reach",0.f)};if(j.contains("margins"))f.margins=j.at("margins").get<std::vector<float>>();Require(f.margins.empty()||f.margins.size()==f.indices.size(),"Contact clearance lengths differ");for(float value:f.margins)Require(std::isfinite(value)&&value>0&&value<=.025f,"Invalid contact clearance");Require(f.maxPush.empty()||f.maxPush.size()==f.indices.size(),"Contact push budget lengths differ");for(float value:f.maxPush)Require(value>0&&value<=.35f,"Invalid contact push budget");Require(f.indices.size()==f.triangles.size()&&f.indices.size()==f.barycentric.size(),"Contact reference lengths differ");return f;}
 };
 struct PartitionPart {
- std::string renderer,rigidBone;FacePlan faces;MeshEdits edits;bool nativeBase{};float normalOffset{};std::array<float,16> rigidBind{};Vec3 clearance;std::optional<FittingRule> fitting;
+ std::string renderer,rigidBone;FacePlan faces;MeshEdits edits;bool nativeBase{},fitBody{};int uvClass{-1};float normalOffset{};std::array<float,16> rigidBind{};Vec3 clearance;std::optional<FittingRule> fitting;
 };
 struct PartitionRule {
- std::string renderer;int vertexCount{},indexCount{};FacePlan keep;MeshEdits edits;std::vector<std::string> bones;std::vector<PartitionPart> parts;std::optional<FittingRule> fitting;
+ std::string renderer;int vertexCount{},indexCount{};FacePlan keep;MeshEdits edits;std::vector<std::string> bones;std::vector<PartitionPart> parts;std::optional<FittingRule> fitting;int uvSize{};float upperShell{};bool hideBase{};float shoeBelow{},sockFootBelow{};std::string skinRenderer{"mesh_cloth"};std::vector<std::uint8_t> uvClasses;
+ void Classify(const NativeMeshData& data){
+  if(uvClasses.empty())return;auto uv=std::find_if(data.uv.begin(),data.uv.end(),[](const auto& row){return row.channel==0;});Require(uv!=data.uv.end(),"Original outfit has no native UV channel");
+  keep.faces.clear();for(auto& part:parts)part.faces.faces.clear();
+  for(std::size_t i=0;i<data.triangles.size();i+=3){float u=0,v=0,height=0;for(int k=0;k<3;++k){const auto& value=uv->values.at(static_cast<std::size_t>(data.triangles[i+k]));u+=value[0]/3;v+=value[1]/3;height+=data.positions.at(static_cast<std::size_t>(data.triangles[i+k])).y/3;}int x=std::clamp(int(u*uvSize),0,uvSize-1),y=std::clamp(int(v*uvSize),0,uvSize-1);auto label=uvClasses[static_cast<std::size_t>(y)*uvSize+x];if(shoeBelow>0&&label==1&&height<shoeBelow)label=4;if(sockFootBelow>0&&label==3&&height<sockFootBelow)label=5;int face=static_cast<int>(i/3);if(!hideBase&&label!=1)keep.faces.push_back(face);for(auto& part:parts)if(label==part.uvClass)part.faces.faces.push_back(face);}
+ }
 };
 struct PartitionProfile {
  std::vector<PartitionRule> rules;
- static PartitionProfile Parse(const Json& j){PartitionProfile p;for(const auto& r:j.at("rules")){PartitionRule rule;rule.renderer=r.at("sourceRenderer");rule.vertexCount=r.at("vertexCount");rule.indexCount=r.at("indexCount");rule.keep=FacePlan::Parse(r.at("keep"));rule.edits=MeshEdits::Parse(r.at("edits"));if(r.contains("boneNames"))rule.bones=r.at("boneNames").get<std::vector<std::string>>();if(r.contains("fitting"))rule.fitting=FittingRule::Parse(r.at("fitting"));
-   for(const auto& s:r.at("parts")){PartitionPart part;part.renderer=s.at("renderer");part.faces=FacePlan::Parse(s.at("indices"));if(s.contains("edits"))part.edits=MeshEdits::Parse(s.at("edits"));part.nativeBase=s.value("nativeBase",false);part.normalOffset=s.value("normalOffset",0.f);if(s.contains("rigidBone")){part.rigidBone=s.at("rigidBone");part.rigidBind=s.at("rigidBindpose").get<std::array<float,16>>();if(s.contains("rigidClearance"))part.clearance=ProfileVector(s.at("rigidClearance"));}if(s.contains("fitting"))part.fitting=FittingRule::Parse(s.at("fitting"));rule.parts.push_back(std::move(part));}
+ static PartitionProfile Parse(const Json& j){PartitionProfile p;for(const auto& r:j.at("rules")){PartitionRule rule;rule.upperShell=r.value("upperShell",0.f);Require(std::isfinite(rule.upperShell)&&rule.upperShell>=0&&rule.upperShell<=.025f,"Invalid upper shirt shell clearance");rule.hideBase=r.value("hideBase",false);rule.shoeBelow=r.value("shoeBelow",0.f);rule.sockFootBelow=r.value("sockFootBelow",0.f);rule.skinRenderer=r.value("skinRenderer",std::string("mesh_cloth"));rule.renderer=r.at("sourceRenderer");rule.vertexCount=r.at("vertexCount");rule.indexCount=r.at("indexCount");if(r.contains("uvClasses")){const auto& uv=r.at("uvClasses");rule.uvSize=uv.at("size");Require(rule.uvSize==256,"Invalid original outfit UV classification size");for(const auto& run:uv.at("runs")){auto count=run.at(0).get<std::size_t>();auto label=run.at(1).get<int>();Require(label>=0&&label<=5&&count>0&&count<=65536-rule.uvClasses.size(),"Invalid original outfit UV classification run");rule.uvClasses.insert(rule.uvClasses.end(),count,static_cast<std::uint8_t>(label));}Require(rule.uvClasses.size()==65536,"Incomplete original outfit UV classification");}rule.keep=FacePlan::Parse(r.at("keep"));rule.edits=MeshEdits::Parse(r.at("edits"));if(r.contains("boneNames"))rule.bones=r.at("boneNames").get<std::vector<std::string>>();if(r.contains("fitting"))rule.fitting=FittingRule::Parse(r.at("fitting"));
+   for(const auto& s:r.at("parts")){PartitionPart part;part.renderer=s.at("renderer");part.faces=FacePlan::Parse(s.at("indices"));if(s.contains("edits"))part.edits=MeshEdits::Parse(s.at("edits"));part.nativeBase=s.value("nativeBase",false);part.fitBody=s.value("fitBody",false);part.uvClass=s.value("uvClass",-1);part.normalOffset=s.value("normalOffset",0.f);if(s.contains("rigidBone")){part.rigidBone=s.at("rigidBone");part.rigidBind=s.at("rigidBindpose").get<std::array<float,16>>();if(s.contains("rigidClearance"))part.clearance=ProfileVector(s.at("rigidClearance"));}if(s.contains("fitting"))part.fitting=FittingRule::Parse(s.at("fitting"));rule.parts.push_back(std::move(part));}
    p.rules.push_back(std::move(rule));}return p;
  }
 };
 struct SkinProfile {
- int unit{};std::array<float,3> tone{};std::vector<std::array<float,10>> triangles;std::vector<std::array<float,2>> samples;
- static SkinProfile Parse(const Json& j){SkinProfile p;p.unit=j.at("unit");p.tone=j.at("tone").get<std::array<float,3>>();p.samples=j.at("skinSamples").get<std::vector<std::array<float,2>>>();
-  for(const auto& t:j.at("triangles")){Require(t.size()==6||t.size()==9||t.size()==10,"Invalid tone mask triangle");std::array<float,10> row{};row[6]=row[7]=row[8]=1;for(std::size_t i=0;i<t.size();++i)row[i]=t.at(i);Require(row[9]==0||row[9]==1,"Tone mask group must be 0 or 1");p.triangles.push_back(row);}return p;
+ int unit{};std::string renderer{"mesh_cloth"};bool opacityDriven{},layered{},braAuxiliaryOnly{},footStockings{};std::array<float,3> stockingTone{};std::optional<std::array<float,4>> underwearRect,detailEllipse;std::vector<std::array<float,2>> underwearOutline;std::array<float,3> tone{};std::vector<std::array<float,10>> triangles;std::vector<std::array<float,2>> samples;
+ static SkinProfile Parse(const Json& j){SkinProfile p;p.unit=j.at("unit");p.renderer=j.value("renderer",std::string("mesh_cloth"));p.opacityDriven=j.value("opacityDriven",false);p.layered=j.value("layered",false);p.braAuxiliaryOnly=j.value("braAuxiliaryOnly",false);p.footStockings=j.value("footStockings",false);if(p.layered)p.stockingTone=j.at("stockingTone").get<std::array<float,3>>();if(j.contains("underwearRect"))p.underwearRect=j.at("underwearRect").get<std::array<float,4>>();if(j.contains("underwearOutline")){p.underwearOutline=j.at("underwearOutline").get<decltype(p.underwearOutline)>();Require(p.underwearOutline.size()>=3&&p.underwearOutline.size()<=64,"Invalid underwear outline");}if(j.contains("detailEllipse")){p.detailEllipse=j.at("detailEllipse").get<std::array<float,4>>();Require((*p.detailEllipse)[2]>0&&(*p.detailEllipse)[3]>0,"Invalid skin detail ellipse");}p.tone=j.at("tone").get<std::array<float,3>>();p.samples=j.at("skinSamples").get<std::vector<std::array<float,2>>>();
+  for(const auto& t:j.at("triangles")){Require(t.size()==6||t.size()==9||t.size()==10,"Invalid tone mask triangle");std::array<float,10> row{};row[6]=row[7]=row[8]=1;for(std::size_t i=0;i<t.size();++i)row[i]=t.at(i);Require(row[9]==0||row[9]==1||row[9]==2||row[9]==3,"Tone mask group must be between 0 and 3");p.triangles.push_back(row);}return p;
  }
 };
 }

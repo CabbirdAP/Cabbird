@@ -9,6 +9,7 @@
 #include <cmath>
 #include <functional>
 #include <chrono>
+#include <memory>
 
 namespace special_dorm {
 // A world actor remains the animation/gameplay owner. A separate, engine-created IModel
@@ -55,7 +56,7 @@ inline Quat MatrixRotation(const Matrix& m) {
 }
 // SDK player identity is the managed Entity.data address, not BiologyAvatar's
 // gameplay int32 entityId. Keep the two namespaces separate.
-struct RetargetSpec { int slot{}, hero{}, unit{}; Object* source{}; std::string sourcePath, targetPath; std::uint64_t sourceIdentity{}; };
+struct RetargetSpec { int slot{}, hero{}, unit{}; Object* source{}; std::string sourcePath, targetPath; std::uint64_t sourceIdentity{};bool barefoot{}; };
 inline bool ShouldDisplay(int slot,bool sourceActive,std::uint64_t sourceIdentity,std::uint64_t controlledIdentity){
     return sourceActive&&(slot<0||(controlledIdentity!=0&&sourceIdentity==controlledIdentity));
 }
@@ -91,10 +92,11 @@ inline float ClearanceCorrection(float distance,float clearance,float scale,bool
 inline float BoundsFloor(const Matrix& transform,Vec3 center,Vec3 extents){
     return Point(transform,center).y-std::abs(transform.At(1,0))*extents.x-std::abs(transform.At(1,1))*extents.y-std::abs(transform.At(1,2))*extents.z;
 }
-inline Vec3 SurfaceCorrection(Vec3 p,Vec3 a,Vec3 b,Vec3 c,Vec3 guide,float margin){
+inline Vec3 SurfaceCorrection(Vec3 p,Vec3 a,Vec3 b,Vec3 c,Vec3 guide,float margin,float maxPush=.015f,float reach=0){
     auto face=Normal(Cross(Sub(b,a),Sub(c,a)));if(Dot(face,guide)<0)face=Scale(face,-1);
     auto outward=Normal(Add(Normal(guide),face));auto q=Closest(p,a,b,c);
-    return Scale(outward,std::clamp(margin-Dot(Sub(p,q),outward),0.f,.015f));
+    auto delta=Sub(p,q);float signedDistance=Dot(delta,outward);if(reach>0&&Dot(delta,delta)-signedDistance*signedDistance>reach*reach)return {};
+    return Scale(outward,std::clamp(margin-signedDistance,0.f,maxPush));
 }
 }
 
@@ -122,7 +124,7 @@ class DisplayRetarget {
     };
     struct Volume {Vec3 a,b;float radius;bool arm;};
     struct Actor {
-        RetargetSpec spec;
+        RetargetSpec spec;std::unique_ptr<Actor> donor;Ref bodyMesh,bodyRenderer,bodyGo;bool donorOnly{};
         Ref source,targetPool,cancellation,nullableToken,task,model,avatar,root;
         std::vector<Bone> bones;
         std::vector<Anchor> anchors;
@@ -409,9 +411,9 @@ class DisplayRetarget {
         for(const auto* side:{"Left","Right"}) {
             const std::string prefix=side;
             for(const auto& segment:std::vector<std::tuple<std::string,std::string,float>>{
-                {prefix+"UpLeg",prefix+"Leg",.065f},{prefix+"Leg",prefix+"Foot",.045f}}) {
+                {prefix+(garmentProfile.adjustedLegCapsules?"UpLegAdjust":"UpLeg"),prefix+(garmentProfile.adjustedLegCapsules?"LegAdjust":"Leg"),.065f},{prefix+(garmentProfile.adjustedLegCapsules?"LegAdjust":"Leg"),prefix+"Foot",.045f}}) {
                 auto a=target.find(std::get<0>(segment)),b=target.find(std::get<1>(segment));
-                if(a!=target.end()&&b!=target.end())actor.capsules.push_back({Ref(r,a->second.transform),Ref(r,b->second.transform),std::get<2>(segment)});
+                if(a!=target.end()&&b!=target.end())actor.capsules.push_back({Ref(r,a->second.transform),Ref(r,b->second.transform),std::get<2>(segment)*garmentProfile.legCapsuleScale});
             }
         }
         for(const auto& capsule:garmentProfile.capsules){
@@ -608,12 +610,16 @@ class DisplayRetarget {
         cleanup.Step([&]{Deactivate(r,actor);});
         cleanup.Step([&]{Restore(r,actor);});
         cleanup.Step([&]{if(actor.cancellation)Invoke(r,actor.cancellation.Get(r),"Cancel","System.Void");});
+        cleanup.Step([&]{if(!actor.bodyGo&&Alive(r,actor.bodyRenderer.Get(r)))actor.bodyGo=Ref(r,Invoke(r,actor.bodyRenderer.Get(r),"get_gameObject","UnityEngine.GameObject"));});
+        auto destroy=[&](Ref& ref){auto* object=ref.Get(r);if(Alive(r,object))r.Invoke(r.Method("UnityEngine.Object","Destroy","System.Void",{"UnityEngine.Object"},true),nullptr,{object});ref={};};
+        cleanup.Step([&]{destroy(actor.bodyGo);});cleanup.Step([&]{destroy(actor.bodyMesh);});cleanup.Step([&]{if(actor.donor)Release(r,*actor.donor);});
         cleanup.Step([&]{if(actor.model&&actor.targetPool){bool recycle=false;
             Invoke(r,actor.targetPool.Get(r),"Free","System.Void",{kModel,"System.Boolean"},{actor.model.Get(r),&recycle});actor.model={};}});
         cleanup.Step([&]{if(actor.targetPool){Invoke(r,actor.targetPool.Get(r),"Clear","System.Void");actor.targetPool={};}});
         cleanup.Step([&]{if(actor.cancellation){Invoke(r,actor.cancellation.Get(r),"Dispose","System.Void");actor.cancellation={};}});
         cleanup.Finish();
         actor.nullableToken={};actor.task={};actor.avatar={};actor.root={};
+        actor.donor.reset();actor.bodyRenderer={};actor.bodyGo={};actor.bodyMesh={};
         actor.bones.clear();actor.tailSources.clear();actor.tailTargets.clear();
         actor.garments.clear();actor.anchors.clear();actor.capsules.clear();actor.stocking.clear();actor.faces.clear();
     }
@@ -629,6 +635,32 @@ class DisplayRetarget {
             Require(r.Value<bool>(Invoke(r,token,"get_isValid","System.Boolean")),"World display hiding was rejected");
         }
     }
+    void BodyGraft(Runtime& r,Actor& actor,const GarmentProfile& profile){
+        auto* root=actor.root.Get(r);auto* target=actor.avatar.Get(r);auto* donor=actor.donor->avatar.Get(r);
+        auto targetBones=Capture(r,Invoke(r,target,"get_gameObject","UnityEngine.GameObject"),true,target);auto targetRest=BindReferences(r,target,Invoke(r,target,"get_gameObject","UnityEngine.GameObject"));
+        auto donorRest=BindReferences(r,donor,Invoke(r,donor,"get_gameObject","UnityEngine.GameObject"));Object* renderer{};
+        for(auto* candidate:r.Items(Invoke(r,donor,"get_allRenderers","System.Collections.Generic.IEnumerable<UnityEngine.SkinnedMeshRenderer>"),128))if(Name(r,candidate)=="mesh_cloth"){renderer=candidate;break;}
+        Require(renderer,"Dorm body donor renderer unavailable");auto* original=Invoke(r,renderer,"get_sharedMesh","UnityEngine.Mesh");auto data=ReadableMesh::Capture(r,original);
+        auto palette=r.Items(Invoke(r,renderer,"get_bones","UnityEngine.Transform[]"),2048);Require(palette.size()==data.bindposes.size(),"Dorm body bind count differs");
+        std::set<int> excluded(profile.bodyExcluded.begin(),profile.bodyExcluded.end()),used;
+        for(std::size_t i=0;i<data.triangles.size();++i)if(!excluded.contains(static_cast<int>(i/3))){const auto& weight=data.weights[data.triangles[i]];for(int k=0;k<4;++k)if(weight.weights[k]>0)used.insert(weight.indices[k]);}
+        auto* bones=r.Array(r.Class("UnityEngine.Transform"),palette.size());auto* set=r.Method("System.Array","SetValue","System.Void",{"System.Object","System.Int32"});
+        for(int i=0;i<static_cast<int>(palette.size());++i){auto name=Name(r,palette[i]);auto mapped=profile.bodyAliases.contains(name)?profile.bodyAliases.at(name):name;bool available=targetBones.contains(mapped)&&targetRest.contains(mapped)&&donorRest.contains(name);
+            Require(available||!used.contains(i),"Dorm body bone cannot bind to native clothing rig: "+name);if(!available)mapped="Hips";Require(targetBones.contains(mapped),"Native body root is unavailable");r.Invoke(set,bones,{targetBones.at(mapped).transform,&i});
+            if(available){Matrix bind;std::copy(data.bindposes[i].begin(),data.bindposes[i].end(),bind.v);auto converted=Multiply(Inverse(targetRest.at(mapped)),Multiply(donorRest.at(name),bind));std::copy(converted.v,converted.v+16,data.bindposes[i].begin());}
+        }
+        if(!actor.spec.barefoot){
+            std::array<Matrix,2> footRest;for(int side=0;side<2;++side){auto name=std::string(side==0?"LeftFoot":"RightFoot");Require(targetRest.contains(name)&&donorRest.contains(name),"Native shoe foot reference unavailable");footRest[side]=Multiply(targetRest.at(name),Inverse(donorRest.at(name)));}
+            auto restPositions=data.positions;auto adjust=[&](Vec3 value,std::size_t index,float homogeneous){auto point=restPositions[index];float blend=std::clamp((.22f-point.y)/.10f,0.f,1.f);if(blend==0)return value;auto mapped=garment_math::Point(footRest[point.x<0?0:1],value,homogeneous);return garment_math::Add(garment_math::Scale(value,1-blend),garment_math::Scale(mapped,blend));};
+            for(std::size_t i=0;i<data.positions.size();++i)if(restPositions[i].y<.22f){data.positions[i]=adjust(data.positions[i],i,1);data.normals[i]=garment_math::Normal(adjust(data.normals[i],i,0));if(!data.tangents.empty()){auto& t=data.tangents[i];auto value=garment_math::Normal(adjust({t[0],t[1],t[2]},i,0));t[0]=value.x;t[1]=value.y;t[2]=value.z;}}
+            for(auto& frame:data.frames)for(std::size_t i=0;i<frame.indices.size();++i){auto index=static_cast<std::size_t>(frame.indices[i]);if(restPositions[index].y<.22f){frame.positions[i]=adjust(frame.positions[i],index,0);frame.normals[i]=adjust(frame.normals[i],index,0);frame.tangents[i]=adjust(frame.tangents[i],index,0);}}
+        }
+        actor.bodyMesh=Ref(r,ReadableMesh::Create(r,original,data));int zero=0;auto* indices=ReadableMesh::Buffer(r,"System.Int32",data.triangles.size(),data.triangles.data(),sizeof(int));Invoke(r,actor.bodyMesh.Get(r),"SetTriangles","System.Void",{"System.Int32[]","System.Int32"},{indices,&zero});
+        bool keep=false;auto* clone=r.Invoke(r.Method("UnityEngine.Object","Instantiate","UnityEngine.Object",{"UnityEngine.Object","UnityEngine.Transform","System.Boolean"},true),nullptr,{renderer,root,&keep});actor.bodyRenderer=Ref(r,clone);actor.bodyGo=Ref(r,Invoke(r,clone,"get_gameObject","UnityEngine.GameObject"));
+        Invoke(r,actor.bodyGo.Get(r),"set_name","System.Void",{"System.String"},{r.String("mesh_dorm_underbody")});Invoke(r,clone,"set_sharedMesh","System.Void",{"UnityEngine.Mesh"},{actor.bodyMesh.Get(r)});Invoke(r,clone,"set_bones","System.Void",{"UnityEngine.Transform[]"},{bones});
+        auto* hip=targetBones.at("Hips").transform;Invoke(r,clone,"set_rootBone","System.Void",{"UnityEngine.Transform"},{hip});bool yes=true;Invoke(r,actor.bodyGo.Get(r),"SetActive","System.Void",{"System.Boolean"},{&yes});
+        if(log)log("Dorm native body graft: current-client mesh bound to native outfit rig");
+    }
     void Prepare(Runtime& r,Actor& actor) {
         auto* source=actor.source.Get(r);
         auto* sourceGo=Invoke(r,source,"get_gameObject","UnityEngine.GameObject");
@@ -637,6 +669,12 @@ class DisplayRetarget {
         auto* avatar=actor.avatar.Get(r);
         if(!PartsReady(r,avatar,actor.pending))return;
         if(!PartsReady(r,source,actor.pending)){actor.pending="source "+actor.pending;return;}
+        const auto bodyProfile=garmentProfiles.find(actor.spec.unit);
+        if(bodyProfile!=garmentProfiles.end()&&!bodyProfile->second.bodyPrefab.empty()&&!actor.bodyRenderer){
+            if(!actor.donor){actor.donor=std::make_unique<Actor>();auto& donor=*actor.donor;donor.donorOnly=true;donor.spec.hero=actor.spec.hero;donor.spec.targetPath=bodyProfile->second.bodyPrefab;
+                auto* cancellation=r.New("System.Threading.CancellationTokenSource");donor.cancellation=Ref(r,cancellation);auto* initialize=r.Method(kPool,"Initialize","System.Void",{"System.Action","System.Nullable<System.Threading.CancellationToken>","@enum32"});donor.nullableToken=Ref(r,NullableToken(r,cancellation,initialize));static_cast<void>(Pool(r,donor.spec.targetPath,donor.nullableToken.Get(r),donor));}
+            Poll(r,*actor.donor);if(!actor.donor->ready){actor.pending="dorm body donor: "+actor.donor->pending;return;}BodyGraft(r,actor,bodyProfile->second);
+        }
         actor.pending="skin reference binding";
         auto* sourceParent=Invoke(r,Transform(r,sourceGo),"get_parent","UnityEngine.Transform");actor.sourceParent=sourceParent?Ref(r,sourceParent):Ref{};
         Object* layerGo=sourceGo;const auto profile=garmentProfiles.find(actor.spec.unit);
@@ -687,7 +725,12 @@ class DisplayRetarget {
         if(profile!=garmentProfiles.end()&&profile->second.soleAlignment){
             const auto& alignment=*profile->second.soleAlignment;
             auto sourceSole=SoleHeight(r,source,sourceGo,alignment.sourceRenderer),targetSole=SoleHeight(r,avatar,go,alignment.targetRenderer);
-            if(sourceSole&&targetSole){zero.y=*sourceSole-*targetSole;Require(std::isfinite(zero.y),"Foot sole bounds are invalid");if(log)log("Dorm sole alignment: hero "+std::to_string(actor.spec.hero)+" offset="+std::to_string(zero.y));}
+            float offset=alignment.offset;
+            if(actor.spec.barefoot&&actor.bodyMesh){struct Bounds{Vec3 center,extents;};auto bounds=r.Value<Bounds>(Invoke(r,actor.bodyMesh.Get(r),"get_bounds","UnityEngine.Bounds"),"UnityEngine.Bounds");auto relative=Multiply(Inverse(World(r,Transform(r,go))),World(r,Transform(r,actor.bodyGo.Get(r))));targetSole=garment_math::BoundsFloor(relative,bounds.center,bounds.extents);offset-=.003f;}
+            if(sourceSole&&targetSole){zero.y=*sourceSole-*targetSole+offset;Require(std::isfinite(zero.y),"Foot sole bounds are invalid");
+                // Chiyo uses the original world-avatar height so native weapons,
+                // idle props and effects align without modifying their movement.
+                if(actor.spec.unit==104044){if(log)log("Dorm Chiyo native height: removed ground offset="+std::to_string(zero.y));zero.y=0;}if(log)log("Dorm sole alignment: hero "+std::to_string(actor.spec.hero)+" offset="+std::to_string(zero.y));}
             else if(log)log("Dorm sole alignment: foot renderer unavailable; original height retained");
         }
         Invoke(r,actor.root.Get(r),"set_localPosition","System.Void",{"UnityEngine.Vector3"},{&zero});
@@ -736,6 +779,7 @@ class DisplayRetarget {
             actor.pending="garment assembly";
             if(log)log("Dorm display: model created and avatar initialized for hero "+std::to_string(actor.spec.hero));
         }
+        if(actor.donorOnly){if(PartsReady(r,actor.avatar.Get(r),actor.pending))actor.ready=true;return;}
         Prepare(r,actor);
     }
     static void WritePose(Runtime& r,Object* target,const Matrix& matrix) {
@@ -843,8 +887,8 @@ public:
     bool Pending()const{for(const auto& [slot,a]:actors_)if(a.rebindRequired||(!a.ready&&!a.failed))return true;return false;}
     std::set<Object*> OwnedAvatars(Runtime& r) {
         std::set<Object*> result;bool inactive=true;
-        for(auto& [slot,actor]:actors_)if(actor.model) {
-            auto* go=r.Invoke(r.Method("Lens.Framework.Avatar.IAvatar","get_gameObject","UnityEngine.GameObject"),actor.model.Get(r));
+        for(auto& [slot,actor]:actors_)for(auto* ownedActor:std::array<Actor*,2>{&actor,actor.donor.get()})if(ownedActor&&ownedActor->model) {
+            auto* go=r.Invoke(r.Method("Lens.Framework.Avatar.IAvatar","get_gameObject","UnityEngine.GameObject"),ownedActor->model.Get(r));
             if(!Alive(r,go))continue;
             auto* list=Invoke(r,go,"GetComponentsInChildren","UnityEngine.Component[]",{"System.Type","System.Boolean"},{r.SystemType(kAvatar),&inactive});
             for(auto* avatar:r.Items(list,16))result.insert(avatar);
@@ -859,7 +903,7 @@ public:
     void Reconcile(Runtime& r,const std::vector<RetargetSpec>& wanted) {
         refreshSources_=false;std::vector<int> retired;
         for(auto& [slot,actor]:actors_){
-            const auto found=std::find_if(wanted.begin(),wanted.end(),[&](const auto& v){return v.slot==slot&&v.source==actor.source.Get(r)&&v.sourcePath==actor.spec.sourcePath&&v.targetPath==actor.spec.targetPath&&v.sourceIdentity==actor.spec.sourceIdentity;});
+            const auto found=std::find_if(wanted.begin(),wanted.end(),[&](const auto& v){return v.slot==slot&&v.source==actor.source.Get(r)&&v.sourcePath==actor.spec.sourcePath&&v.targetPath==actor.spec.targetPath&&v.sourceIdentity==actor.spec.sourceIdentity&&v.barefoot==actor.spec.barefoot;});
             if(found==wanted.end()||actor.rebindRequired||(actor.ready&&!actor.failed&&!SourceRigMatches(r,actor)))retired.push_back(slot);
         }
         if(!retired.empty()&&beforeRelease)try{beforeRelease(r);}catch(...){

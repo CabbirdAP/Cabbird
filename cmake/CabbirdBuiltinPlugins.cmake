@@ -114,9 +114,10 @@ target_compile_options(ModelSwap PRIVATE /utf-8)
 cabbird_add_plugin(SpecialDormOutfit
     SOURCES plugins/SpecialDormOutfit/plugin.cpp
     MANIFEST plugins/SpecialDormOutfit/manifest.json
-    PACKAGE_NAME SpecialDormOutfit)
+    PACKAGE_NAME SpecialAppearanceandOpacity)
 target_link_libraries(SpecialDormOutfit PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(SpecialDormOutfit PRIVATE /utf-8)
+# This source project contains only the ownership-restricted implementation.
 cabbird_add_plugin(PartsHide
     SOURCES plugins/PartsHide/plugin.cpp
     MANIFEST plugins/PartsHide/manifest.json
