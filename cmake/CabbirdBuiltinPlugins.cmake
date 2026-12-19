@@ -411,6 +411,25 @@ cabbird_add_plugin(EquipHelper
     PACKAGE_NAME EquipHelper)
 target_link_libraries(EquipHelper PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(KiboSkillAuto
+    SOURCES plugins/KiboSkillAuto/plugin.cpp
+    MANIFEST plugins/KiboSkillAuto/manifest.json
+    PACKAGE_NAME KiboSkillAuto)
+set(kibo_skill_auto_lua "${CMAKE_CURRENT_SOURCE_DIR}/plugins/KiboSkillAuto/assets/kibo_skill_auto.lua")
+set(kibo_skill_auto_header "${CMAKE_CURRENT_BINARY_DIR}/generated/KiboSkillAuto/embedded_lua.generated.hpp")
+add_custom_command(OUTPUT "${kibo_skill_auto_header}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DINPUT=${kibo_skill_auto_lua}"
+        "-DOUTPUT=${kibo_skill_auto_header}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/plugins/KiboSkillAuto/embed_lua.cmake"
+    DEPENDS "${kibo_skill_auto_lua}" "${CMAKE_CURRENT_SOURCE_DIR}/plugins/KiboSkillAuto/embed_lua.cmake"
+    VERBATIM)
+target_include_directories(KiboSkillAuto PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/KiboSkillAuto"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/KiboSkillAuto")
+target_sources(KiboSkillAuto PRIVATE "${kibo_skill_auto_header}")
+target_compile_options(KiboSkillAuto PRIVATE /utf-8)
+
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
     # so plugins keep full control over Win32 header inclusion order).

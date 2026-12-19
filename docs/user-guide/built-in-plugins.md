@@ -41,6 +41,7 @@
 | 特殊宿舍服装（SpecialDormOutfit） | `cabbird.special-dorm-outfit` | Lazarites | 自动发现专属宿舍造型，确认拥有后外穿，特定造型支持衣物贴合与分部位不透明度 |
 | 奇波家园（Home Inventory） | `carolbicsi.home-inventory` | CarolBicsi | 背包、种子、建筑与奇波资料导出，筛选并确认分批放生 |
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird | 按规则放生仓库奇波，并导出包裹、家园与奇波数据 |
+| 奇波技能图鉴自动机（Kibo Skill Auto） | `mayuzumi.kibo-skill-auto` | mayuzumi | 读取图鉴主动技能任务与小屋闲置奇波，编排 3 槽工作流（支持同种奇波、默认排除打工奇波），支持日常委托（银光闪闪 Lv1）与日渡尘影（塑流圜影Ⅰ，独立编队不改大世界队伍 + 一键重开）双方案循环施放主动技能直到满 50 次 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
 | 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
 | 简化输出循环（Easy Rotation） | `cabbird.easy-rotation` | Cabbird / Compeador | 法兰塔的普通攻击必定接上追击 |
@@ -133,6 +134,7 @@
 | 抓工作奇波 | `config-work-kibo-settings.json` |
 | 首领巡回 | `config-boss-kibo-settings.json` |
 | 装备助手 | `config-equip-helper-settings.json` |
+| 奇波技能图鉴自动机 | `config-kibo-skill-auto-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
