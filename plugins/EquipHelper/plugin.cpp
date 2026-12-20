@@ -162,7 +162,7 @@ bool Valid(const Settings& s) {
         Range(s.lockDelay, 0.2, 10.0) && Range(s.smeltDelay, 0.5, 30.0) && Range(s.replyTimeout, 3.0, 60.0) &&
         s.smeltBatch >= 1 && s.smeltBatch <= 500 &&
         (s.enhanceTarget == 3 || s.enhanceTarget == 5) &&
-        s.whiteReserve >= 0 && s.greenReserve >= 0 && s.uniReserve >= 0 &&
+        s.whiteReserve >= 0 && s.whiteReserve <= 1000000000 && s.greenReserve >= 0 && s.greenReserve <= 1000000000 && s.uniReserve >= 0 && s.uniReserve <= 1000000000 &&
         Range(s.upgradeDelay, 0.3, 10.0) && Range(s.upgradeTimeout, 2.0, 60.0);
 }
 Rule& LockRule(Settings& s, Kind kind) { return kind == Kind::Accessory ? s.accessoryLock : s.soulLock; }
@@ -539,7 +539,7 @@ void ScanStep(Context& c, native::Runtime& r, ULONGLONG now) {
     view->generation = ++c.generation;
     // Read the particle/essence/material/uni snapshot for the overview and plan builders. A read
     // failure (world not fully ready) leaves balances zeroed and marks them unread.
-    if (c.costs.Loaded()) { try { view->balancesRead = equiphelper::game::ReadBalances(r, c.costs, view->balances); } catch (...) { view->balancesRead = false; } }
+    try { view->balancesRead = equiphelper::game::ReadBalances(r, c.costs, view->balances); } catch (...) { view->balancesRead = false; }
     scan = {};
     c.rescan = false;
     c.failures = 0;

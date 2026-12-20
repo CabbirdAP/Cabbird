@@ -596,7 +596,7 @@ private:
             if (!object) { ++cursor_; ++skipped_; busy_ = 0; continue; }
             config_ = Config(r, object);
             const auto* cost = costs_ ? costs_->Find(config_) : nullptr;
-            if (!cost || cost->rarity != 1 || Worn(r, object) || Locked(r, object)) { ++cursor_; ++skipped_; busy_ = 0; continue; }
+            if (!cost || cost->rarity < 0 || cost->rarity > 1 || Worn(r, object) || Locked(r, object)) { ++cursor_; ++skipped_; busy_ = 0; continue; }
             const int level = Level(r, object);
             if (level >= internalTarget_) { ++cursor_; busy_ = 0; continue; }  // already done, not a skip
             if (level < 0 || level >= static_cast<int>(cost->cost.size())) { ++cursor_; ++skipped_; busy_ = 0; continue; }

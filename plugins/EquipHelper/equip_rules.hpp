@@ -282,7 +282,7 @@ inline long long EssenceReserveFor(const EnhanceSettings& s, int id) {
     return 0;
 }
 
-// Greedy enhance plan. Candidates are rarity-1 accessories, not locked or worn, below the
+// Greedy enhance plan. Candidates are white and green (rarity 0-1) accessories, not locked or worn, below the
 // internal target, in the cost table, whose particle is selected. Half-done items first (higher
 // internal level), then by guid. Every step is checked against running balances (§0.5); when a
 // step cannot be afforded the item stops at its current level and the next item is tried.
@@ -299,7 +299,7 @@ inline EnhancePlan BuildEnhancePlan(const std::vector<Item>& items, const Balanc
     std::vector<std::size_t> candidates;
     for (std::size_t i = 0; i < items.size(); ++i) {
         const auto& item = items[i];
-        if (!item.known || item.rarity != 1 || item.locked || item.equipped) continue;
+        if (!item.known || item.rarity < 0 || item.rarity > 1 || item.locked || item.equipped) continue;
         if (item.level >= internalTarget) continue;
         const auto* cost = costs.Find(item.config);
         if (!cost) continue;
