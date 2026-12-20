@@ -82,7 +82,7 @@ bool SetChargeOff(ChargeOff& off, std::int32_t hero, bool value) {
 }
 
 struct Settings {
-    bool faranta{}, chiyo{}, quickCharge{}, autoParry{}, logging{};
+    bool faranta{}, chiyo{}, chiyoSkill{}, quickCharge{}, autoParry{}, logging{};
     int parryLead{kDefaultParryLead};
     int dodgeLead{kDefaultDodgeLead}, reach{kDefaultReach}, markerFill{kDefaultMarkerFill};
     bool dodgeRange{true}, dodgeProjectiles{true}, dodgeRings{true}, dodgeMarkers{true}, interrupt{};
@@ -156,6 +156,7 @@ std::string ConfigureChunk(const Settings& settings) {
     chunk += std::string(",markers=") + flag(settings.dodgeMarkers) + ",interrupt=" + flag(settings.interrupt);
     chunk += ",parryWindow=" + std::to_string(kParryWindowTicks);
     chunk += ",cancelHero=" + std::to_string(settings.chiyo ? kChiyoHero : 0);
+    chunk += std::string(",chiyoSkill=") + flag(settings.chiyoSkill);
     chunk += std::string(",quickCharge=") + flag(settings.quickCharge) + ",chargeOff={";
     for (const auto hero : settings.chargeOff)
         if (hero != 0) chunk += "[" + std::to_string(hero) + "]=true,";
@@ -321,7 +322,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         const bool developer = c.ui->developer_mode_enabled && c.ui->developer_mode_enabled(c.ui->user) != 0;
         settings.logging = settings.logging && developer;
         Tick tick{c, settings};
-        const bool active = settings.faranta || settings.chiyo || settings.quickCharge || settings.autoParry || settings.logging;
+        const bool active = settings.faranta || settings.chiyo || settings.chiyoSkill || settings.quickCharge || settings.autoParry || settings.logging;
         // One more tick after everything is switched off lets the module release a block it is holding.
         if (c.running.load() && (active || c.ticked)) static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, GameWork, &tick));
         if (!active) {
@@ -343,7 +344,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         { std::scoped_lock lock(c.mutex); settings = c.settings; chargeHeroes = c.chargeHeroes; }
         bool changed = false;
         const auto indent = [&] { if (ui->set_cursor_pos_x) ui->set_cursor_pos_x(ui->user, kSubOptionIndent); };
-        int faranta = settings.faranta ? 1 : 0, chiyo = settings.chiyo ? 1 : 0, autoParry = settings.autoParry ? 1 : 0;
+        int faranta = settings.faranta ? 1 : 0, chiyo = settings.chiyo ? 1 : 0, chiyoSkill = settings.chiyoSkill ? 1 : 0;
+        int autoParry = settings.autoParry ? 1 : 0;
         int quickCharge = settings.quickCharge ? 1 : 0;
         int logging = settings.logging ? 1 : 0;
         if (ui->checkbox(ui->user, StringView(c.text.Text("toggle.faranta", "Faranta - Normal attacks always follow up")),
@@ -354,6 +356,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         if (ui->checkbox(ui->user, StringView(c.text.Text("toggle.chiyo", "Chiyo - Dodge-cancel into the third normal attack")),
                 &chiyo)) {
             settings.chiyo = chiyo != 0;
+            changed = true;
+        }
+        if (ui->checkbox(ui->user, StringView(c.text.Text("toggle.chiyo-skill", "Chiyo - Auto Skill2 and fire refill (S0 only)")),
+                &chiyoSkill)) {
+            settings.chiyoSkill = chiyoSkill != 0;
             changed = true;
         }
         if (ui->checkbox(ui->user, StringView(c.text.Text("toggle.quick-charge", "Quick charge attack")), &quickCharge)) {
@@ -416,7 +423,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             Json chargeOff = Json::array();
             for (const auto hero : settings.chargeOff)
                 if (hero != 0) chargeOff.push_back(hero);
-            c.config.Queue(Json{{"faranta", settings.faranta}, {"chiyo", settings.chiyo}, {"quickCharge", settings.quickCharge},
+            c.config.Queue(Json{{"faranta", settings.faranta}, {"chiyo", settings.chiyo}, {"chiyoSkill", settings.chiyoSkill},
+                {"quickCharge", settings.quickCharge},
                 {"quickChargeOff", std::move(chargeOff)}, {"autoParry", settings.autoParry},
                 {"parryLead", settings.parryLead}, {"logging", settings.logging}, {"dodgeLead", settings.dodgeLead},
                 {"projectileDistance", settings.reach / 10.0}, {"markerFill", settings.markerFill},
@@ -461,6 +469,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         status = c->config.Bind(host, "easy-rotation-settings", ObjectSchema({
             {"faranta", {{"type", "boolean"}}},
             {"chiyo", {{"type", "boolean"}}},
+            {"chiyoSkill", {{"type", "boolean"}}},
             {"quickCharge", {{"type", "boolean"}}},
             {"quickChargeOff", {{"type", "array"}, {"maxItems", kMaximumChargeOff}, {"uniqueItems", true},
                 {"items", {{"type", "integer"}, {"minimum", 1}, {"maximum", std::numeric_limits<std::int32_t>::max()}}}}},
@@ -478,11 +487,12 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (!Succeeded(status)) return status;
         try {
             if (const auto saved = c->config.Read()) {
-                // Everything but faranta and logging is new in 1.1.0: a 1.0.0 document has only those two.
+                // Older settings may omit optional switches, including chiyoSkill added in 1.2.0.
                 Settings read;
                 read.faranta = saved->at("faranta").get<bool>();
                 read.logging = saved->at("logging").get<bool>();
                 read.chiyo = saved->value("chiyo", false);
+                read.chiyoSkill = saved->value("chiyoSkill", false);
                 read.quickCharge = saved->value("quickCharge", false);
                 if (const auto off = saved->find("quickChargeOff"); off != saved->end())
                     for (const auto& hero : *off) SetChargeOff(read.chargeOff, hero.get<std::int32_t>(), true);
@@ -547,6 +557,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.easy-rotation"), StringView("Easy Rotation"), StringView("Cabbird / Compeador"),
-        StringView("1.1.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("1.2.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

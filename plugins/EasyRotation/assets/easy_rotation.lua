@@ -68,6 +68,7 @@ local opt = {
   area = true, bullets = true, rings = true, markers = true, -- which threats ask for a dodge
   interrupt = false, -- a block or dodge may cut the hero's Skill1, Skill2 or UltraSkill short
   cancelHero = 0,    -- hero config ID whose normal attacks are dodge-cancelled (cancelAttack below); 0 for none
+  chiyoSkill = false, -- Chiyo S0 auto Skill2 & mid-A3 refill state machine (chiyo0 below)
   quickCharge = false, -- charge skills are run forward to full charge (chargeAttack below)
   chargeOff = {},    -- [hero config ID] = true: quick charge leaves this hero alone
 }
@@ -1881,12 +1882,11 @@ end
 -- the chain in the live log and the dodge attack played out alone. A step is left alone once waiting for its
 -- own next-attack window is as fast. Everything is read from the running skill's timeline.
 -- From the cast of the back dodge to the next chain step, in the live log: 4-6 ticks.
-local CANCEL_COST_TICKS = 6
 local CANCEL_ATTACK_TICKS = 3 -- ticks into the back dodge after which the module asks for the dodge attack itself
 -- steps["skill#index"] = { open = first frame it may be cancelled, window = first frame of its next-attack
 -- window, next = "skill#index" that window leads to } or false; second[hero] = the chain's second step;
 -- run = the step now running; dodge = the back dodge in flight.
-local cancel = { steps = {}, second = {} }
+local cancel = { steps = {}, second = {}, costTicks = 6 }
 
 local function cancelStep(data, s)
   local key = tostring(s.cur) .. "#" .. tostring(s.curSub)
@@ -1919,12 +1919,55 @@ local function cancelStep(data, s)
   return found
 end
 
-local function cancelCast(handle, data, slotName)
+local chiyo0
+
+local function cancelCast(handle, data, slotName, s, tick, expected)
   local slot = number(get(BigWorld.ESkillSlotType, slotName))
-  local skill = slot ~= nil and get(invoke(get(data, "skillProperty"), "GetSkillBySlot", slot), "id") or nil
-  if skill == nil or skill <= 0 then return nil, "the hero has no " .. slotName .. " skill" end
-  local ok, err = pcall(function() BigWorld.SkillUtility.CastNextSkill(handle, skill, 0) end)
-  if not ok then return nil, tostring(err) end
+  local skill = slot ~= nil
+    and number(get(invoke(get(data, "skillProperty"), "GetSkillBySlot", slot), "id"))
+    or nil
+  if type(skill) ~= "number" or skill <= 0 then
+    return nil, "the hero has no " .. slotName .. " skill"
+  end
+
+  if chiyo0 ~= nil and s ~= nil and s.hero == chiyo0.HERO then
+    if type(tick) ~= "number" then
+      return nil, "missing tick"
+    end
+    if chiyo0.flashTick == tick
+      or (opt.chiyoSkill and chiyo0.lastActionTick == tick) then
+      return nil, "another rotation action already submitted"
+    end
+
+    if slotName == "EvadeBack" then
+      local ready, _, why, charges = chiyo0.skillReady(data, "EvadeBack")
+      if ready ~= chiyo0.EVADE_BACK or ready ~= skill
+        or type(charges) ~= "number" or charges <= 0 then
+        return nil, "EvadeBack unavailable: " .. tostring(why)
+      end
+    elseif slotName == "EvadeAttack" then
+      if skill ~= chiyo0.EVADE_ATTACK then
+        return nil, "unexpected EvadeAttack skill"
+      end
+    end
+
+    if expected ~= nil then
+      if not chiyo0.liveCancelQueueAllowed(data, s, expected) then
+        return nil, "live cancel queue changed"
+      end
+    else
+      if not chiyo0.liveQueueAllowed(data, s, false) then
+        return nil, "live skill queue changed"
+      end
+    end
+
+    chiyo0.flashTick = tick
+    if opt.chiyoSkill then chiyo0.lastActionTick = tick end
+  end
+
+  local ok, result = pcall(function() return BigWorld.SkillUtility.CastNextSkill(handle, skill, 0) end)
+  if not ok then return nil, tostring(result) end
+  if result == false then return nil, "CastNextSkill returned false" end
   return skill
 end
 
@@ -1933,30 +1976,58 @@ local function cancelAttack(handle, data, s, tick, now)
     cancel.run, cancel.dodge = nil, nil
     return
   end
-  local key = type(s.cur) == "number" and s.cur > 0 and (tostring(s.cur) .. "#" .. tostring(s.curSub)) or nil
+
+  local key = type(s.cur) == "number" and s.cur > 0
+    and (tostring(s.cur) .. "#" .. tostring(s.curSub)) or nil
 
   local dodge = cancel.dodge
   if dodge ~= nil then
     if key == dodge.next then
-      note("%s dodge cancel: %s started %d ticks after the dodge was cast (%s)", stamp(tick, now, s), key, tick - dodge.tick,
+      note("%s dodge cancel: %s started %d ticks after the dodge was cast (%s)",
+        stamp(tick, now, s), key, tick - dodge.tick,
         dodge.asked and "dodge attack asked by the module" or "attack pressed by the player")
       recovered("cancelDodge")
       cancel.dodge = nil
+
+    elseif tick < dodge.tick or tick - dodge.tick > PENDING_TICKS then
+      if dodge.started == nil then
+        warn("cancelDodge", "%s dodge cancel: back dodge %s did not start within %d ticks",
+          stamp(tick, now, s), tostring(dodge.skill), PENDING_TICKS)
+      else
+        note("%s dodge cancel: %s not reached within %d ticks, now in skill %s",
+          stamp(tick, now, s), tostring(dodge.next), PENDING_TICKS, tostring(key))
+      end
+      cancel.dodge = nil
+
     elseif s.cur == dodge.skill then
       dodge.started = dodge.started or tick
+
       if not dodge.asked and tick - dodge.started >= CANCEL_ATTACK_TICKS then
-        dodge.asked = true
-        local skill, err = cancelCast(handle, data, "EvadeAttack")
-        if skill == nil then warn("cancelDodge", "%s dodge cancel: dodge attack not cast: %s", stamp(tick, now, s), err) end
+        if s.nextId == nil or (type(s.nextId) == "number" and s.nextId <= 0) then
+          dodge.asked = true
+
+          local skill, err = cancelCast(handle, data, "EvadeAttack", s, tick)
+          if skill ~= nil then
+            dodge.actualAttackSkill = skill
+          else
+            warn("cancelDodge", "%s dodge cancel: dodge attack not cast: %s",
+              stamp(tick, now, s), tostring(err))
+          end
+        elseif s.nextId == dodge.attackSkill or s.nextId == dodge.actualAttackSkill then
+          dodge.asked = true
+        else
+          note("%s dodge cancel: queued skill %s takes priority",
+            stamp(tick, now, s), tostring(s.nextId))
+          cancel.dodge = nil
+        end
       end
-    elseif tick - dodge.tick > PENDING_TICKS then
-      if dodge.started == nil then
-        warn("cancelDodge", "%s dodge cancel: back dodge %s did not start within %d ticks", stamp(tick, now, s), tostring(dodge.skill),
-          PENDING_TICKS)
-      else
-        note("%s dodge cancel: %s not reached within %d ticks, now in skill %s", stamp(tick, now, s), tostring(dodge.next), PENDING_TICKS,
-          tostring(key))
-      end
+
+    elseif dodge.started ~= nil and key ~= nil
+      and s.cur ~= dodge.skill
+      and s.cur ~= dodge.attackSkill
+      and s.cur ~= dodge.actualAttackSkill then
+      note("%s dodge cancel: %s superseded by %s after %d ticks",
+        stamp(tick, now, s), tostring(dodge.next), key, tick - dodge.tick)
       cancel.dodge = nil
     end
   end
@@ -1966,27 +2037,65 @@ local function cancelAttack(handle, data, s, tick, now)
     cancel.run = nil
     return
   end
-  if run == nil or run.key ~= key or (type(s.frame) == "number" and run.frame ~= nil and s.frame < run.frame) then
+
+  if run == nil or run.key ~= key
+    or (type(s.frame) == "number" and run.frame ~= nil and s.frame < run.frame) then
     run = { key = key }
     cancel.run = run
   end
+
   run.frame = type(s.frame) == "number" and s.frame or run.frame
+
   local opening = s.cur == s.attackSkill and s.curSub == 0
   if not opening and key ~= cancel.second[s.hero] then return end
+
   local step = cancelStep(data, s)
   if not step then return end
-  if opening then cancel.second[s.hero] = step.next end
+
+  if opening then
+    cancel.second[s.hero] = step.next
+  end
+
   if run.done or cancel.dodge ~= nil or type(s.frame) ~= "number" then return end
-  if s.frame < step.open or step.window - s.frame <= CANCEL_COST_TICKS then return end
+  if s.frame < step.open or step.window - s.frame <= cancel.costTicks then return end
+
+  -- Preserve queued player skills. Only the expected normal continuation
+  -- may be replaced by the existing back-dodge cancel.
+  if s.nextId ~= nil then
+    if type(s.nextId) ~= "number" then return end
+    if s.nextId > 0 then
+      local nextKey = tostring(s.nextId) .. "#" .. tostring(s.nextIndex)
+      if nextKey ~= step.next then return end
+    end
+  end
+
+  -- Retry an opener sharing the E tail tick while its window is open.
+  if s.hero == chiyo0.HERO and (chiyo0.flashTick == tick
+    or (opt.chiyoSkill and chiyo0.lastActionTick == tick)) then return end
   run.done = true
-  local skill, err = cancelCast(handle, data, "EvadeBack")
+
+  local skill, err = cancelCast(handle, data, "EvadeBack", s, tick, step.next)
   if skill == nil then
-    warn("cancelDodge", "%s dodge cancel: back dodge not cast: %s", stamp(tick, now, s), err)
+    warn("cancelDodge", "%s dodge cancel: back dodge not cast: %s",
+      stamp(tick, now, s), tostring(err))
     return
   end
-  cancel.dodge = { skill = skill, tick = tick, next = step.next }
-  note("%s dodge cancel: %s at its frame %d (cancelled from %d, next attack from %d), back dodge %s cast", stamp(tick, now, s), key,
-    s.frame, step.open, step.window, tostring(skill))
+
+  local eaSlot = number(get(BigWorld.ESkillSlotType, "EvadeAttack"))
+  local eaSkill = eaSlot ~= nil
+    and number(get(invoke(get(data, "skillProperty"), "GetSkillBySlot", eaSlot), "id"))
+    or nil
+
+  cancel.dodge = {
+    skill = skill,
+    tick = tick,
+    next = step.next,
+    attackSkill = eaSkill,
+    actualAttackSkill = nil,
+  }
+
+  note("%s dodge cancel: %s at its frame %d (cancelled from %d, next attack from %d), back dodge %s cast",
+    stamp(tick, now, s), key, s.frame, step.open, step.window, tostring(skill))
 end
 
 -- Quick charge (opt.quickCharge): a charge skill's opening step holds one Charging bridge per charge stage. Letting
@@ -2185,11 +2294,21 @@ local function chargeAttack(handle, data, s, tick, now)
   run.stop = stage.stop
   local player = get(invoke(get(data, "skillProperty"), "GetSkill", s.cur, false), "skillPlayer")
   local from, frame, updates, handed = nil, nil, 0, false
+  local z = s.hero == chiyo0.HERO and s.cur == chiyo0.Z and chiyo0.autoZ
+  if z and z.sub ~= s.curSub then z = nil end
+  if z and z.advanced then return end
+  if z then z.advanced = true end
+  local reason, dist, limit, stale = "target", nil, nil, 0
   local ok, err = pcall(function()
     frame = player.subSkillPlayer:GetCurrentFrame()
     from = frame
     -- An update of one frame's time can fall short of a whole frame, hence the allowance in the bound.
-    local limit = 2 * (stage.stop - frame) + 4
+    dist = stage.stop - frame
+    limit = 2 * dist + 4
+    if z and player.currentSubSkillIndex ~= z.sub then
+      reason = "opener changed"
+      return
+    end
     while frame < stage.stop and updates < limit do
       player:Update(1 / TICK_RATE)
       updates = updates + 1
@@ -2198,9 +2317,32 @@ local function chargeAttack(handle, data, s, tick, now)
         handed = true  -- the game went on to its next step or skill by itself
         break
       end
-      frame = step:GetCurrentFrame()
+      local nextFrame = step:GetCurrentFrame()
+      if z then
+        if nextFrame < frame then reason = "rewind"; break end
+        stale = nextFrame == frame and stale + 1 or 0
+        if stale >= 16 then reason = "stalled"; break end
+        -- Estimate cost from actual whole-frame progress, never enlarge dt.
+        -- At 1/5 speed the original two updates per frame run out early.
+        if updates % 20 == 0 and nextFrame > from and nextFrame < stage.stop then
+          local needed = math.ceil(dist * updates / (nextFrame - from)) + 20
+          limit = math.min(6 * dist + 20, math.max(limit, needed))
+        end
+      end
+      frame = nextFrame
     end
   end)
+  if z then
+    local after = get(player, "subSkillPlayer")
+    local index = get(player, "currentSubSkillIndex")
+    local actual = after and invoke(after, "GetCurrentFrame")
+    if not ok then reason = "error"
+    elseif handed then reason = "handoff"
+    elseif reason == "target" and frame < stage.stop then reason = "budget" end
+    note("%s chiyo0 [S0] auto-Z advance #%s@%s -> #%s@%s target=%d updates=%d/%s result=%s bridge=%s",
+      stamp(tick, now, s), tostring(z.sub), tostring(from), tostring(index),
+      tostring(actual), stage.stop, updates, tostring(limit), reason, tostring(stage.key))
+  end
   if not ok or frame == nil or not (handed or frame >= stage.stop) then
     warn("quickCharge", "%s quick charge: %s run forward from frame %s to %s of %d in %d updates: %s", stamp(tick, now, s), key,
       tostring(from), tostring(frame), stage.stop, updates, ok and "stopped short" or tostring(err))
@@ -2221,6 +2363,1711 @@ function M.chargeHeroes()
   return "listed", charge.list
 end
 
+-- ------------------------------------------------------------------------------------------------
+-- Chiyo S0 only. Reserve R for manual input. Prefer E over quick-charged Z.
+chiyo0 = {
+  HERO = 104001,
+  zStops = {[0]=110, [3]=50},
+  A1 = 10400101,
+  A2 = 10400102,
+  A3 = 10400103,
+  A4 = 10400104,
+  A5 = 10400105,
+  Z = 10400110,
+  E = 10400112,
+  R = 1040010113,
+  EVADE_BACK = 10400124,
+  EVADE_ATTACK = 10400115,
+  PERFECT_COUNTER = 10400148,
+  FIRE_BUFF = 104001132,
+
+  -- S0 443 observation.
+  -- Timeouts are conservative policy values, not measured skill frames.
+  AXIS_443 = {
+    enabled = true,
+
+    fullFire = 6,
+    firstA4Fire = 1,
+    afterRFire = 5,
+    secondA4Fire = 0,
+    afterEFire = 3,
+
+    maxTicks = 1800,
+    maxIdleTicks = 90,
+    maxWaitRTicks = 180,
+    maxWaitETicks = 180,
+
+    zLastHit = {
+      [0] = 136,
+      [3] = 79,
+    },
+  },
+
+  axis443 = nil,
+
+  E_DEBOUNCE_TICKS = 30,
+  E_RETRY_TICKS = 4,
+  E_QUEUE_GRACE_TICKS = 8,
+  E_MAX_ATTEMPTS = 2,
+
+  A4_SAFE_CUT = 26,
+  A5_GRACE_FRAMES = 6,
+
+  E_RELEASE_FRAME = 25,
+  E_ATTACK_FRAME = 79,
+  E_ATTACK_END_FRAME = 115,
+
+  TRANSITION_GRACE_TICKS = 4,
+  MID_TIMEOUT_TICKS = 180,
+
+  DODGE_MAX_ATTEMPTS = 3,
+  DODGE_RETRY_TICKS = 2,
+  BACK_DODGE_RETRY_TICKS = 3,
+
+  TAIL_MAX_ATTEMPTS = 3,
+  TAIL_RETRY_TICKS = 2,
+
+  PROFILES = {
+    S0 = {
+      name = "S0",
+      axis443 = true,
+      autoEOnA4 = true,
+      autoEMaxFire = 3,
+      eTailChainAtk = true,
+      midA3CancelE = true,
+      midA3CancelZ = true,
+      midA3MaxFire = 3,
+    },
+  },
+
+  timelines = {},
+  profileWarned = false,
+
+  eRun = nil,
+  ePending = nil,
+  eTail = nil,
+
+  lastA3Tick = nil,
+  midA3 = nil,
+  midDodge = nil,
+
+  lastECastTick = nil,
+  lastActionTick = nil,
+}
+
+-- Reset transient rotation state. Entity changes also discard timelines.
+function chiyo0.reset(clearCache)
+  chiyo0.autoZ, chiyo0.lastZTick = nil, nil
+  if clearCache then chiyo0.flashTick = nil end
+  chiyo0.axis443 = nil
+  chiyo0.eRun = nil
+  chiyo0.ePending = nil
+  chiyo0.eTail = nil
+  chiyo0.lastA3Tick = nil
+  chiyo0.midA3 = nil
+  chiyo0.midDodge = nil
+  chiyo0.lastECastTick = nil
+  chiyo0.lastActionTick = nil
+
+  if clearCache then
+    chiyo0.timelines = {}
+    chiyo0.profileWarned = false
+  end
+end
+
+-- Accept finite Lua numbers, complete decimal strings and the observed
+-- Fix64/FP representation "<seconds>: <signed integer hash>".
+function chiyo0.fpNumber(v)
+  if v == nil then return nil end
+
+  if type(v) == "number" then
+    if v ~= v or v == math.huge or v == -math.huge then return nil end
+    return v
+  end
+
+  local ok, text = pcall(tostring, v)
+  if not ok or type(text) ~= "string" then return nil end
+
+  local raw = text:match("^%s*([^:%s]+)%s*:%s*[+-]?%d+%s*$")
+    or text:match("^%s*([^:%s]+)%s*$")
+
+  if raw == nil then return nil end
+
+  local valid = raw:match("^[+-]?%d+%.?%d*$")
+    or raw:match("^[+-]?%d+%.?%d*[eE][+-]?%d+$")
+    or raw:match("^[+-]?%.%d+$")
+    or raw:match("^[+-]?%.%d+[eE][+-]?%d+$")
+
+  if valid == nil then return nil end
+
+  local n = tonumber(raw)
+  if n == nil or n ~= n or n == math.huge or n == -math.huge then
+    return nil
+  end
+
+  return n
+end
+
+function chiyo0.resolveProfile(data)
+  local star = number(get(data, "star"))
+  if star ~= 0 then
+    if not chiyo0.profileWarned then
+      emit("I", "Chiyo rotation paused: only S0 is supported (HeroData.star=%s)", tostring(star))
+      chiyo0.profileWarned = true
+    end
+    return nil
+  end
+  chiyo0.profileWarned = false
+  return chiyo0.PROFILES.S0
+end
+
+-- An absent fire buff in a readable collection means zero stacks.
+-- An unreadable matching buff invalidates the entire observation.
+function chiyo0.fireStacks(data)
+  local ep = get(data, "elementProperty")
+  if ep == nil then return nil end
+
+  local list = get(ep, "existElements")
+  if list == nil then return nil end
+
+  local stacks = 0
+  local invalid = false
+
+  local ok, err = pcall(function()
+    each(list, function(_, el)
+      if el ~= nil and el.elementConfigId == chiyo0.FIRE_BUFF then
+        local n = number(el.numberLayers)
+
+        if type(n) ~= "number" or n ~= n
+          or n < 0 or n > 6 or n ~= math.floor(n) then
+          invalid = true
+          return
+        end
+
+        if n > stacks then
+          stacks = n
+        end
+      end
+    end)
+  end)
+
+  if not ok then
+    report("chiyoFireStacks", err)
+    return nil
+  end
+
+  if invalid then return nil end
+  return stacks
+end
+
+-- Returns skillId, diagnostic cooldown value, reason and current charges.
+-- Native readiness is authoritative. Raw coolTime is diagnostic only.
+function chiyo0.skillReady(data, slotName)
+  local slot = number(get(BigWorld.ESkillSlotType, slotName))
+  if slot == nil then
+    return nil, nil, "no_slot", nil
+  end
+
+  local prop = get(data, "skillProperty")
+  if prop == nil then
+    return nil, nil, "no_prop", nil
+  end
+
+  local sk = invoke(prop, "GetSkillBySlot", slot)
+  local id = number(get(sk, "id"))
+
+  if type(id) ~= "number" or id <= 0 then
+    return nil, nil, "no_skill", nil
+  end
+
+  local cd = get(sk, "coolDown")
+  local ct = cd ~= nil
+    and chiyo0.fpNumber(get(cd, "coolTime")) or nil
+  local chg = cd ~= nil
+    and number(get(cd, "currentChargeCount")) or nil
+
+  local rel = get(sk, "CanReleaseState")
+  local skReady = invoke(sk, "Ready")
+  local cdReady = nil
+  local cdInCD = nil
+
+  if cd ~= nil then
+    cdReady = invoke(cd, "Ready")
+    cdInCD = invoke(cd, "InCD")
+  end
+
+  -- EvadeBack requires an actual available charge.
+  if slotName == "EvadeBack" then
+    if type(chg) ~= "number" or chg ~= chg
+      or chg < 0 or chg ~= math.floor(chg) then
+      return nil, ct, "charge_unreadable", chg
+    end
+
+    if chg == 0 then
+      return nil, ct, "no_charge", chg
+    end
+  end
+
+  -- Action permission is independent of cooldown readiness.
+  if rel == false then
+    return nil, ct, string.format("cant_release(skR=%s,cdR=%s,inCD=%s)",
+      tostring(skReady), tostring(cdReady), tostring(cdInCD)), chg
+  end
+
+  if rel ~= true then
+    return nil, ct, "release_unreadable", chg
+  end
+
+  -- Never override an explicit native skill rejection.
+  if skReady == false then
+    return nil, ct, "skill_not_ready", chg
+  end
+
+  if slotName == "EvadeBack" then
+    -- A charge may be recovering while another remains usable.
+    if skReady == true then
+      return id, ct, "ready", chg
+    end
+
+    if cdReady == true and cdInCD == false then
+      return id, ct, "ready", chg
+    end
+
+    if cdReady == false or cdInCD == true then
+      return nil, ct, "cooldown", chg
+    end
+
+    return nil, ct, "ready_unreadable", chg
+  end
+
+  -- Cooldown alone cannot confirm an affordable ultimate.
+  if slotName == "UltraSkill" and skReady ~= true then
+    return nil, ct, "ultimate_unconfirmed", chg
+  end
+
+  -- Skill2 can be ready with currentChargeCount == 0,
+  -- even when chargeMaxCount is positive.
+  if cdReady == false or cdInCD == true then
+    return nil, ct, "cooldown", chg
+  end
+
+  if skReady == true or cdReady == true then
+    return id, ct, "ready", chg
+  end
+
+  return nil, ct, "ready_unreadable", chg
+end
+
+-- A nil or non-positive nextId represents an empty skill queue.
+function chiyo0.queueEmpty(s)
+  return s.nextId == nil
+    or (type(s.nextId) == "number" and s.nextId <= 0)
+end
+
+-- Only the explicitly allowed A5 continuation may be displaced by auto-E.
+function chiyo0.canAutoE(s, tick)
+  return cancel.dodge == nil
+    and chiyo0.midDodge == nil
+    and chiyo0.midA3 == nil
+    and chiyo0.lastActionTick ~= tick
+    and (chiyo0.queueEmpty(s) or s.nextId == chiyo0.A5)
+end
+
+-- Refresh the queue immediately before submitting a rotation request.
+-- A failed refresh or a changed active skill rejects the request.
+function chiyo0.liveQueueAllowed(data, s, allowA5)
+  local ok, live = pcall(snapshot, data)
+
+  if not ok or live == nil then return false end
+  if live.entity ~= s.entity or live.hero ~= s.hero then return false end
+  if live.cur ~= s.cur or live.curSub ~= s.curSub then return false end
+
+  if type(live.frame) ~= "number" or live.frame < 0 then return false end
+
+  if type(s.frame) == "number" and live.frame < s.frame then
+    return false
+  end
+
+  return chiyo0.queueEmpty(live)
+    or (allowA5 and live.nextId == chiyo0.A5)
+end
+
+function chiyo0.liveCancelQueueAllowed(data, s, expected)
+  local ok, live = pcall(snapshot, data)
+
+  if not ok or live == nil then return false end
+  if live.entity ~= s.entity or live.hero ~= s.hero then return false end
+  if live.cur ~= s.cur or live.curSub ~= s.curSub then return false end
+  if type(live.frame) ~= "number" or live.frame < 0 then return false end
+  if type(s.frame) == "number" and live.frame < s.frame then return false end
+  if chiyo0.queueEmpty(live) then return true end
+  if type(live.nextId) ~= "number" or live.nextId <= 0 then return false end
+
+  -- Only A2/A3 normal continuations can be displaced.
+  if live.nextId ~= chiyo0.A2 and live.nextId ~= chiyo0.A3 then
+    return false
+  end
+
+  local key = tostring(live.nextId) .. "#" .. tostring(live.nextIndex)
+  return key == expected
+end
+
+-- A void CastNextSkill result is accepted as a submitted request.
+-- An explicit false return or Lua exception is a failed submission.
+function chiyo0.castNext(handle, skill, tick)
+  chiyo0.lastActionTick = tick
+
+  local ok, result = pcall(function()
+    return BigWorld.SkillUtility.CastNextSkill(handle, skill, 0)
+  end)
+
+  if not ok then return false, tostring(result) end
+  if result == false then return false, "CastNextSkill returned false" end
+
+  return true, nil
+end
+
+-- Read the current sub-step's hit end, interrupt and attack bridge frames.
+function chiyo0.stepTimeline(data, s, tick, now)
+  if type(s.cur) ~= "number" or s.cur <= 0
+    or type(s.curSub) ~= "number" then
+    return nil
+  end
+
+  local key = tostring(s.cur) .. "#" .. tostring(s.curSub)
+  local cached = chiyo0.timelines[key]
+  if cached ~= nil then return cached end
+
+  local count = 0
+  local lastHit, open, window, windowEnd = nil, nil, nil, nil
+
+  local ok, err = pcall(function()
+    openPrivate()
+
+    local prop = get(data, "skillProperty")
+    local skill = invoke(prop, "GetSkill", s.cur, false)
+    local player = get(skill, "skillPlayer")
+    local steps = peek(player, "GetSkillPlayer", true)
+
+    if steps == nil then return end
+
+    each(steps, function(_, pair)
+      local b = peek(pair, "Value")
+      if b == nil then return end
+
+      local kind = stepKind(b)
+      local from = peek(b, "startFrame")
+      local to = peek(b, "endFrame")
+
+      if type(from) ~= "number" or from ~= from
+        or from < 0 or from == math.huge then
+        return
+      end
+
+      if type(kind) ~= "string" or kind == "" then return end
+
+      local validEnd = type(to) == "number"
+        and to == to and to >= from and to < math.huge
+
+      if kind:find("InjectToTarget", 1, true)
+        or kind:find("CreateBullet", 1, true)
+        or kind:find("IndependentSkill", 1, true) then
+
+        count = count + 1
+
+        local finish = validEnd and to or from
+        if lastHit == nil or finish > lastHit then
+          lastHit = finish
+        end
+
+      elseif kind == "EventBridgeBehavior" then
+        local bridge = tostring(peek(b, "m_type"))
+
+        if bridge:find("^InterruptSkill") then
+          count = count + 1
+
+          if open == nil or from < open then
+            open = from
+          end
+
+        elseif bridge:find("^ContinuousAttack") then
+          count = count + 1
+
+          if window == nil or from < window then
+            window = from
+            windowEnd = validEnd and to or nil
+          elseif from == window and validEnd
+            and (windowEnd == nil or to > windowEnd) then
+            windowEnd = to
+          end
+        end
+      end
+    end)
+  end)
+
+  if not ok then
+    report("chiyoTimeline", err)
+    return nil
+  end
+
+  if count == 0 then return nil end
+
+  local cut = nil
+
+  if lastHit ~= nil then
+    cut = math.max(lastHit + 1, open or 0)
+  elseif window ~= nil then
+    cut = window > 3 and math.max(open or 0, window - 3) or window
+  elseif open ~= nil then
+    cut = open
+  end
+
+  if s.cur == chiyo0.A4 and s.curSub == 0 then
+    cut = math.max(cut or 0, chiyo0.A4_SAFE_CUT)
+  end
+
+  local info = {
+    lastHit = lastHit,
+    open = open,
+    window = window,
+    windowEnd = windowEnd,
+    cut = cut,
+  }
+
+  local cacheable = false
+
+  if s.cur == chiyo0.E then
+    cacheable = lastHit ~= nil and window ~= nil
+  elseif s.cur == chiyo0.Z then
+    cacheable = lastHit ~= nil
+  elseif s.cur == chiyo0.A4 then
+    cacheable = lastHit ~= nil and open ~= nil
+  else
+    cacheable = lastHit ~= nil or window ~= nil
+  end
+
+  if cacheable then
+    chiyo0.timelines[key] = info
+
+    note("%s chiyo0 timeline %s: lastHit=%s open=%s window=%s windowEnd=%s cut=%s",
+      stamp(tick, now, s), key, tostring(lastHit), tostring(open),
+      tostring(window), tostring(windowEnd), tostring(cut))
+  end
+
+  return info
+end
+
+-- Confirm only after the requested E becomes the current skill.
+-- A queued E receives a bounded startup grace period.
+function chiyo0.confirmAutoE(s, tick, now, prof)
+  local ep = chiyo0.ePending
+  if ep == nil then return end
+
+  if tick < ep.tick then
+    chiyo0.ePending = nil
+    return
+  end
+
+  local age = tick - ep.tick
+
+  if s.cur == ep.skill then
+    chiyo0.lastECastTick = tick
+    chiyo0.ePending = nil
+    chiyo0.midA3 = nil
+    chiyo0.lastA3Tick = nil
+
+    if prof.eTailChainAtk then
+      chiyo0.eTail = {
+        tick = tick,
+        attempts = 0,
+        done = false,
+      }
+    end
+
+    recovered("chiyoAutoE")
+
+    note("%s chiyo0 [%s] auto-E (%d) started after %d ticks",
+      stamp(tick, now, s), prof.name, ep.skill, age)
+
+    return
+  end
+
+  if s.nextId == ep.skill then
+    if ep.queuedTick == nil then
+      ep.queuedTick = tick
+
+      note("%s chiyo0 [%s] auto-E (%d) queued; waiting for startup",
+        stamp(tick, now, s), prof.name, ep.skill)
+    end
+
+    if age < chiyo0.E_RETRY_TICKS + chiyo0.E_QUEUE_GRACE_TICKS then
+      return
+    end
+
+  elseif not chiyo0.queueEmpty(s) and s.nextId ~= chiyo0.A5 then
+    note("%s chiyo0 [%s] auto-E superseded by queued skill %s",
+      stamp(tick, now, s), prof.name, tostring(s.nextId))
+
+    chiyo0.ePending = nil
+    return
+
+  elseif type(s.cur) == "number" and s.cur > 0
+    and s.cur ~= chiyo0.A4 and s.cur ~= chiyo0.A5 then
+    chiyo0.ePending = nil
+    return
+
+  elseif age < chiyo0.E_RETRY_TICKS then
+    return
+  end
+
+  note("%s chiyo0 [%s] auto-E (%d) did not start after %d ticks (cur=%s next=%s)",
+    stamp(tick, now, s), prof.name, ep.skill, age,
+    tostring(s.cur), tostring(s.nextId))
+
+  chiyo0.ePending = nil
+end
+
+-- Shared E/Z tail submission. Missing temporary prerequisites retain the
+-- current opportunity. A player queue or combat exit consumes it.
+function chiyo0.tryTail(handle, data, s, tick, now, prof, tail, label, info)
+  if tail.done then return end
+
+  if type(s.frame) ~= "number" or s.frame < 0 then return end
+  if info == nil or type(info.window) ~= "number" then return end
+
+  local minFrame = info.window
+  local maxFrame = info.windowEnd
+
+  if label == "E" then
+    minFrame = math.max(minFrame, chiyo0.E_ATTACK_FRAME)
+
+    if maxFrame == nil then
+      maxFrame = chiyo0.E_ATTACK_END_FRAME
+    else
+      maxFrame = math.min(maxFrame, chiyo0.E_ATTACK_END_FRAME)
+    end
+  end
+
+  if s.frame < minFrame then return end
+
+  if maxFrame ~= nil and s.frame > maxFrame then
+    tail.done = true
+
+    note("%s chiyo0 [%s] %s tail window expired at frame %d",
+      stamp(tick, now, s), prof.name, label, s.frame)
+
+    return
+  end
+
+  if not chiyo0.queueEmpty(s) then
+    tail.done = true
+
+    note("%s chiyo0 [%s] %s tail skipped for queued skill %s",
+      stamp(tick, now, s), prof.name, label, tostring(s.nextId))
+
+    return
+  end
+
+  if cancel.dodge ~= nil or chiyo0.midDodge ~= nil
+    or chiyo0.midA3 ~= nil or chiyo0.lastActionTick == tick then
+    return
+  end
+
+  if tail.retryAfter ~= nil and tick < tail.retryAfter then return end
+  if tail.attempts >= chiyo0.TAIL_MAX_ATTEMPTS then return end
+
+  local battleOk, inBattle = pcall(scanNeeded, handle)
+
+  if not battleOk or type(inBattle) ~= "boolean" then
+    if not tail.battleWarned then
+      tail.battleWarned = true
+
+      warn("chiyoTailBattle", "%s chiyo0 [%s] %s tail combat state unavailable: %s",
+        stamp(tick, now, s), prof.name, label, tostring(inBattle))
+    end
+    return
+  end
+
+  if not inBattle then
+    tail.done = true
+
+    note("%s chiyo0 [%s] %s tail skipped outside combat",
+      stamp(tick, now, s), prof.name, label)
+
+    return
+  end
+
+  local atkId = s.attackSkill
+
+  if type(atkId) ~= "number" or atkId <= 0 then
+    if not tail.attackWarned then
+      tail.attackWarned = true
+
+      warn("chiyoTailAttack", "%s chiyo0 [%s] %s tail Attack slot unavailable",
+        stamp(tick, now, s), prof.name, label)
+    end
+    return
+  end
+
+  if not chiyo0.liveQueueAllowed(data, s, false) then return end
+
+  tail.attempts = tail.attempts + 1
+
+  local ok, err = chiyo0.castNext(handle, atkId, tick)
+  local warningKey = "chiyo" .. label .. "Tail"
+
+  if ok then
+    tail.done = true
+    recovered(warningKey)
+
+    note("%s chiyo0 [%s] %s tail requested Attack (%d) at frame %d",
+      stamp(tick, now, s), prof.name, label, atkId, s.frame)
+  else
+    tail.retryAfter = tick + chiyo0.TAIL_RETRY_TICKS
+
+    warn(warningKey, "%s chiyo0 [%s] %s tail Attack (%d) failed, attempt %d/%d: %s",
+      stamp(tick, now, s), prof.name, label, atkId,
+      tail.attempts, chiyo0.TAIL_MAX_ATTEMPTS, tostring(err))
+
+    if tail.attempts >= chiyo0.TAIL_MAX_ATTEMPTS then
+      tail.done = true
+
+      note("%s chiyo0 [%s] %s tail retry limit reached",
+        stamp(tick, now, s), prof.name, label)
+    end
+  end
+end
+
+function chiyo0.updateETail(handle, data, s, tick, now, prof)
+  local et = chiyo0.eTail
+  if et == nil then return end
+
+  if not prof.eTailChainAtk or tick < et.tick then
+    chiyo0.eTail = nil
+    return
+  end
+
+  if s.cur ~= chiyo0.E then
+    if prof.axis443 and not et.gapSince then
+      note("%s chiyo0 [S0] E tail interrupted lastFrame=%s cur=%s",
+        stamp(tick, now, s), tostring(et.frame), tostring(s.cur))
+    end
+    if s.cur == 0 or (type(s.cur) == "number" and s.cur > 0) then
+      chiyo0.eTail = nil
+    elseif not chiyo0.queueEmpty(s) and s.nextId ~= chiyo0.E then
+      chiyo0.eTail = nil
+    else
+      et.gapSince = et.gapSince or tick
+
+      if tick - et.gapSince > chiyo0.TRANSITION_GRACE_TICKS then
+        chiyo0.eTail = nil
+      end
+    end
+    return
+  end
+
+  et.gapSince = nil
+
+  if s.curSub ~= 0 or type(s.frame) ~= "number" then return end
+
+  if et.frame ~= nil and s.frame < et.frame then
+    chiyo0.eTail = nil
+    return
+  end
+
+  et.frame = s.frame
+
+  if s.frame < chiyo0.E_ATTACK_FRAME then return end
+
+  if s.frame > chiyo0.E_ATTACK_END_FRAME then
+    if prof.axis443 then
+      note("%s chiyo0 [S0] E tail expired attempts=%d", stamp(tick, now, s), et.attempts)
+    end
+    chiyo0.eTail = nil
+    return
+  end
+
+  local info = chiyo0.stepTimeline(data, s, tick, now)
+
+  if prof.axis443 and not et.waitLogged then
+    local why
+    if not info or not info.window then why = "missing attack bridge"
+    elseif cancel.dodge or chiyo0.midDodge or chiyo0.midA3 then why = "dodge busy"
+    elseif chiyo0.lastActionTick == tick then why = "same tick" end
+    if why then
+      et.waitLogged = true
+      note("%s chiyo0 [S0] E tail waiting: %s", stamp(tick, now, s), why)
+    end
+  end
+  chiyo0.tryTail(handle, data, s, tick, now, prof, et, "E", info)
+
+  if et.done then
+    chiyo0.eTail = nil
+  end
+end
+
+-- Track a requested mid-A3 back dodge until EvadeAttack starts or expires.
+function chiyo0.updateMidDodge(handle, data, s, tick, now, prof)
+  local md = chiyo0.midDodge
+  if md == nil then return end
+
+  -- Timeout applies even while the back dodge remains current.
+  if tick < md.tick or tick - md.tick > PENDING_TICKS then
+    warn("chiyoMidDodge", "%s chiyo0 [%s] mid-A3 dodge timed out after %d ticks (cur=%s, attempts=%d)",
+      stamp(tick, now, s), prof.name, tick - md.tick,
+      tostring(s.cur), md.attempts)
+
+    chiyo0.midDodge = nil
+    return
+  end
+
+  if cancel.dodge ~= nil then
+    chiyo0.midDodge = nil
+    return
+  end
+
+  if s.cur == md.skill then
+    md.started = md.started or tick
+
+    if md.asked then return end
+
+    if not chiyo0.queueEmpty(s) then
+      note("%s chiyo0 [%s] mid-A3 dodge yielded to queued skill %s",
+        stamp(tick, now, s), prof.name, tostring(s.nextId))
+
+      chiyo0.midDodge = nil
+      return
+    end
+
+    if tick - md.started < CANCEL_ATTACK_TICKS then return end
+    if md.retryAfter ~= nil and tick < md.retryAfter then return end
+    if chiyo0.lastActionTick == tick then return end
+
+    if md.attempts >= chiyo0.DODGE_MAX_ATTEMPTS then
+      chiyo0.midDodge = nil
+      return
+    end
+
+    if not chiyo0.liveQueueAllowed(data, s, false) then return end
+
+    md.attempts = md.attempts + 1
+
+    local ok, atk, err = pcall(cancelCast, handle, data, "EvadeAttack", s, tick)
+
+    if ok and type(atk) == "number" and atk > 0 then
+      md.asked = true
+      md.attackSkill = atk
+
+      recovered("chiyoMidDodge")
+
+      note("%s chiyo0 [%s] mid-A3 EvadeAttack (%d) requested, attempt %d",
+        stamp(tick, now, s), prof.name, atk, md.attempts)
+    else
+      md.retryAfter = tick + chiyo0.DODGE_RETRY_TICKS
+
+      warn("chiyoMidDodge", "%s chiyo0 [%s] mid-A3 EvadeAttack failed, attempt %d/%d: %s",
+        stamp(tick, now, s), prof.name, md.attempts,
+        chiyo0.DODGE_MAX_ATTEMPTS, tostring(ok and err or atk))
+
+      if md.attempts >= chiyo0.DODGE_MAX_ATTEMPTS then
+        chiyo0.midDodge = nil
+      end
+    end
+
+    return
+  end
+
+  if md.started ~= nil and type(s.cur) == "number" and s.cur > 0 then
+    note("%s chiyo0 [%s] mid-A3 dodge transitioned to %d#%s after %d ticks",
+      stamp(tick, now, s), prof.name, s.cur, tostring(s.curSub),
+      tick - md.tick)
+
+    chiyo0.midDodge = nil
+    return
+  end
+
+  if md.started == nil and type(s.cur) == "number" and s.cur > 0
+    and s.cur ~= md.source then
+    chiyo0.midDodge = nil
+    return
+  end
+
+  if md.started == nil and not chiyo0.queueEmpty(s)
+    and s.nextId ~= md.skill then
+    chiyo0.midDodge = nil
+  end
+end
+
+-- Track only uninterrupted A3 -> SkillStart -> E/Z transitions.
+-- A positive intervening skill immediately invalidates the A3 source.
+function chiyo0.observeA3(data, s, before, tick, now, prof)
+  if s.cur == chiyo0.A3 then
+    chiyo0.lastA3Tick = tick
+    return
+  end
+
+  local last = chiyo0.lastA3Tick
+  if last == nil then return end
+
+  if tick < last or tick - last > chiyo0.TRANSITION_GRACE_TICKS then
+    chiyo0.lastA3Tick = nil
+    return
+  end
+
+  if s.cur == -1 then
+    if not chiyo0.queueEmpty(s)
+      and s.nextId ~= chiyo0.E
+      and s.nextId ~= chiyo0.Z
+      and s.nextId ~= chiyo0.A3 then
+      chiyo0.lastA3Tick = nil
+    end
+    return
+  end
+
+  if type(s.cur) ~= "number" or s.cur <= 0 then
+    chiyo0.lastA3Tick = nil
+    return
+  end
+
+  local allowed = (s.cur == chiyo0.E and prof.midA3CancelE)
+    or (s.cur == chiyo0.Z and prof.midA3CancelZ)
+
+  -- Consume the A3 source exactly once, including disallowed targets.
+  chiyo0.lastA3Tick = nil
+
+  if not allowed then return end
+  if before ~= nil and before.cur == s.cur then return end
+
+  if before ~= nil and before.cur == -1
+    and not chiyo0.queueEmpty(before)
+    and before.nextId ~= s.cur then
+    return
+  end
+
+  if chiyo0.eTail ~= nil or chiyo0.ePending ~= nil
+    or chiyo0.midDodge ~= nil or cancel.dodge ~= nil then
+    return
+  end
+
+  local fireBefore = chiyo0.fireStacks(data)
+
+  if fireBefore == nil then
+    warn("chiyoMidFire", "%s chiyo0 [%s] mid-A3 skipped: fireBefore unreadable",
+      stamp(tick, now, s), prof.name)
+    return
+  end
+
+  if fireBefore > prof.midA3MaxFire then
+    note("%s chiyo0 [%s] mid-A3 skipped on %d#%s: fireBefore=%d",
+      stamp(tick, now, s), prof.name, s.cur,
+      tostring(s.curSub), fireBefore)
+    return
+  end
+
+  chiyo0.midA3 = {
+    skill = s.cur,
+    fireBefore = fireBefore,
+    tick = tick,
+    attempts = 0,
+  }
+
+  note("%s chiyo0 [%s] entered %d#%s from A3 (fireBefore=%d)",
+    stamp(tick, now, s), prof.name, s.cur,
+    tostring(s.curSub), fireBefore)
+end
+
+-- Wait for the actual fire increase and a validated release/hit frame.
+function chiyo0.updateMidA3(handle, data, s, tick, now, prof)
+  local mid = chiyo0.midA3
+  if mid == nil then return end
+
+  local allowed = (mid.skill == chiyo0.E and prof.midA3CancelE)
+    or (mid.skill == chiyo0.Z and prof.midA3CancelZ)
+
+  if not allowed or tick < mid.tick
+    or tick - mid.tick > chiyo0.MID_TIMEOUT_TICKS then
+    chiyo0.midA3 = nil
+    return
+  end
+
+  if type(s.cur) == "number" and s.cur > 0 and s.cur ~= mid.skill then
+    chiyo0.midA3 = nil
+    return
+  end
+
+  if type(s.cur) ~= "number" or s.cur <= 0 then
+    if not chiyo0.queueEmpty(s) and s.nextId ~= mid.skill then
+      chiyo0.midA3 = nil
+      return
+    end
+
+    mid.gapSince = mid.gapSince or tick
+
+    if tick - mid.gapSince > chiyo0.TRANSITION_GRACE_TICKS then
+      chiyo0.midA3 = nil
+    end
+
+    return
+  end
+
+  mid.gapSince = nil
+
+  if not chiyo0.queueEmpty(s) then
+    note("%s chiyo0 [%s] mid-A3 yielded to queued skill %s",
+      stamp(tick, now, s), prof.name, tostring(s.nextId))
+
+    chiyo0.midA3 = nil
+    return
+  end
+
+  if chiyo0.midDodge ~= nil or cancel.dodge ~= nil
+    or chiyo0.lastActionTick == tick then
+    return
+  end
+
+  if mid.retryAfter ~= nil and tick < mid.retryAfter then return end
+  if type(s.frame) ~= "number" or s.frame < 0 then return end
+
+  local fireNow = chiyo0.fireStacks(data)
+  if fireNow == nil or fireNow <= mid.fireBefore then return end
+
+  local info = chiyo0.stepTimeline(data, s, tick, now)
+
+  if info == nil or type(info.lastHit) ~= "number" then
+    if not mid.timelineWarned then
+      mid.timelineWarned = true
+
+      warn("chiyoMidTimeline", "%s chiyo0 [%s] mid-A3 waiting for valid hit timeline on %d#%s",
+        stamp(tick, now, s), prof.name, mid.skill, tostring(s.curSub))
+    end
+    return
+  end
+
+  local minFrame = math.max(info.lastHit + 1, info.open or 0)
+
+  if mid.skill == chiyo0.E then
+    if s.curSub ~= 0 then return end
+    minFrame = math.max(minFrame, chiyo0.E_RELEASE_FRAME)
+  elseif mid.skill == chiyo0.Z and prof.axis443 then
+    local measured = chiyo0.AXIS_443.zLastHit[s.curSub]
+    -- Unknown charge/release variants remain player-controlled.
+    if measured == nil then return end
+    -- S0 full-charge refill must actually be observed.
+    if fireNow - mid.fireBefore < 3 then return end
+    -- Never cancel before the measured final damage frame.
+    minFrame = math.max(minFrame, measured + 1)
+  end
+
+  if s.frame < minFrame then return end
+
+  local evId, _, evWhy, evChg = chiyo0.skillReady(data, "EvadeBack")
+
+  if evId ~= chiyo0.EVADE_BACK then
+    if not mid.evadeWarned then
+      mid.evadeWarned = true
+
+      note("%s chiyo0 [%s] mid-A3 EvadeBack unavailable: %s (id=%s, charges=%s)",
+        stamp(tick, now, s), prof.name, tostring(evWhy),
+        tostring(evId), tostring(evChg))
+    end
+
+    if evWhy == "no_charge" then
+      chiyo0.midA3 = nil
+    end
+
+    return
+  end
+
+  if not chiyo0.liveQueueAllowed(data, s, false) then return end
+
+  if mid.attempts >= chiyo0.DODGE_MAX_ATTEMPTS then
+    chiyo0.midA3 = nil
+    return
+  end
+
+  mid.attempts = mid.attempts + 1
+
+  local ok, dskill, err = pcall(cancelCast, handle, data, "EvadeBack", s, tick)
+
+  if ok and type(dskill) == "number" and dskill > 0 then
+    chiyo0.midDodge = {
+      skill = dskill,
+      source = mid.skill,
+      tick = tick,
+      attempts = 0,
+      asked = false,
+    }
+
+    chiyo0.midA3 = nil
+
+    recovered("chiyoMidDodge")
+
+    note("%s chiyo0 [%s] mid-A3 refill cancel on %d#%s at frame %d (min=%d, fire %d->%d, charges=%s), EvadeBack %d",
+      stamp(tick, now, s), prof.name, mid.skill, tostring(s.curSub),
+      s.frame, minFrame, mid.fireBefore, fireNow, tostring(evChg), dskill)
+  else
+    mid.retryAfter = tick + chiyo0.BACK_DODGE_RETRY_TICKS
+
+    warn("chiyoMidDodge", "%s chiyo0 [%s] mid-A3 EvadeBack failed, attempt %d/%d: %s",
+      stamp(tick, now, s), prof.name, mid.attempts,
+      chiyo0.DODGE_MAX_ATTEMPTS, tostring(ok and err or dskill))
+
+    if mid.attempts >= chiyo0.DODGE_MAX_ATTEMPTS then
+      chiyo0.midA3 = nil
+    end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- S0 443 observation.
+--
+-- Expected fire checkpoints:
+--   6 -> first A4:1 -> manual R:5
+--     -> second A4:0 -> E:3 -> final A3:0
+--
+-- This observer never casts R, Z, E, Attack or Evade.
+-- The established action functions remain responsible for execution.
+-- ---------------------------------------------------------------------------
+
+function chiyo0.axis443Normal(id)
+  return id == chiyo0.A1
+    or id == chiyo0.A2
+    or id == chiyo0.A3
+    or id == chiyo0.A4
+    or id == chiyo0.A5
+end
+
+function chiyo0.axis443Dodge(id)
+  return id == chiyo0.EVADE_BACK
+    or id == chiyo0.EVADE_ATTACK
+end
+
+function chiyo0.axis443Set(a, phase, s, tick, now, fire)
+  if a == nil or a.phase == phase then return end
+
+  local old = a.phase
+  a.phase = phase
+  a.phaseTick = tick
+
+  note("%s chiyo0 [S0/443] %s -> %s fire=%s cur=%s#%s",
+    stamp(tick, now, s), tostring(old), tostring(phase),
+    tostring(fire), tostring(s.cur), tostring(s.curSub))
+end
+
+function chiyo0.axis443Drop(s, tick, now, reason)
+  local a = chiyo0.axis443
+  if a ~= nil then
+    note("%s chiyo0 [S0/443] stop phase=%s reason=%s",
+      stamp(tick, now, s), tostring(a.phase), tostring(reason))
+  end
+  chiyo0.axis443 = nil
+end
+
+function chiyo0.axis443Observe(data, s, tick, now, prof)
+  local acfg = chiyo0.AXIS_443
+  if not acfg.enabled or not prof.axis443 then
+    chiyo0.axis443 = nil
+    return
+  end
+
+  local id = s.cur
+  local a = chiyo0.axis443
+
+  if a ~= nil then
+    if a.entity ~= s.entity
+      or tick < a.tick
+      or tick < a.lastTick
+      or tick - a.tick > acfg.maxTicks then
+      chiyo0.axis443Drop(s, tick, now, "expired_or_entity")
+      a = nil
+    end
+  end
+
+  -- Arm from an observed full-fire normal opener.
+  -- A3 is accepted for a naturally routed direct entry.
+  if a == nil then
+    if id ~= chiyo0.A1 and id ~= chiyo0.A2 and id ~= chiyo0.A3 then
+      return
+    end
+    local fire = chiyo0.fireStacks(data)
+    if fire ~= acfg.fullFire then return end
+
+    a = {
+      entity = s.entity,
+      tick = tick,
+      lastTick = tick,
+      phaseTick = tick,
+      phase = "FIRST",
+      lastFire = fire,
+      observedSpent = 0,
+      seenA3 = id == chiyo0.A3,
+      seenSecondA3 = false,
+      seenFinalA3 = false,
+    }
+    chiyo0.axis443 = a
+    note("%s chiyo0 [S0/443] armed fire=%d", stamp(tick, now, s), fire)
+    return
+  end
+
+  a.lastTick = tick
+
+  -- Permit short native skill transitions.
+  if type(id) ~= "number" or id <= 0 then
+    a.idleSince = a.idleSince or tick
+    if tick - a.idleSince > acfg.maxIdleTicks then
+      chiyo0.axis443Drop(s, tick, now, "idle")
+    end
+    return
+  end
+
+  a.idleSince = nil
+
+  local fire = chiyo0.fireStacks(data)
+  -- Unreadable fire cannot advance the resource state.
+  if fire == nil then return end
+
+  if a.lastFire ~= nil and fire < a.lastFire
+    and (id == chiyo0.A3 or id == chiyo0.A4 or id == chiyo0.A5) then
+    a.observedSpent = a.observedSpent + a.lastFire - fire
+  end
+  a.lastFire = fire
+
+  local isNormal = chiyo0.axis443Normal(id)
+  local isDodge = chiyo0.axis443Dodge(id)
+
+  -- Manual Z or a counter changes the resource route.
+  -- Keep the established mid-A3 observer independent.
+  if id == chiyo0.Z or id == chiyo0.PERFECT_COUNTER then
+    chiyo0.axis443Drop(s, tick, now, "manual_refill_or_counter")
+    return
+  end
+
+  if a.phase == "FIRST" then
+    if id == chiyo0.A3 then a.seenA3 = true end
+    if id == chiyo0.A4 and s.curSub == 0
+      and a.seenA3 and fire == acfg.firstA4Fire then
+      chiyo0.axis443Set(a, "WAIT_R", s, tick, now, fire)
+      return
+    end
+    if id == chiyo0.R and a.seenA3
+      and (fire == acfg.firstA4Fire or fire == acfg.afterRFire) then
+      chiyo0.axis443Set(a, "R_ACTIVE", s, tick, now, fire)
+      if fire == acfg.afterRFire then
+        chiyo0.axis443Set(a, "SECOND", s, tick, now, fire)
+      end
+      return
+    end
+    if id == chiyo0.A5 then
+      if a.seenA3 and fire == acfg.firstA4Fire then
+        chiyo0.axis443Set(a, "WAIT_R", s, tick, now, fire)
+      else
+        chiyo0.axis443Drop(s, tick, now, "first_A5_consumed")
+      end
+      return
+    end
+    if not isNormal and not isDodge then
+      chiyo0.axis443Drop(s, tick, now, "unexpected_first_skill")
+    end
+    return
+  end
+
+  if a.phase == "WAIT_R" then
+    if id == chiyo0.R then
+      chiyo0.axis443Set(a, "R_ACTIVE", s, tick, now, fire)
+      if fire == acfg.afterRFire then
+        chiyo0.axis443Set(a, "SECOND", s, tick, now, fire)
+      end
+      return
+    end
+    if tick - a.phaseTick > acfg.maxWaitRTicks then
+      chiyo0.axis443Drop(s, tick, now, "manual_R_timeout")
+      return
+    end
+    if id == chiyo0.A4 or id == chiyo0.A5 or isDodge then
+      return
+    end
+    chiyo0.axis443Drop(s, tick, now, "manual_R_skipped")
+    return
+  end
+
+  if a.phase == "R_ACTIVE" then
+    if fire == acfg.afterRFire then
+      chiyo0.axis443Set(a, "SECOND", s, tick, now, fire)
+      return
+    end
+    if id ~= chiyo0.R then
+      chiyo0.axis443Drop(s, tick, now, "R_fire_unconfirmed")
+    end
+    return
+  end
+
+  if a.phase == "SECOND" then
+    if id == chiyo0.R then return end
+    if id == chiyo0.A3 then a.seenSecondA3 = true end
+    if (id == chiyo0.A4 or id == chiyo0.A5) and s.curSub == 0
+      and a.seenSecondA3 and fire == acfg.secondA4Fire then
+      chiyo0.axis443Set(a, "WAIT_E", s, tick, now, fire)
+      return
+    end
+    if id == chiyo0.E then
+      if a.seenSecondA3 and (fire == acfg.secondA4Fire or fire == acfg.afterEFire) then
+        chiyo0.axis443Set(a, "E_ACTIVE", s, tick, now, fire)
+        if fire == acfg.afterEFire then
+          chiyo0.axis443Set(a, "FINISH", s, tick, now, fire)
+        end
+      else
+        chiyo0.axis443Drop(s, tick, now, "early_manual_E")
+      end
+      return
+    end
+    if not isNormal and not isDodge then
+      chiyo0.axis443Drop(s, tick, now, "unexpected_second_skill")
+    end
+    return
+  end
+
+  if a.phase == "WAIT_E" then
+    if id == chiyo0.E then
+      chiyo0.axis443Set(a, "E_ACTIVE", s, tick, now, fire)
+      if fire == acfg.afterEFire then
+        chiyo0.axis443Set(a, "FINISH", s, tick, now, fire)
+      end
+      return
+    end
+    if tick - a.phaseTick > acfg.maxWaitETicks then
+      chiyo0.axis443Drop(s, tick, now, "E_timeout")
+      return
+    end
+    if id == chiyo0.A4 or id == chiyo0.A5 then return end
+    chiyo0.axis443Drop(s, tick, now, "E_window_left")
+    return
+  end
+
+  if a.phase == "E_ACTIVE" then
+    if fire == acfg.afterEFire then
+      chiyo0.axis443Set(a, "FINISH", s, tick, now, fire)
+      return
+    end
+    if id ~= chiyo0.E then
+      chiyo0.axis443Drop(s, tick, now, "E_fire_unconfirmed")
+    end
+    return
+  end
+
+  if a.phase == "FINISH" then
+    if id == chiyo0.E then return end
+    if id == chiyo0.A3 then a.seenFinalA3 = true end
+    if a.seenFinalA3 and fire == 0 then
+      chiyo0.axis443Set(a, "DONE", s, tick, now, fire)
+      note("%s chiyo0 [S0/443] checkpoints complete; observed normal fire spent=%d/13",
+        stamp(tick, now, s), a.observedSpent)
+      return
+    end
+    if not isNormal and not isDodge then
+      chiyo0.axis443Drop(s, tick, now, "finish_interrupted")
+    end
+    return
+  end
+
+  if a.phase == "DONE" then
+    -- Do not start another automatic E from the exhausted final chain.
+    if id ~= chiyo0.A3 and id ~= chiyo0.A4 and id ~= chiyo0.A5 then
+      chiyo0.axis443Drop(s, tick, now, "completed")
+    end
+  end
+end
+
+-- Additional eligibility only.
+-- The existing queue, cooldown, timeline and debounce checks still run.
+function chiyo0.axis443AllowsE(prof, s, fire)
+  if not prof.axis443 or not chiyo0.AXIS_443.enabled then
+    return true
+  end
+
+  local a = chiyo0.axis443
+  if a == nil then
+    -- Preserve ordinary S0 when no full-fire opener was observed.
+    return true
+  end
+  if a.entity ~= s.entity then return false end
+  if a.phase ~= "WAIT_E" then return false end
+  if s.cur ~= chiyo0.A4 and s.cur ~= chiyo0.A5 then return false end
+
+  return fire == chiyo0.AXIS_443.secondA4Fire
+end
+
+-- Determine whether E may interrupt this normal attack.
+-- A4's measured second damage frame is 25, so frame 26 is unconditional.
+function chiyo0.autoEWindow(data, s, tick, now, prof)
+  if type(s.frame) ~= "number" or s.frame < 0 or s.curSub ~= 0 then
+    return false
+  end
+
+  if prof.autoEOnA4 and s.cur == chiyo0.A4 then
+    if s.frame < chiyo0.A4_SAFE_CUT then return false end
+
+    local info = chiyo0.stepTimeline(data, s, tick, now)
+    local minFrame = chiyo0.A4_SAFE_CUT
+
+    if info ~= nil then
+      if type(info.open) == "number" then
+        minFrame = math.max(minFrame, info.open)
+      end
+
+      if type(info.lastHit) == "number" then
+        minFrame = math.max(minFrame, info.lastHit + 1)
+      end
+    end
+
+    return s.frame >= minFrame
+  end
+
+  if prof.autoEOnA4 and s.cur == chiyo0.A5 then
+    return s.frame >= 0 and s.frame <= chiyo0.A5_GRACE_FRAMES
+  end
+
+  return false
+end
+
+-- S0 only. A request is not proof of startup, charge or fire gain.
+function chiyo0.zEnabled(prof)
+  return prof == chiyo0.PROFILES.S0 and opt.chiyoSkill == true
+    and opt.quickCharge == true and not opt.chargeOff[chiyo0.HERO]
+    and charge.supported and charge.supported[chiyo0.HERO]
+end
+
+function chiyo0.zFallback(why)
+  return why == "cooldown" or why == "skill_not_ready"
+    or (type(why) == "string" and why:find("^cant_release") ~= nil)
+end
+
+function chiyo0.requestZ(handle, data, s, tick, now, prof, run, fire)
+  if not chiyo0.zEnabled(prof) or run.zTried or chiyo0.autoZ
+    or chiyo0.ePending or run.attempts > 0 or fire > 3
+    or not chiyo0.canAutoE(s, tick) then return end
+  if chiyo0.lastZTick and tick >= chiyo0.lastZTick
+    and tick - chiyo0.lastZTick < PENDING_TICKS then return end
+
+  -- Routing is native. Both potential openers must support non-loop quick charge.
+  for sub, stop in pairs(chiyo0.zStops) do
+    local stage = chargeStage(chiyo0.Z, sub)
+    if not stage or stage.stop ~= stop or stage.to ~= stop then return end
+  end
+  if chiyo0.skillReady(data, "Skill1") ~= chiyo0.Z then return end
+  local e, _, why = chiyo0.skillReady(data, "Skill2")
+  if e or not chiyo0.zFallback(why) or chiyo0.fireStacks(data) ~= fire
+    or not chiyo0.canAutoE(s, tick)
+    or not chiyo0.liveQueueAllowed(data, s, true) then return end
+
+  run.zTried, chiyo0.lastZTick = true, tick
+  local ok, err = chiyo0.castNext(handle, chiyo0.Z, tick)
+  note("%s chiyo0 [S0] auto-Z %s from %s#0 frame=%d fire=%d E=%s",
+    stamp(tick, now, s), ok and "requested" or tostring(err), tostring(s.cur),
+    s.frame, fire, why)
+  if ok then
+    chiyo0.autoZ = {tick=tick, fire=fire, entity=s.entity, attempts=0}
+  end
+end
+
+function chiyo0.updateZ(handle, data, s, tick, now, prof)
+  local z = chiyo0.autoZ
+  if not z then return end
+  local fire = chiyo0.fireStacks(data)
+  local function finish(reason)
+    chiyo0.autoZ = nil
+    note("%s chiyo0 [S0] auto-Z %s opener=%s cur=%s#%s frame=%s fire=%d->%s delta=%s",
+      stamp(tick, now, s), reason, tostring(z.sub), tostring(s.cur),
+      tostring(s.curSub), tostring(s.frame), z.fire, tostring(fire),
+      tostring(fire and fire - z.fire))
+  end
+  if not chiyo0.zEnabled(prof) or z.entity ~= s.entity or tick < z.tick then
+    return finish("disabled/reset")
+  end
+  if tick - z.tick > (z.sub and chiyo0.MID_TIMEOUT_TICKS or PENDING_TICKS) then
+    return finish(z.sub and "tail timeout" or "startup timeout")
+  end
+  if s.cur ~= chiyo0.Z then
+    if z.sub and s.cur == -1 then
+      if not z.gap then
+        z.gap = tick
+        note("%s chiyo0 [S0] auto-Z transition from #%d next=%s#%s",
+          stamp(tick, now, s), z.sub, tostring(s.nextId), tostring(s.nextIndex))
+      end
+      if not chiyo0.queueEmpty(s) and s.nextId ~= chiyo0.Z then z.yielded = true end
+      if tick - z.gap <= chiyo0.TRANSITION_GRACE_TICKS then return end
+      return finish("transition timeout")
+    end
+    if z.sub and s.cur == chiyo0.R then return finish("interrupted by manual R") end
+    if z.sub and s.cur == chiyo0.A1 and fire and fire - z.fire == 3 then
+      return finish("refill success, native Attack resumed")
+    end
+    if z.sub then return finish("left Z before tail") end
+    if not chiyo0.queueEmpty(s) and s.nextId ~= chiyo0.Z and s.nextId ~= chiyo0.A5 then
+      return finish("yield queued skill")
+    end
+    if type(s.cur) == "number" and s.cur > 0 and s.cur ~= chiyo0.A4 and s.cur ~= chiyo0.A5 then
+      return finish("superseded")
+    end
+    return
+  end
+
+  z.gap = nil
+  local measured = chiyo0.AXIS_443.zLastHit[s.curSub]
+  if not measured or (z.sub and z.sub ~= s.curSub) then
+    return finish(fire and fire - z.fire < 3 and "early release, refill <3" or "unexpected substep")
+  end
+  if not z.sub then
+    chiyo0.eRun = nil
+    z.sub = s.curSub
+    note("%s chiyo0 [S0] auto-Z started 10400110#%d after %d ticks",
+      stamp(tick, now, s), z.sub, tick - z.tick)
+  end
+  -- Keep observing early release after yielding, never reclaim the tail.
+  if not chiyo0.queueEmpty(s) then z.yielded = true end
+  if z.yielded then
+    -- Keep observing the destination without submitting another input.
+    return
+  end
+  if type(s.frame) ~= "number" then return end
+  if z.frame and s.frame < z.frame then return finish("restarted") end
+  z.frame = s.frame
+  if s.frame <= measured or not fire or fire - z.fire ~= 3 then return end
+  local info = chiyo0.stepTimeline(data, s, tick, now)
+  if not info or type(info.lastHit) ~= "number" then return end
+  local cut = math.max(measured + 1, info.lastHit + 1, info.open or 0, info.window or 0)
+  if s.frame < cut then return end
+  chiyo0.tryTail(handle, data, s, tick, now, prof, z, "Z",
+    {window=cut, windowEnd=info.windowEnd})
+  if z.done then finish("tail closed") end
+end
+
+function chiyo0.updateAutoE(handle, data, s, tick, now, prof)
+  local inA4 = prof.autoEOnA4
+    and s.cur == chiyo0.A4 and s.curSub == 0
+
+  local inEarlyA5 = prof.autoEOnA4
+    and s.cur == chiyo0.A5 and s.curSub == 0
+    and type(s.frame) == "number"
+    and s.frame >= 0 and s.frame <= chiyo0.A5_GRACE_FRAMES
+
+  if not inA4 and not inEarlyA5 then
+    if s.cur == 0 or (type(s.cur) == "number" and s.cur > 0) then
+      chiyo0.eRun = nil
+    end
+    return
+  end
+
+  local run = chiyo0.eRun
+
+  local restart = run == nil
+
+  if run ~= nil then
+    if run.skill == s.cur then
+      if type(s.frame) == "number" and run.frame ~= nil
+        and s.frame < run.frame then
+        restart = true
+      end
+    elseif not (run.skill == chiyo0.A4 and inEarlyA5) then
+      restart = true
+    end
+  end
+
+  if restart then
+    run = {
+      skill = s.cur,
+      attempts = 0,
+      frame = s.frame,
+    }
+
+    chiyo0.eRun = run
+  else
+    -- Preserve the same attempt budget across A4 -> early A5.
+    run.skill = s.cur
+    run.frame = type(s.frame) == "number" and s.frame or run.frame
+  end
+
+  if chiyo0.ePending ~= nil
+    or run.attempts >= chiyo0.E_MAX_ATTEMPTS then
+    return
+  end
+
+  if run.lastTryTick ~= nil then
+    if tick < run.lastTryTick then
+      chiyo0.eRun = nil
+      return
+    end
+
+    if tick - run.lastTryTick < chiyo0.E_RETRY_TICKS then return end
+  end
+
+  if chiyo0.lastECastTick ~= nil then
+    if tick < chiyo0.lastECastTick then
+      chiyo0.lastECastTick = nil
+    elseif tick - chiyo0.lastECastTick < chiyo0.E_DEBOUNCE_TICKS then
+      return
+    end
+  end
+
+  if not chiyo0.canAutoE(s, tick) then return end
+  if not chiyo0.autoEWindow(data, s, tick, now, prof) then return end
+
+  local fire = chiyo0.fireStacks(data)
+
+  if fire == nil then
+    if run.skippedReason ~= "fire_unreadable" then
+      run.skippedReason = "fire_unreadable"
+
+      warn("chiyoAutoE", "%s chiyo0 [%s] skip auto-E on %s#%s: fire stacks unreadable",
+        stamp(tick, now, s), prof.name, tostring(s.cur), tostring(s.curSub))
+    end
+    return
+  end
+
+  -- Probe only at the safe cut after player queue arbitration.
+  if prof.axis443 and chiyo0.axis443 then
+    local phase = chiyo0.axis443.phase
+    if phase == "WAIT_R" or phase == "FIRST" then
+      if fire == chiyo0.AXIS_443.firstA4Fire
+        and chiyo0.skillReady(data, "UltraSkill") == chiyo0.R then
+        return
+      end
+      chiyo0.axis443Drop(s, tick, now, "daily_no_R_or_route_changed")
+    elseif phase ~= "WAIT_E" or fire ~= 0 then
+      chiyo0.axis443Drop(s, tick, now, "daily_A4")
+    end
+  end
+  if not chiyo0.axis443AllowsE(prof, s, fire) then
+    if run.skippedReason ~= "axis443_reserved" then
+      run.skippedReason = "axis443_reserved"
+
+      note("%s chiyo0 [%s/443] auto-E reserved phase=%s fire=%s",
+        stamp(tick, now, s), prof.name,
+        tostring(chiyo0.axis443 and chiyo0.axis443.phase),
+        tostring(fire))
+    end
+    return
+  end
+
+  if fire > prof.autoEMaxFire then
+    if run.skippedReason ~= "fire_high" then
+      run.skippedReason = "fire_high"
+
+      note("%s chiyo0 [%s] skip auto-E on %s#%s frame=%s: fire=%d (>%d)",
+        stamp(tick, now, s), prof.name, tostring(s.cur),
+        tostring(s.curSub), tostring(s.frame), fire, prof.autoEMaxFire)
+    end
+    return
+  end
+
+  local eSkill, eCool, eWhy = chiyo0.skillReady(data, "Skill2")
+
+  if eSkill ~= chiyo0.E then
+    if not eSkill and chiyo0.zFallback(eWhy) then
+      chiyo0.requestZ(handle, data, s, tick, now, prof, run, fire)
+    end
+    local reason = eSkill == nil and tostring(eWhy) or "unexpected_skill"
+
+    if run.skippedReason ~= reason then
+      run.skippedReason = reason
+
+      note("%s chiyo0 [%s] skip auto-E on %s#%s frame=%s: Skill2 %s (id=%s, coolTime=%s, fire=%d)",
+        stamp(tick, now, s), prof.name, tostring(s.cur),
+        tostring(s.curSub), tostring(s.frame), reason,
+        tostring(eSkill), tostring(eCool), fire)
+    end
+    return
+  end
+
+  -- Final arbitration against both automatic dodge paths and player input.
+  if not chiyo0.canAutoE(s, tick) then return end
+
+  if prof.axis443 and chiyo0.axis443 ~= nil then
+    local liveFire = chiyo0.fireStacks(data)
+    if liveFire == nil or not chiyo0.axis443AllowsE(prof, s, liveFire) then
+      return
+    end
+  end
+
+  if not chiyo0.liveQueueAllowed(data, s, true) then return end
+
+  run.attempts = run.attempts + 1
+  run.lastTryTick = tick
+  run.skippedReason = nil
+
+  local ok, err = chiyo0.castNext(handle, eSkill, tick)
+
+  if ok then
+    chiyo0.ePending = {
+      skill = eSkill,
+      tick = tick,
+      queuedTick = nil,
+    }
+
+    note("%s chiyo0 [%s] auto-E (%d) requested from %s#%s frame=%s fire=%d cd=%s (try %d/%d)",
+      stamp(tick, now, s), prof.name, eSkill, tostring(s.cur),
+      tostring(s.curSub), tostring(s.frame), fire, tostring(eCool),
+      run.attempts, chiyo0.E_MAX_ATTEMPTS)
+  else
+    warn("chiyoAutoE", "%s chiyo0 [%s] auto-E (%d) failed from %s#%s (try %d/%d): %s",
+      stamp(tick, now, s), prof.name, eSkill, tostring(s.cur),
+      tostring(s.curSub), run.attempts, chiyo0.E_MAX_ATTEMPTS,
+      tostring(err))
+  end
+end
+
+function chiyo0.tick(handle, data, s, before, tick, now, inKibo, chiyoProfile)
+  if not opt.chiyoSkill or s.hero ~= chiyo0.HERO
+    or type(tick) ~= "number" or inKibo then
+    chiyo0.reset(false)
+    return
+  end
+
+  local prof = chiyoProfile
+
+  if prof == nil then
+    chiyo0.reset(false)
+    return
+  end
+
+  -- Confirm an actual E startup before applying its debounce or tail.
+  chiyo0.confirmAutoE(s, tick, now, prof)
+
+  -- Observe real S0 fire and manual R transitions.
+  -- No skill is submitted by this observer.
+  chiyo0.axis443Observe(data, s, tick, now, prof)
+
+  -- Observe every current skill so intervening skills invalidate A3.
+  chiyo0.observeA3(data, s, before, tick, now, prof)
+
+  -- Manual standalone E shares the Attack window with auto-E.
+  if prof.axis443 and s.cur == chiyo0.E and s.curSub == 0
+    and before and before.cur ~= chiyo0.E
+    and chiyo0.midA3 == nil and chiyo0.midDodge == nil
+    and chiyo0.eTail == nil and chiyo0.queueEmpty(s) then
+    chiyo0.eTail = {tick = tick, attempts = 0, done = false}
+  end
+  if prof.axis443 and not chiyo0.queueEmpty(s) then
+    if chiyo0.eTail or (s.cur == chiyo0.E and before and before.cur ~= s.cur) then
+      note("%s chiyo0 [S0] E tail yielded frame=%s queued=%s#%s",
+        stamp(tick, now, s), tostring(s.frame), tostring(s.nextId), tostring(s.nextIndex))
+    end
+    chiyo0.eTail = nil
+  end
+
+  -- Resolve outstanding dodge work before issuing new rotation requests.
+  chiyo0.updateMidDodge(handle, data, s, tick, now, prof)
+  chiyo0.updateMidA3(handle, data, s, tick, now, prof)
+
+  -- Tail requests use the game's Attack slot and native combo routing.
+  chiyo0.updateETail(handle, data, s, tick, now, prof)
+
+  -- Auto-E is evaluated last and cannot displace another rotation action.
+  chiyo0.updateZ(handle, data, s, tick, now, prof)
+  if not chiyo0.autoZ then
+    chiyo0.updateAutoE(handle, data, s, tick, now, prof)
+  end
+end
+
 -- fresh: the module was not ticked on the last update, so the remembered state is stale.
 -- Returns status and newline-separated log lines.
 function M.tick(fresh)
@@ -2232,6 +4079,7 @@ function M.tick(fresh)
     previous, pending = nil, nil
     cancel.run, cancel.dodge = nil, nil
     charge.run = nil
+    chiyo0.reset(true)
     uiEvents = {}  -- the hook kept queueing alerts while the module was not ticked
     lastTick = nil
     resetTracking()
@@ -2247,22 +4095,49 @@ function M.tick(fresh)
     previous, pending = nil, nil
     cancel.run, cancel.dodge = nil, nil
     charge.run = nil
+    chiyo0.reset(true)
     resetTracking()
     return "nohero", table.concat(lines, "\n")
   end
   resolveAttackSlot()
   local s = snapshot(data)
   local before = previous
+
   if before ~= nil and before.entity ~= s.entity then
     before, pending = nil, nil
+    cancel.run, cancel.dodge = nil, nil
+    charge.run = nil
+    chiyo0.reset(true)
     resetTracking()
   end
-  if blockSlot ~= nil and s.curSlot == blockSlot and s.hero ~= nil and s.cur ~= nil and s.cur > 0 then
+
+  local chiyoProfile
+  -- Gate before any dispatch, including dodge cancel and quick charge.
+  if opt.chiyoSkill and s.hero == chiyo0.HERO then
+    chiyoProfile = chiyo0.resolveProfile(data)
+    if not chiyoProfile then
+      cancel.run, cancel.dodge, charge.run, pending = nil, nil, nil, nil
+      chiyo0.reset(false)
+      unhookUI()
+      resetTracking()
+      previous = s
+      return "ok", table.concat(lines, "\n")
+    end
+  else
+    chiyo0.profileWarned = false
+  end
+
+  if blockSlot ~= nil and s.curSlot == blockSlot
+    and s.hero ~= nil and s.cur ~= nil and s.cur > 0 then
     blockOf[s.hero] = s.cur
   end
+
   learnWindow(s)
+
   local warnings = nil
-  local follow = (verbose or autoOn) and not inKiboBattle(s, tick, now)
+  local inKibo = (verbose or autoOn or opt.chiyoSkill) and inKiboBattle(s, tick, now) or false
+  local follow = (verbose or autoOn) and not inKibo
+
   if follow then
     hookUI(s, tick, now)
     warnings = drainUI(s, tick, now)
@@ -2332,7 +4207,25 @@ function M.tick(fresh)
     if ok and type(tick) == "number" then pending = { id = replacement[1], index = replacement[2], tick = tick } end
   end
 
-  cancelAttack(handle, data, s, tick, now)
+  if chiyoProfile then
+    -- A3 or a manual skill supersedes a pending opener dodge.
+    if cancel.dodge and type(s.cur) == "number" and s.cur > 0
+      and s.cur ~= chiyo0.A1 and s.cur ~= chiyo0.A2
+      and not chiyo0.axis443Dodge(s.cur) then
+      cancel.dodge = nil
+    end
+    if s.cur == chiyo0.A1 or s.cur == chiyo0.A2 then
+      chiyo0.midDodge, chiyo0.midA3 = nil, nil
+    end
+    if chiyo0.midDodge or chiyo0.midA3 or inKibo then
+      cancel.run, cancel.dodge = nil, nil
+    else
+      cancelAttack(handle, data, s, tick, now)
+    end
+  else
+    cancelAttack(handle, data, s, tick, now)
+  end
+  chiyo0.tick(handle, data, s, before, tick, now, inKibo, chiyoProfile)
   chargeAttack(handle, data, s, tick, now)
 
   evade.wanted, evade.witch = nil, nil
@@ -2433,6 +4326,7 @@ function M.release()
   end
   unhookUI()
   -- Nothing ticks this module again: drop the game objects it follows and its global, so the VM can collect them.
+  chiyo0.reset(true)
   resetTracking()
   hostile, previous, pending = {}, nil, nil
   if rawget(_G, "CabbirdEasyRotation") == M then rawset(_G, "CabbirdEasyRotation", nil) end
