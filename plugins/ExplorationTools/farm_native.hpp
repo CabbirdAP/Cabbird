@@ -411,7 +411,7 @@ private:
     }
     void Pickup(Runtime& r,Object* map,const Vec3& position,const WorkerOptions& options,double now) {
         Require(std::isfinite(options.pickRange),"Pickup range is invalid");
-        const double range=std::clamp(static_cast<double>(options.pickRange),1.0,70.0),range2=range*range;
+        const double range=std::clamp(static_cast<double>(options.pickRange),1.0,200.0),range2=range*range;
         const auto start=stats_.pickSent;const auto budget=static_cast<std::uint64_t>(std::clamp(options.pickMaxSends,1,8));
         const auto room=[&]{return stats_.pickSent-start<budget;};
         for(auto it=pending_.begin();it!=pending_.end()&&room();){
