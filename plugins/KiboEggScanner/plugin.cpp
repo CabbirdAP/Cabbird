@@ -570,7 +570,11 @@ CabbirdStatusV1 CABBIRD_CALL load(const CabbirdHostApiV1* host, void** output) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        // Newer SDKs append optional UI controls. Only require the prefix read by render().
+        c->ui = sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID).get();
+        constexpr auto uiBytes = offsetof(CabbirdUiServiceV1, text_wrapped) + sizeof(CabbirdUiServiceV1::text_wrapped);
+        if (!c->ui || c->ui->struct_size < uiBytes)
+            return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         c->teleport = Query<CabbirdUnityPlayerTeleportServiceV1>(host, CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID);
@@ -578,7 +582,7 @@ CabbirdStatusV1 CABBIRD_CALL load(const CabbirdHostApiV1* host, void** output) n
         if (!c->runtime || c->runtime->struct_size < sizeof(*c->runtime) || !c->runtime->with_runtime_v2 ||
             !c->player || !c->player->snapshot || !c->teleport || !c->teleport->teleport || !c->windows ||
             !c->windows->state || !c->windows->begin || !c->windows->end || !c->windows->register_window ||
-            !c->windows->release_window || !c->ui || !c->ui->button_enabled || !c->ui->begin_table ||
+            !c->windows->release_window || !c->ui->button_enabled || !c->ui->begin_table ||
             !c->ui->table_next_column || !c->ui->table_next_row || !c->ui->end_table || !c->ui->text ||
             !c->ui->button || !c->ui->separator)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
@@ -628,7 +632,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
           StringView(Id),
           StringView("Kibo Egg Scanner"),
           StringView("mowuwuwu"),
-          StringView("1.5.0"),
+          StringView("1.5.1"),
           load,
           start,
           stop,
