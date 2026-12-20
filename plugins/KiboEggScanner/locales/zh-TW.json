@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "奇波蛋掃描",
+    "plugin.description": "掃描目前地圖的奇波蛋，特殊蛋優先，點擊傳送",
+    "refresh": "重新掃描",
+    "expired": "目標已變更或暫不可用，請重新選擇",
+    "refused": "傳送請求遭拒",
+    "queued": "已請求傳送，抵達後請核對蛋再手動拾取",
+    "verify": "正在核對目標位置",
+    "error": "地圖讀取失敗，正在重試",
+    "waiting": "請在大世界主畫面等待掃描",
+    "unknown": "未知",
+    "summary": "地圖 {0}　共 {1} 顆　現場 {2}　快取 {3}",
+    "partial": "部分來源或屬性無法讀取，結果可能不全",
+    "empty": "目前資料中沒有符合條件的蛋",
+    "name": "蛋名 / 編號",
+    "rarity": "稀有度",
+    "source": "位置來源",
+    "location": "距離 / 座標",
+    "action": "操作",
+    "teleport": "傳送",
+    "onsite": "現場實物",
+    "map": "地圖記錄",
+    "cache": "遠端快取"
+  }
+}

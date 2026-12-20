@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "locale": "en-US",
+  "messages": {
+    "plugin.description": "Browse active Kibo eggs on the current map and teleport to a chosen egg without picking it up.",
+    "refresh": "Rescan",
+    "expired": "Target changed or unavailable. Select again.",
+    "refused": "Teleport request declined",
+    "queued": "Teleport requested. Check the egg before picking it up.",
+    "verify": "Checking egg location...",
+    "error": "Map unavailable. Retrying.",
+    "waiting": "Return to the open world to scan",
+    "unknown": "Unknown",
+    "summary": "Map {0}   Eggs {1}   Live {2}   Cached {3}",
+    "partial": "Some sources are unavailable. Results may be incomplete.",
+    "empty": "No matching eggs in the available data",
+    "name": "Egg / ID",
+    "rarity": "Rarity",
+    "source": "Evidence",
+    "location": "Distance / XYZ",
+    "action": "Action",
+    "teleport": "Teleport",
+    "onsite": "Live",
+    "map": "Map record",
+    "cache": "Cached",
+    "window.title": "Kibo Egg Scanner"
+  }
+}

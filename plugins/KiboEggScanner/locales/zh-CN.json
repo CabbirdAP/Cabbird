@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "奇波蛋扫描",
+    "plugin.description": "扫描当前地图的奇波蛋，特殊蛋优先，点击传送",
+    "refresh": "重新扫描",
+    "expired": "目标已变化或暂不可用，请重新选择",
+    "refused": "传送请求未被接受",
+    "queued": "已请求传送，到达后请先核对蛋再手动拾取",
+    "verify": "正在核实目标位置",
+    "error": "地图读取失败，正在重试",
+    "waiting": "请在大世界主界面等待扫描",
+    "unknown": "未知",
+    "summary": "地图 {0}　共 {1} 枚　现场 {2}　缓存 {3}",
+    "partial": "部分来源或属性未能读取，结果可能不全",
+    "empty": "当前可用数据中没有符合条件的蛋",
+    "name": "蛋名 / 编号",
+    "rarity": "稀有度",
+    "source": "位置来源",
+    "location": "距离 / 坐标",
+    "action": "操作",
+    "teleport": "传送",
+    "onsite": "现场实物",
+    "map": "地图记录",
+    "cache": "远端缓存"
+  }
+}

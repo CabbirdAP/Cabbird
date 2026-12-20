@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 2,
+  "id": "custom.kibo-egg-scanner",
+  "name": "Kibo Egg Scanner",
+  "author": "mowuwuwu",
+  "license": "AGPL-3.0-only",
+  "version": "1.5.0",
+  "description": "Browse active Kibo eggs on the current map and teleport to a chosen egg without picking it up.",
+  "entry": "plugin.dll",
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "ap"
+  ],
+  "builds": [
+    "ap-*"
+  ],
+  "loadPhase": "game-ready",
+  "services": [
+    {
+      "id": "cabbird.core",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
+    },
+    {
+      "id": "cabbird.unity.player",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.player-teleport",
+      "minVersion": 1
+    }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "unity-il2cpp",
+    "unity-player-snapshot",
+    "unity-player-teleport"
+  ]
+}

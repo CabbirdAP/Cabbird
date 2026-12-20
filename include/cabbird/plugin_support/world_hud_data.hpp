@@ -164,6 +164,24 @@ inline Object* Unit(Runtime& r, const Scene& scene, std::int32_t id) {
 
 // A possible spawn or a quest reward does not prove that an egg is on screen.
 // Only return value data from a currently visible world unit.
+inline std::string_view TrimEgg(std::string_view value) {
+    const auto first = value.find_first_not_of(" \t\r\n");
+    return first == value.npos ? std::string_view{} :
+        value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+// These are game strings, not UI labels: only the prefix before the egg name counts.
+inline bool IsSpecialEgg(std::string_view name) {
+    name = TrimEgg(name);
+    constexpr std::string_view prefixes[]{
+        "\u72EC\u7279\u306A", "\u8F1D\u304F", "\u8B0E\u306E",
+        "\u5947\u7279", "\u7A00\u6709", "\u73CD\u7A00", "\u7F55\u89C1", "\u7F55\u898B",
+        "\u7279\u6B8A", "\u5065\u5EB7", "\u795E\u79D8", "\u661F\u5F69",
+        "\u95EA\u8000", "\u9583\u8000", "\u95EA\u5149", "\u9583\u5149",
+        "\u6052\u5149", "\u6046\u5149", "\u5F02\u8272", "\u7570\u8272"};
+    return std::any_of(std::begin(prefixes), std::end(prefixes), [&](auto prefix) { return name.starts_with(prefix); });
+}
+
 struct VisibleEgg { Point position; std::int32_t spawner{}; };
 inline std::optional<VisibleEgg> VisibleEggData(Runtime& r, Object* unit) {
     if (Get<bool>(r, unit, "IsDispose") || !Get<bool>(r, unit, "get_LogicActive") ||

@@ -345,6 +345,13 @@ cabbird_add_plugin(EggHud
 target_link_libraries(EggHud PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(EggHud PRIVATE /utf-8)
 
+cabbird_add_plugin(KiboEggScanner
+    SOURCES plugins/KiboEggScanner/plugin.cpp
+    MANIFEST plugins/KiboEggScanner/manifest.json
+    PACKAGE_NAME KiboEggScanner)
+target_link_libraries(KiboEggScanner PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(KiboEggScanner PRIVATE /utf-8)
+
 cabbird_add_plugin(KiboRelease
     SOURCES plugins/KiboRelease/plugin.cpp
             plugins/KiboRelease/release_assist.cpp

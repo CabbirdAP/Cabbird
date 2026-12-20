@@ -14,12 +14,6 @@ struct Style { std::string name; int quality{}; bool special{}; std::string icon
 struct EggTemplate { int quality{}, element{}, pet{}; std::string icon; };
 
 // Localized spawn labels in world_spawner, including the JP separator and notes.
-std::string_view TrimEgg(std::string_view value) {
-    const auto first = value.find_first_not_of(" \t\r\n");
-    return first == value.npos ? std::string_view{} :
-        value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
-}
-
 struct EggLabel {
     std::string_view suffix, shortName;
     bool element{};
@@ -49,18 +43,6 @@ EggLabel ParseEggLabel(std::string_view name) {
         }
     }
     return {};
-}
-
-// These are game strings, not UI labels: only the prefix before the egg name counts.
-bool IsSpecial(std::string_view name) {
-    name = TrimEgg(name);
-    constexpr std::string_view prefixes[]{
-        "\u72EC\u7279\u306A", "\u8F1D\u304F", "\u8B0E\u306E",
-        "\u5947\u7279", "\u7A00\u6709", "\u73CD\u7A00", "\u7F55\u89C1", "\u7F55\u898B",
-        "\u7279\u6B8A", "\u5065\u5EB7", "\u795E\u79D8", "\u661F\u5F69",
-        "\u95EA\u8000", "\u9583\u8000", "\u95EA\u5149", "\u9583\u5149",
-        "\u6052\u5149", "\u6046\u5149", "\u5F02\u8272", "\u7570\u8272"};
-    return std::any_of(std::begin(prefixes), std::end(prefixes), [&](auto prefix) { return name.starts_with(prefix); });
 }
 
 class EggHud final {
@@ -198,7 +180,7 @@ private:
                 auto* row = TableRow(r, "Azur.Gameplay.Table.TDWorldSpawnerTable", kSpawnerRow, spawnerId);
                 if (row && Get<std::int32_t>(r, row, "get_id") == spawnerId) {
                     next.name = Name(r, row);
-                    next.special = IsSpecial(next.name);
+                    next.special = IsSpecialEgg(next.name);
                     resourceId = Get<std::int32_t>(r, row, "get_resourceId");
                 }
             }
