@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "id": "local.chiyo-team-auto",
+  "id": "qingsiweisan.chiyo-team-auto",
   "name": "Adaptive Team Rotation",
   "description": "Auto-detects party roster and constellations, adapting opener, break-finisher, and loop rotation to dungeon difficulty.",
   "author": "qingsiweisan",

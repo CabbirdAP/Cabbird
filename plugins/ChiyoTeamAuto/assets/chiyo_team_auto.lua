@@ -317,81 +317,34 @@ local function validate(r)
   return r
 end
 
-local paths={root="Cabbird/"}
-function paths.open(name)
-  if not io or not io.open then return nil,"io.open unavailable" end
-  if paths.pluginDir then
-    local ok,f=pcall(io.open,paths.pluginDir..name,"rb")
-    if ok and f then return f end
-    -- Do not mix optional files from another installation into a valid package.
-    if paths.authoritative then return nil,"missing or unreadable file" end
-  end
-  if not paths.roots then
-    paths.roots={"Cabbird/",""}
-    -- The game can have a different working directory from the launcher.
-    pcall(function()
-      local modules=CS.System.Diagnostics.Process.GetCurrentProcess().Modules
-      for i=0,modules.Count-1 do
-        local m=modules[i]
-        if tostring(m.ModuleName):lower()=="cabbird.core.dll" then
-          local dir=tostring(m.FileName):gsub("\\","/"):match("^(.*/)")
-          if dir then table.insert(paths.roots,1,dir) end
-          break
-        end
+local paths={preloaded={}}
+function paths.readText(name,limit)
+  local text=paths.preloaded[name]
+  if not text then
+    local full=(paths.pluginDir or "Cabbird/plugins/ChiyoTeamAuto/")..name
+    local ok,value=pcall(function()
+      local system=CS.System
+      if system.IO.File.Exists(full) then
+        return system.IO.File.ReadAllText(full,system.Text.Encoding.UTF8)
       end
     end)
-  end
-  for _,root in ipairs(paths.roots) do
-    local ok,f=pcall(function() return io.open(root.."plugins/ChiyoTeamAuto/"..name,"rb") end)
-    if ok and f then
-      paths.root,paths.roots,paths.probed=root,{root},true
-      return f
+    if ok then text=value end
+    if not text and io and io.open then
+      local opened,file=pcall(io.open,full,"rb")
+      if opened and file then
+        local read,raw=pcall(function() return file:read(limit+1) end)
+        pcall(function() file:close() end)
+        if not read or not raw then error("empty or unreadable file",0) end
+        text=raw
+      end
     end
   end
-  if not paths.probed then
-    paths.probed=true
-    -- Some launchers leave the game in an unrelated working directory.
-    -- Accept only a single installed package and pin it for every subsequent read.
-    local ok=pcall(function()
-      for _,root in ipairs(paths.roots) do
-        local manifest=io.open(root.."plugins/ChiyoTeamAuto/manifest.json","rb")
-        if manifest then manifest:close() paths.roots={root} paths.root=root return end
-      end
-      local profile=(os and os.getenv and os.getenv("USERPROFILE")) or CS.System.Environment.GetEnvironmentVariable("USERPROFILE")
-      local dirs=CS.System.IO.Directory.GetDirectories(profile.."/Downloads","Cabbird*-runtime")
-      local unique
-      for i=0,dirs.Length-1 do
-        local root=dirs[i].."/Cabbird/"
-        local probe=io.open(root.."plugins/ChiyoTeamAuto/manifest.json","rb")
-        if probe then
-          probe:close()
-          if unique then return end
-          unique=root
-        end
-      end
-      if unique then paths.roots={unique} paths.root=unique end
-    end)
-    if ok then return paths.open(name) end
-  end
-  return nil,"missing or unreadable file"
-end
-function paths.diagnostics()
-  local f=paths.open("diagnostics.json")
-  if not f then return false end
-  local ok,raw=pcall(function() return f:read(4097) end)
-  pcall(function() f:close() end)
-  if not ok or type(raw)~="string" or #raw>4096 then return false end
-  local valid,v=pcall(decode,raw)
-  return valid and type(v)=="table" and v.dumpTables==true
+  if text and #text>limit then error("file over size limit",0) end
+  return text
 end
 local function readPlan()
-  if not io or not io.open then error("io.open unavailable",0) end
-  local file,why=paths.open("rotation_plan.json")
-  if not file then return nil,why end
-  local ok,text=pcall(function() return file:read(65537) end)
-  pcall(function() file:close() end)
-  if not ok or not text then error("empty or unreadable file",0) end
-  if #text>65536 then error("file over 64 KiB",0) end
+  local text=paths.readText("rotation_plan.json",65536)
+  if not text then return nil end
   text=text:gsub("^\239\187\191","")
   if utf8 and not utf8.len(text) then error("invalid UTF-8",0) end
   return validate(decode(text))
@@ -526,13 +479,8 @@ do
     return p
   end
   local function read(file,manifest)
-    if not io or not io.open then return nil,"missing (io.open unavailable)" end
-    local f=paths.open(file)
-    if not f then return nil,"missing (not found or unreadable)" end
-    local ok,text=pcall(function() return f:read(65537) end)
-    pcall(function() f:close() end)
-    check(ok and type(text)=="string","empty or unreadable")
-    check(#text<=65536,"over 64 KiB")
+    local text=paths.readText(file,65536)
+    if not text then return nil end
     text=text:gsub("^\239\187\191","")
     check(not utf8 or utf8.len(text),"invalid UTF-8")
     local doc=decode(text)
@@ -571,7 +519,7 @@ do
     if ok and object(m) and m.schema==1 and getmetatable(m.plans)==arrayTag then
       local seen={}
       for _,file in ipairs(m.plans) do
-        if type(file)=="string" and file:match("^[%w_%-][%w_%.%- ]*%.json$") and file~="manifest.json" then
+        if type(file)=="string" and file:match("^[%w_%-][%w_%.%- ]*%.json$") and not file:find("..",1,true) and file~="manifest.json" then
           if not seen[file] then
             seen[file]=true
             local valid,p=pcall(readPlanAsset,file)
@@ -700,38 +648,30 @@ local coop={}
 function coop.snapshot(heroes,active)
   local own={}
   local complete=type(heroes)=="table"
-  local identities=complete
   local found=false
   if complete then
     for _,h in pairs(heroes) do
       local e=field(h,"entity")
       local d=field(e,"data") or field(h,"data")
       local id=number(field(d,"entityId"))
-      if d then own[d]=true else identities=false end
-      if e then own[e]=true end
-      own[h]=true
       if id and id>0 then own[id]=true else complete=false end
       if d==active or (id and id>0 and id==number(field(active,"entityId"))) then found=true end
     end
   end
-  coop.own,coop.complete,coop.identities=own,complete and found,identities and found
+  coop.own,coop.complete=own,complete and found
 end
 
 function coop.observe(h,e,active)
   local d=field(e,"data")
-  if not d or d==active then return end
   local me,other=number(field(active,"playerId")),number(field(d,"playerId"))
   if me and me>0 and other and other>0 then
     if me==other then return end
   else
     local id=number(field(d,"entityId"))
-    if not coop.own or coop.own[h] or coop.own[e] or coop.own[d] or coop.own[id] then return end
-    -- Recheck a roster miss during a swap before latching for the whole dungeon.
-    coop.snapshot(optional(function() return _G.L_PlayerManager:getAllHeroCsEntity() end),active)
-    if coop.own[h] or coop.own[e] or coop.own[d] or coop.own[id] then return end
-    if not (coop.complete and id and id>0) then
-      -- Only use reference membership when stable Lua table identities are available.
-      if not coop.identities or type(d)~="table" then return end
+    if id and id>0 then
+      if coop.complete and coop.own and coop.own[id] then return end
+      coop.snapshot(optional(function() return _G.L_PlayerManager:getAllHeroCsEntity() end),active)
+      if coop.complete and coop.own[id] then return end
     end
   end
   coop.locked=true
@@ -1038,114 +978,9 @@ local function telemetry()
     sample(field(field(bossData,"aliveProperty"),"hp")),sample(atk))
 end
 
-local dumped=false
-local function json(v)
-  if type(v)=="table" then
-    local out={}
-    for k,x in pairs(v) do out[#out+1]=json(tostring(k))..":"..json(x) end
-    return "{"..table.concat(out,",").."}"
-  end
-  if type(v)=="boolean" then return tostring(v) end
-  if type(v)=="number" then return v>-math.huge and v<math.huge and tostring(v) or "null" end
-  return '"'..tostring(v):gsub('[%z\1-\31\\"]',function(c) return string.format("\\u%04x",c:byte()) end)..'"'
-end
-local function copyFields(out,obj,keys)
-  if not obj then return end
-  for k in keys:gmatch("%S+") do
-    local v=field(obj,k)
-    if type(v)=="number" or type(v)=="string" or type(v)=="boolean" then out[k]=v end
-  end
-end
-local function dumpTables()
-  local report={skills={},buffs={},boss={entityId=targetId}}
-  local bossKeys="configId hp maxHp maxWeaknessPoint weaknessPoint breakDuration damageTakenMultiplier"
-  copyFields(report.boss,bossData,bossKeys)
-  copyFields(report.boss,field(bossData,"aliveProperty"),bossKeys)
-  local api=field(BigWorld,"SkillConfigManager")
-  local tpl=field(_G,"L_GameTpl")
-  local skillTpl=optional(function() return tpl:getSkillTpl() end)
-  local buffTpl=optional(function() return tpl:getBuffTpl() end)
-  local keys="name skillName coolDown coolTime cd spCost costSp spGain gainSp weaknessPoint weaknessDamage breakValue multiplier damageRatio"
-  local function skill(id)
-    if report.skills[id] then return end
-    local row=optional(function() return api.GetById(id) end)
-    local valid=row and field(row,"isValidConfig")~=false
-    local entry={available=not not valid}
-    local t=optional(function() return skillTpl:getTplById(id) end)
-    if t then entry.available=true copyFields(entry,t,keys) end
-    if valid then copyFields(entry,row,keys) end
-    report.skills[id]=entry
-    return entry
-  end
-  local team=liveHeroes()
-  for _,hero in ipairs({104001,112001,108002}) do
-    local d=team[hero]
-    for _,slot in ipairs({"Skill1","Skill2","UltraSkill","Attack","Q"}) do
-      local sk=optional(function()
-        return d.skillProperty:GetSkillBySlot(slot=="Q" and 5 or number(BigWorld.ESkillSlotType[slot]))
-      end)
-      local id=field(sk,"id")
-      if type(id)=="number" and id>0 then
-        local entry=skill(id) or report.skills[id]
-        entry.slot=slot
-        entry.live={}
-        copyFields(entry.live,sk,keys)
-        copyFields(entry.live,field(sk,"coolDown"),"coolTime maxCoolTime chargeMaxCount")
-      end
-    end
-    for _,suffix in ipairs({1,2,3,4,5,10,12,13,14,15,16,21}) do skill(hero*100+suffix) end
-  end
-  skill(11200141)
-  skill(1040010113)
-  local read=optional(function()
-    local mm=CS.Azur.Core.MMap
-    return xlua.get_generic_method(mm.ConfigObject,"TryReadAs")(mm.ConfigTBuffElementParams)
-  end)
-  for _,id in ipairs({108002108,108002111,108002157,112001287,500260014,104001132,104001298,104001569,17002000,17002200}) do
-    local raw=optional(function() return api.GetElement(id) end)
-    local row=optional(function() if raw and raw.isValid~=false then return read(raw) end end)
-    local t=optional(function() return buffTpl:getTplById(id) end)
-    local entry={available=not not (row or t)}
-    for _,obj in pairs({t,row}) do
-      copyFields(entry,obj,"name elementName describe duration time maxCount frequency combineNumber value")
-      local params=optional(function()
-        local it=obj.baseIntParams:GetEnumerator()
-        local values={}
-        for i=1,32 do
-          if not it:MoveNext() then break end
-          if type(it.Current)=="number" then values[i]=it.Current end
-        end
-        return values
-      end)
-      if params then entry.baseIntParams=params end
-    end
-    report.buffs[id]=entry
-  end
-  local path=paths.root.."logs/chiyo_game_tables.json"
-  local payload=json(report)
-  local file=optional(function() return io.open(path,"wb") end)
-  if file then
-    local written=optional(function() return file:write(payload) end)
-    local closed=optional(function() return file:close() end)
-    if written and closed then logs[#logs+1]="ITableDump: saved chiyo_game_tables.json" return end
-  end
-  logs[#logs+1]="ITableDump: boss="..json(report.boss)
-  for _,group in ipairs({"skills","buffs"}) do
-    for id,row in pairs(report[group]) do
-      if row.available or row.live or group=="buffs" then
-        logs[#logs+1]="ITableDump: "..group.." id="..id.." data="..json(row)
-      end
-    end
-  end
-end
-
 local function transition(n,reason)
   if n==1 then pinned=pinned or targetId end
   if n==0 or n=="D" then pinned=nil end
-  if paths.enabled and state.phase==0 and n==1 and not dumped then
-    dumped=true
-    if not pcall(dumpTables) then logs[#logs+1]="ITableDump: unavailable" end
-  end
   local meta=cfg.verbose and optional(telemetry)
   log(reason.." -> "..n.." wp="..tostring(wp or "?").." broken="..tostring(broken).." target="..tostring(targetId)..(meta or ""))
   state={phase=n,start=n==1 and now or state.start,entered=now,index=1,readyAt=now}
@@ -2223,7 +2058,7 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
     end
     if cur<=0 then s.idleSince=s.idleSince or now else s.idleSince=nil end
     if s.lastCur~=cur then s.bridge=nil s.lastCur=cur end
-    if not cfg.autoBurstAttack or dist>cfg.triggerRange or not empty then return end
+    if dist>cfg.triggerRange or not empty then return end
     if option("chiyoBurstQ") and burstPet(s,d,cur,empty) then return end
     local function refill(idle)
       if now<(s.skillAt or 0) then return end
@@ -2314,7 +2149,7 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
   end
   s.action=a
   if a=="" then return transition(n+1,"complete") end
-  if a=="Z" and ((hero==108002 and not option("luluChargeZ")) or
+  if a=="Z" and ((hero==108002 and rotation.options.luluChargeZ==false) or
       (hero==104001 and (not fire or fire>=6) and not s.pending)) then return advance("omit") end
   local req=s.pending
   if req and req.maid then
@@ -2473,806 +2308,21 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
   end
 end
 
--- Read-only snapshot. Yield between batches and discard reflection caches on completion.
-local dumpJob
-local function dumpUniversalFormulaTables()
-  local function try(fn,...)
-    local ok,result=pcall(fn,...)
-    if ok then return result end
-    return nil
-  end
-  local function getv(o,k) return try(function() return o[k] end) end
-  local function call(o,k,...) return try(getv(o,k),o,...) end
-  local function str(v) return try(tostring,v) or "?" end
-  local function count(t) local n=0 for _ in pairs(t) do n=n+1 end return n end
-  local arrTag,none={},{}
-  local function array() return setmetatable({},arrTag) end
-  local function quote(s)
-    if utf8 and not utf8.len(s) then s=s:gsub("[\128-\255]","?") end
-    return '"'..s:gsub('[%z\1-\31\\"]',function(c) return string.format("\\u%04x",c:byte()) end)..'"'
-  end
-  local function encode(v)
-    if v==none or v==nil then return "null" end
-    local t=type(v)
-    if t=="boolean" then return tostring(v) end
-    if t=="number" then return v>-math.huge and v<math.huge and tostring(v) or "null" end
-    if t~="table" then return quote(str(v)) end
-    local out={}
-    if getmetatable(v)==arrTag then
-      for i,x in ipairs(v) do out[i]=encode(x) end
-      return "["..table.concat(out,",").."]"
-    end
-    for k,x in pairs(v) do out[#out+1]=quote(str(k))..":"..encode(x) end
-    return "{"..table.concat(out,",").."}"
-  end
-  local function walk(seq,visit,limit)
-    if not seq then return end
-    try(function()
-      if type(seq)=="table" and not seq.GetEnumerator then
-        local n=0
-        for k,v in pairs(seq) do
-          n=n+1
-          if n>(limit or 64) then break end
-          if try(visit,v,k)==false then break end
-        end
-      else
-        local e=seq:GetEnumerator()
-        for i=1,limit or 64 do
-          if not e:MoveNext() or try(visit,e.Current,i)==false then break end
-        end
-      end
-    end)
-  end
-  local flags=try(function() return CS.System.Enum.ToObject(typeof(CS.System.Reflection.BindingFlags),20) end)
-  local cache,seen={},{}
-  local function members(typ)
-    local name=getv(typ,"FullName") or getv(typ,"Name")
-    if not name then return {} end
-    if cache[name] then return cache[name] end
-    local list={}
-    for _,kind in ipairs({"GetProperties","GetFields"}) do
-      local seq=flags and call(typ,kind,flags) or call(typ,kind)
-      walk(seq,function(m)
-        if #list>=64 then return false end
-        local key=getv(m,"Name")
-        local prop=kind=="GetProperties"
-        local getter=prop and call(m,"GetGetMethod")
-        if not key or getv(getter or m,"IsStatic") or getv(m,"CanRead")==false then return end
-        if prop and (getv(call(m,"GetIndexParameters"),"Length") or 0)>0 then return end
-        list[#list+1]={key=key,m=m,prop=prop}
-      end)
-    end
-    cache[name]=list
-    return list
-  end
-  local schemas={}
-  local budget=500000
-  local function inspect(v,depth,primitive)
-    local t=type(v)
-    if t=="number" or t=="string" or t=="boolean" then return v end
-    if t~="table" and t~="userdata" then return nil end
-    if seen[v] or budget<=0 then return nil end
-    local typ=call(v,"GetType")
-    local name=getv(typ,"FullName") or getv(typ,"Name")
-    if t=="userdata" or typ then
-      local n=try(chiyo0.fpNumber,v)
-      if n~=nil then return n end
-      if getv(typ,"IsEnum") then return str(v) end
-    end
-    if primitive and depth>0 then return nil end
-    if depth>=3 then return name and ("<"..name..">") or nil end
-    budget=budget-1
-    seen[v]=true
-    local out={}
-    if getv(v,"GetEnumerator") then
-      out=array()
-      walk(v,function(x) local value=inspect(x,depth+1) if value==nil then value=none end out[#out+1]=value end)
-    elseif t=="table" and not typ then
-      local n,dense=0,true
-      walk(v,function(x,k)
-        if type(k)~="string" and type(k)~="number" then return end
-        local val=inspect(x,depth+1)
-        if val~=nil then
-          n=n+1
-          if type(k)~="number" or k%1~=0 or k<1 then dense=false end
-          out[k]=val
-        end
-      end)
-      if dense and n>0 and #out==n then setmetatable(out,arrTag) end
-    else
-      out._type=name
-      for _,desc in ipairs(members(typ)) do
-        local mt=getv(desc.m,desc.prop and "PropertyType" or "FieldType")
-        local tn=getv(mt,"Name") or ""
-        if name then
-          schemas[name]=schemas[name] or {}
-          schemas[name][desc.key]=getv(mt,"FullName") or tn
-        end
-        -- Do not dereference arbitrary managed pointers or navigate game object graphs.
-        local scalar=not mt or getv(mt,"IsPrimitive") or getv(mt,"IsEnum") or tn=="String"
-          or tn:find("Fixed") or tn:find("^FP") or tn=="Fix64" or tn=="MyFloat" or desc.key=="coolTime"
-        local nested=not primitive and depth<2 and (tn:find("^ConfigArray") or
-          tn=="ConfigFormulaParams" or tn:find("^List") or getv(mt,"IsArray"))
-        if scalar or nested then
-          local x=getv(v,desc.key)
-          if x==nil and scalar then
-            if desc.prop then x=call(desc.m,"GetValue",v,nil)
-            else x=call(desc.m,"GetValue",v) end
-          end
-          local value=try(inspect,x,depth+1,primitive)
-          if value~=nil then out[desc.key]=value end
-        end
-      end
-    end
-    seen[v]=nil
-    return out
-  end
-  local function snap(v,primitive) return try(inspect,v,0,primitive) end
-  local function matches(s,words)
-    if type(s)~="string" then return false end
-    for w in words:gmatch("%w+") do if s:lower():find(w,1,true) then return true end end
-    return false
-  end
-  local meta={schemas=schemas,templates=array(),types=array(),liveIds=array()}
-  local data={meta=meta,liveHeroes={},skills={},buffs={},heroes={},skillLevels={},heroTables={}}
-  local tpl=getv(_G,"L_GameTpl")
-  local function template(k) return call(tpl,k) end
-  local function row(tab,id)
-    return call(tab,"getTplById",id) or getv(getv(tab,"data"),id)
-  end
-  local methods={}
-  for _,obj in pairs({tpl,getv(try(getmetatable,tpl),"__index")}) do
-    if type(obj)=="table" then
-      for k in next,obj do
-        if matches(k,"skill buff hero pet kibo star rank break talent element attr weapon tune over constel") and not methods[k] then
-          methods[k]=true
-          if #meta.templates<64 then meta.templates[#meta.templates+1]=k end
-        end
-      end
-    end
-  end
-  local mm=try(function() return CS.Azur.Core.MMap end)
-  local types={"ConfigTBuffElementParams"}
-  local assembly=try(function() return typeof(mm.ConfigObject).Assembly end)
-  walk(call(assembly,"GetTypes"),function(typ)
-    local name=getv(typ,"Name")
-    if getv(typ,"Namespace")=="Azur.Core.MMap" and matches(name,"skill buff element damage attr hero pet") then
-      if #meta.types<64 then meta.types[#meta.types+1]=name end
-      if name:match("^ConfigT.*ElementParams$") and name~=types[1] and #types<64 then types[#types+1]=name end
-    end
-  end,65536)
-  local current=optional(function() return BigWorld.EntityManager.ControllingHeroEntity.entity.data end)
-  meta.activeHero=getv(current,"configId")
-  local ids={10101001,10101002,10101003,10101004,10101005,10101010,10101012,10101013,1010100113,10101026,10101027,10101042,10101049,
-    19900101,19900110,19900112,19900113,19900122,19900801,19900802,19900810,19900812,19900813,19900822,19900842,
-    50020601,50020603,50039901,50039902,508022,508051,50018502,50018503,50018504,
-    10400110,10400112,10400113,1040010113,11200110,11200112,11200113,11200141,10800210,10800212,10800213}
-  local slots={}
-  for i=0,8 do slots[str(i)]=i end
-  for _,k in ipairs({"Attack","Skill1","Skill2","UltraSkill","EvadeBack","EvadeAttack","Jump","Block"}) do
-    slots[k]=try(number,getv(BigWorld.ESkillSlotType,k))
-  end
-  walk(try(function() return CS.System.Enum.GetNames(typeof(BigWorld.ESkillSlotType)) end),function(k)
-    slots[k]=try(number,getv(BigWorld.ESkillSlotType,k))
-  end)
-  local live=try(liveHeroes) or {}
-  if meta.activeHero then live[meta.activeHero]=current end
-  for id,d in pairs(live) do
-    meta.liveIds[#meta.liveIds+1]=id
-    local h={configId=id,aliveProperty=snap(getv(d,"aliveProperty"),true),existElements=array(),skills={}}
-    h.propertyComponent=snap(getv(d,"propertyComponent"),true)
-    data.liveHeroes[id]=h
-    walk(getv(getv(d,"elementProperty"),"existElements"),function(el)
-      local e=snap(el,true) or {}
-      for _,k in ipairs({"elementConfigId","numberLayers","duration","totalTime","remainingTime"}) do
-        e[k]=snap(getv(el,k)) or e[k]
-      end
-      h.existElements[#h.existElements+1]=e
-    end)
-    for k,i in pairs(slots) do
-      local sk=call(getv(d,"skillProperty"),"GetSkillBySlot",i)
-      local sid=getv(sk,"id")
-      if type(sid)=="number" and sid>0 then
-        ids[#ids+1]=sid
-        h.skills[k]={id=sid,fields=snap(sk,true),coolDown=snap(getv(sk,"coolDown"),true)}
-      end
-    end
-  end
-  local api=getv(BigWorld,"SkillConfigManager")
-  local skillTpl,buffTpl=template("getSkillTpl"),template("getBuffTpl")
-  local skillCount,buffCount=0,0
-  local store=getv(_G,"L_HeroStore")
-  local heroTpl=template("getHeroTpl")
-  local function rows(t)
-    return getv(t,"data") or getv(t,"_data") or call(t,"getData")
-  end
-  local function keys(t)
-    local out=array()
-    for _,o in pairs({t,getv(try(getmetatable,t),"__index")}) do
-      if type(o)=="table" then for k in next,o do
-        if type(k)=="string" and #out<160 then out[#out+1]=k end
-      end end
-    end
-    return out
-  end
-  data.owned={}
-  meta.tables={}
-  meta.storeKeys=keys(store)
-  meta.attributes=keys(_G.L_AttributeManager)
-  meta.manager=keys(_G.L_HeroManager)
-  local function pause()
-    if getv(mm,"ConfigUObjectTable") then coroutine.yield() end
-  end
-  local function addHero(t,id)
-    id=tonumber(getv(t,"id") or id)
-    if not id or id<100000 or id>=200000 or not t then return end
-    local h={}
-    for k in ("englishName mainElementld mainElementId subElement skillSystem passiveSkillList attackSkill gradeTemplate propertyId rarity"):gmatch("%S+") do h[k]=snap(getv(t,k)) end
-    h.id=id
-    h.name=call(heroTpl,"getName",t) or call(_G.L_WordsManager,"getText",getv(t,"name"))
-    if type(h.name)~="string" then h.name=snap(getv(t,"name")) end
-    data.heroes[id]={tpl=h}
-  end
-  walk(rows(heroTpl),addHero,4096)
-  walk(call(store,"getAllHero"),function(h)
-    local id=getv(h,"configId")
-    if not id then return end
-    if not data.heroes[id] then addHero(row(heroTpl,id),id) end
-    data.owned[id]=snap(h)
-    if data.heroes[id] then data.heroes[id].store=data.owned[id] end
-  end,256)
-  local roster={}
-  for id in pairs(data.owned) do roster[#roster+1]=id end
-  for id in pairs(data.liveHeroes) do if not data.owned[id] then roster[#roster+1]=id end end
-  table.sort(roster)
-
-  data.formations=array()
-  local fm,fs=_G.L_FormationManager,_G.L_FormationStore
-  meta.formationManager=keys(fm)
-  meta.formationStore=keys(fs)
-  local typesToRead={}
-  for i=1,12 do typesToRead[i]=true end
-  local function addType(id)
-    if type(id)=="number" and id>=0 and id<=256 and id%1==0 then typesToRead[id]=true end
-  end
-  addType(call(fm,"getCurFormationType"))
-  walk(getv(_G.L_FormationConst,"FormationType"),addType)
-  local function preset(ft,idx)
-    local pos=call(fm,"getAllPosData",ft,idx) or call(fs,"getAllPosData",ft,idx)
-    local direct=call(fm,"getFormationPosData",ft,idx) or call(fs,"getFormationPosData",ft,idx)
-    local slots=array()
-    local used=false
-    for i=1,4 do
-      local entry=getv(pos,i)
-      local guid=getv(entry,"hero_guid") or getv(direct,i)
-      local slot={slot=i-1}
-      if guid and str(guid)~="0" then
-        local hero=call(store,"getHero",guid)
-        slot.guid=str(guid)
-        slot.heroId=getv(hero,"configId") or call(store,"getHeroConfigId",guid)
-        used=true
-        local pg=call(fm,"getFormationPosPetGuid",ft,idx,i)
-        if not pg or str(pg)=="0" then pg=call(fs,"getFormationPosPetGuid",ft,idx,i) end
-        if not pg or str(pg)=="0" then pg=getv(entry,"pet_guid") end
-        if pg and str(pg)~="0" then
-          local pet=call(_G.L_PetStore,"getPetItem",pg) or call(_G.L_PetStore,"getPet",pg)
-          slot.pet={guid=str(pg),configId=getv(pet,"petId") or getv(pet,"id"),lv=getv(pet,"lv")}
-        end
-      end
-      if i<4 or slot.guid then slots[i]=slot end
-    end
-    if used then
-      local name=call(fm,"getFormationName",ft,idx) or call(fs,"getFormationName",ft,idx)
-        or call(fm,"getTeamName",ft,idx)
-      data.formations[#data.formations+1]={formationType=ft,index=idx,name=type(name)=="string" and name or nil,slots=slots}
-    end
-  end
-  for ft in pairs(typesToRead) do
-    for idx=1,10 do try(preset,ft,idx) end
-    pause()
-  end
-
-  meta.matchedTplGetters=array()
-  data.recommendedTeams={}
-  data.abyssBuffs={}
-  local discovered={}
-  for _,obj in pairs({tpl,getv(try(getmetatable,tpl),"__index")}) do
-    if type(obj)=="table" then for k in next,obj do
-      if type(k)=="string" and k:match("^get") and matches(k,"recommend team formation strategy guide combo synergy abyss") and not discovered[k] then
-        discovered[k]=true
-        meta.matchedTplGetters[#meta.matchedTplGetters+1]=k
-      end
-    end end
-  end
-  table.sort(meta.matchedTplGetters)
-  local function readTemplate(k)
-    local t=template(k)
-    if t then
-      local group=matches(k,"abyss") and data.abyssBuffs or data.recommendedTeams
-      local out={}
-      group[k]=out
-      local raw=rows(t) or call(t,"getAllData")
-      if type(raw)=="table" then
-        -- Some table proxies expose sparse IDs only through __pairs.
-        local n=0
-        for id,v in pairs(raw) do
-          out[str(id)]=snap(v)
-          n=n+1
-          if n%32==0 then pause() end
-          if n>=300 then break end
-        end
-      else
-        for id=1,300 do
-          local v=row(t,id)
-          if v then out[id]=snap(v) end
-          if id%40==0 then pause() end
-        end
-      end
-      pause()
-    end
-  end
-
-  meta.unavailableTemplates=array()
-  for _,k in ipairs(meta.matchedTplGetters) do
-    if not pcall(readTemplate,k) then meta.unavailableTemplates[#meta.unavailableTemplates+1]=k end
-  end
-  meta.globals=array()
-  meta.methods=array()
-  meta.stores={}
-  for k,v in pairs(_G) do
-    if matches(k,"store manager attr weapon equip soul access suit set buff skill hero property formula battle") then
-      meta.globals[#meta.globals+1]=k
-      if matches(k,"soul access hero property attr equip rune petstore") then meta.stores[k]=keys(v) end
-    end
-  end
-  for _,obj in pairs({tpl,getv(try(getmetatable,tpl),"__index")}) do
-    if type(obj)=="table" then for k in next,obj do
-      if matches(k,"attr prop weapon soul access suit set over tune reson react elem formula damage abyss monster enemy skill buff grade rank talent battle") then
-        meta.methods[#meta.methods+1]=k
-      end
-    end end
-  end
-  local levelTpl=template("getSkillLevelTpl")
-  for k in pairs(methods) do
-    if k:match("^get%w+Tpl$") and (matches(k,"skill") or k:match("^getHero") or k=="getTalentRankTpl") then
-      local t=template(k)
-      local info={keys=keys(t),kind=type(t),rawKeys=array(),methods=array()}
-      if type(t)=="table" then
-        for key in next,t do
-          if #info.rawKeys>=48 then break end
-          info.rawKeys[#info.rawKeys+1]=str(key)
-        end
-      end
-      for method in ("getData getTplById getTplBySkillId getSkillLevelInfo getTplBySkillIdAndLevel getSkillLevel getLevel getSkillId getSkillDescribe getTplListBySkillId getAllData getTplByLevel getTplByGroupId getTplBySkillIdAndLv getTplByIdAndLevel getTplBySkillIdAndLvId getTplBySkillIdAndLevelId getSkillLevelTpl getTplBySkillIdAndSkillLevel getSkillLevelData getSkillLevelDescribe getSkillLevelById getSkillLevelBySkillId getSkillLevelConfig getSkillData getSkillInfo getSkillDesc getSkillDescribeParam getSkillParam getTplByHeroId getTplByGrade getTplByRank getTplBySkillLevel getTplByHeroIdAndLevel getSkillLevelList getSkillLevelByLevel getTplByIdAndLv"):gmatch("%S+") do
-        if type(getv(t,method))=="function" then info.methods[#info.methods+1]=method end
-      end
-      if matches(k,"skill") then
-        info.probes={}
-        for _,key in ipairs({10300212,1030021201,103002121,10300212001,103002,1}) do
-          info.probes[key]=snap(call(t,"getTplById",key,1) or getv(rows(t),key))
-        end
-      end
-      meta.tables[k]=info
-      walk(rows(t),function(v,key) info.sample={key=str(key),value=snap(v)} end,1)
-      if not info.sample and type(getv(t,"getTplById"))=="function" then
-        for _,id in ipairs({10300212,103002,1,1001,101,4001,401,90}) do
-          local value=snap(row(t,id))
-          if value then info.sample={key=id,value=value} break end
-        end
-      end
-      pause()
-    end
-  end
-  local generic=try(function() return xlua.get_generic_method(mm.ConfigObject,"TryReadAs") end)
-  local function timeline(cfg)
-    local out=array()
-    walk(cfg.skillPlayers,function(p)
-      local x={behaviors=array(),hitCount=0,elementIds=array(),frames=snap(p.frameCountDict)}
-      local counts={}
-      for _,r in ipairs(x.frames or {}) do
-        if r.key then counts[r.key]=r.frameCount end
-      end
-      x.frames=counts x.totalFrames=counts[0]
-      out[#out+1]=x
-      walk(p.skillTrackDatas,function(tid)
-        local track=generic(mm.ConfigBehaviorlineTrackControlData)(mm.ConfigUObjectTable.GetConfigObject(tid))
-        walk(track.behaviorlineControl,function(line)
-          walk(line.behaviorList,function(bid)
-            local raw=mm.ConfigUObjectTable.GetConfigObject(bid)
-            local kind=str(raw.runtimeType):match("([%w_]+):") or str(raw.runtimeType)
-            local hit=matches(kind,"injecttotarget injecttoown createbullet independentskill")
-            if not hit and kind~="ConfigEventBridgeBehaviorData" then return end
-            local b=generic(mm[kind])(raw)
-            local f=b.startFrame
-            if hit then
-              x.hitCount=x.hitCount+1
-              x.lastHitFrame=math.max(x.lastHitFrame or 0,f+b.frameCount)
-              local first=#x.elementIds+1
-              local event={kind=kind,startFrame=f,endFrame=f+b.frameCount,elementIds=array(),bulletId=snap(getv(b,"bulletId")),skillId=snap(getv(b,"skillId"))}
-              x.behaviors[#x.behaviors+1]=event
-              event.shootTemplateIds=snap(getv(b,"shootTemplateIds"))
-              event.independentSkillGroup=snap(getv(b,"independentSkillGroup"))
-              local eid=getv(b,"elementId") or getv(b,"elementConfigId")
-              if eid then x.elementIds[#x.elementIds+1]=eid end
-              for _,key in ipairs({"elementBaseDatas","toOwnElementBaseDatas","elementIdDatas","toOwnElementDatas"}) do
-                walk(getv(b,key),function(ref)
-                  local obj=mm.ConfigUObjectTable.GetConfigObject(ref)
-                  local rt=str(obj.runtimeType):match("([%w_]+):") or str(obj.runtimeType)
-                  if not rt:match("^Config%w*Element%w*") then return end
-                  local item=generic(mm[rt])(obj)
-                  local id=getv(item,"elementId") or getv(item,"elementConfigId") or getv(item,"id")
-                  if type(id)=="number" and id>0 then x.elementIds[#x.elementIds+1]=id end
-                  meta.elementExamples=meta.elementExamples or {}
-                  if not meta.elementExamples[rt] then meta.elementExamples[rt]=snap(item,true) end
-                end)
-              end
-              for i=first,#x.elementIds do event.elementIds[#event.elementIds+1]=x.elementIds[i] end
-              meta.examples=meta.examples or {}
-              if not meta.examples[kind] then meta.examples[kind]=snap(b) end
-            elseif str(b.bridge):find("InterruptSkill") then
-              x.interruptFrame=math.min(x.interruptFrame or f,f)
-            elseif str(b.bridge):find("ContinuousAttack") and f<(x.continuousFrame or math.huge) then
-              x.continuousFrame=f x.skillId=b.skillId x.skillIndex=b.skillIndex
-            end
-          end,256)
-        end)
-      end,256)
-    end)
-    return out
-  end
-  for _,key in ipairs({"getHeroGradeTpl","getHeroRankTpl","getHeroLevelTpl","getTalentRankTpl"}) do
-    local t=template(key)
-    local group={}
-    data.heroTables[key]=group
-    if key=="getHeroGradeTpl" or key=="getTalentRankTpl" then
-      local misses=0
-      for i=1,1024 do
-        local v=row(t,i)
-        misses=v and 0 or misses+1
-        if misses>16 then break end
-        local id=getv(v,"heroId")
-        if id and data.heroes[id] then
-          group[id]=group[id] or array()
-          table.insert(group[id],snap(v))
-        end
-        if i%24==0 then pause() end
-      end
-    elseif t then
-      for id,h in pairs(data.owned) do
-        group[id]=snap(row(t,key=="getHeroLevelTpl" and h.lv or id))
-      end
-    end
-    pause()
-  end
-  local function skill(id)
-    if data.skills[id] then return end
-    local cfg=try(function() return api.GetById(id) end)
-    local entry={tpl=snap(row(skillTpl,id))}
-    if cfg and getv(cfg,"isValidConfig")~=false then
-      entry.config=snap(cfg)
-      entry.timeline=try(timeline,cfg)
-    end
-    if next(entry) then data.skills[id]=entry skillCount=skillCount+1 end
-  end
-  for _,id in ipairs(ids) do skill(id) pause() end
-  for _,id in ipairs(roster) do
-    local h=data.heroes[id] or {tpl={}}
-    for _,sid in ipairs(h.tpl.passiveSkillList or {}) do skill(sid) end
-    local levels=h.store and h.store.systemSkillLevel or {}
-    for i,sid in ipairs(h.tpl.skillSystem or {}) do
-      skill(sid)
-      local lv=levels[i] or 1
-      local function lookup(l)
-        return snap(call(levelTpl,"getTplByIdAndLevel",sid,l) or call(levelTpl,"getTplBySkillIdAndLevel",sid,l) or call(levelTpl,"getSkillLevelInfo",sid,l)
-          or call(levelTpl,"getTplBySkillId",sid,l) or call(levelTpl,"getTplById",sid,l)
-          or row(levelTpl,sid*100+l) or row(levelTpl,sid*1000+l) or row(levelTpl,sid*10+l))
-      end
-      local function description(l)
-        local value=call(levelTpl,"getTplByIdAndLevel",sid,l)
-        return snap(call(levelTpl,"getSkillDescribe",value or sid,l))
-      end
-      data.skillLevels[sid]={base=lookup(1),level=lv,owned=lookup(lv),
-        baseDescription=description(1),ownedDescription=description(lv)}
-    end
-    pause()
-    for i=1,99 do
-      local sid=id*100+i
-      skill(sid)
-      if i%10==0 then pause() end
-    end
-    skill(id*10000+113)
-  end
-  for _,kind in ipairs({"ChangeProperty","Damage","DotDamage"}) do types[#types+1]="ConfigT"..kind.."ElementParams" end
-  local readers={}
-  for _,name in ipairs(types) do readers[name]=try(generic,getv(mm,name)) end
-  local done={}
-  local refs={}
-  local function element(id,explicit)
-    if done[id] then return end
-    done[id]=true
-    local raw=refs[id] or try(function() return api.GetElement(id) end)
-    refs[id]=nil
-    local valid=raw and getv(raw,"isValid")~=false
-    if not valid and not explicit then return end
-    local entry={tpl=snap(row(buffTpl,id))}
-    if valid then
-      entry.raw=snap(raw,true) or {}
-      entry.raw.runtimeType=str(getv(raw,"runtimeType"))
-      for _,name in ipairs(types) do
-        if entry.raw.runtimeType:find(name,1,true) or (entry.raw.runtimeType=="nil" and name=="ConfigTBuffElementParams") then
-        local obj=try(readers[name],raw)
-        if obj and getv(obj,"isValidConfig")~=false then
-          local values=snap(obj)
-          if type(values)=="table" and count(values)>(values._type and 1 or 0) then
-            entry.params=values entry.paramsType=name
-            entry.children=array()
-            local function link(ref,source)
-              local child=mm.ConfigUObjectTable.GetConfigObject(ref)
-              if not child or child.isValid==false then return end
-              local rt=str(child.runtimeType):match("([%w_]+):") or str(child.runtimeType)
-              if readers[rt] then
-                local item=readers[rt](child)
-                local cid=getv(item,"elementConfigId") or getv(item,"elementId") or getv(item,"id")
-                if type(cid)=="number" and cid>0 then
-                  entry.children[#entry.children+1]={id=cid,kind=rt,source=source}
-                  if not done[cid] then refs[cid]=child end
-                end
-              end
-            end
-            walk(getv(obj,"injectElementDataList"),function(ref) link(ref,"injectElementDataList") end)
-            for _,fieldName in ipairs({"triggerEffectList","finishEffectList","zeroEffectList","baseEffectParams"}) do
-              walk(getv(obj,fieldName),function(effect)
-                local uid=getv(effect,"targetElementUID")
-                if uid and getv(uid,"isValid")==true then link(uid,fieldName) end
-              end)
-            end
-            break
-          end
-        end
-      end
-    end
-    end
-    if next(entry) then data.buffs[id]=entry buffCount=buffCount+1 end
-  end
-  for _,id in ipairs({104001000,108002157,199008407,101003215,103002000,101010598}) do element(id,false) end
-  for _,id in ipairs(roster) do
-    for i=0,600 do element(id*1000+i,false) if i%24==0 then pause() end end
-  end
-  for _,base in ipairs({17002000,500206000,500260000,500220000,500558000}) do
-    for i=0,(base==17002000 and 399 or 20) do element(base+i,false) if i%24==0 then pause() end end
-  end
-  data.heroBuilds={}
-  data.propertyMap={}
-  data.formulas={}
-  local pending={}
-  local function collect(t,depth)
-    if type(t)~="table" or depth>5 then return end
-    for k,v in pairs(t) do
-      if type(v)=="number" and v>=10000000 and v<1000000000 and v%1==0 and not str(k):find("Offset") then pending[v]=true
-      elseif type(v)=="table" then collect(v,depth+1) end
-    end
-  end
-  for _,k in ipairs({"L_HeroStore","L_HeroManager","L_AttributeManager","L_SoulEssenceStore","L_AccessoryStore","L_RuneStore","L_PetStore","C_AttributeManager","C_HeroManager","C_AccessoryMgr","C_SoulEssenceMgr","C_RuneStore"}) do
-    local t=_G[k]
-    local info={keys=keys(t),methods=array(),kind=type(t)}
-    meta.stores[k]=info
-    local typ=call(t,"GetType") or try(function() return typeof(t) end)
-    info.typeName=getv(typ,"FullName")
-    info.probes=array()
-    for name in ("getsoulessenceItem GetSoulEssence GetSoulEssenceByGuid GetSoulEssenceData GetSoulEssenceInfo getAccessory GetAccessory GetAccessoryByGuid GetAccessoryData GetAccessoryInfo GetHeroPropertyMap GetHeroAllProperty GetHeroAttribute GetHeroAttributes GetHeroProperty GetHeroAttr"):gmatch("%S+") do
-      if type(getv(t,name))=="function" then info.probes[#info.probes+1]=name end
-    end
-    walk(call(typ,"GetMethods",flags) or call(typ,"GetMethods"),function(method)
-      if not method.Name:match("^Get") and not method.Name:match("^get") then return end
-      local args=array()
-      walk(method:GetParameters(),function(a) args[#args+1]=a.ParameterType.Name end)
-      info.methods[#info.methods+1]=str(method.Name).."("..table.concat(args,",")..")"
-    end,512)
-    pause()
-  end
-  for _,k in ipairs({"getBattleInfoTpl","getUnitPropertyTpl","getElementTypeTpl","getTowerBattleTpl","getEnemyTpl","getDungeonEnemyTpl","getEnemyPackTpl","getMonsterTpl","getBattleTpl","getAccessorySetTpl","getSoulessenceTpl","getTalentRuneTpl"}) do
-    local t=template(k)
-    local group={}
-    data.formulas[k]=group
-    for _,id in ipairs({6853,6854,400122,1,1001}) do group[id]=snap(row(t,id)) end
-    if k=="getBattleInfoTpl" or k=="getUnitPropertyTpl" or k=="getElementTypeTpl" then
-      for id=1,400 do
-        local v=row(t,id)
-        if v then
-          local item=snap(v)
-          group[id]=item
-          if k=="getBattleInfoTpl" and type(item)=="table" then
-            local label=call(t,"getName",v) or call(t,"getShowName",v)
-            if type(label)=="string" then item.label=label end
-          end
-        end
-        if id%32==0 then pause() end
-      end
-    end
-    pause()
-  end
-  local function gear(store,names,guid,tplName)
-    local t=_G[store]
-    for name in names:gmatch("%S+") do
-      local v=call(t,name,guid)
-      if v and type(v)~="boolean" then
-        local id=getv(v,"accessoryId") or getv(v,"soulEssenceId") or getv(v,"configId") or getv(v,"confId") or getv(v,"configID") or getv(v,"id")
-        local r=id and row(template(tplName),id)
-        local set=getv(r,"setId")
-        local result={value=snap(v),tpl=snap(r),via=name,configId=id}
-        if tplName=="getAccessoryTpl" then
-          result.attributes=snap(call(t,"getPackAtt",v))
-          result.merged=snap(call(t,"getMergeAttDic",v))
-          if set and set>0 then
-            result.set=snap(row(template("getAccessorySetTpl"),set))
-            result.setDescription=snap(call(t,"getSuitDescByAccConfigId",id))
-            for _,pair in ipairs(result.set and result.set.skill or {}) do
-              local sid=pair[2]
-              local lv=call(levelTpl,"getTplByIdAndLevel",sid,1)
-              if lv then data.skillLevels[sid]={base=snap(lv),baseDescription=snap(call(levelTpl,"getSkillDescribe",lv))} end
-            end
-          end
-        end
-        if tplName=="getSoulessenceTpl" then
-          result.attributes=snap(call(t,"getAttListByGuid",guid))
-          result.exclusive=snap(call(t,"getExclusiveSkill",id,getv(v,"star")))
-          result.skillEntry=snap(call(t,"getSkillEntry",id,getv(v,"star"),false))
-          result.rank=snap(row(template("getSoulessenceRankTpl"),id))
-          result.effects=snap(row(template("getSoulessenceValueTpl"),id))
-        end
-        return result
-      end
-    end
-  end
-  for _,id in ipairs(roster) do
-    local h=data.owned[id]
-    if h then
-      local b={hero=h,accessories={},runes={},live=data.liveHeroes[id],panels={}}
-      data.heroBuilds[id]=b
-      local hero=call(store,"getHero",h.guid)
-      for _,k in ipairs({"L_AttributeManager","L_HeroManager","L_HeroStore"}) do
-        for name in ("getHeroAllProperty getHeroProperty getHeroAttr getHeroAttributes getHeroAttribute getHeroAllAttr getHeroBattleProperty getHeroAttributeList getHeroAttrList"):gmatch("%S+") do
-          local result=call(_G[k],name,h.guid)
-          if result then b.panels[name]=snap(result) end
-        end
-      end
-      b.computed={}
-      for _,attr in ipairs({1,3,5,7,8,229,125,126,127,128,129,130,51,52,53,54,55,56,57,58,59}) do
-        b.computed[attr]=snap(call(_G.C_AttributeManager,"GetAttValueByHeroGuid",h.guid,attr))
-      end
-      local panel=call(store,"getHeroPropertyMap",h.guid)
-      if type(panel)=="table" then
-        local vals={}
-        walk(panel,function(v,k) vals[str(k)]=snap(v) end,512)
-        b.panels.store=vals
-      else b.panels.store=snap(panel) end
-      if panel and getv(panel,"GetEnumerator") then
-        local vals={}
-        walk(panel,function(pair) vals[str(pair.Key)]=snap(pair.Value) end,512)
-        b.panels.values=vals
-      end
-      b.soul=gear("C_SoulEssenceMgr","getsoulessenceItem GetSoulEssence GetSoulEssenceByGuid GetSoulEssenceData GetSoulEssenceInfo",h.soulEssenceGuid,"getSoulessenceTpl") or gear("L_SoulEssenceStore","getSoulEssence getSoulessence getSoulEssenceByGuid getSoulEssenceData getSoulEssenceItem",h.soulEssenceGuid,"getSoulessenceTpl")
-      for _,guid in ipairs(h.accessoryGuidList or {}) do
-        b.accessories[guid]=gear("C_AccessoryMgr","getAccessory GetAccessory GetAccessoryByGuid GetAccessoryData GetAccessoryInfo",guid,"getAccessoryTpl") or gear("L_AccessoryStore","getAccessory getAccessoryByGuid getAccessoryData getAccessoryItem",guid,"getAccessoryTpl")
-      end
-      for _,rid in ipairs(h.runeIds or {}) do b.runes[rid]=snap(row(template("getTalentRuneTpl"),rid)) end
-      b.pet=gear("L_PetStore","getPetItem getPet getPetByGuid",h.petId,"getPetTpl")
-      collect(b.soul,0)
-      collect(b.accessories,0)
-      collect(b.runes,0)
-      collect(b.pet,0)
-      if data.heroes[id] then collect(data.heroes[id].tpl.passiveSkillList,0) end
-    end
-    pause()
-  end
-  for id in pairs(pending) do
-    if not data.skills[id] and id<100000000 then
-      skill(id)
-      pause()
-    end
-  end
-  for _,v in pairs(data.skills) do
-    for _,x in ipairs(v.timeline or {}) do for _,id in ipairs(x.elementIds) do pending[id]=true end end
-  end
-  for _,v in pairs(data.skillLevels) do collect(v.base,0) end
-  local function abyssIds(v,depth)
-    if depth>8 then return end
-    if type(v)=="table" then
-      for k,x in pairs(v) do abyssIds(k,depth+1) abyssIds(x,depth+1) end
-    elseif type(v)=="string" or type(v)=="number" then
-      for id in str(v):gmatch("1700%d%d%d%d") do pending[tonumber(id)]=true end
-    end
-  end
-  abyssIds(data.abyssBuffs,0)
-  for _,id in ipairs({17002100,17002200,17002300}) do pending[id]=true end
-  local queue,queued={},{}
-  local function enqueue(id,depth)
-    if not queued[id] then
-      queued[id]=true
-      queue[#queue+1]={id,depth}
-    end
-  end
-  for id in pairs(pending) do enqueue(id,0) end
-  for id in pairs(data.buffs) do enqueue(id,0) end
-  local cursor=1
-  while cursor<=#queue and cursor<=40000 do
-    local id,depth=table.unpack(queue[cursor])
-    if not done[id] or (not data.buffs[id] and refs[id]) then
-      done[id]=nil
-      element(id,false)
-    end
-    local e=data.buffs[id]
-    if e then
-      if depth<6 then
-        for _,c in ipairs(e.children or {}) do enqueue(c.id,depth+1) end
-      end
-      local a=e.params and e.params.attributeID
-      if type(a)=="string" then
-        local label,num=a:match("^(.-): (%d+)$")
-        if num then data.propertyMap[num]={name=label} end
-      end
-    end
-    if cursor%40==0 then pause() end
-    cursor=cursor+1
-  end
-  meta.graphTruncated=cursor<=#queue
-  -- Keep decoded MMap roots distinct from discovered Lua template rows.
-  local trees={}
-  data.abyssBuffs.elementTrees=trees
-  for id,e in pairs(data.buffs) do
-    if str(id):match("^1700%d%d%d%d$") and e.paramsType=="ConfigTBuffElementParams" then
-      local tree={ids=array(),propertyChanges=array(),missing=array()}
-      trees[id]=tree
-      local seen={}
-      local function visit(key,depth)
-        if depth>6 or seen[key] then return end
-        seen[key]=true
-        local node=data.buffs[key]
-        if not node then tree.missing[#tree.missing+1]=key return end
-        tree.ids[#tree.ids+1]=key
-        if node.paramsType=="ConfigTChangePropertyElementParams" then
-          tree.propertyChanges[#tree.propertyChanges+1]=key
-        end
-        for _,child in ipairs(node.children or {}) do visit(child.id,depth+1) end
-      end
-      visit(id,0)
-    end
-  end
-  for id,v in pairs(data.formulas.getBattleInfoTpl) do
-    data.propertyMap[str(v.attrVal or id)]={name=v.attrID,label=v.label,isRatio=v.isRatio,isCalRatio=v.isCalRatio,showType=v.showType}
-  end
-  meta.truncated=budget<=0
-  data.elements=data.buffs
-  data.buffs=nil
-  data.skillHits={}
-  for id,v in pairs(data.skills) do data.skillHits[id]=v.timeline end
-  local chunks={"{"}
-  for k,entries in pairs(data) do
-    if #chunks>1 then chunks[#chunks+1]="," end
-    local sequence=getmetatable(entries)==arrTag
-    chunks[#chunks+1]=quote(k)..(sequence and ":[" or ":{")
-    local i=0
-    for id,v in (sequence and ipairs or pairs)(entries) do
-      chunks[#chunks+1]=(i>0 and "," or "")..(sequence and "" or quote(str(id))..":")..encode(v)
-      i=i+1
-      if i%40==0 then pause() end
-    end
-    chunks[#chunks+1]=sequence and "]" or "}"
-  end
-  chunks[#chunks+1]="}"
-  local payload=table.concat(chunks)
-  local path=paths.root.."logs/universal_formula_tables.json"
-  if not io or not io.open then error("io.open unavailable",0) end
-  local file,err=io.open(path,"wb")
-  assert(file,err)
-  local ok,written=pcall(function() return file:write(payload) end)
-  local closed=file:close()
-  assert(ok and written and closed,"snapshot write failed")
-  return string.format("saved %d bytes skills=%d buffs=%d live=%d",#payload,skillCount,buffCount,#meta.liveIds)
-end
-
-
 local M={}
+function M.preload(files)
+  paths.preloaded={}
+  for key,text in pairs(files) do
+    paths.preloaded[key:gsub("\\","/")]=text
+  end
+  reloadPlan=true
+  return "preloaded"
+end
+function M.reset()
+  state={phase=0}
+  lastBlock,pinned,cache=nil,nil,{}
+  genericRunner.jointTarget,genericRunner.jointTries,genericRunner.jointAt=nil,0,0
+  return "reset"
+end
 function M.configure(options)
   local wasEnabled=cfg and cfg.enabled
   local dir=options.pluginDir
@@ -3280,17 +2330,7 @@ function M.configure(options)
     dir=dir:gsub("\\","/"):gsub("/+$","").."/"
   else dir=nil end
   if dir~=paths.pluginDir then
-    paths.pluginDir,paths.roots,paths.probed=dir,nil,nil
-    paths.authoritative=false
-    paths.root="Cabbird/"
-    if dir and io and io.open then
-      local ok,f=pcall(io.open,dir.."manifest.json","rb")
-      if ok and f then
-        f:close()
-        paths.authoritative=true
-        paths.root=dir:match("^(.*/)[Pp]lugins/[^/]+/$") or dir
-      end
-    end
+    paths.pluginDir=dir
     reloadPlan=true
   end
   cfg=options
@@ -3300,30 +2340,8 @@ function M.configure(options)
 end
 local lastError
 function M.tick(fresh)
-  if fresh then coop.locked=false end
   if not cfg.enabled then lastBlock=nil return "0","" end
   logs,fault={},nil
-  if reloadPlan or (fresh and not paths.checked) then
-    paths.checked=true
-    paths.enabled=paths.diagnostics()
-    if not paths.enabled then dumpJob=nil end
-    paths.request=paths.enabled
-  end
-  if paths.request and not dumpJob then
-    paths.request=false
-    dumpJob=coroutine.create(function()
-      local ok,result=pcall(dumpUniversalFormulaTables)
-      if not ok then error(result,0) end
-      return result
-    end)
-  end
-  if dumpJob then
-    local ok,msg=coroutine.resume(dumpJob)
-    if not ok or coroutine.status(dumpJob)=="dead" then
-      dumpJob=nil
-      logs[#logs+1]=(ok and "ITeam1Dump: " or "WTeam1Dump: ")..(optional(function() return tostring(msg) end) or "failed").." path="..paths.root.."logs/universal_formula_tables.json"
-    end
-  end
   if fresh or reloadPlan then
     reloadPlan=false
     genericRunner.load()
@@ -3348,9 +2366,11 @@ function M.tick(fresh)
   local engaged=state.phase~=0
   local ok,err=pcall(function()
 
-    local abyss=optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.abyssMgr.isInAbyss end)==true
-    local inDungeon=abyss or optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.DungeonMgr:CheckIsDungeonScene() end)==true
-    if not inDungeon then coop.locked=false end
+    local abyssFlag=optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.abyssMgr.isInAbyss end)
+    local abyss=abyssFlag==true
+    local dungeonFlag=abyss or optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.DungeonMgr:CheckIsDungeonScene() end)
+    local inDungeon=dungeonFlag==true
+    if abyssFlag==false and dungeonFlag==false then coop.locked=false end
     if not inDungeon and not genericRunner.anyOpenWorldPlan then
       if lastBlock=="not_in_dungeon" and state.phase==0 then return end
       cache={}
@@ -3406,7 +2426,7 @@ function M.tick(fresh)
   end
   if fault and fault~=lastError then logs[#logs+1]="W"..fault end
   lastError=fault
-  if coop.enabled and coop.locked then details=details.." [Co-op]" end
+  if coop.enabled and coop.locked then details="|"..details end
   return state.phase..details,table.concat(logs,"\n")
 end
 function M.release()

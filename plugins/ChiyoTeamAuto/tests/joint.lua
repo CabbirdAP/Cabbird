@@ -469,8 +469,18 @@ do
   assert(not table.concat(history," ",offset+1):find("coop safety lock active"),"duplicate lock log")
   visitors[6]=nil
   sync.curSkillId=-1
-  m.tick(true)
-  tick(2) assert(updates==8,"fresh must re-evaluate membership")
+  local status=m.tick(true)
+  assert(status:sub(2,2)=="|" and not status:find("Co%-op"))
+  tick(2) assert(updates==0,"fresh must preserve co-op lock")
+  az.DungeonMgr.CheckIsDungeonScene=no tick()
+  az.DungeonMgr.CheckIsDungeonScene=yes
+  solo()
+  -- A real userdata with no readable owner, while a local roster entry lacks its ID.
+  heroes[2].entity.data.entityId=nil
+  visitors[6]={entity={className="HeroEntity",data=realIO.stdout}}
+  assert(startTrial():find("coop safety lock active"),"incomplete roster must fail closed")
+  tick(2) assert(updates==0)
+  heroes[2].entity.data.entityId=2 visitors[6]=nil
   az.DungeonMgr.CheckIsDungeonScene=no tick()
   az.DungeonMgr.CheckIsDungeonScene=yes
   em.GetAllEntities,L_FormationManager.switchMyPlayerMainControl,bw.SkillUtility.CastNextSkill=savedEntities,oldSwitch,oldCast
@@ -562,4 +572,45 @@ do
     and not invalid:find("using built-in defaults",1,true),invalid)
   print(_VERSION,"malformed optional plans reported PASS")
   io=realIO
+end
+
+do
+  local dir="测试中文路径/ChiyoTeamAuto/"
+  local files={}
+  local function read(name)
+    local file=assert(realIO.open(root.."/"..name,"rb"))
+    files[name]=file:read("*a")
+    file:close()
+  end
+  for name in pairs(packaged) do read(name) end
+  local utf8Marker={}
+  local oldSystem=CS.System
+  CS.System={Text={Encoding={UTF8=utf8Marker}},IO={File={
+    Exists=function(path) return path:sub(1,#dir)==dir and files[path:sub(#dir+1)]~=nil end,
+    ReadAllText=function(path,encoding)
+      assert(encoding==utf8Marker)
+      return files[path:sub(#dir+1)]
+    end
+  }}}
+  io=nil
+  m.configure({enabled=true,pluginDir=dir,triggerRange=12})
+  local _,loadedText=m.tick(true)
+  assert(loadedText:find("library=9 invalid=0"),loadedText)
+  CS.System=nil
+  assert(m.preload(files)=="preloaded")
+  local _,loadedMemory=m.tick(true)
+  assert(loadedMemory:find("library=9 invalid=0"),loadedMemory)
+  assert(m.reset()=="reset")
+  local function up(fn,key)
+    for i=1,100 do
+      local name,value=debug.getupvalue(fn,i)
+      if name==key then return value end
+      if not name then break end
+    end
+    error(key)
+  end
+  assert(up(m.reset,"state").phase==0 and not up(m.reset,"pinned")
+    and not up(m.reset,"lastBlock") and not next(up(m.reset,"cache")))
+  CS.System=oldSystem io=realIO
+  print(_VERSION,"Unicode path, memory preload, reset PASS")
 end
