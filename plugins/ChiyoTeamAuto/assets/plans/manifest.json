@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "plans": [
+    "team_peipei_meta.json",
+    "team_terara_fire.json",
+    "team3_morwyn_lan.json",
+    "team1_xiaoyu_meta.json",
+    "team_ruby_maid_lulu.json",
+    "team_ruby_maid_lan.json",
+    "team3_morwyn_maid.json",
+    "team2_chiyo_lan.json",
+    "team_chiyo_maid_lulu.json"
+  ]
+}

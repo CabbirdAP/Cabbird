@@ -142,6 +142,12 @@ cabbird_add_plugin(EasyRotation
     PACKAGE_NAME EasyRotation)
 target_link_libraries(EasyRotation PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(ChiyoTeamAuto
+    SOURCES plugins/ChiyoTeamAuto/plugin.cpp
+    MANIFEST plugins/ChiyoTeamAuto/manifest.json
+    PACKAGE_NAME ChiyoTeamAuto)
+target_link_libraries(ChiyoTeamAuto PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(CombatTools
     SOURCES plugins/CombatTools/plugin.cpp
     MANIFEST plugins/CombatTools/manifest.json
