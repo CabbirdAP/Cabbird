@@ -392,6 +392,94 @@ do
 end
 heroes[1].entity.data.configId=104001
 local packaged={}
+-- Exercise the actual frame bridge and switch retry path, including cached ticks.
+do
+  local savedEntities,oldSwitch,oldCast=em.GetAllEntities,L_FormationManager.switchMyPlayerMainControl,bw.SkillUtility.CastNextSkill
+  local oldSkill,oldSlot=prop.GetSkill,prop.GetSkillBySlot
+  local oldConfig,oldAzur,oldXL=bw.SkillConfigManager,CS.Azur,xlua
+  for i,h in ipairs(heroes) do
+    h.entity.className="HeroEntity"
+    h.entity.data.entityId=i
+    h.entity.data.playerId=11
+  end
+  local foreign={entity={className="HeroEntity",data={playerId=22,entityId=99}}}
+  local visitors={enemy,heroes[1],heroes[2],heroes[3],{entity={className="PetEntity",data={playerId=22}}}}
+  local scans,updates,attempts,forced=0,0,0,0
+  enemy.IsValid=yes
+  em.GetAllEntities=function() scans=scans+1 return list(visitors) end
+  local function bridge(from,id)
+    return {runtimeType="ConfigEventBridgeBehaviorData",bridge="Charging",startFrame=from,frameCount=4,skillId=id,skillIndex=0}
+  end
+  local track={behaviorlineControl=list({{behaviorList=list({bridge(0,11200110),bridge(4,11200141)})}})}
+  local cfg={frameCountDict=list({}),skillTrackDatas=list({track})}
+  bw.SkillConfigManager={GetById=function() return {skillPlayers=list({cfg,cfg})} end}
+  CS.Azur={Core={MMap={ConfigUObjectTable={GetConfigObject=function(x) return x end}}}}
+  xlua={get_generic_method=function() return function() return function(x) return x end end end}
+  local player={currentSubSkillIndex=1,subSkillPlayer={GetCurrentFrame=function() return updates end},
+    Update=function(_,dt) assert(dt==1/60) updates=updates+1 end}
+  prop.GetSkill=function() return {skillPlayer=player} end
+  prop.GetSkillBySlot=function(_,slot) return {id=slot==1 and 11200110 or 11200113,Ready=yes,CanReleaseState=true} end
+  bw.SkillUtility.CastNextSkill=function(_,id,index)
+    assert(id==11200110 and index==1) sync.curSkillId=id return true
+  end
+  L_FormationManager.switchMyPlayerMainControl=function(_,slot,force,x,y)
+    attempts=attempts+1
+    if force then forced=forced+1 end
+    assert(not x and not y)
+  end
+  local charge='{"hero":112001,"slot":"Skill1","skillId":11200110,"skillIndex":1,"confirmSkillId":11200141,"commitFrame":4,"quickCharge":true,"timeout":6}'
+  heroes[1].entity.data.configId=109001
+  local swap='{"hero":109001,"slot":"Skill2","skillId":10900112,"timeout":6}'
+  local function startTrial(extra)
+    em.ControllingHeroEntity=heroes[3]
+    sync.curSkillId=-1 sync.nextSkillId=0
+    attempts,forced,updates,scans=0,0,0,0
+    local msg=reload(json(charge..','..swap,extra or '', '[109001,108002,112001]'))
+    assert(msg:find("loaded"),msg)
+    battle=true
+    return select(2,tick())
+  end
+  local function solo()
+    startTrial()
+    tick()
+    assert(updates==8,"solo charge "..updates)
+    sync.curSkillId=11200141 tick()
+    sync.curSkillId=-1 tick(100)
+    assert(attempts>=4 and forced==1,"solo force "..attempts)
+  end
+  solo()
+  visitors[6]=foreign
+  assert(reload(json(charge,',"options":{"coopLock":1}',team)):find("invalid"))
+  startTrial(',"options":{"coopLock":false}')
+  tick() assert(updates==8,"explicit opt-out")
+  local msg=startTrial()
+  assert(msg:find("coop safety lock active"),msg)
+  visitors[6]=nil
+  tick(4)
+  assert(scans==1 and updates==0)
+  sync.curSkillId=-1 tick(100)
+  assert(attempts>=4 and forced==0 and updates==0,"co-op tap stalled or forced")
+  az.DungeonMgr.CheckIsDungeonScene=no tick()
+  az.DungeonMgr.CheckIsDungeonScene=yes
+  solo()
+  foreign.entity.data.playerId=nil visitors[6]=foreign
+  assert(startTrial():find("coop safety lock active"),"missing playerId membership fallback")
+  local offset=#history
+  tick(15) assert(updates==0)
+  assert(not table.concat(history," ",offset+1):find("coop safety lock active"),"duplicate lock log")
+  visitors[6]=nil
+  sync.curSkillId=-1
+  m.tick(true)
+  tick(2) assert(updates==8,"fresh must re-evaluate membership")
+  az.DungeonMgr.CheckIsDungeonScene=no tick()
+  az.DungeonMgr.CheckIsDungeonScene=yes
+  em.GetAllEntities,L_FormationManager.switchMyPlayerMainControl,bw.SkillUtility.CastNextSkill=savedEntities,oldSwitch,oldCast
+  prop.GetSkill,prop.GetSkillBySlot=oldSkill,oldSlot
+  bw.SkillConfigManager,CS.Azur,xlua=oldConfig,oldAzur,oldXL
+  em.ControllingHeroEntity=heroes[1]
+  heroes[1].entity.data.configId=104001
+  print(_VERSION,"solo/co-op cached tap, force, exit, membership PASS")
+end
 io={open=function(path,mode)
   local file=path:match("plugins/ChiyoTeamAuto/(.+)$")
   if not file then return nil end

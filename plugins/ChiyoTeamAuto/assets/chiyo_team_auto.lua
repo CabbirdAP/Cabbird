@@ -260,6 +260,7 @@ local function decode(text)
 end
 
 local function validateLocation(o)
+  if o.coopLock~=nil and type(o.coopLock)~="boolean" then error("invalid coopLock",0) end
   if o.skipOpenerOnLowHp~=nil and type(o.skipOpenerOnLowHp)~="boolean" then error("invalid skipOpenerOnLowHp",0) end
   if o.skipOpenerOnNoBreak~=nil and type(o.skipOpenerOnNoBreak)~="boolean" then error("invalid skipOpenerOnNoBreak",0) end
   if o.autoBreakFinisher~=nil and type(o.autoBreakFinisher)~="boolean" then error("invalid autoBreakFinisher",0) end
@@ -681,10 +682,58 @@ end
 
 local abyssField
 local formationCache={}
+-- The dungeon type alone cannot distinguish solo material runs from co-op.
+-- Compare owners first; entity IDs survive different xLua wrappers of the same hero.
+local function field(o,k)
+  if o then return optional(readProp,o,k) end
+end
+local coop={}
+function coop.snapshot(heroes,active)
+  local own={}
+  local complete=type(heroes)=="table"
+  local identities=complete
+  local found=false
+  if complete then
+    for _,h in pairs(heroes) do
+      local e=field(h,"entity")
+      local d=field(e,"data") or field(h,"data")
+      local id=number(field(d,"entityId"))
+      if d then own[d]=true else identities=false end
+      if e then own[e]=true end
+      own[h]=true
+      if id and id>0 then own[id]=true else complete=false end
+      if d==active or (id and id>0 and id==number(field(active,"entityId"))) then found=true end
+    end
+  end
+  coop.own,coop.complete,coop.identities=own,complete and found,identities and found
+end
+
+function coop.observe(h,e,active)
+  local d=field(e,"data")
+  if not d or d==active then return end
+  local me,other=number(field(active,"playerId")),number(field(d,"playerId"))
+  if me and me>0 and other and other>0 then
+    if me==other then return end
+  else
+    local id=number(field(d,"entityId"))
+    if not coop.own or coop.own[h] or coop.own[e] or coop.own[d] or coop.own[id] then return end
+    -- Recheck a roster miss during a swap before latching for the whole dungeon.
+    coop.snapshot(optional(function() return _G.L_PlayerManager:getAllHeroCsEntity() end),active)
+    if coop.own[h] or coop.own[e] or coop.own[d] or coop.own[id] then return end
+    if not (coop.complete and id and id>0) then
+      -- Only use reference membership when stable Lua table identities are available.
+      if not coop.identities or type(d)~="table" then return end
+    end
+  end
+  coop.locked=true
+  logs[#logs+1]="Icoop safety lock active: disabled quickCharge and forceSwitch"
+end
+
 local function formation(abyss,activeData)
   local fm,pm=manager("L_FormationManager"),manager("L_PlayerManager")
-  if not fm or not pm then return {}, "fm="..type(fm).." pm="..type(pm) end
+  if not fm or not pm then coop.own=nil return {}, "fm="..type(fm).." pm="..type(pm) end
   local heroes=invoke(pm,"getAllHeroCsEntity")
+  coop.snapshot(heroes,activeData)
   local controlled=number(activeData and activeData.configId)
   local live,keys,guids,liveIds={},{},{},{}
   if type(heroes)=="table" then
@@ -857,7 +906,9 @@ local function nearest(handle,data,generic)
     if p and camp then
       each(BigWorld.EntityManager.GetAllEntities(),function(_,h)
         local e=get(h,"entity")
-        if get(e,"className")~="MonsterEntity" then return end
+        local kind=get(e,"className")
+        if kind=="HeroEntity" and coop.enabled and not coop.locked then coop.observe(h,e,data) end
+        if kind~="MonsterEntity" then return end
         monsters=monsters+1
         if scan and h==scan.handle and scan.invalid then return end
         local d=get(e,"data")
@@ -934,9 +985,6 @@ local function eCooling(d)
 end
 
 -- Transition-only reads. Missing samples must not be interpreted as zero.
-local function field(o,k)
-  if o then return optional(function() return o[k] end) end
-end
 local function sample(v)
   if type(v)=="number" and v>-math.huge and v<math.huge then return string.format("%.6g",v) end
   return "?"
@@ -1422,6 +1470,15 @@ do
       req.started=now
     end
     local elapsed=now-req.started
+    if a.quickCharge and coop.enabled and coop.locked then
+      -- Accept the natural tap or its derived release. Never wait for a forced bridge.
+      if cur~=req.confirmedId then
+        if cur~=a.confirmSkillId then return finish("co-op tap ended") end
+        req.confirmedId=cur
+      end
+      if elapsed>=math.min(2.2,(a.timeout or 6)*0.8) then return finish("co-op tap cap") end
+      return
+    end
     if a.quickCharge and inRange then assistCharge(req,a,d,cur) end
     if a.confirmSkillId and cur==a.confirmSkillId and req.confirmedId~=cur then
       req.confirmedId,req.timeline=cur,nil
@@ -1832,7 +1889,7 @@ do
       if not empty or now<s.readyAt then return end
       s.attempts=(s.attempts or 0)+1
       s.firstSwitch=s.firstSwitch or now
-      local force=not s.forced and s.attempts>=4 and now-s.firstSwitch>=p.options.switchForceAfter
+      local force=not (coop.enabled and coop.locked) and not s.forced and s.attempts>=4 and now-s.firstSwitch>=p.options.switchForceAfter
       if force then s.forced=true end
       s.switchAt=now
       s.readyAt=now+0.20
@@ -1843,6 +1900,7 @@ do
     end
     s.control=true
     local function failed(why)
+      if a.quickCharge and coop.enabled and coop.locked then return finish("skip co-op tap "..why,true) end
       if a.quickCharge or a.commitFrame~=nil then
         if (s.chargeRetries or 0)>=2 then return finish("skip "..why.." retries exhausted",true) end
         s.chargeRetries=(s.chargeRetries or 0)+1
@@ -2105,7 +2163,7 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
     if now >= (s.retryAt or 0) then
       s.attempts=(s.attempts or 0)+1
       s.firstSwitch=s.firstSwitch or now
-      local force=not s.forced and s.attempts>=4 and cur~=11200110
+      local force=not (coop.enabled and coop.locked) and not s.forced and s.attempts>=4 and cur~=11200110
         and (cur<=0 or now-s.firstSwitch>=1.2)
       if force then s.forced=true end
       s.retryAt=now+0.20
@@ -3216,6 +3274,7 @@ function M.configure(options)
 end
 local lastError
 function M.tick(fresh)
+  if fresh then coop.locked=false end
   if not cfg.enabled then lastBlock=nil return "0","" end
   logs,fault={},nil
   if reloadPlan or (fresh and not paths.checked) then
@@ -3261,6 +3320,7 @@ function M.tick(fresh)
 
     local abyss=optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.abyssMgr.isInAbyss end)==true
     local inDungeon=abyss or optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.DungeonMgr:CheckIsDungeonScene() end)==true
+    if not inDungeon then coop.locked=false end
     if not inDungeon and not genericRunner.anyOpenWorldPlan then
       if lastBlock=="not_in_dungeon" and state.phase==0 then return end
       cache={}
@@ -3297,6 +3357,8 @@ function M.tick(fresh)
          slots=string.format("%s %s %s",slot(1),slot(2),slot(3)),source=source}
       cache.formation=f
     end
+    local selected=genericRunner.plan or (f.team2 and rotation)
+    coop.enabled=inDungeon and not (selected and selected.options and selected.options.coopLock==false)
     local dist,scan=nearest(h,d,genericRunner.plan~=nil)
     if cache.scan~=f.scan then
       f.scan=cache.scan
