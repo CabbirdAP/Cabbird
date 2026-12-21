@@ -4,8 +4,6 @@
   "messages": {
     "enabled": "启用自动合轴",
     "bossonly": "仅 Boss 战触发",
-    "luluchargez": "仅旧版：璐璐卡插满蓄 Z 减防",
-    "autoburstattack": "仅旧版：破盾后自动衔接源千代普攻",
     "verbose": "记录详细日志",
     "window.title": "多队伍智能合轴",
     "plugin.description": "自动识别队伍与定弦，根据战斗场景自适应执行破韧、爆发与循环轮转",

@@ -235,8 +235,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         };
         toggle(settings.enabled, c.text.Text("enabled", "Enable auto rotation"));
         toggle(settings.bossOnly, c.text.Text("bossonly", "Boss battles only"));
-        toggle(settings.luluChargeZ, c.text.Text("luluchargez", "Legacy only: Luluka charged Z"));
-        toggle(settings.autoBurstAttack, c.text.Text("autoburstattack", "Legacy only: Start Chiyo normal attacks"));
         toggle(settings.verbose, c.text.Text("verbose", "Verbose logging"));
 
         float range = settings.triggerRange;
