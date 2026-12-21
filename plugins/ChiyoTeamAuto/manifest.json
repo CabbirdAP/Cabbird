@@ -3,7 +3,7 @@
   "id": "local.chiyo-team-auto",
   "name": "Adaptive Team Rotation",
   "description": "Auto-detects party roster and constellations, adapting opener, break-finisher, and loop rotation to dungeon difficulty.",
-  "author": "Local",
+  "author": "qingsiweisan",
   "license": "AGPL-3.0-only",
   "version": "0.1.0",
   "entry": "plugin.dll",

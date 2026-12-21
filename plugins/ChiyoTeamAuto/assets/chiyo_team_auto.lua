@@ -320,6 +320,12 @@ end
 local paths={root="Cabbird/"}
 function paths.open(name)
   if not io or not io.open then return nil,"io.open unavailable" end
+  if paths.pluginDir then
+    local ok,f=pcall(io.open,paths.pluginDir..name,"rb")
+    if ok and f then return f end
+    -- Do not mix optional files from another installation into a valid package.
+    if paths.authoritative then return nil,"missing or unreadable file" end
+  end
   if not paths.roots then
     paths.roots={"Cabbird/",""}
     -- The game can have a different working directory from the launcher.
@@ -381,7 +387,7 @@ end
 local function readPlan()
   if not io or not io.open then error("io.open unavailable",0) end
   local file,why=paths.open("rotation_plan.json")
-  if not file then error(why or "missing or unreadable file",0) end
+  if not file then return nil,why end
   local ok,text=pcall(function() return file:read(65537) end)
   pcall(function() file:close() end)
   if not ok or not text then error("empty or unreadable file",0) end
@@ -584,7 +590,9 @@ do
       if not library[k] then legacy[k]=p end
       status=string.format("loaded name=%s team=%s actions=%d",(p.name or "unnamed"):sub(1,96),p.team:sub(1,96),#p.actions)
     end
-    logs[#logs+1]="IGenericPlan: "..status.." library="..loaded.." invalid="..invalid
+    local summary="IGenericPlan: library="..loaded.." invalid="..invalid
+    if not good or p then summary=summary.." "..status end
+    logs[#logs+1]=summary
   end
   local function roster(map)
     local ids={}
@@ -655,6 +663,7 @@ do
     local plan=validate({schema=2,team=k,name="AutoColdStart_"..k,loop=true,
       roster=setmetatable(ids,arrayTag),actions=actions,
       options={abyssOnly=true,bossOnly=false,stepTimeout=6,switchForceAfter=1.2}})
+    plan.carry=carry
     cold[k]=plan
     logs[#logs+1]="Igeneric auto-synthesized plan "..plan.name.." carry="..carry.." supports="..table.concat(supports,",")
     return plan
@@ -1734,7 +1743,7 @@ do
       return
     end
     hp=math.max(hp,bar,total,remainingHp)
-    local carry=p.roster[1]
+    local carry=p.carry or p.roster[1]
     local atk=storeAtk(carry) or storeAtk(number(d.configId))
     if not atk then return end
     local threshold=math.min(900000,200*atk)
@@ -2075,8 +2084,7 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
   team2=team2 and not genericRunner.plan
   local plan=genericRunner.plan or (team2 and rotation)
   local options=plan and plan.options or {}
-  local bossOnly=options.bossOnly
-  if bossOnly==nil then bossOnly=cfg.bossOnly end
+  local bossOnly = cfg.bossOnly == true or options.bossOnly == true
   local maps=options.mapIds
   local denied=options.dungeonOnly~=false and options.abyssOnly~=false and inDungeon~=true
   if denied or (maps and #maps>0) then
@@ -3267,6 +3275,24 @@ end
 local M={}
 function M.configure(options)
   local wasEnabled=cfg and cfg.enabled
+  local dir=options.pluginDir
+  if type(dir)=="string" and dir~="" then
+    dir=dir:gsub("\\","/"):gsub("/+$","").."/"
+  else dir=nil end
+  if dir~=paths.pluginDir then
+    paths.pluginDir,paths.roots,paths.probed=dir,nil,nil
+    paths.authoritative=false
+    paths.root="Cabbird/"
+    if dir and io and io.open then
+      local ok,f=pcall(io.open,dir.."manifest.json","rb")
+      if ok and f then
+        f:close()
+        paths.authoritative=true
+        paths.root=dir:match("^(.*/)[Pp]lugins/[^/]+/$") or dir
+      end
+    end
+    reloadPlan=true
+  end
   cfg=options
   if not cfg.enabled then lastBlock=nil state={phase=0}
   elseif not wasEnabled then reloadPlan=true end
@@ -3305,9 +3331,13 @@ function M.tick(fresh)
     rotation=ok and result or defaults
     cache={}
     genericRunner.anyOpenWorldPlan=genericRunner.openWorld(rotation)
-    logs[#logs+1]="Irotation_plan.json "..(ok and "loaded" or
-      ("fallback ("..tostring(result):gsub("%c"," "):sub(1,180)..")"))..
-      " name="..(rotation.name or "custom").." finisher="..rotation.finisherStep.." burst="..rotation.burstStep
+    if ok and not result then
+      logs[#logs+1]="Irotation_plan.json: using built-in defaults"
+    else
+      logs[#logs+1]="Irotation_plan.json "..(ok and "loaded" or
+        ("fallback ("..tostring(result):gsub("%c"," "):sub(1,180)..")"))..
+        " name="..(rotation.name or "custom").." finisher="..rotation.finisherStep.." burst="..rotation.burstStep
+    end
   end
   if state.phase==0 then genericRunner.jointTarget,genericRunner.jointTries,genericRunner.jointAt,genericRunner.wpRecovering=nil,0,0,false end
   genericRunner.breakCombine=false
@@ -3376,6 +3406,7 @@ function M.tick(fresh)
   end
   if fault and fault~=lastError then logs[#logs+1]="W"..fault end
   lastError=fault
+  if coop.enabled and coop.locked then details=details.." [Co-op]" end
   return state.phase..details,table.concat(logs,"\n")
 end
 function M.release()

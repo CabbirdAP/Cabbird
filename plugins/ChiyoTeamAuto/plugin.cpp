@@ -27,11 +27,12 @@ constexpr std::size_t kMaximumModule = 256 * 1024;
 constexpr auto kInstallRetry = std::chrono::seconds(5);
 
 struct Settings {
-    bool enabled{}, bossOnly{}, luluChargeZ{true}, autoBurstAttack{true}, verbose{true};
+    bool enabled{}, bossOnly{}, luluChargeZ{true}, autoBurstAttack{true}, verbose{false};
     float triggerRange{12};
     bool operator==(const Settings&) const = default;
 };
 struct Context {
+    std::string pluginDir;
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
     Localizer text;
     ConfigStore config;
@@ -80,9 +81,10 @@ Json Encode(const Settings& s) {
         {"triggerRange", s.triggerRange}};
 }
 
-std::string ConfigureChunk(const Settings& s) {
+std::string ConfigureChunk(const Settings& s, const std::string& pluginDir) {
     std::string code = "local m=rawget(_G,'CabbirdChiyoTeamAuto') if not m then return 'missing' end return m.configure({";
-    const auto obj = Encode(s);
+    auto obj = Encode(s);
+    obj["pluginDir"] = pluginDir;
     for (const auto& [key, value] : obj.items()) code += key + "=" + value.dump() + ",";
     return code + "})";
 }
@@ -136,7 +138,7 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV1* api) 
             c.configured = false;
         }
         if (!c.configured || !(c.sent == tick.settings)) {
-            if (!c.lua.Evaluate(runtime, ConfigureChunk(tick.settings), values, error)) {
+            if (!c.lua.Evaluate(runtime, ConfigureChunk(tick.settings, c.pluginDir), values, error)) {
                 c.installed = false;
                 Fail(c, "configure failed: " + error, true);
                 return Status(CABBIRD_STATUS_V1_FAILED);
@@ -231,10 +233,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             int v = value;
             if (ui->checkbox(ui->user, StringView(label), &v)) value = v != 0;
         };
-        toggle(settings.enabled, c.text.Text("enabled", "Arm shield break"));
+        toggle(settings.enabled, c.text.Text("enabled", "Enable auto rotation"));
         toggle(settings.bossOnly, c.text.Text("bossonly", "Boss battles only"));
-        toggle(settings.luluChargeZ, c.text.Text("luluchargez", "Luluka charged Z"));
-        toggle(settings.autoBurstAttack, c.text.Text("autoburstattack", "Start Chiyo normal attacks"));
+        toggle(settings.luluChargeZ, c.text.Text("luluchargez", "Legacy only: Luluka charged Z"));
+        toggle(settings.autoBurstAttack, c.text.Text("autoburstattack", "Legacy only: Start Chiyo normal attacks"));
         toggle(settings.verbose, c.text.Text("verbose", "Verbose logging"));
 
         float range = settings.triggerRange;
@@ -244,12 +246,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             settings.enabled = false;
         const char phase = status.empty() ? '0' : status.front();
         auto label = !settings.enabled ? c.text.Text("off", "Disarmed") :
+            phase == 'G' ? c.text.Text("active", "Active rotation") :
             phase == 'B' ? c.text.Text("burst", "Burst handoff") :
             phase == 'D' ? c.text.Text("done", "Done, leave battle or rearm") :
             phase >= '1' && phase <= '7' ? c.text.Text("step", "Step") + " " + phase :
             c.text.Text("idle", "Waiting for combat");
         ui->text(ui->user, StringView(label));
-        ui->text(ui->user, StringView(c.text.Text("details", "Hero / nearest / slots (maid, support, Chiyo)")));
+        ui->text(ui->user, StringView(c.text.Text("details", "Current hero / nearest target / party slots")));
         if (status.size() > 1) ui->text(ui->user, StringView(status.substr(1)));
         if (c.failed.load()) ui->text(ui->user, StringView(c.text.Text("error.lua", "Lua module failed, see the runtime log")));
         if (!(settings == before)) {
@@ -281,6 +284,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         status = c->core->plugin_directory(c->core->user, directory.data(), &size);
         if (!Succeeded(status)) return status;
         while (!directory.empty() && directory.back() == '\0') directory.pop_back();
+        c->pluginDir = directory;
         const auto path = std::filesystem::path(std::u8string_view(
             reinterpret_cast<const char8_t*>(directory.data()), directory.size())) / "assets" / "chiyo_team_auto.lua";
         std::ifstream file(path, std::ios::binary);
@@ -356,7 +360,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor) || descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("local.chiyo-team-auto"), StringView("Adaptive Team Rotation"), StringView("Local"),
+        StringView("local.chiyo-team-auto"), StringView("Adaptive Team Rotation"), StringView("qingsiweisan"),
         StringView("0.1.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

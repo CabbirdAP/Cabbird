@@ -2,13 +2,13 @@
   "schemaVersion": 1,
   "locale": "zh-CN",
   "messages": {
-    "enabled": "启用破盾合轴（武装）",
+    "enabled": "启用自动合轴",
     "bossonly": "仅 Boss 战触发",
-    "luluchargez": "璐璐卡插满蓄 Z 减防",
-    "autoburstattack": "破盾后自动衔接源千代普攻",
+    "luluchargez": "仅旧版：璐璐卡插满蓄 Z 减防",
+    "autoburstattack": "仅旧版：破盾后自动衔接源千代普攻",
     "verbose": "记录详细日志",
     "window.title": "多队伍智能合轴",
-    "plugin.description": "自动识别队伍与定弦，根据战斗场景自适应执行破韧、爆发与循环轮转。",
+    "plugin.description": "自动识别队伍与定弦，根据战斗场景自适应执行破韧、爆发与循环轮转",
     "range": "触发距离（米）",
     "reset": "立即重置 / 停止本轮",
     "off": "未武装",
@@ -16,7 +16,8 @@
     "step": "当前步骤",
     "burst": "已交棒爆发",
     "done": "本轮结束，等待脱战或重新武装",
-    "details": "主控 / 最近敌怪 / 槽位（女仆、辅助、源千代）",
-    "error.lua": "Lua 加载失败，请查看日志"
+    "details": "当前角色 / 最近目标 / 编队槽位",
+    "error.lua": "Lua 加载失败，请查看日志",
+    "active": "自动合轴中"
   }
 }

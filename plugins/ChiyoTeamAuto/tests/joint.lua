@@ -510,3 +510,56 @@ local legacy=reload("")
 io=realIO
 assert(legacy:find("library=9 invalid=0"),legacy)
 print(_VERSION,"legacy layout PASS")
+
+-- Probe the actual host directory without relying on any discovery root.
+do
+  local outside,manifest=0,false
+  io={open=function(path,mode)
+    if path:sub(1,#root+1)~=root.."/" then outside=outside+1 return nil end
+    if path==root.."/assets/plans/manifest.json" then manifest=true end
+    return realIO.open(path,mode)
+  end}
+  local dir=root:gsub("/","\\").."\\\\"
+  m.configure({enabled=true,verbose=true,bossOnly=true,triggerRange=12,pluginDir=dir})
+  battle=true
+  bw.BattleManager.IsInBossBattle=no
+  sync.curSkillId=-1
+  local phase,logs=tick()
+  assert(manifest and outside==0,logs)
+  assert(logs:find("IGenericPlan: library=9 invalid=0",1,true),logs)
+  assert(logs:find("Irotation_plan.json: using built-in defaults",1,true),logs)
+  assert(not logs:find("missing") and not logs:find("fallback"),logs)
+  assert(phase=="0" and logs:find("boss_only"),logs)
+  bw.BattleManager.IsInBossBattle=yes
+  assert(tick()=="G")
+  print(_VERSION,"pluginDir / clean logs / bossOnly PASS")
+
+  -- A sorted unknown roster has 108002 first but 109001 is the actual carry.
+  heroes[1].entity.data.configId=109001
+  em.ControllingHeroEntity=heroes[1]
+  L_HeroStore={getAllHero=function() return {{configId=109001,guid=1},{configId=108002,guid=2}} end}
+  C_AttributeManager={GetAttValueByHeroGuid=function(_,guid,k)
+    if k==1 then return guid==1 and 3000 or 1000 end
+    return 0
+  end}
+  target.aliveProperty.hp=400000
+  target.aliveProperty.weaknessPoint=8129
+  m.configure({enabled=false,pluginDir=dir})
+  m.configure({enabled=true,verbose=true,triggerRange=12,pluginDir=dir})
+  local _,cold=tick()
+  assert(cold:find("carry=109001") and cold:find("engage light") and cold:find("hero=109001"),cold)
+  print(_VERSION,"synthesized carry PASS")
+  local open=io.open
+  io.open=function(path,mode)
+    if path:match("/rotation_plan%.json$") or path:match("/generic_rotation_plan%.json$") then
+      return {read=function() return "{" end,close=yes}
+    end
+    return open(path,mode)
+  end
+  battle=false
+  local _,invalid=m.tick(true)
+  assert(invalid:find("invalid (",1,true) and invalid:find("fallback (",1,true)
+    and not invalid:find("using built-in defaults",1,true),invalid)
+  print(_VERSION,"malformed optional plans reported PASS")
+  io=realIO
+end
