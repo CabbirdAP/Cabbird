@@ -2810,6 +2810,10 @@ void DrawRestoreDefaults(Context& c) {
     if (Button(c, title, stopped)) ui->open_popup(ui->user, StringView(title));
     int open = 1;
     if (!ui->begin_popup_modal(ui->user, StringView(title), &open, 0)) return;
+    struct EndPopup {
+        const CabbirdUiServiceV1* ui;
+        ~EndPopup() { ui->end_popup(ui->user); }
+    } end{ui};
     Text(c, c.w.Text("action.restore_scope",
         "Keep both target lists, route and standby points,\nthe selected card, allowed cards, commands and hotkeys.\nReset all other settings to their defaults?"));
     if (Button(c, c.w.Text("action.restore_confirm", "Restore"), stopped)) {
@@ -2832,11 +2836,10 @@ void DrawRestoreDefaults(Context& c) {
     }
     SameLine(c);
     if (Button(c, c.w.Text("action.restore_cancel", "Cancel"))) ui->close_current_popup(ui->user);
-    ui->end_popup(ui->user);
 }
 
 void DrawSettings(Context& c) {
-    DrawRestoreDefaults(c);
+    if constexpr (!kFixedRoute) DrawRestoreDefaults(c);
     auto& s = c.settings;
     const auto spotGroup = [&] {
         Text(c, c.w.Text("group.route", "Route and respawn (route mode)"));
