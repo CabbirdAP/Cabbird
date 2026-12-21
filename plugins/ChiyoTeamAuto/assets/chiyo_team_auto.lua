@@ -1356,12 +1356,31 @@ do
   end
 
   local retrySlots={Attack=true,Skill1=true,Skill2=true,UltraSkill=true}
+  local function rubyAttack(a)
+    return a and a.slot=="Attack" and a.hero==103002 and a.skillId==10300201
+      and not a.directSkill and not a.requireExactSkillId
+  end
+
   local function retryCast(s,a,req,d,cur)
     if not retrySlots[a.slot] or cur==req.id or req.retries>=4 or now-req.lastTry<0.12 then return end
     local sync=d.skillSyncInfo
     if not isQueueReady(cur,sync.nextSkillId) or sync.curSkillId~=cur then return end
-    local _,why=chiyo0.skillReady(d,a.slot)
+    local slotId,why,release=chiyo0.skillReady(d,a.slot)
     if why~="ready" then return end
+    if rubyAttack(a) then
+      -- Queue acceptance is not a start. Re-read the slot after interruption;
+      -- try the chain starter once if an idle continuation still hasn't started.
+      if cur>0 or release==false or not slotId or slotId<10300201 or slotId>10300204 then return end
+      if slotId~=req.id and not req.restarted then
+        req.id,req.index=slotId,0
+      elseif not req.restarted then
+        req.id,req.index,req.restarted=a.skillId,0,true
+      else
+        return
+      end
+      req.previous=nil
+      log(s.label.." recover idle Attack live="..slotId.." retryId="..req.id)
+    end
     if a.slot=="UltraSkill" then
       local sp=field(field(d,"aliveProperty"),"sp") or field(field(d,"skillProperty"),"sp")
       if type(sp)=="number" and sp<99.5 then return end
@@ -1587,6 +1606,8 @@ do
       log("autoBreakFinisher "..reason.." id="..job.id)
       return false
     end
+    -- Let queued shots settle before a pet finisher takes the same input window.
+    if s.pending and not s.pending.started and rubyAttack(s.action) then return false end
     if not genericRunner.breakCombine or options.autoBreakFinisher==false or dist>cfg.triggerRange
       or not cur or not isQueueReady(cur,sync.nextSkillId) then return false end
     local key=targetId or bossData
@@ -1641,7 +1662,21 @@ do
     local prop=field(bossData,"aliveProperty")
     local hp=number(field(prop,"hp"))
     if not hp or not (hp>0) then return end
-    hp=math.max(hp,number(field(prop,"maxHp")) or 0)
+    -- A phase's maxHp alone understates the fight. Never infer a fixed bar multiplier.
+    local bar=number(field(prop,"maxHp")) or 0
+    local total=number(field(prop,"totalMaxHp")) or 0
+    local remainingHp=number(field(prop,"TotalHp")) or 0
+    local count=number(field(prop,"hpCount"))
+    local phase=number(field(prop,"hpIndex"))
+    log(string.format("target hp=%s maxHp=%s totalMaxHp=%s TotalHp=%s hpCount=%s hpIndex=%s wp=%s preBreak=%s",
+      hp,bar,total,remainingHp,tostring(count),tostring(phase),tostring(wp),tostring(genericRunner.preBreak)))
+    if (count and count>1) or (phase and phase>0)
+        or (bar>0 and math.max(total,remainingHp)>bar)
+        or (total<=0 and (not count or count<=0) and genericRunner.preBreak and genericRunner.preBreak>0) then
+      log("engage heavy (multiple or unresolved HP bars)")
+      return
+    end
+    hp=math.max(hp,bar,total,remainingHp)
     local carry=p.roster[1]
     local atk=storeAtk(carry) or storeAtk(number(d.configId))
     if not atk then return end
@@ -1755,7 +1790,14 @@ do
         timeout=math.max(timeout,s.pending.started-s.entered+minimum+0.1)
       end
     end
-    if now-s.entered>=timeout then return finish("step timeout",true) end
+    if now-s.entered>=timeout then
+      if rubyAttack(a) then
+        local sync=d.skillSyncInfo
+        log(s.label.." timeout pending="..tostring(s.pending~=nil).." cur="..tostring(sync.curSkillId)
+          .." next="..tostring(sync.nextSkillId).." dist="..tostring(dist))
+      end
+      return finish("step timeout",true)
+    end
     -- Range gates new submissions. Once engaged in combat, allow generous Boss-arena chase/switch range.
     if dist>combatRange and not (s.pending and hero==a.hero) then return end
     local sync=d.skillSyncInfo
@@ -1808,6 +1850,10 @@ do
         s.waitIdle=now
         log(s.label.." "..why.." -> retry #"..s.chargeRetries)
         return
+      end
+      if rubyAttack(a) and why:find("confirm timeout",1,true) then
+        log(s.label.." attack unconfirmed live="..tostring(field(liveSkill(d,"Attack"),"id"))
+          .." next="..tostring(sync.nextSkillId).." dist="..tostring(dist))
       end
       if cur<=0 and why:find("confirm timeout",1,true) then
         s.idleFailures=(s.failedHp==hp and s.idleFailures or 0)+1
@@ -1874,7 +1920,14 @@ do
         -- An enhanced bridge back to base #0 can select the normal branch.
         -- Let the current shot clear, then resolve Attack again from idle.
         local base=number(field(liveSkill(d,"Attack"),"id"))
-        if sub and sub>0 and index==0 and (id==base or id==a.skillId or (id==cur and cur==base)) then return end
+        if sub and sub>0 and index==0 and (id==base or id==a.skillId or (id==cur and cur==base)) then
+          if rubyAttack(a) then
+            -- Past the hit guard, never wait an entire step for a stuck enhanced tail.
+            s.tailAt=s.tailAt or now
+            if now-s.tailAt>=0.5 then return finish("enhanced tail still active; defer to next block",true) end
+          end
+          return
+        end
         if not id or id<=0 or not index or index<0 or (id==cur and (index==sub or (sub and sub>0 and index==0))) then
           local interrupt=tonumber(timeline.interrupt) or 0
           local goal=type(timeline.last)=="number" and math.max(timeline.last+2,interrupt)

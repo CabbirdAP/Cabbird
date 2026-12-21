@@ -258,6 +258,16 @@ do
   az.abyssMgr.isInAbyss=false
   hp.maxHp=1200000
   assert(engage(8129,true)==10900112)
+  hp.hp,hp.maxHp,hp.totalMaxHp,hp.hpCount=157900,157900,434226,3
+  assert(engage(8129,true)==10900112)
+  hp.hpCount=nil
+  assert(engage(8129,true)==10900112,"aggregate exceeds one bar even below threshold")
+  hp.hp,hp.maxHp,hp.totalMaxHp,hp.hpCount=103204,103204,nil,3
+  assert(engage(8129,true)==10900112)
+  hp.hp,hp.maxHp,hp.totalMaxHp,hp.hpCount=471958,471958,471958,1
+  assert(engage(8129,true)==10900101)
+  hp.totalMaxHp,hp.hpCount=nil,nil
+  print(_VERSION,"multi-bar / single bar PASS")
   hp.maxHp=nil atk=1500
   assert(engage(8129,true)==10900112)
   -- HP becomes unavailable between the alive scan and the opener decision.
@@ -339,6 +349,46 @@ do
   em.GetAllEntities,L_PlayerManager.getAllHeroCsEntity=entities,party
   enemy.IsValid=nil
   print(_VERSION,"disabled/town/idle=0 combat=1/10 death/invalid/lock PASS")
+end
+do
+  local data=heroes[1].entity.data
+  local original,castOriginal=prop.GetSkillBySlot,bw.SkillUtility.CastNextSkill
+  data.configId=103002
+  local slotId
+  prop.GetSkillBySlot=function(_,slot)
+    return {id=slot==4 and slotId or 10300213,Ready=yes,CanReleaseState=true}
+  end
+  local attack='{"hero":103002,"slot":"Attack","skillId":10300201,"wait":"cast"}'
+  for _,id in ipairs({10300202,10300203,10300204}) do
+    slotId=id casts={} sync.curSkillId=-1 sync.nextSkillId=0
+    bw.SkillUtility.CastNextSkill=function(_,submitted)
+      casts[#casts+1]=submitted
+      if submitted==10300201 then sync.curSkillId=submitted end
+      return true
+    end
+    reload(json(attack,',"loop":false','[103002,108002,112001]'))
+    battle=true tick()
+    assert(casts[1]==id)
+    if id==10300204 then
+      local calls=0
+      L_PlayerManager.firePetBreakSkill=function() calls=calls+1 return true end
+      target.aliveProperty.preBreakThreshold=4702.5
+      target.aliveProperty.weaknessPoint=4514
+      tick(5)
+      assert(calls==0,"finisher raced an unconfirmed shot")
+      L_PlayerManager.firePetBreakSkill=nil
+      target.aliveProperty.preBreakThreshold=nil
+    end
+    if id==10300202 then slotId=10300201 end
+    if id==10300203 then
+      sync.curSkillId=10300214 tick(10)
+      assert(#casts==1,"no retry during dodge")
+      sync.curSkillId=-1
+    end
+    assert(tick(20)=="D" and #casts==2 and casts[2]==10300201,"idle recovery")
+  end
+  prop.GetSkillBySlot,bw.SkillUtility.CastNextSkill=original,castOriginal
+  print(_VERSION,"Ruby accepted without start / changed slot / dodge PASS")
 end
 heroes[1].entity.data.configId=104001
 local packaged={}
