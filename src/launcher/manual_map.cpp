@@ -2124,6 +2124,11 @@ std::wstring EnvironmentValue(const wchar_t* name) {
     return value;
 }
 
+std::wstring_view EnvironmentName(const std::wstring_view entry) noexcept {
+    const std::size_t separator = entry.find(L'=', entry.starts_with(L'=') ? 1 : 0);
+    return separator == std::wstring_view::npos ? entry : entry.substr(0, separator);
+}
+
 bool BuildLaunchEnvironment(
     const std::filesystem::path& temp_directory,
     std::vector<wchar_t>& block, DWORD& error) noexcept {
@@ -2148,13 +2153,8 @@ bool BuildLaunchEnvironment(
         for (const wchar_t* cursor = source.value; *cursor != L'\0';) {
             std::wstring entry(cursor);
             cursor += entry.size() + 1;
-            const std::size_t separator = entry.find(
-                L'=', entry.starts_with(L'=') ? 1 : 0);
-            if (separator != std::wstring::npos) {
-                const std::wstring name =
-                    Fold(std::wstring(std::wstring_view(entry).substr(0, separator)));
-                if (name == L"temp" || name == L"tmp") continue;
-            }
+            const std::wstring name = Fold(std::wstring(EnvironmentName(entry)));
+            if (name == L"temp" || name == L"tmp") continue;
             entries.push_back(std::move(entry));
         }
 
@@ -2163,6 +2163,13 @@ bool BuildLaunchEnvironment(
         entries.push_back(L"TMP=" + value);
         std::sort(entries.begin(), entries.end(),
             [](const std::wstring& left, const std::wstring& right) {
+                const std::wstring_view left_name = EnvironmentName(left);
+                const std::wstring_view right_name = EnvironmentName(right);
+                const int order = CompareStringOrdinal(
+                    left_name.data(), static_cast<int>(left_name.size()),
+                    right_name.data(), static_cast<int>(right_name.size()), TRUE);
+                if (order == CSTR_LESS_THAN) return true;
+                if (order == CSTR_GREATER_THAN) return false;
                 return CompareStringOrdinal(
                            left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
             });
@@ -2183,6 +2190,57 @@ bool BuildLaunchEnvironment(
     }
 }
 
+// Prefer the official launcher's location, then fall back to shared ASCII
+// directories when the current token cannot create or write the preferred one.
+std::vector<std::filesystem::path> LaunchTempCandidates() {
+    std::vector<std::filesystem::path> candidates;
+    wchar_t windows_directory[MAX_PATH]{};
+    const UINT windows_length = GetWindowsDirectoryW(
+        windows_directory, static_cast<UINT>(std::size(windows_directory)));
+    if (windows_length != 0 && windows_length < std::size(windows_directory)) {
+        const std::filesystem::path system_root =
+            std::filesystem::path(windows_directory).root_path();
+        if (!system_root.empty() && !HasNonAscii(system_root.wstring())) {
+            candidates.push_back(system_root / L"Temp" / L"AzurPromilia");
+        }
+    }
+    const auto add_candidate = [&](const wchar_t* variable, const wchar_t* suffix) {
+        const std::wstring base = EnvironmentValue(variable);
+        if (base.empty()) return;
+        std::filesystem::path candidate = std::filesystem::path(base) / suffix;
+        if (candidate.is_absolute() && !HasNonAscii(candidate.wstring())) {
+            candidates.push_back(std::move(candidate));
+        }
+    };
+    add_candidate(L"ALLUSERSPROFILE", L"AzurPromilia\\Temp");
+    add_candidate(L"PUBLIC", L"Temp\\AzurPromilia");
+    return candidates;
+}
+
+bool PrepareLaunchTempDirectory(
+    const std::filesystem::path& directory, DWORD& error) {
+    error = ERROR_SUCCESS;
+    std::error_code create_error;
+    std::filesystem::create_directories(directory, create_error);
+    if (create_error) {
+        error = static_cast<DWORD>(create_error.value());
+        return false;
+    }
+
+    // GetTempFileNameW creates a file, so success also proves the effective
+    // token can write to the directory.  Remove the probe immediately.
+    wchar_t probe_path[MAX_PATH]{};
+    if (GetTempFileNameW(directory.c_str(), L"Cab", 0, probe_path) == 0) {
+        error = GetLastError();
+        return false;
+    }
+    if (DeleteFileW(probe_path) == FALSE) {
+        error = GetLastError();
+        return false;
+    }
+    return true;
+}
+
 bool PrepareDirectGameEnvironment(
     std::vector<wchar_t>& environment, DWORD& error, std::string& failure) {
     environment.clear();
@@ -2191,32 +2249,26 @@ bool PrepareDirectGameEnvironment(
     const std::wstring username = EnvironmentValue(L"USERNAME");
     const std::wstring temp = EnvironmentValue(L"TEMP");
     const std::wstring tmp = EnvironmentValue(L"TMP");
-    if (!HasNonAscii(username) && !HasNonAscii(temp) && !HasNonAscii(tmp)) {
+    // A non-ASCII USERNAME alone does not affect the shader cache location when
+    // TEMP/TMP already point at ASCII directories.
+    if (!HasNonAscii(temp) && !HasNonAscii(tmp) &&
+        !(temp.empty() && tmp.empty() && HasNonAscii(username))) {
         return true;
     }
 
-    wchar_t windows_directory[MAX_PATH]{};
-    const UINT windows_length = GetWindowsDirectoryW(
-        windows_directory, static_cast<UINT>(std::size(windows_directory)));
-    if (windows_length == 0 || windows_length >= std::size(windows_directory)) {
-        error = windows_length == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
-        failure = "an ASCII-safe system drive could not be determined";
-        return false;
+    std::filesystem::path safe_temp;
+    DWORD candidate_error = ERROR_PATH_NOT_FOUND;
+    for (const auto& candidate : LaunchTempCandidates()) {
+        DWORD current_error{};
+        if (PrepareLaunchTempDirectory(candidate, current_error)) {
+            safe_temp = candidate;
+            break;
+        }
+        if (current_error != ERROR_SUCCESS) candidate_error = current_error;
     }
-    const std::filesystem::path system_root =
-        std::filesystem::path(windows_directory).root_path();
-    if (system_root.empty() || HasNonAscii(system_root.wstring())) {
-        error = ERROR_INVALID_NAME;
-        failure = "an ASCII-safe system drive could not be determined";
-        return false;
-    }
-    const std::filesystem::path safe_temp = system_root / L"Temp" / L"AzurPromilia";
-    std::error_code create_error;
-    std::filesystem::create_directories(safe_temp, create_error);
-    if (create_error) {
-        error = static_cast<DWORD>(create_error.value());
-        failure = "ASCII-safe game temp directory could not be created: " +
-            safe_temp.string();
+    if (safe_temp.empty()) {
+        error = candidate_error;
+        failure = "no writable ASCII-safe game temp directory is available";
         return false;
     }
     if (!BuildLaunchEnvironment(safe_temp, environment, error)) {
