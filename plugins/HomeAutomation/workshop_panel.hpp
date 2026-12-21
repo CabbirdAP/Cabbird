@@ -56,6 +56,11 @@ struct GoodsJob {
     bool operator==(const GoodsJob&) const = default;
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(GoodsJob, recipe, units)
+struct GoodsPick {
+    int recipe{}, item{};  // chosen optional material item id
+    bool operator==(const GoodsPick&) const = default;
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(GoodsPick, recipe, item)
 
 // Kept apart from the settings so a saved run never changes what the player set.
 struct Resume {
@@ -63,16 +68,21 @@ struct Resume {
     int hatch{0}, cook{0}, goods{0};
     std::vector<GoodsJob> cookLeft, goodsLeft;  // recipe and units each run still had to order
     std::vector<int> rising;                     // rising mode: the rising goods the goods left belong to
+    int goodsCategory{-1};                       // 0..5 active goods tab; -1 legacy unfiltered run
     bool operator==(const Resume&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Resume, enabled, hatch, cook, goods, cookLeft, goodsLeft, rising)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Resume, enabled, hatch, cook, goods, cookLeft, goodsLeft, rising, goodsCategory)
 
 struct Settings {
     std::vector<int> eggKinds;  // in priority order
     int hatchCollect{1};
     std::vector<CookJob> cook;
     int cookCollect{1};
+    int cookAnyQuality{};    // selected recipes keep cooking whichever quality currently has enough materials
     int goodsMode{0};  // 0 manual targets, 1 every good whose price rises today
+    int goodsMaterials{};  // legacy persisted view hint; tabs use render-only goodsView_
+    int charcoalWood{};  // 0 auto; 300000 soft wood, 300001 hard wood (legacy single-recipe pick)
+    std::vector<GoodsPick> goodsPicks;  // explicit optional material choice per recipe
     std::vector<GoodsJob> goods;
     int risingUnits{10};
     int goodsCollect{1};
@@ -80,7 +90,7 @@ struct Settings {
     float confirmWait{5.f};  // seconds a request may take before it counts as refused
     bool operator==(const Settings&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, eggKinds, hatchCollect, cook, cookCollect, goodsMode, goods,
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, eggKinds, hatchCollect, cook, cookCollect, cookAnyQuality, goodsMode, goodsMaterials, charcoalWood, goodsPicks, goods,
                                                 risingUnits, goodsCollect, interval, confirmWait)
 
 class Panel final {
@@ -111,6 +121,7 @@ class Panel final {
         std::vector<Material> detailMaterials;
         std::vector<Good> goods;
         std::vector<Site> benches;
+        int goodsCategory{-1};  // category of the active goods run (render-only tab comparison)
         std::map<int, int> cookLeft, goodsLeft;
         std::uint64_t hatched{}, cooked{}, crafted{}, collected{};
         int cardSkipped{};  // wanted eggs skipped for lack of catch cards at the last check
@@ -162,6 +173,7 @@ public:
         }
         // A layout error keeps the last session's runs for a build that can read the home.
         const bool resume = !resumed_.empty() && layoutError_.empty();
+        // Temporary: let the queue probe run every tick while the panel is closed/idle.
         if (work_.empty() && !resume && !(Running() && Clock::now() >= nextTick_)) return;
         static_cast<void>(il2cpp->with_runtime_v2(il2cpp->user, Work, this));
         std::scoped_lock guard(lock_);
@@ -220,18 +232,24 @@ private:
         const auto cook = ObjectSchema({{"recipe", id}, {"quality", IntegerSchema(1, kQualities)},
             {"units", IntegerSchema(0, kMaximumUnits)}, {"custom", ToggleSchema()}, {"groups", ListSchema(group)}});
         const auto goods = ObjectSchema({{"recipe", id}, {"units", IntegerSchema(0, kMaximumUnits)}});
+        const auto pick = ObjectSchema({{"recipe", id}, {"item", id}});
         return ObjectSchema({{"eggKinds", ListSchema(id)}, {"hatchCollect", ToggleSchema()},
-                             {"cook", ListSchema(cook)}, {"cookCollect", ToggleSchema()},
-                             {"goodsMode", IntegerSchema(0, 1)}, {"goods", ListSchema(goods)},
+                             {"cook", ListSchema(cook)}, {"cookCollect", ToggleSchema()}, {"cookAnyQuality", ToggleSchema()},
+                             {"goodsMode", IntegerSchema(0, 1)}, {"goodsMaterials", IntegerSchema(0, 2)}, {"charcoalWood", IntegerSchema(0, 300001)}, {"goodsPicks", ListSchema(pick)}, {"goods", ListSchema(goods)},
                              {"risingUnits", IntegerSchema(1, kMaximumUnits)}, {"goodsCollect", ToggleSchema()},
                              {"interval", NumberSchema(kInterval.low, kInterval.high)},
                              {"confirmWait", NumberSchema(kConfirmWait.low, kConfirmWait.high)}});
     }
     static Json ResumeSchema() {
         const auto left = ObjectSchema({{"recipe", IntegerSchema(1, kMaximumId)}, {"units", IntegerSchema(1, kMaximumUnits)}});
-        return ObjectSchema({{"enabled", ToggleSchema()}, {"hatch", ToggleSchema()}, {"cook", ToggleSchema()},
-                             {"goods", ToggleSchema()}, {"cookLeft", ListSchema(left)}, {"goodsLeft", ListSchema(left)},
-                             {"rising", ListSchema(IntegerSchema(1, kMaximumId))}});
+        auto schema = ObjectSchema({{"enabled", ToggleSchema()}, {"hatch", ToggleSchema()}, {"cook", ToggleSchema()},
+                                    {"goods", ToggleSchema()}, {"cookLeft", ListSchema(left)}, {"goodsLeft", ListSchema(left)},
+                                    {"rising", ListSchema(IntegerSchema(1, kMaximumId))}, {"goodsCategory", IntegerSchema(-1, 63)}});
+        // Old resume files predate goodsCategory; keep the new field optional.
+        auto required = Json::array();
+        for (const auto& key : schema["required"]) if (key != "goodsCategory") required.push_back(key);
+        schema["required"] = std::move(required);
+        return schema;
     }
     // Load: turns the saved runs into starts with the targets they had left.
     void Restore(const Resume& saved) {
@@ -243,6 +261,7 @@ private:
             return it == jobs.end() ? 0 : it->units;
         };
         auto run = settings_;
+        run.goodsMaterials = saved.goodsCategory;
         for (auto& job : run.cook) job.units = left(saved.cookLeft, job.recipe);
         if (run.goodsMode == 0)
             for (auto& job : run.goods) job.units = left(saved.goodsLeft, job.recipe);
@@ -265,7 +284,10 @@ private:
     void SaveResume() {
         if (!resumed_.empty()) return;  // the last session's runs are not picked up yet: keep them
         const bool enabled = resumeEnabled_.load();
-        Resume state{enabled ? 1 : 0, enabled && hatching_, enabled && cooking_, enabled && crafting_, {}, {}, {}};
+        Resume state{enabled ? 1 : 0, enabled && hatching_, enabled && cooking_, enabled && crafting_, {}, {}, {}, -1};
+        int goodsMask = 0;
+        for (int category : goodsActive_) goodsMask |= 1 << category;
+        state.goodsCategory = crafting_ ? goodsMask : -1;
         const auto list = [](const std::map<int, int>& left, std::vector<GoodsJob>& out) {
             for (const auto& [recipe, units] : left)
                 if (units > 0 && out.size() < kMaximumEntries)
@@ -299,8 +321,11 @@ private:
                }) &&
                s.goods.size() <= kMaximumEntries &&
                std::all_of(s.goods.begin(), s.goods.end(), [&](const GoodsJob& job) { return id(job.recipe) && units(job.units); }) &&
+               s.goodsPicks.size() <= kMaximumEntries &&
+               std::all_of(s.goodsPicks.begin(), s.goodsPicks.end(), [&](const GoodsPick& pick) { return id(pick.recipe) && id(pick.item); }) &&
                (s.goodsMode == 0 || s.goodsMode == 1) && s.risingUnits >= 1 && s.risingUnits <= kMaximumUnits &&
                Toggle(s.hatchCollect) && Toggle(s.cookCollect) && Toggle(s.goodsCollect) &&
+               (s.charcoalWood == 0 || s.charcoalWood == 300000 || s.charcoalWood == 300001) &&
                Range(s.interval, kInterval.low, kInterval.high) && Range(s.confirmWait, kConfirmWait.low, kConfirmWait.high);
     }
 
@@ -370,8 +395,12 @@ private:
         DistinguishEggNames(local_.kinds);
         local_.recipes = CookRecipes(r, layout_, cookSites_);
         local_.pots = cook_.Sites(r, CookBuildings(r, layout_));
-        local_.goods = Goods(r, layout_, goodsSites_);
-        local_.benches = goods_.Sites(r, GoodsBuildings(r, layout_));
+        std::vector<std::pair<int, int>> goodsChoices;
+        for (const auto& pick : settings.goodsPicks) goodsChoices.emplace_back(pick.recipe, pick.item);
+        if (settings.charcoalWood == 300000 || settings.charcoalWood == 300001) goodsChoices.emplace_back(301002, settings.charcoalWood);
+        local_.goods = Goods(r, layout_, goodsSites_, true, settings.charcoalWood, goodsChoices);
+
+        local_.benches = goods_.Sites(r, GoodsBuildings(r, layout_, true));
         local_.cookPossible.clear();
         local_.detail = detail;
         local_.detailMaterials.clear();
@@ -457,10 +486,22 @@ private:
             if (left == local_.cookLeft.end()) continue;
             const auto recipe = std::find_if(local_.recipes.begin(), local_.recipes.end(), [&](const CookRecipe& e) { return e.id == job.recipe; });
             if (recipe == local_.recipes.end() || recipe->locked) continue;
-            const auto product = CookProduct(r, job.recipe, job.quality);
+            int quality = job.quality;
+            if (cookRun_.cookAnyQuality) {
+                quality = 0;
+                for (int q = kQualities; q >= 1; --q) {
+                    if (!CookProduct(r, job.recipe, q)) continue;
+                    const auto materials = CookMaterials(r, *recipe, q, Overrides(job));
+                    bool enough = !materials.empty();
+                    for (const auto& material : materials) if (material.per <= 0 || material.have < material.per) { enough = false; break; }
+                    if (enough) { quality = q; break; }
+                }
+                if (quality == 0) continue;
+            }
+            const auto product = CookProduct(r, job.recipe, quality);
             if (!product) continue;
             Order order{job.recipe, job.recipe, product, {}, {}};
-            for (const auto& material : CookMaterials(r, *recipe, job.quality, Overrides(job))) {
+            for (const auto& material : CookMaterials(r, *recipe, quality, Overrides(job))) {
                 order.items.push_back(material.item);
                 order.per.push_back(material.per);
             }
@@ -478,7 +519,8 @@ private:
     std::optional<home_schedule::Wake> TickGoods(Runtime& r) {
         if (goodsRun_.goodsMode == 1) {
             std::set<int> rising;
-            for (const auto& good : local_.goods) if (good.price > 0 && !good.locked) rising.insert(good.id);
+            for (const auto& good : local_.goods)
+                if (good.price > 0 && !good.locked && goodsActive_.contains(GoodsCategory(good))) rising.insert(good.id);
             // An empty list is a home not loaded yet, not a day without rising goods.
             if (!local_.goods.empty() && rising != rising_) {
                 rising_ = rising;
@@ -499,14 +541,26 @@ private:
                 order.items.push_back(material.item);
                 order.per.push_back(material.per);
             }
+            order.picks = good->picks;
             orders.emplace_back(std::move(order), left);
         }
-        const auto result = goods_.Tick(r, GoodsBuildings(r, layout_), orders,
+        const auto result = goods_.Tick(r, GoodsBuildings(r, layout_, true), orders,
             [&](int building, int recipe) { return goodsSites_[recipe].contains(building); }, false, settingsSeen_.goodsCollect != 0,
             settingsSeen_.confirmWait);
         // The rising mode keeps running for the next day's goods.
         Account(result, local_.goodsLeft, local_.crafted, crafting_, goodsHome_, goodsRun_.goodsMode == 1, local_.benches,
             settingsSeen_.goodsCollect != 0, [&](int key) { return GoodName(key); }, kGoodsMessages);
+        if (!crafting_) goodsActive_.clear();
+        else if (goodsRun_.goodsMode == 0) {
+            for (auto it = goodsActive_.begin(); it != goodsActive_.end();) {
+                bool hasLeft = false;
+                for (const auto& [recipe, left] : local_.goodsLeft) {
+                    const auto good = std::find_if(local_.goods.begin(), local_.goods.end(), [&](const Good& e) { return e.id == recipe; });
+                    if (good != local_.goods.end() && GoodsCategory(*good) == *it) { hasLeft = true; break; }
+                }
+                if (hasLeft) ++it; else it = goodsActive_.erase(it);
+            }
+        }
         if (!crafting_ || goodsHome_.waiting) return std::nullopt;
         return result.wake;
     }
@@ -571,30 +625,59 @@ private:
             if (cooking_) Note(T("workshop.log.cook_stop", "Cooking stopped"));
             cooking_ = false;
             break;
-        case Kind::StartGoods:
+        case Kind::StartGoods: {
+            const bool fresh = !crafting_;
+            const int value = command.settings.goodsMaterials;
             goodsRun_ = settingsSeen_ = command.settings;
-            goods_.Reset();
             nextTick_ = {};
-            rising_.clear();
-            local_.goodsLeft.clear();
-            if (goodsRun_.goodsMode == 0)
-                for (const auto& job : goodsRun_.goods) if (job.units > 0) local_.goodsLeft[job.recipe] = job.units;
-            if (command.resumed && risingResume_) {
-                // While today's rising goods are the same, only what was left of them is ordered.
-                rising_ = std::move(risingResume_->first);
-                local_.goodsLeft = std::move(risingResume_->second);
+            if (fresh) {
+                goods_.Reset();
+                rising_.clear();
+                local_.goodsLeft.clear();
+                goodsActive_.clear();
+                goodsHome_ = {command.resumed, false};
             }
-            risingResume_.reset();
+            if (goodsRun_.goodsMode == 0) {
+                for (const auto& job : goodsRun_.goods) if (job.units > 0) {
+                    if (command.resumed) {
+                        // Restore already reduced these units to the saved goodsLeft.
+                        local_.goodsLeft[job.recipe] = job.units;
+                    } else {
+                        const auto good = std::find_if(local_.goods.begin(), local_.goods.end(), [&](const Good& e) { return e.id == job.recipe; });
+                        if (good != local_.goods.end() && GoodsCategory(*good) == value) local_.goodsLeft[job.recipe] = job.units;
+                    }
+                }
+            }
+            if (command.resumed) {
+                if (value < 0) { for (const auto& good : local_.goods) if (local_.goodsLeft.contains(good.id)) goodsActive_.insert(GoodsCategory(good)); }
+                else for (int category = 0; category <= 5; ++category) if (value & (1 << category)) goodsActive_.insert(category);
+                if (risingResume_) {
+                    // While today's rising goods are the same, only what was left of them is ordered.
+                    rising_ = std::move(risingResume_->first);
+                    local_.goodsLeft = std::move(risingResume_->second);
+                }
+                risingResume_.reset();
+            } else {
+                goodsActive_.insert(value);
+            }
             crafting_ = true;
-            goodsHome_ = {command.resumed, false};
+            if (!fresh) goodsHome_ = {true, false};
             if (command.resumed) Note(T("workshop.log.goods_resumed", "Goods picked up from the last session"));
             else Note(goodsRun_.goodsMode == 0 ? T("workshop.log.goods_start", "Goods started: manual targets")
                                           : T("workshop.log.goods_rising", "Goods started: today's rising goods"));
             break;
-        case Kind::StopGoods:
-            if (crafting_) Note(T("workshop.log.goods_stop", "Goods stopped"));
-            crafting_ = false;
+        }
+        case Kind::StopGoods: {
+            const int category = command.settings.goodsMaterials;
+            for (auto it = local_.goodsLeft.begin(); it != local_.goodsLeft.end();) {
+                const auto good = std::find_if(local_.goods.begin(), local_.goods.end(), [&](const Good& e) { return e.id == it->first; });
+                if (good != local_.goods.end() && GoodsCategory(*good) == category) it = local_.goodsLeft.erase(it); else ++it;
+            }
+            goodsActive_.erase(category);
+            if (goodsActive_.empty()) { crafting_ = false; goods_.Reset(); rising_.clear(); }
+            if (!crafting_) Note(T("workshop.log.goods_stop", "Goods stopped"));
             break;
+        }
         case Kind::ScanCook:
             ScanCook(r);
             break;
@@ -663,6 +746,7 @@ private:
             p.local_.hatching = p.hatching_;
             p.local_.cooking = p.cooking_;
             p.local_.crafting = p.crafting_;
+            p.local_.goodsCategory = p.crafting_ ? p.goodsRun_.goodsMaterials : -1;
             p.SaveResume();
             ++p.local_.version;
             return sdk::Ok();
@@ -675,7 +759,7 @@ private:
     // ------------------------------------------------------------------------------------------
     // Render domain
 
-    void Send(Kind kind) { outbox_.push_back({kind, settings_, detail_, false}); }
+    void Send(Kind kind) { auto sent = settings_; sent.goodsMaterials = goodsView_; outbox_.push_back({kind, sent, detail_, false}); }
     void Exchange() {
         std::unique_lock guard(lock_, std::try_to_lock);
         if (!guard) return;
@@ -791,6 +875,7 @@ private:
             Text(F("workshop.site", "Queue {0}/{1}, {2} in production, {3} ready",
                    {std::to_string(pot.queued), std::to_string(pot.max), std::to_string(pot.left), std::to_string(pot.done)}));
         Check(T("workshop.collect", "Collect finished products"), s.cookCollect);
+        { int anyQuality = s.cookAnyQuality ? 1 : 0; Check(T("workshop.cook.any_quality", "Any quality: cook while materials last"), anyQuality); s.cookAnyQuality = anyQuality != 0; }
         if (shown_.recipes.empty()) return;
         DrawCookDetail(running);
         if (!ui_->begin_child(ui_->user, StringView("workshop-cook"), 0, 0, 0)) {
@@ -823,9 +908,18 @@ private:
                     }
                 }
                 if (Column()) {
-                    const auto possible = shown_.cookPossible.find(recipe.id);
-                    Text(possible != shown_.cookPossible.end() ? std::to_string(possible->second)
-                         : counts && (*counts)[quality - 1] >= 0 ? std::to_string((*counts)[quality - 1]) : std::string{"-"});
+                    const bool autoQuality = running ? cookRun_.cookAnyQuality : s.cookAnyQuality;
+                    if (autoQuality && job && job->units > 0) {
+                        if (counts) {
+                            long long total = 0;
+                            for (int q = 0; q < kQualities; ++q) if ((*counts)[q] > 0) total += (*counts)[q];
+                            Text(std::to_string(total));
+                        } else Text(std::string{"-"});
+                    } else {
+                        const auto possible = shown_.cookPossible.find(recipe.id);
+                        Text(possible != shown_.cookPossible.end() ? std::to_string(possible->second)
+                             : counts && (*counts)[quality - 1] >= 0 ? std::to_string((*counts)[quality - 1]) : std::string{"-"});
+                    }
                 }
                 if (Column()) {
                     int units = job ? job->units : 0;
@@ -836,7 +930,8 @@ private:
                 }
                 if (Column()) {
                     const auto left = shown_.cookLeft.find(recipe.id);
-                    Text(running && left != shown_.cookLeft.end() ? std::to_string(left->second) : std::string{"-"});
+                    Text(running && left != shown_.cookLeft.end()
+                        ? (cookRun_.cookAnyQuality ? std::string{"∞"} : std::to_string(left->second)) : std::string{"-"});
                 }
             }
             ui_->end_table(ui_->user);
@@ -885,19 +980,41 @@ private:
         }
     }
 
+    int GoodsCategory(const Good& good) const {
+        if (good.out == 313001 || good.out == 313002) return 1;
+        if (good.out == 313011 || good.out == 313013) return 2;
+        if (good.building == 20201 || good.building == 20041) return 3;  // 熔炉（两座）
+        if (good.building == 20091) return 4;                            // 元素石炉
+        if (good.building == 110011) return 5;                           // 共鸣石台
+        if (good.out == 350000 || good.out == 350001 || good.type == layout_.goodsItemType) return 0;
+        return -1;
+    }
     void DrawGoods() {
         auto& s = settings_;
-        const bool running = shown_.crafting;
-        const bool any = s.goodsMode == 1 || std::any_of(s.goods.begin(), s.goods.end(), [](const GoodsJob& job) { return job.units > 0; });
+        std::set<int> visibleBuildings;
+        for (const auto& good : shown_.goods) if (GoodsCategory(good) == goodsView_) visibleBuildings.insert(good.building);
+        const bool anyRunning = shown_.crafting;
+        bool running = false;
+        if (anyRunning) for (const auto& [recipe, units] : shown_.goodsLeft) {
+            const auto good = std::find_if(shown_.goods.begin(), shown_.goods.end(), [&](const Good& e) { return e.id == recipe; });
+            if (good != shown_.goods.end() && GoodsCategory(*good) == goodsView_) { running = true; break; }
+        }
+        const bool any = s.goodsMode == 1 || std::any_of(s.goods.begin(), s.goods.end(), [&](const GoodsJob& job) {
+            if (job.units <= 0) return false;
+            const auto good = std::find_if(shown_.goods.begin(), shown_.goods.end(), [&](const Good& e) { return e.id == job.recipe; });
+            return good != shown_.goods.end() && GoodsCategory(*good) == goodsView_;
+        });
         StartStop(running, Kind::StartGoods, Kind::StopGoods, any);
         if (running) {
             SameLine();
             Text(F("workshop.goods.running", "Running, {0} goods ordered", {std::to_string(shown_.crafted)}));
         }
         if (shown_.benches.empty()) Text(T("workshop.goods.no_site", "No workbench or studio in the home"));
-        for (const auto& bench : shown_.benches)
+        for (const auto& bench : shown_.benches) {
+            if (!visibleBuildings.contains(bench.building)) continue;
             Text(F("workshop.site", "Queue {0}/{1}, {2} in production, {3} ready",
                    {std::to_string(bench.queued), std::to_string(bench.max), std::to_string(bench.left), std::to_string(bench.done)}));
+        }
         if (!running) {
             if (Selected(T("workshop.goods.manual", "Manual targets"), s.goodsMode == 0)) s.goodsMode = 0;
             SameLine();
@@ -923,6 +1040,7 @@ private:
             if (Column()) Text(T("workshop.col.target", "Target"));
             if (Column()) Text(T("workshop.col.left", "Left"));
             for (const auto& good : shown_.goods) {
+                if (GoodsCategory(good) != goodsView_) continue;
                 ui_->table_next_row(ui_->user);
                 const auto id = std::to_string(good.id);
                 if (Column()) Text(Label(good.out, good.name));
@@ -933,7 +1051,21 @@ private:
                     materials += (materials.empty() ? "" : ", ") + Label(material.item, material.name) + " x" + std::to_string(material.per);
                     possible = std::min(possible, material.per > 0 ? material.have / material.per : 0);
                 }
-                if (Column()) Text(materials);
+                if (Column()) {
+                    if (good.optionItems.size() > 1) {
+                        if (Button(materials + T("workshop.goods.material_switch", " [换材料]") + "##goods-mat-" + id)) {
+                            int current = good.materials.empty() ? 0 : good.materials.back().item;
+                            auto at = std::find(good.optionItems.begin(), good.optionItems.end(), current);
+                            int next = good.optionItems.front();
+                            if (at != good.optionItems.end()) next = good.optionItems[(at - good.optionItems.begin() + 1) % good.optionItems.size()];
+                            auto entry = std::find_if(s.goodsPicks.begin(), s.goodsPicks.end(), [&](const GoodsPick& pick) { return pick.recipe == good.id; });
+                            if (entry != s.goodsPicks.end()) entry->item = next;
+                            else if (s.goodsPicks.size() < kMaximumEntries) s.goodsPicks.push_back({good.id, next});
+                            if (good.id == 301002) s.charcoalWood = next;
+                            nextRefresh_ = {};
+                        }
+                    } else Text(materials);
+                }
                 if (Column()) Text(good.locked ? T("workshop.locked", "Locked") : std::to_string(possible));
                 if (Column()) {
                     auto it = std::find_if(s.goods.begin(), s.goods.end(), [&](const GoodsJob& job) { return job.recipe == good.id; });
@@ -998,7 +1130,12 @@ private:
         };
         tab(T("workshop.tab.hatch", "Hatching"), [&] { DrawHatch(); });
         tab(T("workshop.tab.cook", "Cooking"), [&] { DrawCook(); });
-        tab(T("workshop.tab.goods", "Goods"), [&] { DrawGoods(); });
+        tab(T("workshop.tab.goods", "Goods"), [&] { if (goodsView_ != 0) { goodsView_ = 0; nextRefresh_ = {}; } DrawGoods(); });
+        tab(T("workshop.tab.leather", "Leather"), [&] { if (goodsView_ != 1) { goodsView_ = 1; nextRefresh_ = {}; } DrawGoods(); });
+        tab(T("workshop.tab.cloth", "Cloth"), [&] { if (goodsView_ != 2) { goodsView_ = 2; nextRefresh_ = {}; } DrawGoods(); });
+        tab(T("workshop.tab.furnace", "Furnace"), [&] { if (goodsView_ != 3) { goodsView_ = 3; nextRefresh_ = {}; } DrawGoods(); });
+        tab(T("workshop.tab.element_furnace", "Elemental Furnace"), [&] { if (goodsView_ != 4) { goodsView_ = 4; nextRefresh_ = {}; } DrawGoods(); });
+        tab(T("workshop.tab.resonance", "Resonance Altar"), [&] { if (goodsView_ != 5) { goodsView_ = 5; nextRefresh_ = {}; } DrawGoods(); });
         tab(T("workshop.tab.options", "Options"), [&] { DrawOptions(); });
         tab(T("workshop.tab.log", "Log"), [&] { DrawLog(); });
         ui_->end_tab_bar(ui_->user);
@@ -1024,6 +1161,7 @@ private:
     Shared shown_;
     Clock::time_point nextRefresh_{};
     int detail_{}, sentDetail_{-1};
+    int goodsView_{};  // render-only selected goods tab: 0 goods, 1 leather, 2 cloth, 3 furnace, 4 element furnace, 5 resonance altar
 
     // Shared; render only try_locks.
     std::mutex lock_;
@@ -1036,6 +1174,7 @@ private:
     Producer cook_, goods_;
     std::map<int, std::set<int>> cookSites_, goodsSites_;
     std::set<int> rising_;
+    std::set<int> goodsActive_;  // goods tabs currently being produced (0 goods, 1 leather, 2 cloth, 3 furnace, 4 element, 5 resonance)
     std::vector<Command> work_;
     Shared local_;
     Settings hatchRun_, cookRun_, goodsRun_, settingsSeen_;

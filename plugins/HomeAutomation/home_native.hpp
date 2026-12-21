@@ -20,8 +20,15 @@ namespace cabbird::plugins::home {
 using native::Object;
 using native::Runtime;
 
+struct SellEntry {
+    int id{}, itemId{}, num{}, change{};
+    std::string name, quality;
+};
 struct Settings {
     bool water{}, harvest{}, replant{}, ranch{}, collect{};
+    bool autoSell{};                  // independent opt-in: never changes existing home actions
+    int sellChange{};                 // minimum final price-change percentage
+    std::vector<int> sellGoods;       // explicitly selected exchange item ids
     bool Active() const { return water || harvest || replant || ranch || collect; }
 };
 struct Reading {

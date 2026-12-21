@@ -70,19 +70,24 @@ struct CookRecipe {
     std::vector<CookGroup> groups;  // materials whose quality decides the dish
 };
 struct Good {
-    int id{}, out{}, price{};  // price: today's change in percent
+    int id{}, out{}, price{}, type{};  // price: today's change in percent; type: TDCommonItem type
     bool locked{};
     std::string name;
     std::vector<Material> materials;
+    int building{};  // buildId of the facility that offers this recipe
+    std::vector<int> picks;  // chosen optional material per materialSelect group (TDProductsMaterialGroup row ids)
+    std::vector<int> optionItems;  // candidate item ids of the optional material group, for UI switching
 };
 struct Site {
     std::uint32_t guid{};
     int queued{}, max{}, left{}, done{};
+    int building{};  // buildId of the facility this queue belongs to
 };
 // One cooking or goods order. key: the job it belongs to; items/per: materials and amount per unit.
 struct Order {
     int key{}, recipe{}, product{};
     std::vector<int> items, per;
+    std::vector<int> picks;  // ReqNormalProductStart: chosen optional material ids
 };
 enum class Outcome { Sent, Wait, Full, Idle, NoSite };
 struct OrderResult {
@@ -101,6 +106,26 @@ inline std::vector<int> Numbers(const std::string& text, char separator) {
     }
     return result;
 }
+// Element particles (700..708) are currency balances on MyPlayerData, not bag items.
+inline int GoodsHave(Runtime& r, Object* bag, int item) {
+    if (item >= 700 && item <= 708) {
+        auto* player = r.Invoke(r.Method(mill::World, "get_playerMgr", "Azur.Gameplay.PlayerModule.PlayerManager", {}, true));
+        auto* mine = player ? Call(r, player, "get_myPlayerData", "Azur.Gameplay.PlayerModule.MyPlayerData") : nullptr;
+        if (!mine) return 0;
+        auto cid = static_cast<std::int32_t>(item);
+        const auto value = r.Value<std::int64_t>(Call(r, mine, "GetCurrencyNum", "System.Int64", {"System.Int32"}, {&cid}));
+        return static_cast<int>(std::min<std::int64_t>(value, INT32_MAX));
+    }
+    return Have(r, bag, item);
+}
+inline std::string GoodsItemName(Runtime& r, int item) {
+    if (item >= 700 && item <= 708) {
+        static const char* const names[] = {"地元素微粒", "水元素微粒", "火元素微粒", "风元素微粒", "冰元素微粒", "雷元素微粒", "木元素微粒", "光元素微粒", "暗元素微粒"};
+        return names[item - 700];
+    }
+    return ItemName(r, item);
+}
+
 // TDProducts.material and rewardId are "type#item#count" entries joined by '|'.
 inline std::vector<std::pair<int, int>> Entries(Runtime& r, int product, const char* getter) {
     std::vector<std::pair<int, int>> result;
@@ -444,7 +469,7 @@ public:
         const auto now = ServerNow(r);
         for (const auto& building : buildings) {
             const auto queue = mill::Progress(r, building.data, now);
-            result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done});
+            result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done, building.id});
         }
         return result;
     }
@@ -498,7 +523,7 @@ public:
             if (wanted <= 0 || refused_.contains(order.key) || order.items.empty()) continue;
             int units = wanted;
             for (std::size_t i{}; i < order.items.size(); ++i)
-                units = std::min(units, order.per[i] > 0 ? Have(r, bag, order.items[i]) / order.per[i] : 0);
+                units = std::min(units, order.per[i] > 0 ? GoodsHave(r, bag, order.items[i]) / order.per[i] : 0);
             std::int32_t product = order.product;
             const auto limit = r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
             units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
@@ -506,7 +531,7 @@ public:
             for (std::size_t i{}; i < buildings.size(); ++i) {
                 const auto& building = buildings[i];
                 if (queued[i] >= MaxQueue(r, module, building.id) || !allowed(building.id, order.recipe)) continue;
-                const auto before = Have(r, bag, order.items.front());
+                const auto before = GoodsHave(r, bag, order.items.front());
                 Send(r, module, cook, building.guid, order, units);
                 pending_ = Pending{order.key, units, order.items.front(), before, building.guid, queued[i], Clock::now()};
                 result.outcome = Outcome::Sent;
@@ -561,7 +586,7 @@ private:
         } else {
             r.Invoke(r.Method(mill::ProductModule, "ReqNormalProductStart", "System.Void",
                 {"System.UInt32", "System.UInt32", "System.UInt32", "System.UInt32[]", "System.Action<System.Int32>"}),
-                module, {&guid, &recipe, &count, UIntArray(r, {}), nullptr});
+                module, {&guid, &recipe, &count, UIntArray(r, order.picks), nullptr});
         }
     }
     // A building is collected once its whole queue is done, never halfway. A request is not repeated for the
@@ -592,8 +617,10 @@ private:
 inline std::vector<Building> CookBuildings(Runtime& r, const Layout& layout) {
     return Buildings(r, {layout.cookGroup, layout.cookShopGroup});
 }
-inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout) {
-    return Buildings(r, {layout.workbenchGroup, layout.studioGroup});
+inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout, bool includeMaterials = false) {
+    if (!includeMaterials) return Buildings(r, {layout.workbenchGroup, layout.studioGroup});
+    // 17/18/19/21: other owned production facilities (furnace, tannery, textile, etc.).
+    return Buildings(r, {layout.workbenchGroup, layout.studioGroup, 17, 18, 19, 21, 4, 7, 8});
 }
 
 // Recipes of every cooking building. sites: recipe -> building ids that list it.
@@ -668,26 +695,87 @@ inline std::vector<Material> CookMaterials(Runtime& r, const CookRecipe& recipe,
 }
 
 // Goods on the goods page of every workbench and studio. sites: recipe -> building ids that list it.
-inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites) {
+inline int MaterialOptionRow(Runtime& r, int group, int item) {
+    static std::map<std::pair<int,int>, int> cache;
+    const auto key = std::make_pair(group, item);
+    if (const auto f = cache.find(key); f != cache.end()) return f->second;
+    int found{};
+    for (int id = 1; id <= 3000 && !found; ++id) {
+        auto* row = Row(r, "TDProductsMaterialGroup", id);
+        if (!row || Int(r, row, "get_materialGroupId") != group) continue;
+        const auto mat = Text(r, Call(r, row, "get_material", "System.String"));
+        if (mat.find("#" + std::to_string(item) + "#") != std::string::npos) found = id;
+    }
+    cache.emplace(key, found);
+    return found;
+}
+inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites, bool includeMaterials = false, int charcoalWood = 0, const std::vector<std::pair<int,int>>& chosen = {}) {
     std::vector<Good> result;
     sites.clear();
     auto* module = Products(r, Store(r));
     auto* bag = Bag(r);
     std::set<int> seen;
-    for (const auto& building : GoodsBuildings(r, layout)) {
-        for (auto* config : PageList(r, module, building.id, layout.goodsTab)) {
+    for (const auto& building : GoodsBuildings(r, layout, includeMaterials)) {
+        // Workbench/studio use the trade-goods tab (1008); furnace/tannery/textile list their recipes on tab 0.
+        const auto group = Int(r, Row(r, "TDHomeBuildingProduction", building.id), "get_groupId");
+        const int tab = (group == layout.workbenchGroup || group == layout.studioGroup) ? layout.goodsTab : 0;
+        for (auto* config : PageList(r, module, building.id, tab)) {
             if (!config) continue;
             const auto id = r.Read<std::int32_t>(config, "Id", "System.Int32");
             sites[id].insert(building.id);
             if (!seen.insert(id).second) continue;
             const auto reward = Entries(r, id, "get_rewardId");
-            if (reward.empty() || Int(r, Row(r, "TDCommonItem", reward.front().first), "get_type") != layout.goodsItemType) continue;
+            if (reward.empty()) continue;
+            if (!includeMaterials && Int(r, Row(r, "TDCommonItem", reward.front().first), "get_type") != layout.goodsItemType) continue;
             const auto* name = home_names::Shared().Find(home_names::Item, reward.front().first);
             Good good{id, reward.front().first, r.Read<std::int32_t>(config, "PriceChangePercent", "System.Int32"),
+                      Int(r, Row(r, "TDCommonItem", reward.front().first), "get_type"),
                       r.Read<bool>(config, "IsLock", "System.Boolean"),
                       name ? *name : Text(r, r.Read<Object*>(config, "ItemName", "System.String")), {}};
             for (const auto& [item, count] : Entries(r, id, "get_material"))
-                good.materials.push_back({item, count, ItemName(r, item), Have(r, bag, item)});
+                good.materials.push_back({item, count, GoodsItemName(r, item), GoodsHave(r, bag, item)});
+            // Some recipes use selectable material groups (get_material is empty for these).
+            // Pick the option with the largest craftable count; Refresh re-evaluates as the bag changes.
+            try {
+                auto* product = Row(r, "TDProducts", id);
+                auto* select = product ? Call(r, product, "get_materialSelect", "System.Collections.Generic.List<System.Int32>") : nullptr;
+                for (int groupId : select ? r.Ints(select, 99) : std::vector<std::int32_t>{}) {
+                    std::vector<std::pair<int, int>> options;
+                    auto allElements = [&](int per) { for (int item = 700; item <= 708; ++item) options.emplace_back(item, per); };
+                    if (groupId == 18) { if (charcoalWood == 300000 || charcoalWood == 300001) options = {{charcoalWood, 1}}; else options = {{300000, 1}, {300001, 1}}; } // 木炭: 软木 / 硬木（可手选）
+                    else if (groupId == 20) { for (int item = 700; item <= 708; ++item) options.emplace_back(item, 1); }
+                    else if (groupId >= 8 && groupId <= 14) {                               // 基础元素微粒
+                        for (int item = 700; item <= 706; ++item) if (item != 700 + (groupId - 8)) options.emplace_back(item, 3);
+                        options.emplace_back(707, 1); options.emplace_back(708, 1);
+                    } else if (groupId == 15) {                                             // 光元素微粒
+                        for (int item = 700; item <= 706; ++item) options.emplace_back(item, 10);
+                        options.emplace_back(708, 3);
+                    } else if (groupId == 16) {                                             // 暗元素微粒
+                        for (int item = 700; item <= 706; ++item) options.emplace_back(item, 10);
+                        options.emplace_back(707, 3);
+                    }
+                    if (options.empty()) continue;
+                    for (const auto& option : options) if (std::find(good.optionItems.begin(), good.optionItems.end(), option.first) == good.optionItems.end()) good.optionItems.push_back(option.first);
+                    int wanted = charcoalWood;
+                    if (groupId != 18) wanted = 0;
+                    for (const auto& choice : chosen) if (choice.first == id) { wanted = choice.second; break; }
+                    if (wanted > 0) {
+                        bool allowed = false;
+                        for (const auto& option : options) if (option.first == wanted) allowed = true;
+                        if (allowed) options = {{wanted, [&](){ for (const auto& option : options) if (option.first == wanted) return option.second; return 0; }()}};
+                    }
+                    std::pair<int, int> best = options.front();
+                    long long bestUnits = -1;
+                    for (const auto& option : options) {
+                        const long long units = option.second > 0 ? GoodsHave(r, bag, option.first) / option.second : 0;
+                        if (units > bestUnits) { bestUnits = units; best = option; }
+                    }
+                    good.materials.push_back({best.first, best.second, GoodsItemName(r, best.first), GoodsHave(r, bag, best.first)});
+                    const int optionRow = MaterialOptionRow(r, groupId, best.first);
+                    good.picks.push_back(optionRow > 0 ? optionRow : best.first);
+                }
+            } catch (const std::exception&) { /* optional groups unavailable: fall back to fixed materials only */ }
+            good.building = building.id;
             result.push_back(std::move(good));
         }
     }
