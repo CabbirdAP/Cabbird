@@ -2105,6 +2105,127 @@ bool IsCurrentProcessElevated() noexcept {
         elevation.TokenIsElevated != 0;
 }
 
+// The official launcher keeps the game's shader cache off non-ASCII profile
+// paths.  Direct launches need the same TEMP/TMP override for the game only.
+bool HasNonAscii(std::wstring_view text) noexcept {
+    for (const wchar_t character : text) {
+        if (static_cast<std::uint32_t>(character) > 0x7f) return true;
+    }
+    return false;
+}
+
+std::wstring EnvironmentValue(const wchar_t* name) {
+    const DWORD required = GetEnvironmentVariableW(name, nullptr, 0);
+    if (required == 0) return {};
+    std::wstring value(required, L'\0');
+    const DWORD length = GetEnvironmentVariableW(name, value.data(), required);
+    if (length == 0 || length >= required) return {};
+    value.resize(length);
+    return value;
+}
+
+bool BuildLaunchEnvironment(
+    const std::filesystem::path& temp_directory,
+    std::vector<wchar_t>& block, DWORD& error) noexcept {
+    block.clear();
+    error = ERROR_SUCCESS;
+    struct EnvironmentStrings final {
+        EnvironmentStrings() : value(GetEnvironmentStringsW()) {}
+        ~EnvironmentStrings() {
+            if (value != nullptr) FreeEnvironmentStringsW(value);
+        }
+        EnvironmentStrings(const EnvironmentStrings&) = delete;
+        EnvironmentStrings& operator=(const EnvironmentStrings&) = delete;
+        LPWCH value;
+    } source;
+    if (source.value == nullptr) {
+        error = GetLastError();
+        return false;
+    }
+
+    std::vector<std::wstring> entries;
+    try {
+        for (const wchar_t* cursor = source.value; *cursor != L'\0';) {
+            std::wstring entry(cursor);
+            cursor += entry.size() + 1;
+            const std::size_t separator = entry.find(
+                L'=', entry.starts_with(L'=') ? 1 : 0);
+            if (separator != std::wstring::npos) {
+                const std::wstring name =
+                    Fold(std::wstring(std::wstring_view(entry).substr(0, separator)));
+                if (name == L"temp" || name == L"tmp") continue;
+            }
+            entries.push_back(std::move(entry));
+        }
+
+        const std::wstring value = temp_directory.wstring();
+        entries.push_back(L"TEMP=" + value);
+        entries.push_back(L"TMP=" + value);
+        std::sort(entries.begin(), entries.end(),
+            [](const std::wstring& left, const std::wstring& right) {
+                return CompareStringOrdinal(
+                           left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+            });
+
+        std::size_t characters{};
+        for (const auto& entry : entries) characters += entry.size() + 1;
+        block.reserve(characters + 1);
+        for (const auto& entry : entries) {
+            block.insert(block.end(), entry.begin(), entry.end());
+            block.push_back(L'\0');
+        }
+        block.push_back(L'\0');
+        return true;
+    } catch (...) {
+        block.clear();
+        error = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+}
+
+bool PrepareDirectGameEnvironment(
+    std::vector<wchar_t>& environment, DWORD& error, std::string& failure) {
+    environment.clear();
+    failure.clear();
+    error = ERROR_SUCCESS;
+    const std::wstring username = EnvironmentValue(L"USERNAME");
+    const std::wstring temp = EnvironmentValue(L"TEMP");
+    const std::wstring tmp = EnvironmentValue(L"TMP");
+    if (!HasNonAscii(username) && !HasNonAscii(temp) && !HasNonAscii(tmp)) {
+        return true;
+    }
+
+    wchar_t windows_directory[MAX_PATH]{};
+    const UINT windows_length = GetWindowsDirectoryW(
+        windows_directory, static_cast<UINT>(std::size(windows_directory)));
+    if (windows_length == 0 || windows_length >= std::size(windows_directory)) {
+        error = windows_length == 0 ? GetLastError() : ERROR_INSUFFICIENT_BUFFER;
+        failure = "an ASCII-safe system drive could not be determined";
+        return false;
+    }
+    const std::filesystem::path system_root =
+        std::filesystem::path(windows_directory).root_path();
+    if (system_root.empty() || HasNonAscii(system_root.wstring())) {
+        error = ERROR_INVALID_NAME;
+        failure = "an ASCII-safe system drive could not be determined";
+        return false;
+    }
+    const std::filesystem::path safe_temp = system_root / L"Temp" / L"AzurPromilia";
+    std::error_code create_error;
+    std::filesystem::create_directories(safe_temp, create_error);
+    if (create_error) {
+        error = static_cast<DWORD>(create_error.value());
+        failure = "ASCII-safe game temp directory could not be created: " +
+            safe_temp.string();
+        return false;
+    }
+    if (!BuildLaunchEnvironment(safe_temp, environment, error)) {
+        failure = "ASCII-safe game environment could not be constructed";
+        return false;
+    }
+    return true;
+}
+
 class TaskLaunchSession final {
 public:
     TaskLaunchSession() = default;
@@ -2278,17 +2399,24 @@ bool LaunchProcessForCapture(
     DWORD creation_flags,
     const wchar_t* working_directory,
     PROCESS_INFORMATION& created,
-    TaskLaunchSession& task_session) noexcept {
-    if (creation_flags == 0 &&
+    TaskLaunchSession& task_session,
+    const bool use_task_scheduler,
+    wchar_t* environment) noexcept {
+    // A scheduled task action cannot carry an explicit environment block, so
+    // the non-ASCII direct-launch path falls back to CreateProcessW.
+    if (use_task_scheduler && environment == nullptr && creation_flags == 0 &&
         task_session.Launch(application_name, arguments.c_str(), working_directory)) {
         return true;
     }
     try {
         std::wstring mutable_command = command_line;
         STARTUPINFOW startup{.cb = sizeof(startup)};
+        const DWORD environment_flags =
+            environment == nullptr ? 0 : CREATE_UNICODE_ENVIRONMENT;
         return CreateProcessW(
             application_name, mutable_command.data(), nullptr, nullptr, FALSE,
-            creation_flags, nullptr, working_directory, &startup, &created) != FALSE;
+            creation_flags | environment_flags, environment, working_directory,
+            &startup, &created) != FALSE;
     } catch (...) {
         SetLastError(ERROR_OUTOFMEMORY);
         return false;
@@ -3253,14 +3381,31 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
 
         if (stop.stop_requested()) return cancelled();
         const std::wstring requested_target = Fold(options.target_executable_name);
+        const bool direct_launch = Fold(launcher.filename().wstring()) == requested_target;
         DWORD launcher_cleanup_error{};
-        if (Fold(launcher.filename().wstring()) != requested_target &&
+        if (!direct_launch &&
             !TerminateExistingLauncherProcesses(
                 launcher.parent_path(), launcher_cleanup_error)) {
             result.mapping = Failure(
                 ManualMapError::ProcessControlFailure, launcher_cleanup_error,
                 "existing official launcher processes could not be enumerated before launch");
             return result;
+        }
+
+        std::vector<wchar_t> launch_environment;
+        // Only direct launches skip the official launcher's TEMP/TMP setup.
+        if (direct_launch) {
+            DWORD environment_error{};
+            std::string environment_failure;
+            if (!PrepareDirectGameEnvironment(
+                    launch_environment, environment_error, environment_failure)) {
+                result.mapping = Failure(
+                    ManualMapError::ProcessLaunchFailure,
+                    environment_error != ERROR_SUCCESS
+                        ? environment_error : ERROR_GEN_FAILURE,
+                    environment_failure);
+                return result;
+            }
         }
 
         // Debugger and Job membership both alter launcher-visible process state.
@@ -3281,19 +3426,12 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
         constexpr DWORD incompatible_flags =
             DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED;
         if (stop.stop_requested()) return cancelled();
-        bool launched{};
-        if (options.manual_map.compatibility_mode) {
-            STARTUPINFOW startup{.cb = sizeof(startup)};
-            launched = CreateProcessW(
-                launcher.c_str(), command_line.data(), nullptr, nullptr, FALSE,
-                options.creation_flags & ~incompatible_flags,
-                nullptr, working_directory.c_str(), &startup, &created) != FALSE;
-        } else {
-            launched = LaunchProcessForCapture(
-                launcher.c_str(), options.launcher_arguments, command_line,
-                options.creation_flags & ~incompatible_flags,
-                working_directory.c_str(), created, task_session);
-        }
+        const bool launched = LaunchProcessForCapture(
+            launcher.c_str(), options.launcher_arguments, command_line,
+            options.creation_flags & ~incompatible_flags,
+            working_directory.c_str(), created, task_session,
+            !options.manual_map.compatibility_mode,
+            launch_environment.empty() ? nullptr : launch_environment.data());
         if (!launched) {
             const DWORD launch_error = GetLastError();
             result.mapping = Failure(
