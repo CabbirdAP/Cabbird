@@ -8,7 +8,7 @@
     "plugin.description": "浇水、收获、补种、牧场收取与家园奖励领取，石磨按目标或黑白名单把作物加工成粉、泥与酱并领取产物；工坊自动孵蛋、烹饪与制作商品",
     "settings.water": "自动浇水",
     "settings.harvest": "自动收获",
-    "settings.replant": "自动补种",
+    "settings.replant": "耕作",
     "settings.ranch": "自动收取牧场",
     "settings.collect": "自动领取家园奖励",
     "settings.mute": "领奖时不弹窗（含经验提示）",
@@ -267,6 +267,9 @@
     "workshop.hatch.affix_section": "词条筛选",
     "workshop.hatch.kinds_section": "待孵化蛋种类",
     "workshop.cook.any_quality_hint": "不限等级已开启：在上方「目标」列填总份数。优先用最高星级材料做最高星级菜品，材料不够时自动降一级继续。",
-    "workshop.cook.auto_quality": "自动"
+    "workshop.cook.auto_quality": "自动",
+    "settings.replant_seeds_hint": "固定补种：只补勾选的种子；一个都不勾选时，沿用原来的自动选种。",
+    "settings.replant_seeds_empty": "背包里没有种子",
+    "tab.farming": "耕作"
   }
 }

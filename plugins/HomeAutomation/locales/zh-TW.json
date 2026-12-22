@@ -8,7 +8,7 @@
     "plugin.description": "自動澆水、收成、補種、收取牧場產物與家園獎勵；石磨可依目標或允許／排除清單，將作物加工成粉、泥與醬並領取成品；工坊自動孵蛋、烹飪與製作商品",
     "settings.water": "自動澆水",
     "settings.harvest": "自動收穫",
-    "settings.replant": "自動補種",
+    "settings.replant": "耕作",
     "settings.ranch": "自動收取牧場",
     "settings.collect": "自動領取家園獎勵",
     "settings.mute": "領獎時不跳彈窗（含經驗提示）",
@@ -267,6 +267,9 @@
     "workshop.hatch.affix_section": "詞條篩選",
     "workshop.hatch.kinds_section": "待孵化蛋種類",
     "workshop.cook.any_quality_hint": "不限等級已開啟：在上方「目標」列填總份數。優先使用最高星級材料製作最高星級菜品，材料不夠時自動降一級繼續。",
-    "workshop.cook.auto_quality": "自動"
+    "workshop.cook.auto_quality": "自動",
+    "settings.replant_seeds_hint": "固定補種：只補勾選的種子；全部不勾選時，沿用原本的自動選種。",
+    "settings.replant_seeds_empty": "背包裡沒有種子",
+    "tab.farming": "耕作"
   }
 }
