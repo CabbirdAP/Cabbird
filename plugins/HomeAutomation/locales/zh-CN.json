@@ -270,6 +270,7 @@
     "workshop.cook.auto_quality": "自动",
     "settings.replant_seeds_hint": "固定补种：只补勾选的种子；一个都不勾选时，沿用原来的自动选种。",
     "settings.replant_seeds_empty": "背包里没有种子",
-    "tab.farming": "耕作"
+    "tab.farming": "耕作",
+    "settings.replant_seeds_toggle": "固定补种种子"
   }
 }

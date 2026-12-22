@@ -58,6 +58,7 @@ struct Context {
     Settings settings, effective;
     Reading reading;
     std::vector<cabbird::plugins::home::SeedOption> seedOptions;
+    bool seedListOpen{};
     std::vector<cabbird::plugins::home::SellEntry> sellItems;
     std::string sellNotice, lastSellNotice;
     bool sellValid{}, sellBusy{};
@@ -661,7 +662,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             [&] {
                 Settings settings;
                 Reading reading;
-                { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; }
+                bool seedListOpen{};
+                { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; seedListOpen = c.seedListOpen; }
                 const auto toggle = [&](const char* key, const char* fallback, bool Settings::* member) {
                     std::int32_t selected = settings.*member;
                     if (ui->checkbox(ui->user, StringView(c.text.Text(key, fallback)), &selected))
@@ -678,16 +680,28 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         options = c.seedOptions;
                         selected = c.settings.replantSeeds;
                     }
-                    ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_hint",
-                        "Replant only these seeds (leave all unchecked for the original automatic choice)")));
-                    for (const auto& option : options) {
-                        std::int32_t checked = std::find(selected.begin(), selected.end(), option.itemId) != selected.end() ? 1 : 0;
-                        std::string label = option.name + " ×" + std::to_string(option.count) + "##farm-seed-" + std::to_string(option.itemId);
-                        if (ui->checkbox(ui->user, StringView(label), &checked))
-                            SetReplantSeed(c, option.itemId, checked != 0);
+                    std::string seedToggle = c.text.Text("settings.replant_seeds_toggle", "Fixed seeds");
+                    if (!settings.replantSeeds.empty()) seedToggle += " (" + std::to_string(settings.replantSeeds.size()) + ")";
+                    seedToggle += seedListOpen ? " ▲##farm-seed-toggle" : " ▼##farm-seed-toggle";
+                    if (ui->button(ui->user, StringView(seedToggle), 0, 0)) {
+                        {
+                            std::scoped_lock lock(c.mutex);
+                            c.seedListOpen = !c.seedListOpen;
+                        }
+                        seedListOpen = !seedListOpen;
                     }
-                    if (options.empty())
-                        ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_empty", "No seeds in the bag")));
+                    if (seedListOpen) {
+                        ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_hint",
+                            "Replant only these seeds (leave all unchecked for the original automatic choice)")));
+                        for (const auto& option : options) {
+                            std::int32_t checked = std::find(selected.begin(), selected.end(), option.itemId) != selected.end() ? 1 : 0;
+                            std::string label = option.name + " ×" + std::to_string(option.count) + "##farm-seed-" + std::to_string(option.itemId);
+                            if (ui->checkbox(ui->user, StringView(label), &checked))
+                                SetReplantSeed(c, option.itemId, checked != 0);
+                        }
+                        if (options.empty())
+                            ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_empty", "No seeds in the bag")));
+                    }
                 }
                 std::int32_t voice = c.voiceSetting.load();
                 if (ui->checkbox(ui->user, StringView(c.text.Text("settings.harvest-voice", "Mute automatic harvest voices")), &voice))
