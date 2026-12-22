@@ -1885,8 +1885,10 @@ end
 local CANCEL_ATTACK_TICKS = 3 -- ticks into the back dodge after which the module asks for the dodge attack itself
 -- steps["skill#index"] = { open = first frame it may be cancelled, window = first frame of its next-attack
 -- window, next = "skill#index" that window leads to } or false; second[hero] = the chain's second step;
--- run = the step now running; dodge = the back dodge in flight.
-local cancel = { steps = {}, second = {}, costTicks = 6 }
+-- run = the step now running; dodge = the back dodge in flight; costFrames = the 4-6 ticks above in skill frames,
+-- since it is compared with the frames left to the step's window (the cancelled steps have not hit yet, so no hit
+-- stop slows their frames against game time).
+local cancel = { steps = {}, second = {}, costFrames = 6 }
 
 local function cancelStep(data, s)
   local key = tostring(s.cur) .. "#" .. tostring(s.curSub)
@@ -2057,7 +2059,7 @@ local function cancelAttack(handle, data, s, tick, now)
   end
 
   if run.done or cancel.dodge ~= nil or type(s.frame) ~= "number" then return end
-  if s.frame < step.open or step.window - s.frame <= cancel.costTicks then return end
+  if s.frame < step.open or step.window - s.frame <= cancel.costFrames then return end
 
   -- Preserve queued player skills. Only the expected normal continuation
   -- may be replaced by the existing back-dodge cancel.
@@ -2396,11 +2398,6 @@ chiyo0 = {
     maxIdleTicks = 90,
     maxWaitRTicks = 180,
     maxWaitETicks = 180,
-
-    zLastHit = {
-      [0] = 136,
-      [3] = 79,
-    },
   },
 
   axis443 = nil,
@@ -2412,10 +2409,6 @@ chiyo0 = {
 
   A4_SAFE_CUT = 26,
   A5_GRACE_FRAMES = 6,
-
-  E_RELEASE_FRAME = 25,
-  E_ATTACK_FRAME = 79,
-  E_ATTACK_END_FRAME = 115,
 
   TRANSITION_GRACE_TICKS = 4,
   MID_TIMEOUT_TICKS = 180,
@@ -2608,13 +2601,15 @@ function chiyo0.skillReady(data, slotName)
     end
   end
 
-  -- Action permission is independent of cooldown readiness.
-  if rel == false then
+  -- CanReleaseState reads false while another skill of the hero still runs (live log: the back dodge at
+  -- A1/A2 frames 1-2 and E at A4 frame 26, each with Ready() true), and CastNextSkill interrupts that skill
+  -- on purpose: it only blocks a skill that does not report itself ready.
+  if rel == false and skReady ~= true then
     return nil, ct, string.format("cant_release(skR=%s,cdR=%s,inCD=%s)",
       tostring(skReady), tostring(cdReady), tostring(cdInCD)), chg
   end
 
-  if rel ~= true then
+  if rel ~= true and rel ~= false then
     return nil, ct, "release_unreadable", chg
   end
 
@@ -2938,16 +2933,6 @@ function chiyo0.tryTail(handle, data, s, tick, now, prof, tail, label, info)
   local minFrame = info.window
   local maxFrame = info.windowEnd
 
-  if label == "E" then
-    minFrame = math.max(minFrame, chiyo0.E_ATTACK_FRAME)
-
-    if maxFrame == nil then
-      maxFrame = chiyo0.E_ATTACK_END_FRAME
-    else
-      maxFrame = math.min(maxFrame, chiyo0.E_ATTACK_END_FRAME)
-    end
-  end
-
   if s.frame < minFrame then return end
 
   if maxFrame ~= nil and s.frame > maxFrame then
@@ -3077,9 +3062,13 @@ function chiyo0.updateETail(handle, data, s, tick, now, prof)
 
   et.frame = s.frame
 
-  if s.frame < chiyo0.E_ATTACK_FRAME then return end
+  -- The tail window is E's own ContinuousAttack bridge.
+  local info = chiyo0.stepTimeline(data, s, tick, now)
+  if info == nil then return end  -- the timeline is not there yet: read again on the next update
 
-  if s.frame > chiyo0.E_ATTACK_END_FRAME then
+  if type(info.window) == "number" and s.frame < info.window then return end
+
+  if type(info.windowEnd) == "number" and s.frame > info.windowEnd then
     if prof.axis443 then
       note("%s chiyo0 [S0] E tail expired attempts=%d", stamp(tick, now, s), et.attempts)
     end
@@ -3087,11 +3076,9 @@ function chiyo0.updateETail(handle, data, s, tick, now, prof)
     return
   end
 
-  local info = chiyo0.stepTimeline(data, s, tick, now)
-
   if prof.axis443 and not et.waitLogged then
     local why
-    if not info or not info.window then why = "missing attack bridge"
+    if not info.window then why = "missing attack bridge"
     elseif cancel.dodge or chiyo0.midDodge or chiyo0.midA3 then why = "dodge busy"
     elseif chiyo0.lastActionTick == tick then why = "same tick" end
     if why then
@@ -3347,15 +3334,11 @@ function chiyo0.updateMidA3(handle, data, s, tick, now, prof)
 
   if mid.skill == chiyo0.E then
     if s.curSub ~= 0 then return end
-    minFrame = math.max(minFrame, chiyo0.E_RELEASE_FRAME)
   elseif mid.skill == chiyo0.Z and prof.axis443 then
-    local measured = chiyo0.AXIS_443.zLastHit[s.curSub]
-    -- Unknown charge/release variants remain player-controlled.
-    if measured == nil then return end
+    -- Only the full-charge openers (zStops) are known refills; other release variants remain player-controlled.
+    if chiyo0.zStops[s.curSub] == nil then return end
     -- S0 full-charge refill must actually be observed.
     if fireNow - mid.fireBefore < 3 then return end
-    -- Never cancel before the measured final damage frame.
-    minFrame = math.max(minFrame, measured + 1)
   end
 
   if s.frame < minFrame then return end
@@ -3697,7 +3680,8 @@ function chiyo0.axis443AllowsE(prof, s, fire)
 end
 
 -- Determine whether E may interrupt this normal attack.
--- A4's measured second damage frame is 25, so frame 26 is unconditional.
+-- A4's measured second damage frame is 25, so frame 26 is unconditional. A4 hits through IndependentSkill
+-- sub-skills started at frames 5-7, whose damage frames are not in A4's own timeline (lastHit reads 7).
 function chiyo0.autoEWindow(data, s, tick, now, prof)
   if type(s.frame) ~= "number" or s.frame < 0 or s.curSub ~= 0 then
     return false
@@ -3812,8 +3796,7 @@ function chiyo0.updateZ(handle, data, s, tick, now, prof)
   end
 
   z.gap = nil
-  local measured = chiyo0.AXIS_443.zLastHit[s.curSub]
-  if not measured or (z.sub and z.sub ~= s.curSub) then
+  if chiyo0.zStops[s.curSub] == nil or (z.sub and z.sub ~= s.curSub) then
     return finish(fire and fire - z.fire < 3 and "early release, refill <3" or "unexpected substep")
   end
   if not z.sub then
@@ -3831,10 +3814,10 @@ function chiyo0.updateZ(handle, data, s, tick, now, prof)
   if type(s.frame) ~= "number" then return end
   if z.frame and s.frame < z.frame then return finish("restarted") end
   z.frame = s.frame
-  if s.frame <= measured or not fire or fire - z.fire ~= 3 then return end
+  if not fire or fire - z.fire ~= 3 then return end
   local info = chiyo0.stepTimeline(data, s, tick, now)
   if not info or type(info.lastHit) ~= "number" then return end
-  local cut = math.max(measured + 1, info.lastHit + 1, info.open or 0, info.window or 0)
+  local cut = math.max(info.lastHit + 1, info.open or 0, info.window or 0)
   if s.frame < cut then return end
   chiyo0.tryTail(handle, data, s, tick, now, prof, z, "Z",
     {window=cut, windowEnd=info.windowEnd})
