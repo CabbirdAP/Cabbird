@@ -13,7 +13,10 @@
     "workbenchGroupId": 1,
     "studioGroupId": 20,
     "goodsTabId": 1008,
-    "goodsItemType": 315
+    "goodsItemType": 315,
+    "leatherGroupId": 18,
+    "textileGroupId": 19,
+    "smeltGroupId": 17
   },
   "symbols": []
 }

@@ -477,7 +477,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         CabbirdWindowSpecV1 spec{sizeof(spec)};
         spec.id = StringView("home-automation");
         spec.title = StringView(title);
-        spec.initial_width = 480; spec.initial_height = 520;
+        spec.initial_width = 680; spec.initial_height = 520;
         spec.minimum_width = 100; spec.minimum_height = 100;
         spec.maximum_width = 8192; spec.maximum_height = 8192; spec.default_open = 1;
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
