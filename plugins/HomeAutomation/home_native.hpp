@@ -21,7 +21,7 @@ using native::Object;
 using native::Runtime;
 
 struct SellEntry {
-    int id{}, itemId{}, num{}, change{};
+    int id{}, itemId{}, num{}, change{}, price{};
     std::string name, quality;
 };
 struct Settings {

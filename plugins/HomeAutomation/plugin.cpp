@@ -14,6 +14,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 
 namespace cabbird::plugins::home {
@@ -62,7 +63,7 @@ struct Context {
     int sellPhase{};
     std::chrono::steady_clock::time_point next;
     bool initialized{};
-    std::string lastError, muteError, voiceError, muteDiag;
+    std::string lastError, muteError, voiceError;
     std::chrono::steady_clock::time_point muteCheck{};  // when the hooks are looked at again
     std::chrono::steady_clock::time_point voiceCheck{};
     std::chrono::steady_clock::time_point voiceReleaseCheck{};
@@ -155,12 +156,6 @@ void PrepareMute(Context& c, cabbird::plugins::native::Runtime& runtime, bool mu
             c.mute.Install(runtime);
             c.muteFailed.store(false);
             c.muteError.clear();
-            const auto status = c.mute.Status();
-            if (status != c.muteDiag) {
-                c.muteDiag = status;
-                const auto message = "HomeAutomation: mute hooks " + status;
-                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
-            }
         } catch (const std::exception& e) {
             c.muteCheck = now + std::chrono::seconds(30);
             c.muteFailed.store(true);
@@ -246,14 +241,20 @@ std::vector<cabbird::plugins::home::SellEntry> ReadSellEntries(cabbird::plugins:
         try { e.id = r.Read<int>(item, "id", "System.Int32"); } catch (...) { continue; }
         try { e.num = r.Read<int>(item, "num", "System.Int32"); } catch (...) {}
         try { e.change = r.Read<int>(item, "finalPriceChangePercent", "System.Int32"); } catch (...) {}
+        Object* config = nullptr;
         try {
             auto* cls = r.Class("Lens.Gameplay.UI.Home.HomeExchangeBagItemData");
             auto* field = r.Field(cls, "config", "Azur.Gameplay.Table.TDHomeExchangeItem");
-            auto* config = r.New("Azur.Gameplay.Table.TDHomeExchangeItem", false);
+            config = r.New("Azur.Gameplay.Table.TDHomeExchangeItem", false);
             void* payload = r.Api().v1.il2cpp_object_unbox(config);
             r.Api().v1.il2cpp_field_get_value(item, field, payload);
             e.itemId = r.Value<int>(r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeExchangeItem", "get_itemId", "System.Int32"), config));
         } catch (...) { e.itemId = 0; }
+        if (config) {
+            try {
+                e.price = r.Value<int>(r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeExchangeItem", "get_price", "System.Int32"), config));
+            } catch (...) { e.price = 0; }
+        }
         if (auto* name = home_names::Shared().Find(home_names::Item, e.itemId)) e.name = *name;
         else if (auto* name = home_names::Shared().Find(home_names::Item, e.id)) e.name = *name;
         if (e.name.empty()) e.name = "货品 #" + std::to_string(e.id);
@@ -322,11 +323,21 @@ void ProcessSell(cabbird::plugins::native::Runtime& r, Context& c, const Setting
     if (now < c.sellNext) return;
     if (c.sellPhase == 0) {
         if (!c.sellRequest.exchange(false)) return;
-        if (settings.sellGoods.empty()) return;
+        if (settings.sellGoods.empty()) {
+            c.sellNext = now + std::chrono::milliseconds(500);
+            std::scoped_lock lock(c.mutex);
+            c.sellNotice = "请先勾选要出售的货物";
+            return;
+        }
         try {
             using namespace cabbird::plugins::home;
             auto* store = Static(r, HomeStore, "GetStore", HomeStore);
-            if (!store) return;
+            if (!store) {
+                c.sellNext = now + std::chrono::milliseconds(500);
+                std::scoped_lock lock(c.mutex);
+                c.sellNotice = "货品出售数据尚未就绪，请稍后再试";
+                return;
+            }
             auto* exchange = Call(r, store, "get_ExchangeModule", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange");
             auto* all = Call(r, exchange, "GetAllExchangeItem", "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeExchangeBagItemData>");
             constexpr const char* kBag = "Lens.Gameplay.UI.Home.HomeExchangeBagItemData";
@@ -361,7 +372,8 @@ void ProcessSell(cabbird::plugins::native::Runtime& r, Context& c, const Setting
         if (c.sellPhase == 1) {
             if (box <= 0) {
                 if (now < c.sellDeadline) { c.sellNext = now + std::chrono::milliseconds(150); return; }
-                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::hours(24);
+                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::seconds(3);
+                c.sellScanRequest.store(true);
                 std::scoped_lock lock(c.mutex); c.sellNotice = "等待加入出售箱超时，本次已停止（未提交出售）"; return;
             }
             if (c.muteRewards.load()) cabbird::plugins::home::MuteWindow::Open(std::chrono::seconds(15));
@@ -372,13 +384,14 @@ void ProcessSell(cabbird::plugins::native::Runtime& r, Context& c, const Setting
         }
         if (c.sellPhase == 2) {
             if (box == 0) {
-                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::hours(24); c.sellCloseUntil = now + std::chrono::seconds(5);
+                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::seconds(3); c.sellScanRequest.store(true); c.sellCloseUntil = now + std::chrono::seconds(5);
                 { std::scoped_lock lock(c.mutex); c.sellNotice = "出售完成，出售箱已清空"; }
                 DismissSellReward(r, c, now);
             } else if (now < c.sellDeadline) {
                 c.sellNext = now + std::chrono::milliseconds(150);
             } else {
-                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::hours(24);
+                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::seconds(3);
+                c.sellScanRequest.store(true);
                 std::scoped_lock lock(c.mutex); c.sellNotice = "等待结算回包超时，出售箱仍有货物，已停止（不自动重试）";
             }
         }
@@ -527,7 +540,12 @@ void DrawSellSection(const CabbirdUiServiceV1* ui, Context& c) {
             if (item.num <= 0) continue;
             std::int32_t chosen = std::find(settings.sellGoods.begin(), settings.sellGoods.end(), item.id) != settings.sellGoods.end();
             const std::string sign = item.change > 0 ? "+" : "";
-            const std::string label = item.name + "  x" + std::to_string(item.num) + "  涨幅 " + sign + std::to_string(item.change) + "%###home-sell-" + std::to_string(item.id);
+            const double factor = static_cast<double>(100 + item.change) / 100.0;
+            const long long unit = item.price > 0 ? std::llround(static_cast<double>(item.price) * factor) : 0;
+            const long long total = unit * static_cast<long long>(item.num);
+            std::string label = item.name + "  x" + std::to_string(item.num);
+            if (item.price > 0) label += "  今日单价 " + std::to_string(unit) + "  预计总价 " + std::to_string(total);
+            label += "  涨幅 " + sign + std::to_string(item.change) + "%###home-sell-" + std::to_string(item.id);
             if (ui->checkbox(ui->user, StringView(label), &chosen)) {
                 std::scoped_lock lock(c.mutex);
                 auto& goods = c.settings.sellGoods;
@@ -758,6 +776,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation"), StringView("Home Automation"),
-        StringView("Cabbird / Sakuya"), StringView("1.4.1"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Cabbird / Sakuya"), StringView("1.4.2"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

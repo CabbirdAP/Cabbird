@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <set>
@@ -54,6 +56,16 @@ struct Material {
 struct EggKind {
     int id{}, free{};  // free: eggs not queued, not hatching and not locked
     std::string name;
+};
+struct HatchingEgg {
+    std::uint32_t guid{};
+    int kind{};
+    int card{};
+    std::vector<int> affixes;
+    std::string name;
+    std::vector<std::string> possible;
+    std::string description;
+    std::string poolProbability;
 };
 struct Stake {
     std::uint32_t guid{};
@@ -201,13 +213,224 @@ public:
         return result;
     }
 
-    std::vector<EggKind> Kinds(Runtime& r) {
+    std::vector<EggKind> Kinds(Runtime& r, const std::vector<int>& affixes = {}) {
         std::map<int, int> free;
         for (const auto& egg : Eggs(r))
-            if (egg.free) ++free[egg.kind];
+            if (egg.free && (affixes.empty() || std::any_of(egg.affixes.begin(), egg.affixes.end(),
+                [&](int affix) { return std::find(affixes.begin(), affixes.end(), affix) != affixes.end(); })))
+                ++free[egg.kind];
         std::vector<EggKind> result;
         for (const auto& [kind, count] : free) result.push_back({kind, count, EggName(r, kind)});
         return result;
+    }
+    std::vector<int> AffixIds(Runtime& r) {
+        std::set<int> ids;
+        // The complete affix table (1..12 in the current build): 资质, 异色,
+        // 闪光 and 星彩, both probability-up and guaranteed variants. Show all
+        // of them even when no currently free egg carries that affix.
+        for (int id = 1; id <= 200; ++id)
+            try { if (Row(r, "TDEggAffix", id)) ids.insert(id); } catch (...) {}
+        return {ids.begin(), ids.end()};
+    }
+    std::string AffixName(Runtime& r, int affix) {
+        try {
+            auto* row = Row(r, "TDEggAffix", affix);
+            if (!row) return {};
+            const auto plain = [](std::string value) {
+                for (std::size_t start = value.find('<'); start != std::string::npos;
+                     start = value.find('<', start)) {
+                    const auto end = value.find('>', start);
+                    if (end == std::string::npos) break;
+                    value.erase(start, end - start + 1);
+                }
+                return value;
+            };
+            const auto read = [&](const char* getter) -> std::string {
+                try {
+                    if (auto* m = r.TryMethod("Azur.Gameplay.Table.TDEggAffix", getter, "System.String", {}, false)) {
+                        const auto value = Text(r, r.Invoke(m, row));
+                        if (!value.empty()) return plain(value);
+                    }
+                } catch (...) {}
+                try {
+                    if (auto* m = r.TryMethod("Azur.Gameplay.Table.TDEggAffix", getter,
+                            "Lens.Gameplay.Modules.BigWorld.Config.LangString", {}, false)) {
+                        auto* localized = r.Invoke(m, row);
+                        if (localized) {
+                            const auto value = Text(r, r.Invoke(
+                                r.Method("Lens.Gameplay.Modules.BigWorld.Config.LangString", "get_value",
+                                    "System.String", {}, false), localized));
+                            if (!value.empty()) return plain(value);
+                        }
+                    }
+                } catch (...) {}
+                return {};
+            };
+            const auto name = read("get_name");
+            const auto affixName = read("get_affixname");
+            const auto text = read("get_affixtxt");
+            try {
+                std::ofstream log("C:/cabbird-work/affix_name_debug.log", std::ios::app);
+                log << affix << " name=[" << name << "] affixName=[" << affixName << "] text=[" << text << "]\n";
+            } catch (...) {}
+            // Match the game's own egg tooltip: the coloured category badge
+            // (资质/闪光/星彩) followed by the description. get_name is an
+            // internal short name like "高个体值概率+" and is not shown there.
+            if (!affixName.empty() && !text.empty()) return affixName + "：" + text;
+            if (!affixName.empty()) return affixName;
+            if (!text.empty()) return text;
+            if (!name.empty()) return name;
+        } catch (...) {}
+        return {};
+    }
+    std::vector<HatchingEgg> Hatching(Runtime& r) {
+        std::vector<HatchingEgg> result;
+        const auto eggs = Eggs(r);
+        for (const auto& stake : Find(r)) {
+            for (auto* entry : QueueItems(r, stake.data)) {
+                try {
+                    // Incubator entries carry the egg GUID in specialGuid; the
+                    // egg itself is not necessarily returned by GetAllEgg once
+                    // it has been queued.
+                    const auto guid = r.Read<std::uint32_t>(entry, "specialGuid", "System.UInt32");
+                    if (!guid) continue;
+                    const auto egg = std::find_if(eggs.begin(), eggs.end(), [&](const auto& candidate) {
+                        return candidate.guid == guid;
+                    });
+                    if (egg != eggs.end()) {
+                        auto hatching = HatchingEgg{egg->guid, egg->kind, egg->card, egg->affixes,
+                                                     EggName(r, egg->kind), {}, {}, {}};
+                        hatching.description = EggDescription(r, egg->kind);
+                        hatching.possible = PossiblePets(r, egg->kind);
+                        hatching.poolProbability = EggPoolProbability(r, egg->kind);
+                        result.push_back(std::move(hatching));
+                    }
+                    else
+                        result.push_back({guid, 0, 0, {}, {}, {}, {}, {}});
+                } catch (...) {}
+            }
+        }
+        return result;
+    }
+    static std::vector<std::string> PossiblePets(Runtime& r, int eggKind) {
+        std::vector<std::string> result;
+        auto* row = Row(r, "TDPetEgg", eggKind);
+        if (!row) return result;
+        try {
+            const auto poolId = Int(r, row, "get_probList");
+            auto* pool = poolId > 0 ? Row(r, "TDEggPooltype", poolId) : nullptr;
+            if (!pool) return result;
+            auto* rows = Call(r, pool, "get_poolTypeProb",
+                "System.Collections.Generic.List<System.Collections.Generic.List<System.Int32>>");
+            std::vector<std::pair<int, int>> entries;
+            for (auto* inner : r.Items(rows, 256)) {
+                try {
+                    const auto pair = r.Ints(inner, 2u);
+                    if (pair.size() >= 2) entries.emplace_back(pair[0], pair[1]);
+                } catch (...) {}
+            }
+            std::int64_t total{};
+            for (const auto& [petId, weight] : entries) total += weight;
+            for (const auto& [petId, weight] : entries) {
+                try {
+                    auto* pet = Row(r, "TDPet", petId);
+                    std::string name;
+                    if (pet) {
+                        auto* localized = Call(r, pet, "get_name",
+                            "Lens.Gameplay.Modules.BigWorld.Config.LangString");
+                        if (localized) name = Text(r, Call(r, localized, "get_value", "System.String"));
+                    }
+                    if (name.empty()) name = std::to_string(petId);
+                    std::string label = name;
+                    if (total > 0) {
+                        const auto percent = 100.0 * static_cast<double>(weight) / static_cast<double>(total);
+                        char suffix[32]{};
+                        std::snprintf(suffix, sizeof(suffix), " %.2f%%", percent);
+                        label += suffix;
+                    }
+                    result.push_back(std::move(label));
+                } catch (...) {}
+            }
+        } catch (...) {}
+        return result;
+    }
+    static std::string EggDescription(Runtime& r, int eggKind) {
+        auto* row = Row(r, "TDPetEgg", eggKind);
+        if (!row) return {};
+        try {
+            try {
+                std::ofstream dbg("C:/cabbird-work/egg_pool_debug.log", std::ios::app);
+                dbg << "egg=" << eggKind << " probList=" << Int(r, row, "get_probList")
+                    << " rule=" << Int(r, row, "get_petBuilderRuleId") << "\n";
+            } catch (...) {}
+            auto* localized = Call(r, row, "get_desc",
+                "Lens.Gameplay.Modules.BigWorld.Config.LangString");
+            if (!localized) return {};
+            auto value = Text(r, Call(r, localized, "get_value", "System.String"));
+            for (std::size_t start = value.find('<'); start != std::string::npos;
+                 start = value.find('<', start)) {
+                const auto end = value.find('>', start);
+                if (end == std::string::npos) break;
+                value.erase(start, end - start + 1);
+            }
+            return value;
+        } catch (...) { return {}; }
+    }
+    static std::string EggPoolProbability(Runtime& r, int eggKind) {
+        try {
+            auto* egg = Row(r, "TDPetEgg", eggKind);
+            if (!egg) return {};
+            const auto poolId = Int(r, egg, "get_probList");
+            auto* pool = poolId > 0 ? Row(r, "TDEggProbList", poolId) : nullptr;
+            if (!pool) return {};
+            std::int64_t total{};
+            for (const char* getter : {"get_probability_SSR", "get_probability_SR",
+                                       "get_probability_R5", "get_probability_R4", "get_probability_R3",
+                                       "get_probability_R2", "get_probability_R1"}) {
+                try {
+                    auto* m = r.TryMethod("Azur.Gameplay.Table.TDEggProbList", getter, "System.Int32", {}, false);
+                    if (m) total += r.Value<std::int32_t>(r.Invoke(m, pool));
+                } catch (...) {}
+            }
+            if (total <= 0) return {};
+            char text[32]{};
+            std::snprintf(text, sizeof(text), "%.2f%%", 100.0 * static_cast<double>(total) / 10000.0);
+            return text;
+        } catch (...) { return {}; }
+    }
+    std::vector<HatchingEgg> GuaranteedFlashEggs(Runtime& r) {
+        std::vector<HatchingEgg> result;
+        for (const auto& egg : Eggs(r))
+            if (egg.free && (std::find(egg.affixes.begin(), egg.affixes.end(), 5) != egg.affixes.end() ||
+                             std::find(egg.affixes.begin(), egg.affixes.end(), 6) != egg.affixes.end()))
+                result.push_back({egg.guid, egg.kind, egg.card, egg.affixes, EggName(r, egg.kind), {}, {}, {}});
+        return result;
+    }
+    // Give only eggs carrying a flash affix (TDEggAffix 5 闪光概率+ or 6 必定闪光)
+    // the prismatic star card (item 1000091). ReqSetEggCatchCard changes a single
+    // egg's chosen hatch card; the game applies the server-confirmed change.
+    void SetPrismaticForSelected(Runtime& r, const std::vector<std::uint32_t>& selected, double confirmWait) {
+        if (selected.empty()) { cardRequests_.clear(); return; }
+        auto* bag = Bag(r);
+        if (!bag || Have(r, bag, 1000091) <= 0) return;
+        auto* manager = r.Invoke(r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_petMgr",
+            "Azur.Gameplay.PlayerModule.PetManager", {}, true));
+        if (!manager) return;
+        const auto now = Clock::now();
+        for (const auto& egg : Eggs(r)) {
+            if (!egg.free || egg.card == 1000091 ||
+                std::find(selected.begin(), selected.end(), egg.guid) == selected.end() ||
+                (std::find(egg.affixes.begin(), egg.affixes.end(), 5) == egg.affixes.end() &&
+                 std::find(egg.affixes.begin(), egg.affixes.end(), 6) == egg.affixes.end())) continue;
+            if (const auto it = cardRequests_.find(egg.guid);
+                it != cardRequests_.end() && Seconds(it->second) < confirmWait) continue;
+            auto guid = egg.guid;
+            auto card = std::uint32_t{1000091};
+            r.Invoke(r.Method("Azur.Gameplay.PlayerModule.PetManager", "ReqSetEggCatchCard", "System.Void",
+                {"System.UInt32", "System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}), manager,
+                {&guid, &card, nullptr});
+            cardRequests_[egg.guid] = now;
+        }
     }
 
     struct TickResult {
@@ -218,7 +441,8 @@ public:
         home_schedule::Wake wake;
     };
     // kinds: egg kinds to hatch, in priority order.
-    TickResult Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait) {
+    TickResult Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait,
+                    const std::vector<int>& affixes = {}) {
         auto* module = Products(r, Store(r));
         const auto now = ServerNow(r);
         const auto stakes = Find(r);
@@ -285,7 +509,9 @@ public:
         };
         const auto wanted = [&](const Egg& egg) {
             return egg.free && !refused_.contains(egg.guid) && !cancelled_.contains(egg.guid) &&
-                std::find(kinds.begin(), kinds.end(), egg.kind) != kinds.end();
+                std::find(kinds.begin(), kinds.end(), egg.kind) != kinds.end() &&
+                (affixes.empty() || std::any_of(egg.affixes.begin(), egg.affixes.end(),
+                    [&](int affix) { return std::find(affixes.begin(), affixes.end(), affix) != affixes.end(); }));
         };
         for (const auto& egg : eggs) {
             if (!wanted(egg) || stocked(egg.card)) continue;
@@ -347,6 +573,7 @@ private:
         bool free{};
         std::uint32_t stake{};  // the hatch stake holding it, 0 for none
         int card{};             // the catch card item it hatches with: its own, else the default, 0 for none
+        std::vector<int> affixes;  // PetEggData.affixList
     };
     struct Pending {
         std::uint32_t egg{}, stake{};
@@ -435,6 +662,13 @@ private:
                               r.Read<std::int32_t>(egg, "hatchState", "@enum32") == normal &&
                                   !r.Read<bool>(egg, "lockState", "System.Boolean") && stake == 0,
                               stake, static_cast<int>(card ? card : fallback)});
+            try {
+                auto* affixList = r.Read<Object*>(egg, "affixList",
+                    "System.Collections.Generic.List<System.UInt32>");
+                // Ints() expects System.Int32 elements; affixList is List<UInt32>.
+                for (auto* value : r.Items(affixList, 64))
+                    result.back().affixes.push_back(static_cast<int>(r.Value<std::uint32_t>(value)));
+            } catch (...) {}
         }
         if (cardError && !cards)
             for (auto& egg : result) egg.card = 0;
@@ -451,7 +685,8 @@ private:
     std::set<std::uint32_t> refused_;
     std::set<std::uint32_t> observedQueued_, cancelled_;
     bool baselinePending_{};
-    std::map<std::uint64_t, Clock::time_point> collecting_;
+        std::map<std::uint64_t, Clock::time_point> collecting_;
+        std::map<std::uint32_t, Clock::time_point> cardRequests_;
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -616,6 +851,136 @@ private:
 
 inline std::vector<Building> CookBuildings(Runtime& r, const Layout& layout) {
     return Buildings(r, {layout.cookGroup, layout.cookShopGroup});
+}
+// Temporary one-shot diagnostics for the 1.4.0-custom hatch filters: the
+// custom package has no source, so read the real PetEggData/TDPetEgg fields
+// from the running game once instead of guessing their names.
+inline void DumpPetEggFields(Runtime& r) noexcept {
+    static bool done{};
+    if (done) return;
+    try {
+        using FieldsFn = void*(*)(void*, void**);
+        using FieldNameFn = const char*(*)(void*);
+        static auto fieldsFn = reinterpret_cast<FieldsFn>(
+            GetProcAddress(GetModuleHandleW(L"GameAssembly.dll"), "il2cpp_class_get_fields"));
+        static auto fieldNameFn = reinterpret_cast<FieldNameFn>(
+            GetProcAddress(GetModuleHandleW(L"GameAssembly.dll"), "il2cpp_field_get_name"));
+        if (!fieldsFn || !fieldNameFn) { done = true; return; }
+        std::ofstream out("C:/cabbird-work/egg_fields.log");
+        for (const char* type : {"Lens.Gameplay.UI.PetEggData", "Azur.Gameplay.Table.TDPetEgg"}) {
+            out << "CLASS " << type << "\n";
+            for (auto* c = r.Class(type); c; c = r.Api().v1.il2cpp_class_get_parent(c)) {
+                void* iterator{};
+                while (auto* f = fieldsFn(c, &iterator)) {
+                    if (const char* name = fieldNameFn(f))
+                        out << "  " << name << " : "
+                            << r.TypeName(r.Api().v1.il2cpp_field_get_type(
+                                static_cast<CabbirdFieldInfoV1*>(f))) << "\n";
+                }
+                void* methodIterator{};
+                while (auto* m = r.Api().v1.il2cpp_class_get_methods(c, &methodIterator)) {
+                    if (const char* methodName = r.Api().v1.il2cpp_method_get_name(m)) {
+                        out << "  METHOD " << methodName << " : "
+                            << r.TypeName(r.Api().v1.il2cpp_method_get_return_type(m)) << "\n";
+                    }
+                }
+            }
+        }
+        // Find the game's affix-name table: registry classes whose names or
+        // accessors mention Affix/Talent/Dna.
+        auto& a = r.Api();
+        auto* domain = a.v1.il2cpp_domain_get();
+        std::size_t imageCount{};
+        auto** images = a.v1.il2cpp_domain_get_assemblies(domain, &imageCount);
+        if (images) {
+            for (std::size_t ai = 0; ai < imageCount; ++ai) {
+                auto* image = a.v1.il2cpp_assembly_get_image(images[ai]);
+                if (!image) continue;
+                const char* imageName = a.v1.il2cpp_image_get_name(image);
+                const auto classCount = a.il2cpp_image_get_class_count(image);
+                for (std::size_t ci = 0; ci < classCount; ++ci) {
+                    auto* c = a.il2cpp_image_get_class(image, ci);
+                    if (!c) continue;
+                    const char* cn = a.il2cpp_class_get_name(c);
+                    const char* ns = a.il2cpp_class_get_namespace(c);
+                    if (!cn) continue;
+                    std::string full = (ns && *ns ? std::string(ns) + "." : std::string()) + cn;
+                    if (full.find("Affix") == std::string::npos && full.find("affix") == std::string::npos &&
+                        full.find("Talent") == std::string::npos && full.find("Dna") == std::string::npos &&
+                        full.find("Builder") == std::string::npos && full.find("Prob") == std::string::npos &&
+                        full.find("Pool") == std::string::npos)
+                        continue;
+                    out << "CANDIDATE " << full << " [" << (imageName ? imageName : "?") << "]\n";
+                    void* fm{};
+                    while (auto* f = fieldsFn(c, &fm)) {
+                        if (const char* name = fieldNameFn(f))
+                            out << "  FIELD " << name << " : "
+                                << r.TypeName(a.v1.il2cpp_field_get_type(
+                                    static_cast<CabbirdFieldInfoV1*>(f))) << "\n";
+                    }
+                    void* mm{};
+                    while (auto* m = a.v1.il2cpp_class_get_methods(c, &mm)) {
+                        if (const char* name = a.v1.il2cpp_method_get_name(m))
+                            out << "  METHOD " << name << "/" << a.v1.il2cpp_method_get_param_count(m) << "\n";
+                    }
+                }
+            }
+        }
+        for (const char* type : {"Lens.Gameplay.UI.PetStore", "Azur.Gameplay.PlayerModule.PetManager",
+                                 "Azur.Gameplay.Table.TDEggProbList",
+                                 "Azur.Gameplay.Table.TDEggPoolitem",
+                                 "Azur.Gameplay.Table.TDEggPooltype"}) {
+            try {
+                out << "TYPEMETHODS " << type << "\n";
+                for (auto* c = r.Class(type); c; c = r.Api().v1.il2cpp_class_get_parent(c)) {
+                    void* mm{};
+                    while (auto* m = r.Api().v1.il2cpp_class_get_methods(c, &mm)) {
+                        if (const char* name = r.Api().v1.il2cpp_method_get_name(m)) {
+                            out << "  METHOD " << name << "/" << r.Api().v1.il2cpp_method_get_param_count(m) << ":";
+                            for (std::uint32_t pi = 0; pi < r.Api().v1.il2cpp_method_get_param_count(m); ++pi)
+                                out << (pi ? "," : "") << r.TypeName(r.Api().v1.il2cpp_method_get_param(m, pi));
+                            out << "\n";
+                        }
+                    }
+                }
+            } catch (...) {}
+        }
+        try {
+            auto* probRow = Row(r, "TDEggProbList", 3001);
+            out << "PROBROW " << (probRow ? "yes" : "no") << "\n";
+            for (auto* probRowCandidate : {probRow, Row(r, "TDEggPoolitem", 3001), Row(r, "TDEggPooltype", 3001)}) {
+                auto* probRow = probRowCandidate;
+                if (!probRow) continue;
+                out << "ROWTYPE " << r.TypeName(probRow) << "\n";
+                void* pm{};
+                while (auto* m = r.Api().v1.il2cpp_class_get_methods(r.Api().v1.il2cpp_object_get_class(probRow), &pm)) {
+                    const char* mn = r.Api().v1.il2cpp_method_get_name(m);
+                    if (!mn || std::string_view(mn).rfind("get_", 0) != 0) continue;
+                    auto* value = r.Invoke(m, probRow);
+                    const auto kind = value ? r.TypeName(value) : std::string{"null"};
+                    out << "PROBVAL " << mn << " [" << kind << "]";
+                    if (value) {
+                        if (kind == "System.Int32") out << "=" << r.Value<std::int32_t>(value);
+                        else if (kind.find("[]") != std::string::npos ||
+                                 kind.find("List<") != std::string::npos ||
+                                 kind.find("Dictionary<") != std::string::npos) {
+                            for (auto* item : r.Items(value, 128)) {
+                                try { out << " " << r.Value<std::int32_t>(item); }
+                                catch (...) {
+                                    out << " [";
+                                    try { for (auto* inner : r.Items(item, 64)) out << " " << r.Value<std::int32_t>(inner); }
+                                    catch (...) { out << " " << r.TypeName(item); }
+                                    out << " ]";
+                                }
+                            }
+                        }
+                    }
+                    out << "\n";
+                }
+            }
+        } catch (...) {}
+        done = true;
+    } catch (...) {}
 }
 inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout, bool includeMaterials = false) {
     if (!includeMaterials) return Buildings(r, {layout.workbenchGroup, layout.studioGroup});
