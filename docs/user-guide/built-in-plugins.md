@@ -53,6 +53,7 @@
 | 首领巡回（Boss Kibo） | `sakuya.boss-kibo` | Sakuya | 两张大地图的首领点轮流传送，捕捉勾选的特殊个体首领，击杀其余首领，按轮数重复 |
 | 装备助手（Equip Helper） | `sakuya.equip-helper` | Sakuya | 按规则批量锁定饰品与灵子，二次确认后熔炼或分解其余物品；支持绿装批量强化与存钱罐熔炼 |
 | 抽卡记录（Gacha Tracker） | `sakuya.gacha-tracker` | Sakuya | 抽卡历史、保底计数、出率与歪卡统计，自动补记与 JSON/CSV 导出 |
+| 全图灭绝计划（Global Extermination） | `yandifei.global-extermination` | yandifei | 两张大地图奇波刷新组巡回，AOI 加载窗口清场，特殊奇波不杀，首领默认关闭，路线可选全图或蝴蝶/蝙蝠 |
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
 | 探索雷达（Radar） | `carolbicsi.radar` | CarolBicsi | 小地图、探索目标、观察名单、本地快照与 `.capture` 录像回放 |
 | 探索工具（Exploration Tools） | `cabbird.exploration-tools` | Cabbird / sunxiaoshou / Sakuya / CarolBicsi | 探索进度与分类明细、自动探索、传送点解锁和小地图指引 |
@@ -143,6 +144,7 @@
 | 装备助手 | `config-equip-helper-settings.json` |
 | 抽卡记录 | `config-gacha-tracker-settings.json` |
 | 奇波技能图鉴自动机 | `config-kibo-skill-auto-settings.json` |
+| 全图灭绝计划（Global Extermination） | `config-global-extermination-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -931,6 +933,16 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 记录与导出文件保存在插件状态目录，以账号的加盐哈希命名，不写入账号 ID。「导出」生成 `exports/<哈希>-gacha.json` 与 `.csv`，CSV 使用当前名称语言。
 
 保存项：翻页间隔、回执超时、自动补记开关和名称语言。
+
+## 全图灭绝计划（Global Extermination）
+
+在「新芽山谷」「弗利斯城邦」两张大地图上按刷新组巡回，不传送玩家：按服务器同步的地图刷新对象移动 AOI 加载窗口并扩大客户端加载范围，让附近奇波在客户端实例化；静态刷新点配合贪心聚簇规划，剩余刷新点补漏。随后用游戏自身伤害管线击杀合法普通奇波，靠死亡事件精确计数；每张图串行清完再切图，清空后等刷新冷却再循环。
+
+全图路线按「普通奇波 → 小首领 → 首领 → 每周首领」四阶段执行；蝴蝶/蝙蝠路线只走小浮蝶/浮蝶/幻蝶/小夜蝠/夜蝠/影蝠固定刷新点，到点后清理周围已加载的普通奇波。特殊物种（500220 星云伊欧、500313 绒心布里尼）与闪光/异色/星彩变体在进入伤害管线前排除；首领、小首领、每周首领默认全关。
+
+窗口提供开始/停止、路线与地图选择、普通/小首领/首领/每周首领开关、AOI 加载倍率、灭杀轮间隔、单目标段数、刷新等待与重扫间隔。停止或卸载时释放 Hook、恢复 AOI 倍率/区域与角色位置，并停止光环。
+
+保存项：路线与地图、四类目标开关、AOI 加载倍率、灭杀轮间隔、单目标段数、刷新等待、重扫间隔等，配置文件为 `config-global-extermination-settings.json`。
 
 ## 旧插件限制
 
