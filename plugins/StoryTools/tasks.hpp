@@ -343,13 +343,14 @@ public:
         }
     }
 private:
+    using TargetKey = std::tuple<int, int, int>;
     static constexpr auto kWorld = "Lens.Gameplay.Modules.Azur.AzurWorld";
     n::ReplyInbox inbox_; bool active_{}, moving_{}; Target target_;
-    std::set<std::tuple<int,int,int>> serverSide_;
+    std::set<TargetKey> serverSide_;
     int scene_{}, transfer_{}; std::uint64_t epoch_{}, player_{}, started_{}, due_{};
     struct Point { int id{}; std::array<double, 3> position{}; double distance{}; };
     std::vector<Point> points_; std::size_t point_{}; std::uint32_t previousTeleport_{};
-    static auto Key(Target t) { return std::tuple{t.task, t.node, t.index}; }
+    static TargetKey Key(Target t) { return {t.task, t.node, t.index}; }
     static Object* Manager(game::Values& v) { auto* manager = v.Static(kWorld, "get_TaskMgr"); n::Require(manager != nullptr, "Enter the open world first"); return manager; }
     static Object* Map(game::Values& v) { auto* service = v.Static(kWorld, "get_service"); auto* map = v.Get(service, "map"); n::Require(map != nullptr, "Map service is unavailable"); return map; }
     static int World(game::Values& v) { return v.Int(v.Call(v.Static(kWorld, "get_proxyCenter"), "get_curWorldId")); }
