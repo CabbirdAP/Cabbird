@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <mutex>
+#include <set>
 
 namespace cabbird::plugins::home {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, water, harvest, replant, ranch, collect, autoSell, sellChange, sellGoods, replantSeeds)
@@ -58,7 +59,7 @@ struct Context {
     Settings settings, effective;
     Reading reading;
     std::vector<cabbird::plugins::home::SeedOption> seedOptions;
-    bool seedListOpen{};
+    std::set<std::string> seedGroupsOpen;
     std::vector<cabbird::plugins::home::SellEntry> sellItems;
     std::string sellNotice, lastSellNotice;
     bool sellValid{}, sellBusy{};
@@ -121,7 +122,7 @@ CabbirdStatusV1 BindHotkeys(Context& c, const CabbirdHostApiV1* host) {
     };
     toggle("water", "settings.water", "Auto water", &Settings::water);
     toggle("harvest", "settings.harvest", "Auto harvest", &Settings::harvest);
-    toggle("replant", "settings.replant", "Farming", &Settings::replant);
+    toggle("replant", "settings.replant", "Auto replant", &Settings::replant);
     toggle("ranch", "settings.ranch", "Auto collect ranch", &Settings::ranch);
     toggle("collect", "settings.collect", "Auto collect home rewards", &Settings::collect);
     entries.push_back({"mute-rewards", "settings.mute", "No reward or EXP popups when claiming",
@@ -576,6 +577,14 @@ void DrawSellSection(const CabbirdUiServiceV1* ui, Context& c) {
     ui->end_child(ui->user);
 }
 
+std::string SeedGroupName(const std::string& name) {
+    static constexpr std::array<std::string_view, 5> prefixes{"普通", "优质", "卓越", "完美", "臻品"};
+    for (const auto prefix : prefixes)
+        if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix.data(), prefix.size()) == 0)
+            return name.substr(prefix.size());
+    return name;
+}
+
 template<class Features, class Farming>
 void DrawHomeTabs(Context& c, const CabbirdUiServiceV1* ui, Features&& features, Farming&& farming) {
     if (!ui->begin_tab_bar || !ui->end_tab_bar || !ui->begin_tab_item || !ui->end_tab_item) return;
@@ -662,8 +671,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             [&] {
                 Settings settings;
                 Reading reading;
-                bool seedListOpen{};
-                { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; seedListOpen = c.seedListOpen; }
+                std::set<std::string> seedGroupsOpen;
+                { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; seedGroupsOpen = c.seedGroupsOpen; }
                 const auto toggle = [&](const char* key, const char* fallback, bool Settings::* member) {
                     std::int32_t selected = settings.*member;
                     if (ui->checkbox(ui->user, StringView(c.text.Text(key, fallback)), &selected))
@@ -671,7 +680,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 };
                 toggle("settings.water", "Auto water", &Settings::water);
                 toggle("settings.harvest", "Auto harvest", &Settings::harvest);
-                toggle("settings.replant", "Farming", &Settings::replant);
+                toggle("settings.replant", "Auto replant", &Settings::replant);
                 if (settings.replant) {
                     std::vector<cabbird::plugins::home::SeedOption> options;
                     std::vector<int> selected;
@@ -680,28 +689,45 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         options = c.seedOptions;
                         selected = c.settings.replantSeeds;
                     }
-                    std::string seedToggle = c.text.Text("settings.replant_seeds_toggle", "Fixed seeds");
-                    if (!settings.replantSeeds.empty()) seedToggle += " (" + std::to_string(settings.replantSeeds.size()) + ")";
-                    seedToggle += seedListOpen ? " ▲##farm-seed-toggle" : " ▼##farm-seed-toggle";
-                    if (ui->button(ui->user, StringView(seedToggle), 0, 0)) {
-                        {
-                            std::scoped_lock lock(c.mutex);
-                            c.seedListOpen = !c.seedListOpen;
+                    ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_hint",
+                        "Replant only these seeds (leave all unchecked for the original automatic choice)")));
+                    std::vector<std::pair<std::string, std::vector<cabbird::plugins::home::SeedOption>>> groups;
+                    for (const auto& option : options) {
+                        const auto group = SeedGroupName(option.name);
+                        auto at = std::find_if(groups.begin(), groups.end(),
+                            [&](const auto& entry) { return entry.first == group; });
+                        if (at == groups.end()) {
+                            groups.push_back({group, {}});
+                            at = std::prev(groups.end());
                         }
-                        seedListOpen = !seedListOpen;
+                        at->second.push_back(option);
                     }
-                    if (seedListOpen) {
-                        ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_hint",
-                            "Replant only these seeds (leave all unchecked for the original automatic choice)")));
-                        for (const auto& option : options) {
+                    for (const auto& [group, members] : groups) {
+                        const auto picked = std::count_if(members.begin(), members.end(), [&](const auto& option) {
+                            return std::find(selected.begin(), selected.end(), option.itemId) != selected.end();
+                        });
+                        std::string label = group + " (" + std::to_string(picked) + "/" + std::to_string(members.size()) + ")";
+                        label += seedGroupsOpen.count(group) ? " ▲##farm-seed-group-" : " ▼##farm-seed-group-";
+                        label += group;
+                        if (ui->button(ui->user, StringView(label), 0, 0)) {
+                            {
+                                std::scoped_lock lock(c.mutex);
+                                if (c.seedGroupsOpen.count(group)) c.seedGroupsOpen.erase(group);
+                                else c.seedGroupsOpen.insert(group);
+                            }
+                            if (seedGroupsOpen.count(group)) seedGroupsOpen.erase(group);
+                            else seedGroupsOpen.insert(group);
+                        }
+                        if (!seedGroupsOpen.count(group)) continue;
+                        for (const auto& option : members) {
                             std::int32_t checked = std::find(selected.begin(), selected.end(), option.itemId) != selected.end() ? 1 : 0;
                             std::string label = option.name + " ×" + std::to_string(option.count) + "##farm-seed-" + std::to_string(option.itemId);
                             if (ui->checkbox(ui->user, StringView(label), &checked))
                                 SetReplantSeed(c, option.itemId, checked != 0);
                         }
-                        if (options.empty())
-                            ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_empty", "No seeds in the bag")));
                     }
+                    if (options.empty())
+                        ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_empty", "No seeds in the bag")));
                 }
                 std::int32_t voice = c.voiceSetting.load();
                 if (ui->checkbox(ui->user, StringView(c.text.Text("settings.harvest-voice", "Mute automatic harvest voices")), &voice))

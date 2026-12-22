@@ -8,7 +8,7 @@
     "plugin.description": "浇水、收获、补种、牧场收取与家园奖励领取，石磨按目标或黑白名单把作物加工成粉、泥与酱并领取产物；工坊自动孵蛋、烹饪与制作商品",
     "settings.water": "自动浇水",
     "settings.harvest": "自动收获",
-    "settings.replant": "耕作",
+    "settings.replant": "自动补种",
     "settings.ranch": "自动收取牧场",
     "settings.collect": "自动领取家园奖励",
     "settings.mute": "领奖时不弹窗（含经验提示）",
