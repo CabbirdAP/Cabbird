@@ -322,6 +322,7 @@ struct Balances {
         const auto found = material.find(id);
         return found == material.end() ? 0 : found->second;
     }
+    bool operator==(const Balances&) const = default;
 };
 
 struct EnhanceSettings {
@@ -645,6 +646,10 @@ inline CraftPlan BuildCraftPlan(const std::vector<Item>& items, const Balances& 
             // spend is reserved out of the running balance before any new piece is planned. Dropping
             // below zero means no essence is left for new pieces (they will be blocked on essence).
             for (std::size_t e = 0; e < kEssenceCount; ++e) essence[e] -= own.essence[e];
+            // stop once the blanks already cover this particle's surplus: the remaining blanks are
+            // not needed to burn it, so their essence must not be charged against the shared running
+            // pool (that over-deduction would wrongly starve the other particles' craft plans).
+            if (absorbed >= surplus) break;
         }
         if (absorbed >= surplus) { plan.blocked.push_back({particleId, CraftBlock::AbsorbedByBlanks, 0, 0}); continue; }
 

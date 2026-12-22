@@ -571,6 +571,9 @@ public:
 
     bool Active() const noexcept { return active_; }
     bool Finished() const noexcept { return finished_; }
+    // Consumes the finished flag so a run is settled exactly once however it ended (normal finish,
+    // a Picking-phase cancel or a Tick exception), mirroring CraftRunner::TakeFinished().
+    bool TakeFinished() noexcept { const bool f = finished_; finished_ = false; return f; }
     int Total() const noexcept { return total_; }
     int Done() const noexcept { return done_; }
     int Skipped() const noexcept { return skipped_; }

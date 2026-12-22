@@ -383,6 +383,16 @@ struct Context {
     std::uint32_t watchOwner{};                 // the account that armed the pending watch eval
     ULONGLONG watchDeadline{};                  // give up the pending watch eval after this time
     std::string lastWatchSkip;                  // the last watch skip reason, to log each reason once
+    // Idle baseline: when a watch scan found a particle over trigger but there was nothing to do,
+    // the reading that led to that verdict is kept here. While the account, settings and live
+    // balances stay identical the next watch skips the whole rescan and only logs the (deduplicated)
+    // no-work skip, so an over-but-idle state no longer rescans the bag every interval.
+    struct WatchIdle {
+        bool valid{};
+        std::uint32_t owner{};
+        Settings settings;
+        equiphelper::Balances balances;
+    } watchIdle;
     // overflowAutoFailed is read on the Render thread and written on the Game thread, so it is atomic.
     std::atomic<bool> overflowAutoFailed{false}; // the last auto run failed; a real manual run re-arms it
     ULONGLONG overflowNextCheck{};              // next background watch time
@@ -717,6 +727,22 @@ void LogFinishedCraft(Context& c) {
         std::to_string(c.craftRunner.Total()) + " skipped=" + std::to_string(c.craftRunner.Skipped()) +
         " code=" + std::to_string(c.craftRunner.Code()));
 }
+// One settlement for an enhance run that has ended, reached whether it finished normally, was
+// cancelled while still Picking, or ended on a Tick exception (the caller guards on TakeFinished()
+// so this fires exactly once). It latches / clears the overflow auto failure exactly as the normal
+// completion branch did, clears the auto and craft-flow flags, logs, publishes and owes a rescan at
+// oweAt. A manual cancel of an auto run counts as a failure (Code() is non-zero then).
+void SettleUpgrade(Context& c, ULONGLONG oweAt) {
+    PublishUpgradeOp(c);
+    LogFinishedUpgrade(c);
+    const bool ok = c.upgradeRunner.Code() == 0 && !c.upgradeRunner.Fatal();
+    if (c.autoRun) { if (!ok) c.overflowAutoFailed = true; c.autoRun = false; }
+    // a chained enhance that is part of a craft flow re-arms auto only when it actually advanced at
+    // least one step. A standalone enhance-tab run (overflowFlow false) never clears the latch.
+    else if (c.overflowFlow && ok && c.upgradeRunner.Done() >= 1) c.overflowAutoFailed = false;
+    c.overflowFlow = false;   // the craft/chain flow (if any) ends here
+    Owe(c, oweAt);
+}
 // Only one run (lock/smelt/piggy, enhance or craft) is ever in flight.
 bool Busy(const Context& c) { return c.runner.Active() || c.upgradeRunner.Active() || c.craftRunner.Active(); }
 
@@ -804,8 +830,17 @@ void RunOverflowWatch(Context& c, native::Runtime& r, ULONGLONG now) {
             if (!read) { skip = "balances-unread"; }
             else if (!AnyParticleOverTrigger(c, balances, EnhanceOf(c.settings))) {
                 return;   // nothing to burn yet; not a block, so not logged
+            } else if (c.watchIdle.valid && c.watchIdle.owner == owner &&
+                       c.watchIdle.settings == c.settings && c.watchIdle.balances == balances) {
+                // Over the trigger, but the last scan here found nothing to do and nothing has
+                // changed since (same account, settings and live balances). Skip the whole rescan
+                // and only log the deduplicated no-work skip instead of scanning every interval.
+                LogWatchSkip(c, "no-work");
+                return;
             } else {
-                // Over the trigger: request a fresh scan and evaluate + run once it lands.
+                // Over the trigger and something may have changed: request a fresh scan and evaluate
+                // + run once it lands. The stale idle baseline no longer applies to this reading.
+                c.watchIdle.valid = false;
                 c.watchBeforeGen = c.generation;
                 StartScan(c, r, now);
                 // arm the pending eval only once the scan actually started (StartScan stands down
@@ -816,7 +851,6 @@ void RunOverflowWatch(Context& c, native::Runtime& r, ULONGLONG now) {
                     c.pendingWatchEval = true;
                     c.watchOwner = owner;
                     c.watchDeadline = now + static_cast<ULONGLONG>(c.settings.overflowScanTimeout * 1000.0);
-                    c.lastWatchSkip.clear();
                     Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "overflow watch over trigger; scanning to plan");
                 }
                 return;
@@ -849,6 +883,12 @@ void EvalWatchAfterScan(Context& c, native::Runtime& r, ULONGLONG now) {
         !equiphelper::BuildEnhancePlan(items, view->balances, enh, c.costs).steps.empty();
     if (!over || (plan.steps.empty() && !enhanceWork)) {
         // threshold slipped after the scan, or nothing to craft/enhance. Log the reason once.
+        if (over) {
+            // Over trigger but nothing to do (plan empty for essence/material etc. and no run
+            // started): record this reading as the idle baseline so the next watch can skip the
+            // whole rescan while the account, settings and balances stay identical.
+            c.watchIdle = {true, view->owner, c.settings, view->balances};
+        }
         LogWatchSkip(c, !over ? "trigger-cleared" : "no-work");
         return;
     }
@@ -912,11 +952,10 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                     // here when the cancel ended it at once (nothing was in flight).
                     const auto upgradeWait = static_cast<ULONGLONG>(c.settings.upgradeTimeout * 1000.0);
                     c.upgradeRunner.Cancel(r, input.now, upgradeWait);
-                    PublishUpgradeOp(c);
-                    if (!c.upgradeRunner.Active()) {
-                        LogFinishedUpgrade(c);
-                        Owe(c, input.now + upgradeWait);
-                    }
+                    // A cancel while still Picking ends the run at once (auto counts as failed); a
+                    // cancel with a request in flight keeps observing, so settle later via TakeFinished().
+                    if (c.upgradeRunner.TakeFinished()) SettleUpgrade(c, input.now + upgradeWait);
+                    else PublishUpgradeOp(c);
                 } else if (c.runner.Active()) {
                     // A smelt still on its way changes the bag later; read it once the reply would be due.
                     const bool pending = c.runner.Cancel(r);
@@ -958,6 +997,7 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                         // the overflow auto latch.
                         c.autoRun = false;
                         c.overflowFlow = false;
+                        c.watchIdle.valid = false;   // a run changes balances; drop the idle baseline
                         c.upgradeRunner.Begin(r, view->owner, command->guids, &c.costs, command->enhance, command->planSteps);
                         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "start upgrade target=" + std::to_string(command->enhance.target) +
                             " items=" + std::to_string(command->guids.size()) + " steps=" + std::to_string(command->planSteps));
@@ -976,6 +1016,7 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                         c.chainEnhance = command->chainEnhance;
                         c.chainSettings = command->enhance;
                         c.pendingEnhanceAfterScan = false;
+                        c.watchIdle.valid = false;   // a run changes balances; drop the idle baseline
                         c.craftRunner.Begin(r, view->owner, command->craftSteps, &c.costs, command->enhance, command->craftSet);
                         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "start craft pieces=" + std::to_string(command->craftSteps.size()) +
                             " chain=" + std::to_string(command->chainEnhance ? 1 : 0) +
@@ -985,6 +1026,7 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                     }
                 } else {
                     if (command->action == Action::SmeltPiggy) c.piggyParticle = command->particle;
+                    c.watchIdle.valid = false;   // a run changes balances; drop the idle baseline
                     c.runner.Begin(r, view->owner, command->kind, command->action, command->guids, command->particle);
                     Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "start " + std::to_string(static_cast<int>(command->action)) +
                         " kind=" + std::to_string(static_cast<int>(command->kind)) + " items=" + std::to_string(command->guids.size()));
@@ -1065,19 +1107,11 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
             pace.delay = c.settings.upgradeDelay;
             pace.timeout = c.settings.upgradeTimeout;
             c.upgradeRunner.Tick(r, input.now, pace);
-            PublishUpgradeOp(c);
-            if (!c.upgradeRunner.Active()) {
-                LogFinishedUpgrade(c);
-                const bool ok = c.upgradeRunner.Code() == 0 && !c.upgradeRunner.Fatal();
-                if (c.autoRun) { if (!ok) c.overflowAutoFailed = true; c.autoRun = false; }
-                // a chained enhance that is part of a craft flow re-arms auto only when it actually
-                // advanced at least one step. A standalone enhance-tab run (overflowFlow false) never
-                // clears the latch.
-                else if (c.overflowFlow && ok && c.upgradeRunner.Done() >= 1) c.overflowAutoFailed = false;
-                c.overflowFlow = false;   // the craft/chain flow (if any) ends here
-                Owe(c, input.now);
-            }
+            if (c.upgradeRunner.Active()) PublishUpgradeOp(c);   // progress while the run continues
         }
+        // one settlement for the enhance run, reached whether it ended normally or via a Picking
+        // cancel above (TakeFinished() consumes the finished flag so this fires exactly once).
+        if (c.upgradeRunner.TakeFinished()) SettleUpgrade(c, input.now);
         // A chained enhance (after a craft run) starts once a fresh scan has landed (§4).
         if (c.pendingEnhanceAfterScan && !c.scan.active && !c.rescan && !Busy(c)) {
             c.pendingEnhanceAfterScan = false;
@@ -1112,9 +1146,12 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
             // The runner ends itself once a step keeps failing past the reply timeout, or at once when a
             // request cannot be sent; a run whose end is not shown yet is published, logged and rescanned.
             const auto shown = c.op.load();
-            if (c.upgradeRunner.Active() || (shown && shown->active && shown->action == Action::Upgrade)) {
+            if (c.upgradeRunner.TakeFinished()) {
+                // the enhance Tick threw after ending the run: settle it once, keeping the backoff
+                // retryAt set above (Owe reuses it). This also clears the auto / craft-flow flags.
+                SettleUpgrade(c, c.retryAt);
+            } else if (c.upgradeRunner.Active() || (shown && shown->active && shown->action == Action::Upgrade)) {
                 PublishUpgradeOp(c);
-                if (!c.upgradeRunner.Active()) { LogFinishedUpgrade(c); c.rescan = true; Publish(c); }
             } else if (c.runner.Active() || (shown && shown->active)) {
                 PublishOp(c);
                 if (!c.runner.Active()) { LogFinished(c); c.rescan = true; Publish(c); }
@@ -2273,11 +2310,16 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.overflowFlow = false;
         c.chainOwner = 0;
         c.watchBeforeGen = 0;
+        c.watchOwner = 0;
+        c.watchDeadline = 0;
         c.lastWatchSkip.clear();
+        c.watchIdle = {};
         c.autoRun = false;
         c.overflowNextCheck = 0;
         c.craftCache = {};
         c.armedCraftChain = false;
+        c.armedCraftSteps.clear();
+        c.armedCraftSet = {};
         c.scan = {};
         c.tables.Clear();
         c.cache = native::Cache{};
