@@ -9,6 +9,7 @@
 #include "mill_panel.hpp"
 #include "workshop_panel.hpp"
 #include "sell_hook.hpp"
+#include "care_panel.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
 
 #include <algorithm>
@@ -46,6 +47,7 @@ struct Context {
     cabbird::plugins::mill::Panel mill;
     cabbird::plugins::workshop::Panel workshop;
     cabbird::plugins::home::SellHook sellHook;
+    kibo_care_embed::Context* care{};
     const CabbirdCoreServiceV1* core{};
     const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdWindowServiceV1* windows{};
@@ -489,10 +491,11 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
     }
 }
 
-void CABBIRD_CALL Update(void* raw, double) noexcept {
+void CABBIRD_CALL Update(void* raw, double delta) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         if (!c.running.load()) return;
+        if (c.care) kibo_care_embed::Update(c.care, delta);
         c.mill.Update(c.il2cpp);
         c.workshop.Update(c.il2cpp);
         CabbirdWindowStateV1 state{sizeof(state)};
@@ -585,8 +588,8 @@ std::string SeedGroupName(const std::string& name) {
     return name;
 }
 
-template<class Features, class Farming>
-void DrawHomeTabs(Context& c, const CabbirdUiServiceV1* ui, Features&& features, Farming&& farming) {
+template<class Features, class Farming, class Care>
+void DrawHomeTabs(Context& c, const CabbirdUiServiceV1* ui, Features&& features, Farming&& farming, Care&& care) {
     if (!ui->begin_tab_bar || !ui->end_tab_bar || !ui->begin_tab_item || !ui->end_tab_item) return;
     if (!ui->begin_tab_bar(ui->user, StringView("home-automation-tabs"), 0)) return;
     struct EndBar { const CabbirdUiServiceV1* ui; ~EndBar() { ui->end_tab_bar(ui->user); } } bar{ui};
@@ -601,6 +604,7 @@ void DrawHomeTabs(Context& c, const CabbirdUiServiceV1* ui, Features&& features,
     tab(std::string(c.text.Text("mill.title", "Stone mill")), [&] { c.mill.Draw(ui); });
     tab(std::string(c.text.Text("tab.farming", "Farming")), farming);
     tab(std::string(c.text.Text("workshop.title", "Workshop")), [&] { c.workshop.Draw(ui); });
+    tab(std::string(c.text.Text("tab.care", "Kibo petting")), care);
     tab(std::string(c.text.Text("tab.auto-sell", "Auto sell")), [&] { DrawSellSection(ui, c); });
     bool hotkeysDrawn{};
     tab(std::string(c.text.Text("hotkeys.title", "Hotkeys")), [&] { hotkeysDrawn = true; c.hotkeys.Draw(ui, false); });
@@ -613,7 +617,12 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         if (!ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->button_enabled || !ui->text) return;
         const WindowFrame frame(c.windows, c.window);
         c.visible.store(static_cast<bool>(frame));
-        if (!frame) { c.hotkeys.CancelCapture(); return; }
+        if (!frame) {
+            c.hotkeys.CancelCapture();
+            if (c.care) kibo_care_embed::WindowHidden(*c.care);
+            return;
+        }
+        bool careDrawn{};
         DrawHomeTabs(c, ui,
             [&] {
                 Settings settings;
@@ -760,7 +769,12 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 }
                 if (reading.failed) ui->text(ui->user,
                     StringView(c.text.Text("action.failed", "Cannot run home actions; check the log")));
+            },
+            [&] {
+                careDrawn = true;
+                if (c.care) kibo_care_embed::DrawTab(*c.care, ui);
             });
+        if (!careDrawn && c.care) kibo_care_embed::WindowHidden(*c.care);
     } catch (...) {}
 }
 
@@ -818,6 +832,13 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (!Succeeded(configured)) return configured;
         configured = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
         if (!Succeeded(configured)) return configured;
+        void* careRaw{};
+        const auto careStatus = kibo_care_embed::Load(host, &careRaw);
+        if (!Succeeded(careStatus)) {
+            static_cast<void>(c->lifecycle->unregister_stop_cleanup(c->lifecycle->user, c->cleanup));
+            return careStatus;
+        }
+        c->care = static_cast<kibo_care_embed::Context*>(careRaw);
         *output = c.release();
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -836,6 +857,15 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         if (Succeeded(status)) {
             c.running.store(true);
             c.voiceRevision.fetch_add(2);  // reconcile the saved voice preference once the worker runs
+            if (c.care) {
+                const auto careStatus = kibo_care_embed::Start(c.care);
+                if (!Succeeded(careStatus)) {
+                    c.running.store(false);
+                    static_cast<void>(c.windows->release_window(c.windows->user, c.window));
+                    c.window = {};
+                    return careStatus;
+                }
+            }
         }
         return status;
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -844,13 +874,19 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.running.store(false);
+        bool careStopped = true;
+        if (c.care) {
+            careStopped = Succeeded(kibo_care_embed::Stop(c.care, 0));
+            kibo_care_embed::Unload(c.care);
+            c.care = nullptr;
+        }
         const bool hotkeysSaved = c.hotkeys.Stop();
         const bool saved = c.config.Stop();
         const bool muteSaved = c.muteConfig.Stop();
         const bool voiceSaved = c.voiceConfig.Stop();
         const bool millSaved = c.mill.Stop();
         const bool workshopSaved = c.workshop.Stop();
-        if (c.initialized || !hotkeysSaved || !saved || !muteSaved || !voiceSaved || !millSaved || !workshopSaved) return Status(CABBIRD_STATUS_V1_FAILED);
+        if (c.initialized || !careStopped || !hotkeysSaved || !saved || !muteSaved || !voiceSaved || !millSaved || !workshopSaved) return Status(CABBIRD_STATUS_V1_FAILED);
         if (c.cleanup.id) {
             const auto status = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
@@ -864,7 +900,17 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
-void CABBIRD_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*>(raw); } catch (...) {} }
+void CABBIRD_CALL Unload(void* raw) noexcept {
+    try {
+        auto& c = *static_cast<Context*>(raw);
+        if (c.care) {
+            static_cast<void>(kibo_care_embed::Stop(c.care, 0));
+            kibo_care_embed::Unload(c.care);
+            c.care = nullptr;
+        }
+        delete &c;
+    } catch (...) {}
+}
 } // namespace
 
 CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* descriptor) {
