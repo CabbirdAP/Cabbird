@@ -103,7 +103,7 @@ public:
 private:
     enum class State { Idle, Pick, Moving, Poll, Await, Puzzle, Cool };
     struct Spec {
-        const char* kind; int phase; const char* key; const char* label; bool anchor{}, attack{}, playable{}, oculus{};
+        const char* kind; int phase; const char* key; const char* label; bool anchor, attack, playable, oculus;
         bool RequiresActive() const { return (phase == 1 && !anchor) || (phase == 3 && !playable); }
     };
     struct Node { Target target; const Spec* spec{}; int visitMission{}; };

@@ -20,35 +20,40 @@ using namespace cabbird::plugins;
 using namespace cabbird::plugins::automation;
 struct Settings {
     int groups{30};
+    int extras{};
     std::string keyword;
     float stay{6}, settle{1.5f};
     int pick{1}, pickItems{1}, pickChests{1}, pickOculus{1}, pickBreakable{}, pickIdle{}, pickMaxSends{3};
     float pickRange{10}, pickInterval{0.5f};
     int aura{1}, auraTargets{8}, auraHits{24}, auraFlash{}, auraColorful{}, auraIdle{};
     float auraRadius{25}, auraInterval{0.6f};
+    int dualMap{};
+    float mapSettle{5}, mapTimeout{90};
     bool operator==(const Settings&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, groups, keyword, stay, settle, pick, pickItems, pickChests,
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, groups, extras, keyword, stay, settle, pick, pickItems, pickChests,
     pickOculus, pickBreakable, pickIdle, pickMaxSends, pickRange, pickInterval, aura, auraTargets, auraHits,
-    auraFlash, auraColorful, auraIdle, auraRadius, auraInterval)
+    auraFlash, auraColorful, auraIdle, auraRadius, auraInterval, dualMap, mapSettle, mapTimeout)
 inline Json Integer(int low, int high) { return {{"type", "integer"}, {"minimum", low}, {"maximum", high}}; }
 inline Json Schema() {
-    return ObjectSchema({{"groups", Integer(0, 126)}, {"keyword", {{"type", "string"}, {"maxLength", 63}}},
+    return ObjectSchema({{"groups", Integer(0, 126)}, {"extras", Integer(0, 31)}, {"keyword", {{"type", "string"}, {"maxLength", 63}}},
         {"stay", NumberSchema(1.5, 120)}, {"settle", NumberSchema(0.5, 10)}, {"pick", ToggleSchema()},
         {"pickItems", ToggleSchema()}, {"pickChests", ToggleSchema()}, {"pickOculus", ToggleSchema()},
         {"pickBreakable", ToggleSchema()}, {"pickIdle", ToggleSchema()}, {"pickMaxSends", Integer(1, 8)},
-        {"pickRange", NumberSchema(3, 70)}, {"pickInterval", NumberSchema(0.1, 3)}, {"aura", ToggleSchema()},
+        {"pickRange", NumberSchema(3, 200)}, {"pickInterval", NumberSchema(0.1, 3)}, {"aura", ToggleSchema()},
         {"auraTargets", Integer(1, 20)}, {"auraHits", Integer(1, 64)}, {"auraFlash", ToggleSchema()},
         {"auraColorful", ToggleSchema()}, {"auraIdle", ToggleSchema()}, {"auraRadius", NumberSchema(1, 200)},
-        {"auraInterval", NumberSchema(0.2, 2)}});
+        {"auraInterval", NumberSchema(0.2, 2)}, {"dualMap", ToggleSchema()}, {"mapSettle", NumberSchema(1, 30)},
+        {"mapTimeout", NumberSchema(5, 90)}});
 }
 inline bool Valid(const Settings& s) {
-    return s.groups >= 0 && (s.groups & ~126) == 0 && s.keyword.size() <= 63 && Range(s.stay, 1.5, 120) &&
+    return s.groups >= 0 && (s.groups & ~126) == 0 && s.extras >= 0 && s.extras <= 31 && s.keyword.size() <= 63 && Range(s.stay, 1.5, 120) &&
         Range(s.settle, 0.5, 10) && Toggle(s.pick) && Toggle(s.pickItems) && Toggle(s.pickChests) && Toggle(s.pickOculus) &&
         Toggle(s.pickBreakable) && Toggle(s.pickIdle) && s.pickMaxSends >= 1 && s.pickMaxSends <= 8 &&
-        Range(s.pickRange, 3, 70) && Range(s.pickInterval, 0.1, 3) && Toggle(s.aura) && Toggle(s.auraFlash) &&
+        Range(s.pickRange, 3, 200) && Range(s.pickInterval, 0.1, 3) && Toggle(s.aura) && Toggle(s.auraFlash) &&
         Toggle(s.auraColorful) && Toggle(s.auraIdle) && s.auraTargets >= 1 && s.auraTargets <= 20 &&
-        s.auraHits >= 1 && s.auraHits <= 64 && Range(s.auraRadius, 1, 200) && Range(s.auraInterval, 0.2, 2);
+        s.auraHits >= 1 && s.auraHits <= 64 && Range(s.auraRadius, 1, 200) && Range(s.auraInterval, 0.2, 2) &&
+        Toggle(s.dualMap) && Range(s.mapSettle, 1, 30) && Range(s.mapTimeout, 5, 90);
 }
 enum class Action { None, Start, Stop, Skip, Reset, Area };
 class Farm final {
@@ -129,11 +134,31 @@ public:
             const auto now=GetTickCount64();
             if(suspendedSince_){Log("Automatic collection: resumed after "+std::to_string((now-suspendedSince_)/1000)+"s");suspendedSince_=0;resumeAt_=now+1500;}
             if(area_.active&&now>=area_.backAt)RestoreArea(a);
-            if(command==Action::Start){Halt(a);Require(effective_.groups!=0,"Select at least one automatic collection group");runGroups_=effective_.groups;runKeyword_=effective_.keyword;running_=true;phase_=Phase::Seek;emptyRevision_=0;seekSince_=0;travelFailures_=0;resumeAt_=0;moveRetryUntil_=0;hopPending_=false;scene_=a.Scene();failed_.store(false);}
+            if(command==Action::Start){Halt(a);Require(effective_.groups!=0||effective_.extras!=0,"Select at least one automatic collection group");runGroups_=effective_.groups;runExtras_=effective_.extras;runKeyword_=effective_.keyword;running_=true;phase_=Phase::Seek;emptyRevision_=0;seekSince_=0;travelFailures_=0;resumeAt_=0;moveRetryUntil_=0;hopPending_=false;scene_=a.Scene();rotationCompleted_=0;failed_.store(false);}
             else if(command==Action::Stop)Halt(a);
             else if(command==Action::Skip&&running_){CancelTravel();phase_=Phase::Seek;current_.reset();}
-            else if(command==Action::Reset){visited_[a.Scene()].clear();done_=gone_=0;targets.Refresh();effects_.Reset(runtime,extended);failed_.store(false);}
+            else if(command==Action::Reset){visited_[a.Scene()].clear();done_=gone_=0;rotationCompleted_=0;targets.Refresh();effects_.Reset(runtime,extended);failed_.store(false);}
             else if(command==Action::Area)RefreshArea(a,targets);
+            if(rotating_){
+                const bool arrived=a.Scene()==rotationTarget_&&targets.Ready()&&targets.Scene()==rotationTarget_;
+                if(arrived){
+                    if(!rotationArrivedAt_)rotationArrivedAt_=now;
+                    if(now-rotationArrivedAt_>=static_cast<ULONGLONG>(effective_.mapSettle*1000.0f)){
+                        rotating_=false;rotationArrivedAt_=0;scene_=rotationTarget_;rotationTarget_=0;rotationDeadline_=0;
+                        running_=true;phase_=Phase::Seek;current_.reset();remaining_=0;visited_[scene_].clear();
+                        runGroups_=effective_.groups;runExtras_=effective_.extras;runKeyword_=effective_.keyword;
+                        emptyRevision_=0;seekSince_=0;seekLogged_=false;travelFailures_=0;moveRetryUntil_=0;hopPending_=false;resumeAt_=0;waitSince_=0;
+                        try{effects_.Reset(runtime,extended);}catch(...){}
+                        Log("Automatic collection: arrived on map "+std::to_string(scene_)+", resuming automatic collection");
+                    }else if(now>=rotationDeadline_){
+                        rotating_=false;rotationArrivedAt_=0;rotationTarget_=0;rotationDeadline_=0;running_=false;phase_=Phase::Idle;current_.reset();remaining_=0;
+                        Failure("Map switch timed out before the new map became ready");
+                    }else{Publish();return;}
+                }else if(now>=rotationDeadline_){
+                    rotating_=false;rotationArrivedAt_=0;rotationTarget_=0;rotationDeadline_=0;running_=false;phase_=Phase::Idle;current_.reset();remaining_=0;
+                    Failure("Map switch timed out before the new map became ready");
+                }else{Publish();return;}
+            }
             if(running_)ClosePopups(a,now);
             const auto player=ReadPlayer(player_);
             if(running_&&a.Scene()!=scene_){Halt(a);throw std::runtime_error("The world changed during automatic collection");}
@@ -149,6 +174,7 @@ public:
                 waitSince_=0;
                 if(pending_)CheckArrival(now);
                 if(running_&&!pending_)Traverse(a,targets,player,now);
+                if(rotating_){Publish();return;}
             }
             effects_.Tick(runtime,extended,running_,Options());
             Publish();
@@ -182,6 +208,11 @@ public:
                 if(current_&&(phase_==Phase::Ground||phase_==Phase::Travel))visited_[scene_].erase(current_->id);
                 phase_=Phase::Seek;current_.reset();seekSince_=0;seekLogged_=false;
             }
+            if(rotating_&&now>=rotationDeadline_){
+                rotating_=false;rotationArrivedAt_=0;rotationTarget_=0;rotationDeadline_=0;running_=false;phase_=Phase::Idle;current_.reset();remaining_=0;
+                Failure("Map switch timed out before the new map became ready");
+                return Cleanup(a);
+            }
             if(now-suspendedSince_<=120000)return true;
             Log("Automatic collection: stopped, the scene stayed unavailable for 2 minutes");
         }catch(...){}
@@ -191,6 +222,7 @@ public:
         suspendedSince_=0;
         popupLogged_.fill(false);popupCheck_=0;popupPages_.Reset();
         action_.store(Action::None);running_=false;phase_=Phase::Idle;current_.reset();waitSince_=0;
+        rotating_=false;rotationTarget_=0;rotationDeadline_=0;rotationArrivedAt_=0;
         std::exception_ptr first;
         try{CancelTravel();}catch(...){first=std::current_exception();}
         try{RestoreArea(a);}catch(...){if(!first)first=std::current_exception();}
@@ -231,9 +263,27 @@ public:
                 check(option.key, option.english, selected);
                 desired_.groups = selected ? desired_.groups | (1 << option.bit) : desired_.groups & ~(1 << option.bit);
             }
+            struct ExtraOption { int bit; const char* key; const char* english; };
+            static constexpr ExtraOption kExtraOptions[]{
+                {0, "collection.boss", "Bosses (AffixBoss)"},
+                {1, "collection.kibo-area", "Kibo areas"},
+                {2, "collection.fixed-enemies", "Fixed kibo"},
+                {3, "collection.random-enemies", "Random kibo"},
+                {4, "collection.transfer-points", "Transfer points"},
+            };
+            for (const auto& option : kExtraOptions) {
+                int selected = (desired_.extras >> option.bit) & 1;
+                check(option.key, option.english, selected);
+                desired_.extras = selected ? desired_.extras | (1 << option.bit) : desired_.extras & ~(1 << option.bit);
+            }
             if (ui->input_text && ui->input_text(ui->user, sdk::StringView(text_->Text("farm.keyword", "Collection names or IDs (separate with spaces)")), keyword_.data(), keyword_.size(), 0)) desired_.keyword = keyword_.data();
             slider("farm.settle", "Settle after landing (s)", desired_.settle, 0.5f, 10);
             slider("farm.stay", "Maximum time per target (s)", desired_.stay, 1.5f, 120);
+            check("farm.dual-map", "Two-map rotation (Sprout Valley and Flis City)", desired_.dualMap);
+            if (desired_.dualMap) {
+                slider("farm.map-settle", "Wait on the new map (s)", desired_.mapSettle, 1, 30);
+                slider("farm.map-timeout", "Stop when a map change takes longer than (s)", desired_.mapTimeout, 5, 90);
+            }
             const auto action = [&](const char* key, const char* english, Action command) {
                 if (ui->button(ui->user, sdk::StringView(text_->Text(key, english)), 0, 0)) action_.store(command);
             };
@@ -245,7 +295,7 @@ public:
             check("farm.pick", "Range pickup", desired_.pick); check("farm.pick-items", "Collectibles and kibo eggs", desired_.pickItems);
             check("farm.pick-chests", "Pick up chests", desired_.pickChests); check("farm.pick-oculus", "Pick up oculi", desired_.pickOculus);
             check("farm.pick-breakable", "Harvest trees, ores and crates", desired_.pickBreakable); check("farm.pick-idle", "Pick up while stopped", desired_.pickIdle);
-            slider("farm.pick-range", "Pickup range (m)", desired_.pickRange, 3, 70); slider("farm.pick-interval", "Pickup interval (s)", desired_.pickInterval, 0.1f, 3);
+            slider("farm.pick-range", "Pickup range (m)", desired_.pickRange, 3, 200); slider("farm.pick-interval", "Pickup interval (s)", desired_.pickInterval, 0.1f, 3);
             number("farm.pick-budget", "Pickup requests per pass", desired_.pickMaxSends, 1, 8);
         }
         if (page == Page::Aura) {
@@ -267,6 +317,15 @@ public:
             const auto pick=std::to_string(model->value("pickSent",std::uint64_t{})),hits=std::to_string(model->value("auraHits",std::uint64_t{})),kills=std::to_string(model->value("auraKills",std::uint64_t{}));
             const std::string_view args[]{pick,hits,kills};
             ui->text(ui->user,sdk::StringView(text_->Format("farm.worker-counts","Picked {0} - hits {1} - defeats {2}",args)));
+          }
+          if (page == Page::Collection && model->value("rotating", false))
+            ui->text(ui->user, sdk::StringView(text_->Text("farm.rotating", "Automatic collection: switching maps...")));
+          else if (page == Page::Collection && model->value("rotationDone", 0) >= 2)
+            ui->text(ui->user, sdk::StringView(text_->Text("farm.rotation-complete", "Both rotation maps cleared; automatic collection stopped")));
+          else if (page == Page::Collection && model->value("dualMap", false)) {
+            const auto maps = std::to_string(model->value("rotationDone", 0));
+            const std::string_view args[]{maps};
+            ui->text(ui->user, sdk::StringView(text_->Format("farm.rotation-progress", "Two-map rotation: {0}/2 maps cleared this round", args)));
           }
         }
         if (failed_.load()) ui->text(ui->user, sdk::StringView(text_->Text("farm.error", "Automatic collection failed; check the log")));
@@ -301,6 +360,42 @@ private:
         for(const auto& keyword:keywords)if(folded.find(keyword)!=std::string::npos||idText.find(keyword)!=std::string::npos)return true;
         return false;
     }
+    void RequestMap(exploration::Access& a,int city){
+        auto& r=a.r;
+        constexpr auto kProxy="Azur.Gameplay.World.Proxy.ProxyManager";
+        constexpr auto kInt="System.Int32",kBool="System.Boolean";
+        const auto* center=r.Method("Lens.Gameplay.Modules.Azur.AzurWorld","get_proxyCenter",kProxy,{},true);
+        const auto* query=r.Method("Azur.Gameplay.Table.TDWorldBorthposTable","QueryCityBirthPos",kBool,{kInt,"System.Int32&"},true);
+        const auto* request=r.Method(kProxy,"RequestTransfer","System.Void",
+            {kInt,kInt,"Azur.Gameplay.World.Proxy.ETranslateLoadingType",kBool,kBool,kInt,kInt,"Azur.Gameplay.Core.Net.OnNetMsgCallback"});
+        auto* proxy=r.Invoke(center);
+        Require(proxy!=nullptr,"The map transfer is unavailable");
+        std::int32_t point{};
+        const bool found=r.Value<bool>(r.Invoke(query,nullptr,{&city,&point}));
+        Require(found&&point!=0,"Map "+std::to_string(city)+" has no arrival point");
+        std::int32_t loading{},zero{};bool no{};
+        r.Invoke(request,proxy,{&city,&point,&loading,&no,&no,&zero,&zero,nullptr});
+    }
+    bool TryBeginRotation(exploration::Access& a,ULONGLONG now){
+        if(!effective_.dualMap)return false;
+        const int target=scene_==100?101:scene_==101?100:0;
+        if(!target){
+            Log("Automatic collection: map rotation only supports Sprout Valley (100) and Flis City (101), stopped on map "+std::to_string(scene_));
+            return false;
+        }
+        rotationCompleted_|=scene_==100?1u:2u;
+        if((rotationCompleted_&3u)==3u){
+            Log("Automatic collection: both rotation maps cleared in this round; stopping");
+            visited_.erase(100);visited_.erase(101);
+            return false;
+        }
+        RequestMap(a,target);
+        rotating_=true;rotationTarget_=target;rotationDeadline_=now+static_cast<ULONGLONG>(effective_.mapTimeout*1000.0f);rotationArrivedAt_=0;
+        running_=true;phase_=Phase::Seek;current_.reset();emptyRevision_=0;seekSince_=0;seekLogged_=false;remaining_=0;travelFailures_=0;moveRetryUntil_=0;hopPending_=false;
+        try{effects_.Stop(a.r.View(),a.r.Api());}catch(...){}
+        Log("Automatic collection: map cleared, switching to map "+std::to_string(target));
+        return true;
+    }
     void Traverse(exploration::Access& a,exploration::Targets& targets,const CabbirdUnityPlayerSnapshotV1& player,ULONGLONG now){
         if(phase_==Phase::Seek){
             // Give an interrupted teleport time to settle before sending a new one.
@@ -316,12 +411,27 @@ private:
             const exploration::Target* selected{};double nearest=std::numeric_limits<double>::infinity();int remaining{};
             int skipGroup{},skipVisited{},skipComplete{},skipWorker{},skipInactive{},skipSpot{},skipKeyword{};
             for(const auto& target:candidates){
-                int farmBit = target.group;
+                bool allowed=false;
                 if (target.group == 3) {
+                    int farmBit = 3;
                     if (target.resourceKind == exploration::ResourceKind::WoodShrub) farmBit = 5;
                     else if (target.resourceKind == exploration::ResourceKind::OreStone) farmBit = 6;
+                    allowed = (runGroups_ & (1 << farmBit)) != 0;
+                } else if (target.group == 5 || target.group == 6) {
+                    int extraBit=-1;
+                    if (target.group == 5) {
+                        if (target.kind == "AffixBoss") extraBit = 0;
+                        else if (target.kind == "KiboArea") extraBit = 1;
+                        else if (target.kind == "FixedEnemies") extraBit = 2;
+                        else if (target.kind == "RandomEnemies") extraBit = 3;
+                    } else if (target.kind == "TransferPointSmall" || target.kind == "TransferPointSecondary" || target.kind == "STP") {
+                        extraBit = 4;
+                    }
+                    allowed = extraBit >= 0 && (runExtras_ & (1 << extraBit)) != 0;
+                } else if (target.group >= 1 && target.group <= 4) {
+                    allowed = (runGroups_ & (1 << target.group)) != 0;
                 }
-                if(farmBit<1||farmBit>6||!(runGroups_&(1<<farmBit))){++skipGroup;continue;}
+                if (!allowed) { ++skipGroup; continue; }
                 if(visited_[scene_].contains(target.id)){++skipVisited;continue;}
                 if(target.complete){++skipComplete;continue;}
                 if(std::find(active.begin(),active.end(),target.id)!=active.end()){++skipWorker;continue;}
@@ -339,6 +449,7 @@ private:
                     if(now-seekSince_>=5000&&!seekLogged_){seekLogged_=true;Log("Automatic collection: no target found yet, waiting for a rescan (scanning="+std::to_string(targets.Scanning())+", revision "+std::to_string(targets.Revision())+"/"+std::to_string(emptyRevision_)+")");}
                     return;
                 }
+                if(TryBeginRotation(a,now))return;
                 Log("Automatic collection: finished, no remaining targets (candidates "+std::to_string(candidates.size())+", group off "+std::to_string(skipGroup)+
                     ", visited "+std::to_string(skipVisited)+", complete "+std::to_string(skipComplete)+", being picked "+std::to_string(skipWorker)+
                     ", inactive within 40m "+std::to_string(skipInactive)+", egg spot within 40m "+std::to_string(skipSpot)+", keyword "+std::to_string(skipKeyword)+")");
@@ -422,7 +533,9 @@ private:
     void Publish(){
         const auto stats=effects_.Stats();
         model_.store(std::make_shared<Json>(Json{{"running",running_},{"phase",static_cast<int>(phase_)},{"target",current_?current_->name:std::string{}},
-            {"done",done_},{"gone",gone_},{"remaining",remaining_},{"pickSent",stats.pickSent},{"auraHits",stats.auraHits},{"auraKills",stats.auraKills}}));
+            {"done",done_},{"gone",gone_},{"remaining",remaining_},{"pickSent",stats.pickSent},{"auraHits",stats.auraHits},{"auraKills",stats.auraKills},
+            {"rotating",rotating_},{"rotationDone",(rotationCompleted_&1u?1:0)+(rotationCompleted_&2u?1:0)},
+            {"dualMap",effective_.dualMap!=0}}));
     }
     bool Ground(const Runtime& runtime, const CabbirdIl2CppApiV2& extended, Vec3 target, Vec3& result) {
         static_assert(sizeof(Vec3) == sizeof(float) * 3);
@@ -527,7 +640,9 @@ private:
     exploration::PopupPages popupPages_;
     ULONGLONG deadline_{},phaseUntil_{},nextCheck_{},groundAt_{},waitSince_{},stayStart_{},stayCap_{},seekSince_{},suspendedSince_{},resumeAt_{},moveRetryUntil_{};bool seekLogged_{},hopPending_{};std::array<bool,3> popupLogged_{};ULONGLONG popupCheck_{};int travelFailures_{};
     bool configured_{},running_{},pending_{},observed_{},landing_{};
-    Phase phase_{};int scene_{},runGroups_{},remaining_{};std::string runKeyword_;
+    bool rotating_{};int rotationTarget_{};ULONGLONG rotationArrivedAt_{},rotationDeadline_{};
+    unsigned rotationCompleted_{};
+    Phase phase_{};int scene_{},runGroups_{},runExtras_{},remaining_{};std::string runKeyword_;
     std::optional<exploration::Target> current_;std::map<int,std::set<int>> visited_;
     Area area_;
 };

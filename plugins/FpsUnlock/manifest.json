@@ -4,8 +4,8 @@
   "name": "FPS Unlock",
   "author": "Uiharu",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
-  "description": "Unlocks the Unity frame rate by setting Application.targetFrameRate and disabling QualitySettings.vSyncCount while enabled. The target FPS and enabled state persist across restarts.",
+  "version": "1.1.0",
+  "description": "Adjust foreground FPS or cap FPS when the game loses focus or is minimized. Restore the previous settings on return.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

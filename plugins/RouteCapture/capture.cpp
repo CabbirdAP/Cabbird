@@ -2802,7 +2802,44 @@ void DrawMining(Context& c) {
     DrawTravel(c, s.mineSettle, s.mineTimeout, s.mineArrive);
 }
 
+void DrawRestoreDefaults(Context& c) {
+    const auto* ui = c.ui;
+    if (!ui->open_popup || !ui->begin_popup_modal || !ui->end_popup || !ui->close_current_popup) return;
+    const bool stopped = !c.enabled_ui && !c.enabled.load() && !c.shown.running && !c.shown.automation_active;
+    const auto title = c.w.Text("action.restore_defaults", "Restore defaults");
+    if (Button(c, title, stopped)) ui->open_popup(ui->user, StringView(title));
+    int open = 1;
+    if (!ui->begin_popup_modal(ui->user, StringView(title), &open, 0)) return;
+    struct EndPopup {
+        const CabbirdUiServiceV1* ui;
+        ~EndPopup() { ui->end_popup(ui->user); }
+    } end{ui};
+    Text(c, c.w.Text("action.restore_scope",
+        "Keep both target lists, route and standby points,\nthe selected card, allowed cards, commands and hotkeys.\nReset all other settings to their defaults?"));
+    if (Button(c, c.w.Text("action.restore_confirm", "Restore"), stopped)) {
+        auto& s = c.settings;
+        Settings defaults;
+        defaults.targets = std::move(s.targets);
+        defaults.killTargets = std::move(s.killTargets);
+        defaults.spots = std::move(s.spots);
+        defaults.waitPoints = std::move(s.waitPoints);
+        defaults.ball = s.ball;
+        defaults.allowedBalls = s.allowedBalls;
+        defaults.ballList = std::move(s.ballList);
+        defaults.releaseCommand = std::move(s.releaseCommand);
+        defaults.craftCommand = std::move(s.craftCommand);
+        s = std::move(defaults);
+        c.filter.fill(0);
+        c.route_filter.fill(0);
+        c.add_kill = false;
+        ui->close_current_popup(ui->user);
+    }
+    SameLine(c);
+    if (Button(c, c.w.Text("action.restore_cancel", "Cancel"))) ui->close_current_popup(ui->user);
+}
+
 void DrawSettings(Context& c) {
+    if constexpr (!kFixedRoute) DrawRestoreDefaults(c);
     auto& s = c.settings;
     const auto spotGroup = [&] {
         Text(c, c.w.Text("group.route", "Route and respawn (route mode)"));

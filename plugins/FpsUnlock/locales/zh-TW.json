@@ -3,7 +3,10 @@
   "locale": "zh-TW",
   "messages": {
     "hotkeys.unavailable": "此快捷鍵無法使用，請改用其他組合",
-    "plugin.description": "解除影格率上限並關閉垂直同步，重新啟動後保留目標 FPS 與啟用狀態",
+    "plugin.description": "調整前景影格率，失去焦點或最小化時可單獨限制影格率，切回遊戲自動還原",
+    "settings.background": "限制背景影格率",
+    "settings.background_fps": "背景 FPS 上限",
+    "settings.foreground_too": "前景也套用此上限",
     "window.title": "影格率解鎖",
     "settings.enabled": "解鎖影格率",
     "settings.fps": "目標 FPS（0 表示不限制）",

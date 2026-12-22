@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "cabbird.exploration-tools",
   "name": "Exploration Tools",
-  "description": "Exploration progress and guidance, waypoint unlocking, reward collection, and automatic multi-group collection with nearby pickup and combat controls.",
+  "description": "Exploration progress and guidance, waypoint unlocking, reward collection, automatic multi-group collection with nearby pickup and combat controls, plus two-map rotation and independent extra targets.",
   "author": "Cabbird / sunxiaoshou / Sakuya / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

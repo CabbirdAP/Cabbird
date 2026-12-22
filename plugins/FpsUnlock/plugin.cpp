@@ -11,6 +11,8 @@
 #include "cabbird/sdk/services/il2cpp.h"
 #include "cabbird/sdk/config_save_queue.hpp"
 
+#include <windows.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -26,31 +28,51 @@ using Method = CabbirdMethodInfoV1;
 using Runtime = cabbird::sdk::il2cpp::Context;
 
 constexpr float kMinimumFps = 0.0f, kMaximumFps = 1000.0f, kDefaultFps = 240.0f;
+constexpr float kMinBackgroundFps = 10.f, kMaxBackgroundFps = 60.f, kDefaultBackgroundFps = 30.f;
 
 struct Settings {
     int enabled{0};
     float fps{kDefaultFps};
     float limitedFps{kDefaultFps};
+    int limitBackground{};
+    float backgroundFps{kDefaultBackgroundFps};
+    int limitForegroundToo{};
     bool operator==(const Settings&) const = default;
 };
 void to_json(Json& json, const Settings& settings) {
-    json = {{"enabled", settings.enabled}, {"fps", settings.fps}, {"limitedFps", settings.limitedFps}};
+    json = {{"enabled", settings.enabled}, {"fps", settings.fps}, {"limitedFps", settings.limitedFps},
+            {"limitBackground", settings.limitBackground}, {"backgroundFps", settings.backgroundFps},
+            {"limitForegroundToo", settings.limitForegroundToo}};
 }
 void from_json(const Json& json, Settings& settings) {
     settings.enabled = json.at("enabled").get<int>();
     settings.fps = json.at("fps").get<float>();
     settings.limitedFps = json.value("limitedFps", settings.fps >= 1.f ? settings.fps : kDefaultFps);
+    settings.limitBackground = json.value("limitBackground", 0);
+    settings.backgroundFps = json.value("backgroundFps", kDefaultBackgroundFps);
+    settings.limitForegroundToo = json.value("limitForegroundToo", 0);
 }
 
 Json Schema() {
     Json fps = {{"type", "number"}, {"minimum", kMinimumFps}, {"maximum", kMaximumFps}};
-    auto schema = ObjectSchema({{"enabled", ToggleSchema()}, {"fps", fps}, {"limitedFps", NumberSchema(1, kMaximumFps)}});
+    auto schema = ObjectSchema({{"enabled", ToggleSchema()}, {"fps", fps}, {"limitedFps", NumberSchema(1, kMaximumFps)},
+                                {"limitBackground", ToggleSchema()}, {"limitForegroundToo", ToggleSchema()},
+                                {"backgroundFps", NumberSchema(kMinBackgroundFps, kMaxBackgroundFps)}});
     schema["required"] = {"enabled", "fps"}; // Keep existing schema-2 documents readable.
     return schema;
 }
 bool Valid(const Settings& s) {
     return Toggle(s.enabled) && std::isfinite(s.fps) && s.fps >= kMinimumFps && s.fps <= kMaximumFps &&
-        Range(s.limitedFps, 1, kMaximumFps);
+        Range(s.limitedFps, 1, kMaximumFps) && Toggle(s.limitBackground) && Toggle(s.limitForegroundToo) &&
+        Range(s.backgroundFps, kMinBackgroundFps, kMaxBackgroundFps);
+}
+
+bool IsGameForeground() noexcept {
+    const HWND window = ::GetForegroundWindow();
+    if (!window || ::IsIconic(window)) return false;
+    DWORD process{};
+    ::GetWindowThreadProcessId(window, &process);
+    return process == ::GetCurrentProcessId();
 }
 
 // Resolved once per generation: the metadata walk costs more than the two writes it feeds.
@@ -78,6 +100,9 @@ struct Context {
     std::atomic_bool enabled{false}; // Effective, never serialized.
     bool previous_enabled{}; // Game domain only.
     float previous_fps{kDefaultFps};
+    int background_cap{}; // Game domain only. Zero leaves the normal FPS policy in effect.
+    bool foreground{true};
+    std::chrono::steady_clock::time_point nextFocusCheck{};
     std::atomic<float> fps{kDefaultFps};
     std::atomic<std::int32_t> original_target{-1};
     std::atomic<std::int32_t> original_vsync{1};
@@ -147,7 +172,12 @@ CabbirdStatusV1 CABBIRD_CALL Apply(void* raw, const CabbirdIl2CppApiV1* api) noe
         // Unity treats 0 as "use the platform default" and -1 as unlimited; anything below one
         // frame must not round down to 0 and silently re-enable the cap.
         const auto requested = c.fps.load();
-        const std::int32_t target = requested < 1.0f ? -1 : static_cast<std::int32_t>(std::lround(requested));
+        std::int32_t target = requested < 1.0f ? -1 : static_cast<std::int32_t>(std::lround(requested));
+        if (c.background_cap) {
+            // When only the background limit is enabled, respect a lower in-game target.
+            if (!c.enabled.load()) target = c.original_target.load();
+            target = target > 0 ? std::min(target, c.background_cap) : c.background_cap;
+        }
         if (!WriteProperty(runtime, c.methods.set_target, target)) return Status(CABBIRD_STATUS_V1_FAILED);
         c.originals_known.store(true, std::memory_order_release);
         c.applied.store(true, std::memory_order_release);
@@ -221,14 +251,27 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
 void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        { std::scoped_lock lock(c.settings_mutex); c.enabled.store(c.settings.enabled != 0); c.fps.store(c.settings.fps); }
+        Settings settings;
+        { std::scoped_lock lock(c.settings_mutex); settings = c.settings; }
+        c.enabled.store(settings.enabled != 0);
+        c.fps.store(settings.fps);
         static_cast<void>(c.hotkeys.Update());
+        const auto now = std::chrono::steady_clock::now();
+        if (!settings.limitBackground || settings.limitForegroundToo) {
+            c.nextFocusCheck = {};
+        } else if (now >= c.nextFocusCheck) {
+            c.foreground = IsGameForeground();
+            c.nextFocusCheck = now + std::chrono::milliseconds(100);
+        }
+        const int cap = settings.limitBackground && (settings.limitForegroundToo || !c.foreground)
+            ? static_cast<int>(std::lround(settings.backgroundFps)) : 0;
+        if (cap != c.background_cap) { c.background_cap = cap; c.refresh.store(true); }
         const bool effective = c.enabled.load();
         if (effective != c.previous_enabled) { c.previous_enabled = effective; c.refresh.store(true); }
         const float effective_fps = c.fps.load();
         if (effective_fps != c.previous_fps) { c.previous_fps = effective_fps; c.refresh.store(true); }
         if (c.refresh.exchange(false)) c.nextApply = {};
-        if (!c.enabled.load()) {
+        if (!effective && !cap) {
             if (!c.applied.load(std::memory_order_acquire)) return;
             // A failed restore is retried on the next tick: the setting is still "off", so
             // giving up here would leave the frame rate unlocked for the whole session.
@@ -237,7 +280,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
                 LogOnce(c, c.restore_failure_logged, "log.restore_failed", "FPS unlock could not restore the normal frame rate.");
             return;
         }
-        const auto now = std::chrono::steady_clock::now();
         if (now < c.nextApply) return;
         c.nextApply = now + std::chrono::milliseconds(500);
         const auto status = c.il2cpp->with_runtime(c.il2cpp->user, Apply, &c);
@@ -257,11 +299,15 @@ void DrawContent(Context& c) {
     }
     if (ui->slider_float(ui->user, StringView(c.text.Text("settings.fps", "Target FPS (0 = unlimited)")), &s.fps, kMinimumFps, kMaximumFps) && s.fps >= 1.f)
         s.limitedFps = s.fps;
-    if (ui->button(ui->user, StringView(c.text.Text("settings.reset", "Reset to normal")), 0.0f, 0.0f)) {
-        s.enabled = 0;
-        s.fps = kDefaultFps;
-        s.limitedFps = kDefaultFps;
+    ui->checkbox(ui->user, StringView(c.text.Text("settings.background", "Limit background FPS")), &s.limitBackground);
+    if (s.limitBackground) {
+        if (ui->slider_float(ui->user, StringView(c.text.Text("settings.background_fps", "Background FPS")),
+                             &s.backgroundFps, kMinBackgroundFps, kMaxBackgroundFps))
+            s.backgroundFps = std::round(s.backgroundFps);
+        ui->checkbox(ui->user, StringView(c.text.Text("settings.foreground_too", "Also limit foreground FPS")), &s.limitForegroundToo);
     }
+    if (ui->button(ui->user, StringView(c.text.Text("settings.reset", "Reset to normal")), 0.0f, 0.0f))
+        s = Settings{};
 }
 
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
@@ -322,7 +368,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         spec.struct_size = sizeof(spec);
         spec.id = StringView("fps-unlock");
         spec.title = StringView(title);
-        spec.initial_width = 360; spec.initial_height = 180;
+        spec.initial_width = 380; spec.initial_height = 290;
         spec.minimum_width = 100; spec.minimum_height = 100;
         spec.maximum_width = 8192; spec.maximum_height = 8192;
         spec.default_open = 1;
@@ -356,7 +402,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!d || d->struct_size < sizeof(*d) || d->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-          StringView("uiharu.fps-unlock"), StringView("FPS Unlock"), StringView("Uiharu"), StringView("1.0.0"),
+          StringView("uiharu.fps-unlock"), StringView("FPS Unlock"), StringView("Uiharu"), StringView("1.1.0"),
           Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
