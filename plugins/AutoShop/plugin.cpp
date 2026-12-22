@@ -453,7 +453,19 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
             if (check_login)
                 c.next_login_check = now + std::chrono::seconds(c.login_handled ? 1 : 5);
         }
-        if (c.scan.exchange(false) || retry_catalog) {
+        const bool scan_pending = c.scan.load() || retry_catalog;
+        if (scan_pending) {
+            // Reading TDShopGroupTable before the game's player/Lua state is ready calls
+            // TDBaseTable.RefreshDataR before the table is registered ("未找到配置表:shop_group").
+            // That leaves the shared table with count=0 and also blanks the in-game shop UI.
+            // Wait for the player store to be ready before the first catalog access.
+            bool ready = false;
+            try {
+                xlua::Values probe(runtime);
+                ready = ReadPlayerState(probe) == PlayerState::Ready;
+            } catch (...) {}
+            if (!ready) return Ok();
+            c.scan.exchange(false);
             CatalogStats stats;
             auto catalog = LoadCatalog(runtime, stats);
             Tables tables(runtime);
