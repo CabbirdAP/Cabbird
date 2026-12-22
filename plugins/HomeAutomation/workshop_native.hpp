@@ -1107,7 +1107,10 @@ inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, s
                 for (int groupId : select ? r.Ints(select, 99) : std::vector<std::int32_t>{}) {
                     std::vector<std::pair<int, int>> options;
                     auto allElements = [&](int per) { for (int item = 700; item <= 708; ++item) options.emplace_back(item, per); };
-                    if (groupId == 18) { if (charcoalWood == 300000 || charcoalWood == 300001) options = {{charcoalWood, 1}}; else options = {{300000, 1}, {300001, 1}}; } // 木炭: 软木 / 硬木（可手选）
+                    // 木炭: always keep both woods in optionItems so the switch button remains
+                    // usable after charcoalWood has been saved as 300000/300001; the saved
+                    // value is applied to 'wanted' below.
+                    if (groupId == 18) options = {{300000, 1}, {300001, 1}};
                     else if (groupId == 20) { for (int item = 700; item <= 708; ++item) options.emplace_back(item, 1); }
                     else if (groupId >= 8 && groupId <= 14) {                               // 基础元素微粒
                         for (int item = 700; item <= 706; ++item) if (item != 700 + (groupId - 8)) options.emplace_back(item, 3);
