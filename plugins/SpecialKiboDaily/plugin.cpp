@@ -111,6 +111,7 @@ struct CaptureEntry {
     bool hasSix{};
     std::uint32_t speed{};
     std::uint32_t catchItem{}, catchLevel{};
+    bool catchSourceKnown{};
     float baseSpeed{};
     std::int32_t height{};
     std::int32_t bodyType{};
@@ -188,7 +189,8 @@ void WriteLedgerFile(const std::filesystem::path& statePath, const Ledger& ledge
             out << "CAPTURE\t" << entry.guid << "\t" << entry.configId << "\t" << entry.special << "\t"
                 << entry.caughtAt << "\t" << entry.lv << "\t" << entry.exp << "\t" << entry.rank << "\t"
                 << entry.favorLv << "\t" << entry.favorVal << "\t" << entry.grade << "\t"
-                << entry.name << "\t" << entry.desc << "\n";
+                << entry.name << "\t" << entry.desc << "\t"
+                << (entry.catchSourceKnown ? (entry.catchLevel == 0 ? "egg" : "wild") : "unknown") << "\n";
         }
     } catch (...) {}
 }
@@ -253,7 +255,7 @@ bool LoadLedger(Context& c) noexcept {
                     if (end == line.size()) break;
                     begin = end + 1;
                 }
-                if (fields.size() != 12) continue;
+                if (fields.size() != 12 && fields.size() != 13) continue;
                 try {
                     CaptureEntry entry{};
                     entry.guid = std::stoull(fields[0]);
@@ -268,6 +270,15 @@ bool LoadLedger(Context& c) noexcept {
                     entry.grade = static_cast<std::uint32_t>(std::stoul(fields[9]));
                     entry.name = fields[10];
                     entry.desc = fields[11];
+                    if (fields.size() == 13) {
+                        if (fields[12] == "egg") {
+                            entry.catchLevel = 0;
+                            entry.catchSourceKnown = true;
+                        } else if (fields[12] == "wild") {
+                            entry.catchLevel = 1;
+                            entry.catchSourceKnown = true;
+                        }
+                    }
                     captures.push_back(std::move(entry));
                 } catch (...) {}
             }
@@ -579,7 +590,10 @@ void ReadPetExtras(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcep
                 if (item) innateFactorIds.push_back(r.Value<std::int32_t>(item));
         } catch (...) {}
         try { entry.catchItem = r.Read<std::uint32_t>(pet, "catchItem", "System.UInt32"); } catch (...) {}
-        try { entry.catchLevel = r.Read<std::uint32_t>(pet, "catchLevel", "System.UInt32"); } catch (...) {}
+        try {
+            entry.catchLevel = r.Read<std::uint32_t>(pet, "catchLevel", "System.UInt32");
+            entry.catchSourceKnown = true;
+        } catch (...) {}
         entry.laborGrades.clear();
         try { entry.speed = r.Read<std::uint32_t>(pet, "speed", "System.UInt32"); } catch (...) {}
         try {
@@ -872,6 +886,11 @@ std::string SpecialTypeText(const cabbird::sdk::Localizer& text, std::uint32_t s
 }
 
 
+std::string CaptureSourceText(const cabbird::sdk::Localizer& text, const CaptureEntry& entry) {
+    if (!entry.catchSourceKnown) return text.Text("source.unknown", "Unknown");
+    return entry.catchLevel == 0 ? text.Text("source.egg", "Hatched") : text.Text("source.wild", "Captured");
+}
+
 std::string LaborName(const cabbird::sdk::Localizer& text, std::int32_t id) {
     switch (id) {
         case 1: return text.Text("labor.fire", "Fire");
@@ -1010,11 +1029,13 @@ void RunScan(Context& c, const CabbirdIl2CppApiV2* api) noexcept {
                     if (entry.guid != capture.guid) continue;
                     const auto savedAt = capture.caughtAt;
                     const auto savedDesc = capture.desc;
+                    const bool sourceWasKnown = capture.catchSourceKnown;
                     capture = entry;
                     capture.name = OneLine(capture.name);
                     capture.desc = OneLine(capture.desc);
                     capture.caughtAt = savedAt;
                     if (capture.desc.empty()) capture.desc = savedDesc;
+                    if (!sourceWasKnown && capture.catchSourceKnown) save = true;
                     break;
                 }
             }
@@ -1495,7 +1516,8 @@ ui->separator(ui->user);
                 ui->text(ui->user, StringView(c.text.Text("captures.hint", "Click a Kibo to expand details; click again to hide.")));
                 for (const auto& entry : snapshot.captures) {
                     const auto type = SpecialTypeText(c.text, entry.special);
-                    std::string label = type + " · " + entry.name + " · " + entry.caughtAt;
+                    const auto sourceText = CaptureSourceText(c.text, entry);
+                    std::string label = sourceText + " · " + type + " · " + entry.name + " · " + entry.caughtAt;
                     label += TalentSuffix(c.text, entry);
                     if (entry.guid == selected) label = "▶ " + label;
                     label += "##skd-capture-" + std::to_string(entry.guid);
@@ -1513,6 +1535,9 @@ ui->separator(ui->user);
                 const std::string typeArg = SpecialTypeText(c.text, chosen->special);
                 const std::string_view typeArgs[]{typeArg};
                 ui->text(ui->user, StringView(c.text.Format("capture.type", "Type: {0}", typeArgs)));
+                const std::string sourceArg = CaptureSourceText(c.text, *chosen);
+                const std::string_view sourceArgs[]{sourceArg};
+                ui->text(ui->user, StringView(c.text.Format("capture.source", "Source: {0}", sourceArgs)));
                 const std::string timeArg = chosen->caughtAt;
                 const std::string_view timeArgs[]{timeArg};
                 ui->text(ui->user, StringView(c.text.Format("capture.time", "Recorded at: {0}", timeArgs)));
