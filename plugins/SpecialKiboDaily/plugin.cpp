@@ -2035,22 +2035,38 @@ if (!chosen3->laborGrades.empty()) {
             ui->text(ui->user, StringView(c.text.Format("status.breakdown",
                 "Flash {0} / Star {1} / Color {2} / Flash+Star {3} / Flash+Color {4}", breakdownArgs)));
             std::uint64_t eggSource = 0, wildSource = 0;
+            std::array<std::uint64_t, 5> eggExact{}, wildExact{};
             std::uint64_t unknownSource = snapshot.total > snapshot.captures.size()
                 ? snapshot.total - snapshot.captures.size() : 0;
             for (const auto& entry : snapshot.captures) {
                 if (!entry.catchSourceKnown) ++unknownSource;
-                else if (entry.catchLevel == 0) ++eggSource;
-                else ++wildSource;
+                else if (entry.catchLevel == 0) {
+                    ++eggSource;
+                    if (entry.special >= 1u && entry.special <= 5u) ++eggExact[entry.special - 1u];
+                } else {
+                    ++wildSource;
+                    if (entry.special >= 1u && entry.special <= 5u) ++wildExact[entry.special - 1u];
+                }
             }
+            auto sourceBreakdown = [&](const std::array<std::uint64_t, 5>& exact) {
+                const std::string flash = std::to_string(exact[1]), star = std::to_string(exact[3]),
+                    color = std::to_string(exact[0]), flashStar = std::to_string(exact[4]),
+                    flashColor = std::to_string(exact[2]);
+                const std::string_view args[]{flash, star, color, flashStar, flashColor};
+                return c.text.Format("status.breakdown",
+                    "Flash {0} / Star {1} / Color {2} / Flash+Star {3} / Flash+Color {4}", args);
+            };
             if (snapshot.total != 0u) {
                 const std::string eggText = std::to_string(eggSource),
                     wildText = std::to_string(wildSource), unknownText = std::to_string(unknownSource);
                 const std::string_view capturedArgs[]{wildText};
                 ui->text(ui->user, StringView(c.text.Format("status.captured_specials",
                     "Newly captured special Kibos today: {0}", capturedArgs)));
+                ui->text(ui->user, StringView(sourceBreakdown(wildExact)));
                 const std::string_view hatchedArgs[]{eggText};
                 ui->text(ui->user, StringView(c.text.Format("status.hatched_specials",
                     "Newly hatched special Kibos today: {0}", hatchedArgs)));
+                ui->text(ui->user, StringView(sourceBreakdown(eggExact)));
                 if (unknownSource != 0u) {
                     const std::string_view unknownArgs[]{unknownText};
                     ui->text(ui->user, StringView(c.text.Format("status.unknown_specials",
