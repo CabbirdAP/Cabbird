@@ -271,10 +271,12 @@ public:
             // Match the game's own egg tooltip: the coloured category badge
             // (资质/闪光/星彩) followed by the description. get_name is an
             // internal short name like "高个体值概率+" and is not shown there.
-            if (!affixName.empty() && !text.empty()) return affixName + "：" + text;
-            if (!affixName.empty()) return affixName;
-            if (!text.empty()) return text;
-            if (!name.empty()) return name;
+            std::string label;
+            if (!affixName.empty() && !text.empty()) label = affixName + "：" + text;
+            else if (!affixName.empty()) label = affixName;
+            else if (!text.empty()) label = text;
+            if (!name.empty()) label = label.empty() ? name : label + "（" + name + "）";
+            return label;
         } catch (...) {}
         return {};
     }
@@ -309,46 +311,54 @@ public:
     }
     static std::vector<std::string> PossiblePets(Runtime& r, int eggKind) {
         std::vector<std::string> result;
-        auto* row = Row(r, "TDPetEgg", eggKind);
-        if (!row) return result;
+        auto* egg = Row(r, "TDPetEgg", eggKind);
+        if (!egg) return result;
+        // The egg's own hatch pools live in TDEggPoolitem (same id as TDPetEgg).
+        // probList is the rarity rule (egg_prob_list), not a species pool.
+        std::vector<std::pair<int, int>> entries;
         try {
-            const auto poolId = Int(r, row, "get_probList");
-            auto* pool = poolId > 0 ? Row(r, "TDEggPooltype", poolId) : nullptr;
-            if (!pool) return result;
-            auto* rows = Call(r, pool, "get_poolTypeProb",
-                "System.Collections.Generic.List<System.Collections.Generic.List<System.Int32>>");
-            std::vector<std::pair<int, int>> entries;
-            for (auto* inner : r.Items(rows, 256)) {
-                try {
-                    const auto pair = r.Ints(inner, 2u);
-                    if (pair.size() >= 2) entries.emplace_back(pair[0], pair[1]);
-                } catch (...) {}
-            }
-            std::int64_t total{};
-            for (const auto& [petId, weight] : entries) total += weight;
-            for (const auto& [petId, weight] : entries) {
-                try {
-                    auto* pet = Row(r, "TDPet", petId);
-                    std::string name;
-                    if (pet) {
-                        auto* localized = Call(r, pet, "get_name",
-                            "Lens.Gameplay.Modules.BigWorld.Config.LangString");
-                        if (localized) name = Text(r, Call(r, localized, "get_value", "System.String"));
-                    }
-                    if (name.empty()) name = std::to_string(petId);
-                    std::string label = name;
-                    if (total > 0) {
-                        const auto percent = 100.0 * static_cast<double>(weight) / static_cast<double>(total);
-                        char suffix[32]{};
-                        std::snprintf(suffix, sizeof(suffix), " %.2f%%", percent);
-                        label += suffix;
-                    }
-                    result.push_back(std::move(label));
-                } catch (...) {}
+            auto* item = Row(r, "TDEggPoolitem", eggKind);
+            if (!item) return result;
+            for (const char* getter : {"get_kipopool1", "get_kipopool2", "get_kipopool3", "get_kipopool4"}) {
+                const auto poolId = Int(r, item, getter);
+                if (poolId <= 0) continue;
+                auto* pool = Row(r, "TDEggPooltype", poolId);
+                if (!pool) continue;
+                auto* rows = Call(r, pool, "get_poolTypeProb",
+                    "System.Collections.Generic.List<System.Collections.Generic.List<System.Int32>>");
+                for (auto* inner : r.Items(rows, 512)) {
+                    try {
+                        const auto pair = r.Ints(inner, 2u);
+                        if (pair.size() >= 2) entries.emplace_back(pair[0], pair[1]);
+                    } catch (...) {}
+                }
             }
         } catch (...) {}
+        std::int64_t total{};
+        for (const auto& [petId, weight] : entries) total += weight;
+        for (const auto& [petId, weight] : entries) {
+            try {
+                auto* pet = Row(r, "TDPet", petId);
+                std::string name;
+                if (pet) {
+                    auto* localized = Call(r, pet, "get_name",
+                        "Lens.Gameplay.Modules.BigWorld.Config.LangString");
+                    if (localized) name = Text(r, Call(r, localized, "get_value", "System.String"));
+                }
+                if (name.empty()) name = std::to_string(petId);
+                std::string label = name;
+                if (total > 0) {
+                    const auto percent = 100.0 * static_cast<double>(weight) / static_cast<double>(total);
+                    char suffix[32]{};
+                    std::snprintf(suffix, sizeof(suffix), " %.2f%%", percent);
+                    label += suffix;
+                }
+                result.push_back(std::move(label));
+            } catch (...) {}
+        }
         return result;
     }
+
     static std::string EggDescription(Runtime& r, int eggKind) {
         auto* row = Row(r, "TDPetEgg", eggKind);
         if (!row) return {};
