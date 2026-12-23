@@ -32,6 +32,8 @@ struct MapScan::Impl {
     Clock::time_point nextBindAttempt{};
     std::atomic_bool packetFailed{};
     std::int32_t lastMap{}, mapId{};
+    std::int32_t autoScanMap{};
+    Clock::time_point autoScanAt{};
     std::uint64_t uuid{};
     DWORD gameThread{};
     std::uint16_t opcode{};
@@ -511,8 +513,10 @@ struct MapScan::Impl {
         sent = needsRestore = collecting = suspended = false;
         packetFailed.store(false);
         cleanupError.clear();
+        autoScanMap = 0;
     }
     void Tick(const Runtime& r, bool automatic, bool manual, bool markersReady) {
+        if (manual || !automatic || !markersReady) autoScanMap = 0;
         if (outcome.phase == ScanPhase::CleanupPending) return;
         if (!available) {
             if (manual) { outcome.phase = ScanPhase::Failed; LogFailure(initializationError); }
@@ -526,6 +530,7 @@ struct MapScan::Impl {
             if (scanning) End(r, ScanPhase::MapChanged, true);
             else if (manual) outcome = {ScanPhase::RequestFailed};
             lastMap = 0;
+            autoScanMap = 0;
             return;
         }
         if (scanning && currentMap != mapId) {
@@ -533,12 +538,13 @@ struct MapScan::Impl {
         }
         if (!scanning && !manual) {
             if (!automatic) { lastMap = currentMap; return; }
-            if (currentMap == lastMap || !markersReady) return;
+            if (currentMap == lastMap || !markersReady) { autoScanMap = 0; return; }
         }
         const auto scene = Ready(r, currentMap);
         // Temporary preparation/control gaps are not map visits. Keep a finished
         // map latched, and resume an unfinished route when control returns.
         if (!markersReady || !scene.prepared || !scene.control) {
+            autoScanMap = 0;
             if (scanning) {
                 if (!suspended) pausedAt = Clock::now();
                 suspended = true;
@@ -567,6 +573,15 @@ struct MapScan::Impl {
             if (scanning && !collecting) Arm(r);
         }
         if (!scanning) {
+            if (!manual) {
+                const auto now = Clock::now();
+                if (autoScanMap != currentMap) {
+                    autoScanMap = currentMap;
+                    autoScanAt = now + std::chrono::seconds(1);
+                }
+                if (now < autoScanAt) return;
+            }
+            autoScanMap = 0;
             Begin(r, scene);
         }
         if (collecting) { Collect(r); return; }

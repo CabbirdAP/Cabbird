@@ -251,15 +251,15 @@ void UpdateScan(Context& c, const Runtime& runtime, Object* manager) {
 
     const bool manual = c.panel.Read().phase == ScanPhase::Queued;
     const auto now = std::chrono::steady_clock::now();
-    if (manual && !manager) {
-        c.panel.Publish({ScanPhase::RequestFailed});
-        return;
-    }
     if (manager && now >= c.nextCount) {
         c.targets.store(TargetCount(c, runtime, manager));
         c.nextCount = now + std::chrono::milliseconds(250);
     }
     c.scan->Tick(runtime, automatic, manual, manager != nullptr);
+    if (manual && !manager) {
+        c.panel.Publish({ScanPhase::RequestFailed});
+        return;
+    }
     const auto after = c.scan->Snapshot();
     if (manual || before.Busy() || after.Busy() || after.phase != before.phase || after.map != before.map)
         c.panel.Publish(after);
