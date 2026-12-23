@@ -484,11 +484,8 @@ cabbird_add_plugin(GlobalExtermination
     SOURCES plugins/GlobalExtermination/plugin.cpp
     MANIFEST plugins/GlobalExtermination/manifest.json
     PACKAGE_NAME GlobalExtermination)
-target_include_directories(GlobalExtermination PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/GlobalExtermination/vendor")
 target_link_libraries(GlobalExtermination PRIVATE nlohmann_json::nlohmann_json)
-target_compile_definitions(GlobalExtermination PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
-    _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING)
+target_compile_definitions(GlobalExtermination PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(GlobalExtermination PRIVATE /utf-8)
 
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)

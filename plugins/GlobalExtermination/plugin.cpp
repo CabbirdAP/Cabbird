@@ -10,7 +10,7 @@
 // (upstream origin/main, CombatTools 1.1.0) and only depends on the public
 // CabbirdSDK. Target selection is this plugin's own: variants and protected
 // species are filtered before any entity id reaches the aura.
-#include "vendor/native_aura.hpp"
+#include "cabbird/plugin_support/native_aura.hpp"
 
 #include "cabbird/sdk/config_save_queue.hpp"
 #include "cabbird/sdk/localization.hpp"
@@ -782,6 +782,22 @@ enum class Phase { Idle, Scan, Travel, Settle, Kill, Switch, Wait, Restore };
 // Visit kinds of one map: clustered groups, lone groups, explicit route points.
 enum class Stage : int { Cluster = 1, Lone = 2, Route = 4 };
 
+struct UiSnapshot {
+    Phase phase{Phase::Idle};
+    int routeScene{};
+    int currentScene{};
+    bool hasRoute{};
+    std::size_t routeSize{};
+    std::size_t cursor{};
+    Stage routeStage{Stage::Lone};
+    int lastSource{};
+    int lastEntities{};
+    int lastTargets{};
+    Clock::time_point waitUntil{};
+    int switchTarget{};
+    std::string current;
+};
+
 // One position the sweep teleports to. Clusters kill every loaded Kibo around
 // the spot; a lone group is the same thing at a smaller scale.
 struct Visit {
@@ -979,9 +995,11 @@ struct Context {
     Clock::time_point restoreDeadline{};
 
     std::mutex lock;
+    UiSnapshot uiSnapshot;
     Settings settings;
     std::atomic_bool running{};
     std::atomic_bool stopCleanupRequested{};
+    std::atomic<int> runCommand{};
 
     std::vector<SpawnPoint> points;
     BossTable bossTable;
@@ -1618,7 +1636,7 @@ bool InstallPresenceHook(Context& c, Runtime& r) {
             auto* cls = r.Class(type);
             auto* f = cls ? r.TryField(cls, field, fieldType) : nullptr;
             if (f == nullptr) return false;
-            *out = r.Api().il2cpp_field_get_offset(f);
+            *out = static_cast<std::uint32_t>(r.Api().il2cpp_field_get_offset(f));
             return true;
         };
         const bool offsets =
@@ -7938,11 +7956,113 @@ void TickPlanAEntity(Context& c, Runtime& r, const Settings& s, Clock::time_poin
     }
 }
 
+void PublishUiSnapshot(Context& c) {
+    UiSnapshot snapshot;
+    snapshot.phase = c.phase;
+    snapshot.routeScene = c.routeScene;
+    snapshot.currentScene = c.currentScene;
+    snapshot.hasRoute = !c.route.empty();
+    snapshot.routeSize = c.route.size();
+    snapshot.cursor = c.cursor;
+    if (snapshot.hasRoute) {
+        const auto index = std::min(c.cursor, c.route.size() - 1);
+        snapshot.routeStage = c.route[index].stage;
+    }
+    snapshot.lastSource = c.lastSource;
+    snapshot.lastEntities = c.lastEntities;
+    snapshot.lastTargets = c.lastTargets;
+    snapshot.waitUntil = c.waitUntil;
+    snapshot.switchTarget = c.switching.target;
+    snapshot.current = c.current;
+    std::scoped_lock guard(c.lock);
+    c.uiSnapshot = std::move(snapshot);
+}
+
+void StartLoop(Context& c, const Settings& settings) {
+    c.running.store(true, std::memory_order_release);
+    c.lastError.clear();
+    c.waitUntil = Clock::time_point{};
+    c.phase = Phase::Idle;
+    c.kills.store(0, std::memory_order_relaxed);
+    c.butterflyKills.store(0, std::memory_order_relaxed);
+    c.batKills.store(0, std::memory_order_relaxed);
+    c.otherKills.store(0, std::memory_order_relaxed);
+    c.bossKills.store(0, std::memory_order_relaxed);
+    c.struck.clear();
+    c.killedIds.clear();
+    c.killedUuids.clear();
+    c.stopCleanupRequested.store(true, std::memory_order_release);
+    for (auto& done : c.done) done = false;
+    for (auto& remain : c.bossRemain) remain = false;
+    c.ordinarySnapshotValid = false;
+    c.restoreActive = false;
+    c.stageOrdinary = false;
+    c.sweepPositions.clear();
+    c.passStarted = Clock::now();
+    c.passKilled = false;
+    c.lastKillAt = Clock::time_point{};
+    c.deathCounted.clear();
+    c.planAAttempted = false;
+    c.planAItemPending = false;
+    c.planAItemId = 0;
+    c.planARetries = 0;
+    c.planAEntityPending = false;
+    c.planACreatedId = 0;
+    c.planAEntityRetries = 0;
+    c.snapshotAttempted = false;
+    c.route.clear();
+    c.cursor = 0;
+    c.groupsDone.store(0, std::memory_order_relaxed);
+    c.benchActive = false;
+    c.benchDone = false;
+    c.benchBest = 1;
+    c.benchBestEntities = 0;
+    const auto selected = SelectedScenes(settings);
+    int startScene = c.currentScene;
+    if (std::find(selected.begin(), selected.end(), startScene) == selected.end())
+        startScene = selected.empty() ? 0 : selected.front();
+    c.loopStartScene = startScene;
+    c.roundStarted = Clock::now();
+    c.phase = Phase::Scan;
+    c.nextScan = Clock::now();
+    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+        c.text.Text("log.started", "Global Extermination started"));
+}
+
+void StopLoop(Context& c) {
+    c.running.store(false, std::memory_order_release);
+    c.lastError.clear();
+    c.phase = Phase::Idle;
+    c.travel.active = false;
+    c.switching.active = false;
+    c.waitUntil = Clock::time_point{};
+    c.roundStarted = Clock::time_point{};
+    ReleaseHold(c);
+    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+        c.text.Text("log.stopped", "Global Extermination stopped"));
+}
+
+struct UiPublisher {
+    Context& c;
+    ~UiPublisher() { PublishUiSnapshot(c); }
+};
+
 CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         if (api == nullptr || api->struct_size < sizeof(*api) || api->api_version != 2)
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        UiPublisher uiPublisher{c};
+        const int command = c.runCommand.exchange(0, std::memory_order_acq_rel);
+        if (command != 0) {
+            Settings requested;
+            { std::scoped_lock guard(c.lock); requested = c.settings; }
+            if (command > 0) {
+                if (!c.running.load(std::memory_order_acquire)) StartLoop(c, requested);
+            } else if (c.running.load(std::memory_order_acquire)) {
+                StopLoop(c);
+            }
+        }
         const bool developer = c.ui != nullptr && c.ui->developer_mode_enabled != nullptr &&
             c.ui->developer_mode_enabled(c.ui->user) != 0;
         if (developer) TickFieldDumps(c);
@@ -8175,74 +8295,19 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         } end{c};
         if (!visible) return;
         Settings settings;
-        { std::scoped_lock guard(c.lock); settings = c.settings; }
+        UiSnapshot snapshot;
+        {
+            std::scoped_lock guard(c.lock);
+            settings = c.settings;
+            snapshot = c.uiSnapshot;
+        }
         const Settings before = settings;
         const bool running = c.running.load(std::memory_order_acquire);
         const std::string toggle = running
             ? c.text.Text("button.stop", "Stop")
             : c.text.Text("button.start", "Start");
         if (ui->button(ui->user, StringView(toggle), 0, 0) != 0) {
-            c.running.store(!running, std::memory_order_release);
-            c.lastError.clear();
-            if (!running) {
-                c.waitUntil = Clock::time_point{};
-                c.phase = Phase::Idle;
-                c.kills.store(0, std::memory_order_relaxed);
-                c.butterflyKills.store(0, std::memory_order_relaxed);
-                c.batKills.store(0, std::memory_order_relaxed);
-                c.otherKills.store(0, std::memory_order_relaxed);
-                c.bossKills.store(0, std::memory_order_relaxed);
-                c.struck.clear();
-                c.killedIds.clear();
-                c.killedUuids.clear();
-                c.stopCleanupRequested.store(true, std::memory_order_release);
-            }
-            if (!running) {
-                for (auto& done : c.done) done = false;
-                for (auto& remain : c.bossRemain) remain = false;
-                c.ordinarySnapshotValid = false;
-                c.restoreActive = false;
-                c.stageOrdinary = false;
-                c.sweepPositions.clear();
-                c.passStarted = Clock::now();
-                c.passKilled = false;
-                c.lastKillAt = Clock::time_point{};
-                c.deathCounted.clear();
-                c.planAAttempted = false;
-                c.planAItemPending = false;
-                c.planAItemId = 0;
-                c.planARetries = 0;
-                c.planAEntityPending = false;
-                c.planACreatedId = 0;
-                c.planAEntityRetries = 0;
-                c.snapshotAttempted = false;
-                c.route.clear();
-                c.cursor = 0;
-                c.groupsDone = 0;
-                c.benchActive = false;
-                c.benchDone = false;
-                c.benchBest = 1;
-                c.benchBestEntities = 0;
-                const auto selected = SelectedScenes(settings);
-                int startScene = c.currentScene;
-                if (std::find(selected.begin(), selected.end(), startScene) == selected.end())
-                    startScene = selected.empty() ? 0 : selected.front();
-                c.loopStartScene = startScene;
-                c.roundStarted = Clock::now();
-                c.phase = Phase::Scan;
-                c.nextScan = Clock::now();
-                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                    c.text.Text("log.started", "Global Extermination started"));
-            } else {
-                c.phase = Phase::Idle;
-                c.travel.active = false;
-                c.switching.active = false;
-                c.waitUntil = Clock::time_point{};
-                c.roundStarted = Clock::time_point{};
-                ReleaseHold(c);
-                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                    c.text.Text("log.stopped", "Global Extermination stopped"));
-            }
+            c.runCommand.store(running ? -1 : 1, std::memory_order_release);
         }
         ui->separator(ui->user);
         // Status on the left, shared/AOI settings in the upper-right panel.
@@ -8251,22 +8316,23 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             ui->table_next_row(ui->user);
             ui->table_next_column(ui->user);
             ui->text(ui->user, StringView(
-                Format(c, "status.phase", "Phase: {0}", {PhaseName(c, c.phase)})));
+                Format(c, "status.phase", "Phase: {0}", {PhaseName(c, snapshot.phase)})));
             {
-                const auto scene = c.routeScene != 0 ? c.routeScene : c.currentScene;
+                const auto scene = snapshot.routeScene != 0
+                    ? snapshot.routeScene : snapshot.currentScene;
                 ui->text(ui->user, StringView(
                     Format(c, "status.map", "Map: {0}", {SceneName(c, scene)})));
             }
-            if (!c.route.empty()) {
-                const auto cursor = std::to_string(std::min(c.cursor + 1, c.route.size()));
-                const auto total = std::to_string(c.route.size());
+            if (snapshot.hasRoute) {
+                const auto cursor =
+                    std::to_string(std::min(snapshot.cursor + 1, snapshot.routeSize));
+                const auto total = std::to_string(snapshot.routeSize);
                 const auto done = std::to_string(c.groupsDone.load(std::memory_order_relaxed));
                 ui->text(ui->user, StringView(Format(c, "status.route",
                     "Spot {0}/{1}, groups cleared {2}", {cursor, total, done})));
-                if (c.phase != Phase::Wait) {
-                    const auto index = std::min(c.cursor, c.route.size() - 1);
+                if (snapshot.phase != Phase::Wait) {
                     ui->text(ui->user, StringView(Format(c, "status.stage", "Stage: {0}",
-                        {StageName(c, c.route[index].stage)})));
+                        {StageName(c, snapshot.routeStage)})));
                 }
             }
             ui->text(ui->user, StringView(Format(c, "status.kills", "Kills: {0}",
@@ -8274,27 +8340,28 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             ui->text(ui->user, StringView(Format(c, "status.boss_kills", "Chief kills: {0}",
                 {std::to_string(c.bossKills.load(std::memory_order_relaxed))})));
             {
-                const auto source = c.lastSource == 1
+                const auto source = snapshot.lastSource == 1
                     ? c.text.Text("source.runtime", "runtime list")
                     : c.text.Text("source.static", "static table");
-                const auto groups = std::to_string(c.route.empty() ? 0 : c.route.size());
-                const auto entities = std::to_string(c.lastEntities);
-                const auto targets = std::to_string(c.lastTargets);
+                const auto groups = std::to_string(snapshot.hasRoute ? snapshot.routeSize : 0);
+                const auto entities = std::to_string(snapshot.lastEntities);
+                const auto targets = std::to_string(snapshot.lastTargets);
                 ui->text(ui->user, StringView(Format(c, "status.scan",
                     "Scan: {0}, {1} groups, {2} entities, {3} targets",
                     {source, groups, entities, targets})));
             }
-            if (c.phase == Phase::Wait) {
+            if (snapshot.phase == Phase::Wait) {
                 const auto wait = std::chrono::duration_cast<std::chrono::seconds>(
-                    c.waitUntil - Clock::now());
+                    snapshot.waitUntil - Clock::now());
                 ui->text(ui->user, StringView(Format(c, "status.wait", "Rescan in {0} s",
                     {std::to_string(std::max<long long>(0, wait.count()))})));
             }
-            if (c.phase == Phase::Switch) {
+            if (snapshot.phase == Phase::Switch) {
                 ui->text(ui->user, StringView(Format(c, "status.switching", "Switching to {0}",
-                    {SceneName(c, c.switching.target)})));
+                    {SceneName(c, snapshot.switchTarget)})));
             }
-            if (!c.current.empty()) ui->text(ui->user, StringView(c.current));
+            if (!snapshot.current.empty())
+                ui->text(ui->user, StringView(snapshot.current));
             ui->text_wrapped(ui->user, StringView(c.text.Text("notice.text",
                 "Note: the game is poorly optimized and has memory leaks. After stopping the loop, restart the game before special Kibo can appear again; long killing sessions can cause client Kibo generation failures. In testing, up to 15 special Kibo per day after 04:00.")));
 
@@ -8464,7 +8531,8 @@ std::filesystem::path PluginDirectory(Context& c, CabbirdStatusV1& status) {
     status = c.core->plugin_directory(c.core->user, directory.data(), &size);
     if (!Succeeded(status)) return {};
     while (!directory.empty() && directory.back() == '\0') directory.pop_back();
-    return std::filesystem::u8path(directory);
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(directory.data()), directory.size()));
 }
 
 CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noexcept {
@@ -8493,6 +8561,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
             context->ui->button == nullptr || context->ui->checkbox == nullptr ||
             context->ui->slider_float == nullptr || context->ui->input_uint32 == nullptr ||
             context->ui->separator == nullptr || context->ui->text == nullptr ||
+            context->ui->text_wrapped == nullptr || context->ui->same_line == nullptr ||
+            context->ui->begin_table == nullptr || context->ui->end_table == nullptr ||
+            context->ui->table_next_row == nullptr ||
+            context->ui->table_next_column == nullptr ||
             context->windows == nullptr || context->windows->register_window == nullptr ||
             context->windows->release_window == nullptr || context->windows->begin == nullptr ||
             context->windows->end == nullptr || context->il2cpp == nullptr ||
