@@ -763,18 +763,24 @@ void ReadPetExtras(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcep
         } catch (...) {}
         try {
             auto* list = r.Ref(pet, "laborInfoList");
+            const auto& api = r.Api().v1;
+            auto readScore = [&](rt::Object* boxed) -> int {
+                if (!boxed) return 0;
+                const auto type = r.TypeName(boxed);
+                if (type == "System.UInt32") return static_cast<int>(r.Value<std::uint32_t>(boxed));
+                if (type == "System.Int32") return r.Value<std::int32_t>(boxed);
+                return 0;
+            };
             for (auto* item : r.Items(list, 16u)) {
                 if (!item) continue;
                 int id = 0, grade = 0;
-                const auto& api = r.Api().v1;
-                auto* getId = api.il2cpp_class_get_method_from_name(r.ClassOf(item), "get_laborId", 0);
-                auto* getGrade = api.il2cpp_class_get_method_from_name(r.ClassOf(item), "get_laborGrade", 0);
-                auto unboxRawInt = [&](rt::Object* boxed, int& value) {
-                    if (!boxed) return;
-                    value = r.Value<std::int32_t>(boxed);
-                };
-                if (getId) unboxRawInt(r.Invoke(getId, item), id);
-                if (getGrade) unboxRawInt(r.Invoke(getGrade, item), grade);
+                auto* cls = r.ClassOf(item);
+                auto* getId = api.il2cpp_class_get_method_from_name(cls, "get_laborId", 0);
+                auto* getGrade = api.il2cpp_class_get_method_from_name(cls, "get_laborGrade", 0);
+                // Both getters return System.UInt32 in this build. Value<int> used to throw
+                // "Managed scalar type mismatch", aborting the whole labor loop.
+                if (getId) id = readScore(r.Invoke(getId, item));
+                if (getGrade) grade = readScore(r.Invoke(getGrade, item));
                 if (id || grade) entry.laborGrades.emplace_back(id, grade);
             }
         } catch (...) {}
