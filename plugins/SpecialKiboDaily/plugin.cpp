@@ -2039,9 +2039,17 @@ if (!chosen3->laborGrades.empty()) {
             if (snapshot.total != 0u) {
                 const std::string eggText = std::to_string(eggSource),
                     wildText = std::to_string(wildSource), unknownText = std::to_string(unknownSource);
-                const std::string_view sourceArgs[]{eggText, wildText, unknownText};
-                ui->text(ui->user, StringView(c.text.Format("status.sources",
-                    "Hatched {0} / Captured {1} / Source unknown {2}", sourceArgs)));
+                const std::string_view capturedArgs[]{wildText};
+                ui->text(ui->user, StringView(c.text.Format("status.captured_specials",
+                    "Newly captured special Kibos today: {0}", capturedArgs)));
+                const std::string_view hatchedArgs[]{eggText};
+                ui->text(ui->user, StringView(c.text.Format("status.hatched_specials",
+                    "Newly hatched special Kibos today: {0}", hatchedArgs)));
+                if (unknownSource != 0u) {
+                    const std::string_view unknownArgs[]{unknownText};
+                    ui->text(ui->user, StringView(c.text.Format("status.unknown_specials",
+                        "Source unknown: {0}", unknownArgs)));
+                }
             }
             if (snapshot.total == 0u)
                 ui->text(ui->user, StringView(c.text.Text("status.none", "No new special Kibos today yet.")));
@@ -2057,6 +2065,11 @@ if (!chosen3->laborGrades.empty()) {
             const std::string_view bossArgs[]{bossKills};
             ui->text(ui->user, StringView(c.text.Format("status.boss_kills",
                 "Boss Kibos defeated today: {0}", bossArgs)));
+            const std::string hatchTotal = std::to_string(eggSource + eggCaptures.size()),
+                hatchSpecial = std::to_string(eggSource), hatchNormal = std::to_string(eggCaptures.size());
+            const std::string_view hatchArgs[]{hatchTotal, hatchSpecial, hatchNormal};
+            ui->text(ui->user, StringView(c.text.Format("status.hatch_summary",
+                "Eggs hatched today: {0} (special {1}, ordinary {2})", hatchArgs)));
             if (snapshot.baseline) {
                 const std::string baseline = std::to_string(baselineCount);
                 const std::string_view baselineArgs[]{baseline};

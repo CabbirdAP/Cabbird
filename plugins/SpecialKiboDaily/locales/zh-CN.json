@@ -5,7 +5,7 @@
     "window.title": "奇波日报",
     "status.waiting": "等待进入游戏世界…",
     "status.date": "统计日期：{0}（本地日期，每天 04:00 自动重置）",
-    "status.total": "今日新获得的特殊奇波：{0} 只",
+    "status.total": "今日总获得特殊奇波：{0} 只",
     "status.breakdown": "闪光 {0} · 星彩 {1} · 异色 {2} · 闪光星彩 {3} · 闪光异色 {4}",
     "status.none": "今天还没有新获得特殊奇波",
     "status.baseline": "已建立基线：当前已有的 {0} 只特殊奇波不计入今日，之后新获得的才会累计",
@@ -138,6 +138,9 @@
     "calendar.fixed.halloween": "万圣节",
     "calendar.fixed.christmas_eve": "平安夜",
     "calendar.fixed.christmas": "圣诞节",
-    "status.sources": "孵蛋获得 {0} · 捕捉获得 {1} · 来源未知 {2}"
+    "status.captured_specials": "今日新捕捉获得的特殊奇波：{0} 只",
+    "status.hatched_specials": "今日新孵化获得的特殊奇波：{0} 只",
+    "status.unknown_specials": "来源未知：{0} 只",
+    "status.hatch_summary": "今日共孵化 {0} 个蛋：特殊 {1} · 普通 {2}"
   }
 }
