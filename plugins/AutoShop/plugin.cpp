@@ -503,9 +503,10 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
         if (!buying && !refresh && !auto_start) return Ok();
         Store store(values);
         if (refresh || auto_start) {
-            const std::array<std::optional<double>, 3> balances{
-                store.Balance(Currency(Home), auto_start), store.Balance(Currency(Uni), auto_start),
-                store.Balance(Currency(Treasure), auto_start)};
+            const auto home_balance = store.Balance(Currency(Home), auto_start);
+            const auto uni_balance = store.Balance(Currency(Uni), auto_start);
+            // Home and Shining Treasures both use kHomeCoin; query that balance once.
+            const std::array<std::optional<double>, 3> balances{home_balance, uni_balance, home_balance};
             std::scoped_lock lock(c.mutex);
             c.balances = balances;
         }
@@ -624,16 +625,19 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
                 ui->table_next_row(ui->user);
                 ui->table_next_column(ui->user);
                 std::string label = goods.name + "  [";
+                auto append_original = [&]() {
+                    const std::string word = c.text.Text("goods.original", "Original");
+                    const std::string price = std::to_string(goods.original_price);
+                    const std::string discount = std::to_string(goods.discount_percent);
+                    const std::array<std::string_view, 3> original_args{word, price, discount};
+                    label += c.text.Format("goods.original_suffix", ", {0} {1}, -{2}%", original_args);
+                };
                 if (goods.price == 0) {
-                    label += c.text.Text("goods.free", "免费");
-                    if (goods.original_price > 0)
-                        label += "，" + c.text.Text("goods.original", "原价") + " " + std::to_string(goods.original_price) +
-                            "，-" + std::to_string(goods.discount_percent) + "%";
+                    label += c.text.Text("goods.free", "Free");
+                    if (goods.original_price > 0) append_original();
                 } else {
                     label += std::to_string(goods.price);
-                    if (goods.original_price > goods.price)
-                        label += "，" + c.text.Text("goods.original", "原价") + " " + std::to_string(goods.original_price) +
-                            "，-" + std::to_string(goods.discount_percent) + "%";
+                    if (goods.original_price > goods.price) append_original();
                 }
                 label += "]  " + goods.limit_label;
                 ui->text(ui->user, StringView(label));

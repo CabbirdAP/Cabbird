@@ -16,6 +16,7 @@
     "settings.balance_only": "剩餘 {0}",
     "tab.treasure": "閃亮奇珍",
     "goods.original": "原價",
-    "goods.free": "免費"
+    "goods.free": "免費",
+    "goods.original_suffix": "，{0} {1}，-{2}%"
   }
 }
