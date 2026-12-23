@@ -737,7 +737,7 @@ bool ReadSpecialPets(rt::Runtime& r, std::vector<CaptureEntry>& out,
             try { entry.favorLv = r.Read<std::uint32_t>(pet, "favorLv", "System.UInt32"); } catch (...) {}
             try { entry.favorVal = r.Read<std::uint32_t>(pet, "favorVal", "System.UInt32"); } catch (...) {}
         try { entry.grade = r.Read<std::uint32_t>(pet, "grade", "System.UInt32"); } catch (...) {}
-        if (special != 0u) { ReadSixStats(r, pet, entry); ReadPetExtras(r, pet, entry); }
+            if (special != 0u) { ReadSixStats(r, pet, entry); ReadPetExtras(r, pet, entry); }
  if (special == 0u) {
   normals->push_back(std::move(entry));
   if (normalObjects) normalObjects->push_back(pet);
@@ -878,6 +878,10 @@ void RunScan(Context& c, const CabbirdIl2CppApiV2* api) noexcept {
  std::scoped_lock lock(c.mutex);
  c.playerLevel = playerLevel;
  if (!c.ledger.baseline) {
+     c.ledger.seen.clear();
+     c.normalSeen.clear();
+     c.killedUnits.clear();
+     c.normalBaseline = false;
                 for (const auto& entry : specials) c.ledger.seen.insert(entry.guid);
                 c.ledger.baseline = true;
                 c.ledger.date = today;
@@ -900,6 +904,13 @@ void RunScan(Context& c, const CabbirdIl2CppApiV2* api) noexcept {
    c.normalCaptures.clear();
    c.eggCaptures.clear();
    SaveEggCaptures(c);
+   c.ledger.seen.clear();
+   for (const auto& entry : specials) c.ledger.seen.insert(entry.guid);
+   c.baselineCount = c.ledger.seen.size();
+   c.normalSeen.clear();
+   for (const auto& entry : normals) c.normalSeen.insert(entry.guid);
+   c.normalBaseline = true;
+   c.killedUnits.clear();
                     save = true;
                 }
             for (const auto& entry : specials) {
@@ -1050,12 +1061,11 @@ CabbirdStatusV1 CABBIRD_CALL RecordKillRuntime(void* raw, const CabbirdIl2CppApi
         if (!c.ledger.baseline) return Ok();
         const auto today = LocalDate();
         if (c.ledger.date != today) {
-            c.ledger.date = today;
-            c.ledger.total = 0;
-            c.ledger.exact.fill(0);
-            c.ledger.normalKills = c.ledger.eliteKills = c.ledger.bossKills = 0;
-            c.ledger.captures.clear();
-            c.killedUnits.clear();
+            // Let the next scan rebuild the day baseline from the live captures.
+            c.ledger.baseline = false;
+            c.normalBaseline = false;
+            c.normalSeen.clear();
+            return Ok();
         }
         if (uuid != 0u && !c.killedUnits.insert(uuid).second) return Ok();
         if (boss) ++c.ledger.bossKills;
@@ -1348,12 +1358,18 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
   std::scoped_lock lock(c.mutex);
   c.skdPage = 3;
  }
-            ui->separator(ui->user);
+ui->separator(ui->user);
         }
         if (page == 1) {
             const std::string captureCount = std::to_string(snapshot.captures.size());
             const std::string_view titleArgs[]{captureCount};
             ui->text(ui->user, StringView(c.text.Format("captures.title", "Special Kibos: {0}", titleArgs)));
+            if (!snapshot.captures.empty() && snapshot.total > snapshot.captures.size()) {
+                const std::string gapCount = std::to_string(snapshot.total - snapshot.captures.size());
+                const std::string_view gapArgs[]{gapCount};
+                ui->text(ui->user, StringView(c.text.Format("captures.partial_note",
+                    "Another {0} special Kibos from earlier today only have counts, not details.", gapArgs)));
+            }
             if (snapshot.captures.empty()) {
                 ui->text(ui->user, StringView(c.text.Text("captures.empty", "No captured special details to show today.")));
                 ui->text(ui->user, StringView(c.text.Text("captures.before_note",
@@ -1364,19 +1380,15 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     const auto type = SpecialTypeText(c.text, entry.special);
                     std::string label = type + " · " + entry.name + " · " + entry.caughtAt;
                     label += TalentSuffix(c.text, entry);
+                    if (entry.guid == selected) label = "▶ " + label;
                     label += "##skd-capture-" + std::to_string(entry.guid);
                     if (ui->button(ui->user, StringView(label), 0, 0)) {
                         selected = selected == entry.guid ? 0 : entry.guid;
                         std::scoped_lock lock(c.mutex);
                         c.selectedCapture = selected;
                     }
-                }
-                const CaptureEntry* chosen = nullptr;
-                for (const auto& entry : snapshot.captures)
-                    if (entry.guid == selected) chosen = &entry;
-                if (!chosen) {
-                    ui->text(ui->user, StringView(c.text.Text("captures.hint", "Click a Kibo to expand details; click again to hide.")));
-                } else {
+                    if (entry.guid == selected) {
+                        const CaptureEntry* chosen = &entry;
                 ui->separator(ui->user);
                 const std::string nameArg = chosen->name;
                 const std::string_view nameArgs[]{nameArg};
@@ -1480,6 +1492,7 @@ ui->separator(ui->user);
                 if (chosen->desc.empty()) ui->text(ui->user, StringView(c.text.Text("capture.no_desc", "No dex description available.")));
                 else if (HAS_UI_FIELD(ui, text_wrapped)) ui->text_wrapped(ui->user, StringView(chosen->desc));
                 else ui->text(ui->user, StringView(chosen->desc));
+                    }
                 }
             }
 } else if (page == 2) {
@@ -1544,19 +1557,15 @@ ui->separator(ui->user);
     if (laborId == selectedLabor) { label2 += " · " + std::string(laborName(selectedLabor)) + " "
      + std::to_string(grade); break; }
    label2 += TalentSuffix(c.text, entry);
+if (entry.guid == selectedNormal) label2 = "▶ " + label2;
    label2 += "##skd-normal-" + std::to_string(entry.guid);
    if (ui->button(ui->user, StringView(label2), 0, 0)) {
     selectedNormal = selectedNormal == entry.guid ? 0 : entry.guid;
     std::scoped_lock lock(c.mutex);
     c.selectedNormal = selectedNormal;
    }
-  }
-  const CaptureEntry* chosen2 = nullptr;
-  for (const auto* entry : visible)
-   if (entry->guid == selectedNormal) chosen2 = entry;
-  if (!chosen2) {
-
-  } else {
+ if (entry.guid == selectedNormal) {
+  const CaptureEntry* chosen2 = &entry;
   ui->separator(ui->user);
  const std::string nameArg2 = chosen2->name;
   const std::string_view nameArgs2[]{nameArg2};
@@ -1671,7 +1680,9 @@ if (!chosen2->laborGrades.empty()) {
   else if (HAS_UI_FIELD(ui, text_wrapped)) ui->text_wrapped(ui->user, StringView(chosen2->desc));
   else ui->text(ui->user, StringView(chosen2->desc));
  }
- }
+
+  }
+            }
 } else if (page == 3) {
  const std::string eggCount = std::to_string(eggCaptures.size());
   const std::string_view eggCountArgs[]{eggCount};
@@ -1684,19 +1695,15 @@ if (!chosen2->laborGrades.empty()) {
   for (const auto& entry : eggCaptures) {
    std::string label3 = entry.name + " · Lv." + std::to_string(entry.lv) + " · " + entry.caughtAt;
    label3 += TalentSuffix(c.text, entry);
+if (entry.guid == selectedEgg) label3 = "▶ " + label3;
    label3 += "##skd-egg-" + std::to_string(entry.guid);
    if (ui->button(ui->user, StringView(label3), 0, 0)) {
     selectedEgg = selectedEgg == entry.guid ? 0 : entry.guid;
     std::scoped_lock lock(c.mutex);
     c.selectedEgg = selectedEgg;
    }
-  }
-  const CaptureEntry* chosen3 = nullptr;
-  for (const auto& entry : eggCaptures)
-   if (entry.guid == selectedEgg) chosen3 = &entry;
-  if (!chosen3) {
-
-  } else {
+ if (entry.guid == selectedEgg) {
+  const CaptureEntry* chosen3 = &entry;
    ui->separator(ui->user);
    const std::string nameArg3 = chosen3->name;
    const std::string_view nameArgs3[]{nameArg3};
@@ -1803,8 +1810,10 @@ if (!chosen3->laborGrades.empty()) {
    if (chosen3->desc.empty()) ui->text(ui->user, StringView(c.text.Text("capture.no_desc", "No dex description available.")));
    else if (HAS_UI_FIELD(ui, text_wrapped)) ui->text_wrapped(ui->user, StringView(chosen3->desc));
    else ui->text(ui->user, StringView(chosen3->desc));
-  }
  }
+
+  }
+            }
 } else if (waiting) {
             ui->text(ui->user, StringView(c.text.Text("status.waiting", "Waiting for the game world...")));
         } else {

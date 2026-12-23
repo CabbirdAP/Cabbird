@@ -84,6 +84,7 @@
     "egg.heading": "孵蛋奇波 · {0} 隻",
     "egg.empty": "本次更新後還沒有孵出普通奇波",
     "detail.talent_line": "天賦：{0} · {1}",
-    "detail.talent_suffix": " · 天賦："
+    "detail.talent_suffix": " · 天賦：",
+    "captures.partial_note": "另有 {0} 隻今日特殊奇波是早期記錄，只有計數、沒有明細"
   }
 }
