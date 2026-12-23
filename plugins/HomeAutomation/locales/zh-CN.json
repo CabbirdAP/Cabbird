@@ -148,6 +148,8 @@
     "workshop.hatch.collect": "领取孵出的奇波",
     "workshop.hatch.affix_filter": "只孵带所选词条的蛋（可多选）：",
     "workshop.hatch.filter_all": "不限",
+    "workshop.hatch.filter_stale": "词条 #{0}",
+    "workshop.hatch.filter_none": "当前没有带词条的蛋",
     "workshop.hatch.no_match": "没有符合所选词条的可孵蛋",
     "workshop.egg.no_affix": "（无词条）",
     "workshop.egg.with_affix": "（{0}）",

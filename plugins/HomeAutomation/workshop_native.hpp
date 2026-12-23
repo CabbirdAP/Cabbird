@@ -262,6 +262,9 @@ public:
         return result;
     }
 
+    // Display name of an affix id that a saved filter still refers to but no free egg carries any more.
+    static std::string AffixLabel(Runtime& r, int id) { return AffixName(r, id).shortName; }
+
     struct TickResult {
         int sent{}, collected{}, cancelled{};
         int skipped{};      // wanted eggs whose catch card the bag lacks

@@ -132,6 +132,7 @@ class Panel final {
         bool hatching{}, cooking{}, crafting{};
         std::vector<Stake> stakes;
         std::vector<EggKind> kinds;
+        std::map<int, std::string> affixFilterLabels;  // saved egg affix filter id -> display label, even when no egg carries it
         std::vector<CookRecipe> recipes;
         std::vector<Site> pots;
         std::map<int, int> cookPossible;  // cook key (recipe + quality) -> units the stock allows with the job's materials
@@ -583,6 +584,11 @@ private:
         local_.stakes = hatchery_.Stakes(r);
         local_.kinds = hatchery_.Kinds(r);
         DistinguishEggNames(local_.kinds);
+        local_.affixFilterLabels.clear();
+        for (const int id : settings.eggAffixFilter) {
+            try { local_.affixFilterLabels.emplace(id, Hatchery::AffixLabel(r, id)); }
+            catch (...) { local_.affixFilterLabels.emplace(id, "#" + std::to_string(id)); }
+        }
         local_.recipes = CookRecipes(r, layout_, cookSites_);
         local_.pots = cook_.Sites(r, CookBuildings(r, layout_));
         local_.goods = Goods(r, layout_, goodsSites_);
@@ -1058,7 +1064,9 @@ private:
         std::map<int, std::string> affixTags;
         for (const auto& kind : shown_.kinds)
             for (const auto& tag : kind.affixes) affixTags.emplace(tag.id, tag.name);
-        if (!affixTags.empty()) {
+        // The filter bar stays on the page permanently (as long as there are egg kinds): a saved filter
+        // must always be visible and clearable even after every affixed egg was hatched or moved.
+        {
             Text(T("workshop.hatch.affix_filter", "Only hatch eggs with affixes (any selected):"));
             bool first = true;
             const auto filterButton = [&](const std::string& label, bool selected, auto&& click) {
@@ -1076,6 +1084,23 @@ private:
                     else if (s.eggAffixFilter.size() < kMaximumEntries) s.eggAffixFilter.push_back(id);
                 });
             }
+            // Selected ids that no free egg carries right now: keep them on the bar with their table name
+            // so they can be deselected one by one instead of becoming an invisible stuck filter.
+            std::vector<int> stale;
+            for (const int id : s.eggAffixFilter)
+                if (!affixTags.contains(id)) stale.push_back(id);
+            for (const int id : stale) {
+                const auto found = shown_.affixFilterLabels.find(id);
+                const auto label = found != shown_.affixFilterLabels.end() && !found->second.empty()
+                    ? found->second
+                    : F("workshop.hatch.filter_stale", "#{0}", {std::to_string(id)});
+                filterButton(label + "##affix-filter-" + std::to_string(id), true, [&, id] {
+                    const auto at = std::find(s.eggAffixFilter.begin(), s.eggAffixFilter.end(), id);
+                    if (at != s.eggAffixFilter.end()) s.eggAffixFilter.erase(at);
+                });
+            }
+            if (affixTags.empty() && stale.empty())
+                SameLine(), Text(T("workshop.hatch.filter_none", "No free egg carries an affix right now"));
         }
         const bool filtering = !s.eggAffixFilter.empty();
         const auto matching = [&](const EggKind& kind) {
