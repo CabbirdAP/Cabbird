@@ -1,9 +1,9 @@
 {
   "schemaVersion": 2,
-  "id": "local.special-kibo-daily",
+  "id": "cabbird.special-kibo-daily",
   "name": "Kibo Daily",
-  "description": "Records newly obtained special and ordinary Kibos each day, resets at 04:00 local time, and keeps a separate hatch log.",
-  "author": "custom",
+  "description": "Records newly obtained special, ordinary and hatched Kibos each day and resets at 04:00 local time.",
+  "author": "Stars426",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
   "entry": "plugin.dll",

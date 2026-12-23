@@ -292,6 +292,7 @@ cabbird_add_plugin(SpecialKiboDaily
     SOURCES plugins/SpecialKiboDaily/plugin.cpp
     MANIFEST plugins/SpecialKiboDaily/manifest.json
     PACKAGE_NAME SpecialKiboDaily)
+target_compile_options(SpecialKiboDaily PRIVATE /utf-8)
 
 cabbird_add_plugin(Radar
     SOURCES plugins/Radar/plugin.cpp

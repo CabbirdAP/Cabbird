@@ -44,6 +44,7 @@
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird / Sakuya | 按规则放生、批量锁定或解锁仓库奇波，并导出包裹、家园与奇波数据 |
 | 奇波技能图鉴自动机（Kibo Skill Auto） | `mayuzumi.kibo-skill-auto` | mayuzumi | 读取图鉴主动技能任务与小屋闲置奇波，编排 3 槽工作流（支持同种奇波、默认排除打工奇波），支持日常委托（银光闪闪 Lv1）与日渡尘影（塑流圜影Ⅰ，独立编队不改大世界队伍 + 一键重开）双方案循环施放主动技能直到满 50 次 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品 |
+| 奇波日报（Kibo Daily） | `cabbird.special-kibo-daily` | Stars426 | 记录每天新获得的特殊奇波、普通奇波与孵蛋奇波，按本地时间 04:00 重置并查看详情 |
 | 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
 | 简化输出循环（Easy Rotation） | `cabbird.easy-rotation` | Cabbird / Compeador | 法兰塔的普通攻击必定接上追击；源千代快速闪A三段；快速蓄力攻击；敌人攻击时自动格挡或闪避 |
 | 家园奇波排班（Home Kibo Planner） | `cabbird.home-kibo-planner` | 帕鲁 | 扫描家园岗位、推荐并执行派驻、一键撤回在岗奇波 |
@@ -931,6 +932,11 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 记录与导出文件保存在插件状态目录，以账号的加盐哈希命名，不写入账号 ID。「导出」生成 `exports/<哈希>-gacha.json` 与 `.csv`，CSV 使用当前名称语言。
 
 保存项：翻页间隔、回执超时、自动补记开关和名称语言。
+
+## 奇波日报（Kibo Daily）
+
+记录每天新获得的特殊奇波、普通奇波与孵蛋奇波，按本地时间 04:00 换日：0–4 点仍算前一天。首次启用先以当前已有的奇波建立基线，不把已有数量计入今日；之后每 2 秒扫描一次，新获得的特殊奇波、普通奇波与孵蛋奇波分别列出并保存。
+特殊奇波按异色、闪光、异色闪光、星彩、闪光星彩计数；普通奇波可按工种筛选并按该工种评分排序；点击列表条目可在该行下方展开详情，再次点击收起。明细从本版本开始记录，升级前已经累计的当日数量没有明细时会显示差几只；到 04:00 换日时计数、明细和列表一起清零。
 
 ## 旧插件限制
 

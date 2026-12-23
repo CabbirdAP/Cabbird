@@ -1,4 +1,4 @@
-#include "il2cpp_runtime.hpp"
+#include <cabbird/plugin_support/native_runtime.hpp>
 
 #include <cabbird/sdk/cpp.hpp>
 #include <cabbird/sdk/localization.hpp>
@@ -18,6 +18,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -29,7 +30,36 @@ namespace {
 using cabbird::sdk::Ok;
 using cabbird::sdk::StringView;
 using cabbird::sdk::Succeeded;
-using namespace gather_egg;
+
+namespace rt {
+using Object = cabbird::plugins::native::Object;
+using ClassInfo = cabbird::plugins::native::ClassInfo;
+
+class Runtime final : public cabbird::plugins::native::Runtime {
+public:
+    using Base = cabbird::plugins::native::Runtime;
+    using Base::Base;
+
+    [[nodiscard]] ClassInfo* ClassOf(Object* object) const {
+        return object ? Api().v1.il2cpp_object_get_class(object) : nullptr;
+    }
+
+    [[nodiscard]] std::optional<std::string> ReadString(Object* object) const {
+        if (!object || TypeName(object) != "System.String") return std::nullopt;
+        return View().ReadString(object);
+    }
+
+    Object* GetProperty(Object* object, std::string_view name, std::string_view type) {
+        if (!object) throw std::runtime_error("Managed property receiver is null");
+        return Invoke(Method(ClassOf(object), "get_" + std::string(name), type), object);
+    }
+
+    template <class T>
+    T PropertyValue(Object* object, std::string_view name, std::string_view type = cabbird::plugins::native::ScalarName<T>()) {
+        return Value<T>(GetProperty(object, name, type), type);
+    }
+};
+}
 
 CabbirdStatusV1 MakeStatus(std::uint32_t code) noexcept {
     return {code, 0u, {nullptr, 0u}};
@@ -43,11 +73,25 @@ CabbirdStatusV1 MakeStatus(std::uint32_t code) noexcept {
 std::string LocalDate() {
     // Use a 04:00 local-time day boundary: between midnight and 04:00 the
     // statistic still belongs to the previous day.
-    const std::time_t shifted = std::time(nullptr) - 4 * 60 * 60;
-    const std::tm* now = std::localtime(&shifted);
-    if (!now) return {};
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    if (now.wHour < 4) {
+        // Move one calendar day back without adding/subtracting a fixed number
+        // of local seconds (that would cross DST transitions incorrectly).
+        FILETIME fileTime{};
+        if (SystemTimeToFileTime(&now, &fileTime)) {
+            ULARGE_INTEGER ticks{};
+            ticks.LowPart = fileTime.dwLowDateTime;
+            ticks.HighPart = fileTime.dwHighDateTime;
+            ticks.QuadPart -= 24ull * 60 * 60 * 10000000ull;
+            fileTime.dwLowDateTime = ticks.LowPart;
+            fileTime.dwHighDateTime = ticks.HighPart;
+            SYSTEMTIME previous{};
+            if (FileTimeToSystemTime(&fileTime, &previous)) now = previous;
+        }
+    }
     char date[32]{};
-    std::strftime(date, sizeof(date), "%Y-%m-%d", now);
+    std::snprintf(date, sizeof(date), "%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
     return date;
 }
 
@@ -111,6 +155,8 @@ struct Context {
     CabbirdGenerationHandleV1 window{};
     std::atomic<bool> running{};
     std::mutex mutex;
+    std::mutex ioMutex;
+    std::uint64_t revision{};
     Ledger ledger;
     bool waiting{true};
     std::uint64_t baselineCount{};
@@ -123,28 +169,39 @@ std::set<std::uint64_t> normalSeen;
 bool normalBaseline{};
 std::uint64_t selectedNormal{};
 std::uint64_t selectedEgg{};
-std::int32_t playerLevel{};
 std::int32_t selectedLabor{};
     std::filesystem::path statePath;
     std::chrono::steady_clock::time_point nextPoll{};
 };
 
-void SaveLedger(const Context& c) noexcept {
+void WriteLedgerFile(const std::filesystem::path& statePath, const Ledger& ledger) noexcept {
     try {
-        if (c.statePath.empty()) return;
-        std::ofstream out(c.statePath, std::ios::binary | std::ios::trunc);
+        if (statePath.empty()) return;
+        std::ofstream out(statePath, std::ios::binary | std::ios::trunc);
         if (!out) return;
-        out << "SKD4 " << c.ledger.date << " " << c.ledger.total;
-        for (const auto count : c.ledger.exact) out << " " << count;
-        out << " " << c.ledger.normalKills << " " << c.ledger.eliteKills << " " << c.ledger.bossKills
-            << " " << c.ledger.seen.size() << "\n";
-        for (const auto guid : c.ledger.seen) out << guid << "\n";
-        for (const auto& entry : c.ledger.captures) {
+        out << "SKD4 " << ledger.date << " " << ledger.total;
+        for (const auto count : ledger.exact) out << " " << count;
+        out << " " << ledger.normalKills << " " << ledger.eliteKills << " " << ledger.bossKills
+            << " " << ledger.seen.size() << "\n";
+        for (const auto guid : ledger.seen) out << guid << "\n";
+        for (const auto& entry : ledger.captures) {
             out << "CAPTURE\t" << entry.guid << "\t" << entry.configId << "\t" << entry.special << "\t"
                 << entry.caughtAt << "\t" << entry.lv << "\t" << entry.exp << "\t" << entry.rank << "\t"
                 << entry.favorLv << "\t" << entry.favorVal << "\t" << entry.grade << "\t"
                 << entry.name << "\t" << entry.desc << "\n";
         }
+    } catch (...) {}
+}
+
+void SaveLedger(Context& c) noexcept {
+    try {
+        std::scoped_lock io(c.ioMutex);
+        Ledger snapshot;
+        {
+            std::scoped_lock lock(c.mutex);
+            snapshot = c.ledger;
+        }
+        WriteLedgerFile(c.statePath, snapshot);
     } catch (...) {}
 }
 
@@ -233,16 +290,28 @@ std::filesystem::path NormalCapturePath(const Context& c) {
     return c.statePath.parent_path() / "normal-captures.tsv";
 }
 
-void SaveNormalCaptures(const Context& c) noexcept {
+void WriteNormalCapturesFile(const std::filesystem::path& path, const std::vector<CaptureEntry>& entries) noexcept {
     try {
-        std::ofstream out(NormalCapturePath(c), std::ios::binary | std::ios::trunc);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
         if (!out) return;
         out << "SKN1\n";
-        for (const auto& entry : c.normalCaptures)
+        for (const auto& entry : entries)
             out << "NCAP\t" << entry.guid << '\t' << entry.configId << '\t' << entry.lv << '\t'
                 << entry.exp << '\t' << entry.rank << '\t' << entry.favorLv << '\t'
                 << entry.favorVal << '\t' << entry.grade << '\t' << entry.caughtAt << '\t'
                 << entry.name << '\t' << entry.desc << '\n';
+    } catch (...) {}
+}
+
+void SaveNormalCaptures(Context& c) noexcept {
+    try {
+        std::scoped_lock io(c.ioMutex);
+        std::vector<CaptureEntry> snapshot;
+        {
+            std::scoped_lock lock(c.mutex);
+            snapshot = c.normalCaptures;
+        }
+        WriteNormalCapturesFile(NormalCapturePath(c), snapshot);
     } catch (...) {}
 }
 
@@ -289,16 +358,28 @@ std::filesystem::path EggCapturePath(const Context& c) {
     return c.statePath.parent_path() / "egg-captures.tsv";
 }
 
-void SaveEggCaptures(const Context& c) noexcept {
+void WriteEggCapturesFile(const std::filesystem::path& path, const std::vector<CaptureEntry>& entries) noexcept {
     try {
-        std::ofstream out(EggCapturePath(c), std::ios::binary | std::ios::trunc);
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
         if (!out) return;
         out << "SKE1\n";
-        for (const auto& entry : c.eggCaptures)
+        for (const auto& entry : entries)
             out << "ECAP\t" << entry.guid << '\t' << entry.configId << '\t' << entry.lv << '\t'
                 << entry.exp << '\t' << entry.rank << '\t' << entry.favorLv << '\t'
                 << entry.favorVal << '\t' << entry.grade << '\t' << entry.caughtAt << '\t'
                 << entry.name << '\t' << entry.desc << '\n';
+    } catch (...) {}
+}
+
+void SaveEggCaptures(Context& c) noexcept {
+    try {
+        std::scoped_lock io(c.ioMutex);
+        std::vector<CaptureEntry> snapshot;
+        {
+            std::scoped_lock lock(c.mutex);
+            snapshot = c.eggCaptures;
+        }
+        WriteEggCapturesFile(EggCapturePath(c), snapshot);
     } catch (...) {}
 }
 
@@ -627,7 +708,7 @@ void ReadPetExtras(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcep
                 auto* getGrade = api.il2cpp_class_get_method_from_name(r.ClassOf(item), "get_laborGrade", 0);
                 auto unboxRawInt = [&](rt::Object* boxed, int& value) {
                     if (!boxed) return;
-                    value = *static_cast<const int*>(r.Api().v1.il2cpp_object_unbox(boxed));
+                    value = r.Value<std::int32_t>(boxed);
                 };
                 if (getId) unboxRawInt(r.Invoke(getId, item), id);
                 if (getGrade) unboxRawInt(r.Invoke(getGrade, item), grade);
@@ -645,7 +726,7 @@ void ReadPetExtras(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcep
                 std::string method = std::string("get_") + name;
                 auto* getter = r.Api().v1.il2cpp_class_get_method_from_name(cls, method.c_str(), 0);
                 auto* boxed = getter ? r.Invoke(getter, item) : nullptr;
-                return boxed ? *static_cast<const int*>(r.Api().v1.il2cpp_object_unbox(boxed)) : 0;
+                return boxed ? r.Value<std::int32_t>(boxed) : 0;
             };
             auto* list = r.Ref(pet, "comprehension");
             for (auto* item : r.Items(list, 16u)) {
@@ -848,146 +929,168 @@ void DrawTalentLines(const CabbirdUiServiceV1* ui, Context& c, const CaptureEntr
 void RunScan(Context& c, const CabbirdIl2CppApiV2* api) noexcept {
     try {
         if (!api || api->api_version != 2u) return;
- rt::Runtime r(*api);
- int playerLevel = 0;
- try {
-  auto* getManager = r.TryMethod("Lens.Gameplay.Modules.Azur.AzurWorld", "get_playerMgr",
-      "Azur.Gameplay.PlayerModule.PlayerManager", {}, true);
-  auto* manager = getManager ? r.Invoke(getManager) : nullptr;
-  auto* getMine = manager ? r.TryMethod(r.ClassOf(manager), "get_myPlayerData",
-      "Azur.Gameplay.PlayerModule.MyPlayerData") : nullptr;
-  auto* mine = getMine ? r.Invoke(getMine, manager) : nullptr;
-  auto* getLevel = mine ? r.TryMethod(r.ClassOf(mine), "get_Lv", "System.Int32") : nullptr;
-  if (!getLevel && mine) getLevel = r.TryMethod(r.ClassOf(mine), "getLv", "System.Int32");
-  if (!getLevel && mine) getLevel = r.TryMethod(r.ClassOf(mine), "get_Level", "System.Int32");
-  auto* level = getLevel ? r.Invoke(getLevel, mine) : nullptr;
-  if (level) playerLevel = r.Value<std::int32_t>(level);
- } catch (...) {}
- std::vector<CaptureEntry> specials;
- std::vector<CaptureEntry> normals;
- std::vector<rt::Object*> normalObjects;
- if (!ReadSpecialPets(r, specials, &normals, &normalObjects)) {
- std::scoped_lock lock(c.mutex);
-  c.playerLevel = playerLevel;
+        rt::Runtime r(*api);
+        std::vector<CaptureEntry> specials;
+        std::vector<CaptureEntry> normals;
+        std::vector<rt::Object*> normalObjects;
+        if (!ReadSpecialPets(r, specials, &normals, &normalObjects)) {
+            std::scoped_lock lock(c.mutex);
             c.waiting = true;
- return;
- }
+            return;
+        }
         const auto today = LocalDate();
+
+        // Work on a local snapshot. IL2CPP calls and file I/O must stay outside
+        // the state mutex so Draw never waits on them.
+        Ledger ledger;
+        std::vector<CaptureEntry> normalCaptures;
+        std::vector<CaptureEntry> eggCaptures;
+        std::set<std::uint64_t> normalSeen;
+        bool normalBaseline{};
+        std::uint64_t revision{};
+        {
+            std::scoped_lock lock(c.mutex);
+            ledger = c.ledger;
+            normalCaptures = c.normalCaptures;
+            eggCaptures = c.eggCaptures;
+            normalSeen = c.normalSeen;
+            normalBaseline = c.normalBaseline;
+            revision = c.revision;
+        }
+
         bool save = false;
-{
- std::scoped_lock lock(c.mutex);
- c.playerLevel = playerLevel;
- if (!c.ledger.baseline) {
-     c.ledger.seen.clear();
-     c.normalSeen.clear();
-     c.killedUnits.clear();
-     c.normalBaseline = false;
-                for (const auto& entry : specials) c.ledger.seen.insert(entry.guid);
-                c.ledger.baseline = true;
-                c.ledger.date = today;
-                c.ledger.total = 0;
-                c.ledger.exact.fill(0);
-  c.ledger.normalKills = c.ledger.eliteKills = c.ledger.bossKills = 0;
-  c.ledger.captures.clear();
-  c.normalCaptures.clear();
-   c.eggCaptures.clear();
-   SaveEggCaptures(c);
-                c.baselineCount = c.ledger.seen.size();
-                save = true;
-            } else {
-                if (c.ledger.date != today) {
-                    c.ledger.date = today;
-                    c.ledger.total = 0;
-                    c.ledger.exact.fill(0);
-   c.ledger.normalKills = c.ledger.eliteKills = c.ledger.bossKills = 0;
-   c.ledger.captures.clear();
-   c.normalCaptures.clear();
-   c.eggCaptures.clear();
-   SaveEggCaptures(c);
-   c.ledger.seen.clear();
-   for (const auto& entry : specials) c.ledger.seen.insert(entry.guid);
-   c.baselineCount = c.ledger.seen.size();
-   c.normalSeen.clear();
-   for (const auto& entry : normals) c.normalSeen.insert(entry.guid);
-   c.normalBaseline = true;
-   c.killedUnits.clear();
-                    save = true;
-                }
+        bool saveNormal = false;
+        bool saveEgg = false;
+        bool resetKilled = false;
+        if (!ledger.baseline) {
+            ledger.seen.clear();
+            normalSeen.clear();
+            normalBaseline = false;
+            resetKilled = true;
+            for (const auto& entry : specials) ledger.seen.insert(entry.guid);
+            ledger.baseline = true;
+            ledger.date = today;
+            ledger.total = 0;
+            ledger.exact.fill(0);
+            ledger.normalKills = ledger.eliteKills = ledger.bossKills = 0;
+            ledger.captures.clear();
+            normalCaptures.clear();
+            eggCaptures.clear();
+            save = saveNormal = saveEgg = true;
+        } else {
+            if (ledger.date != today) {
+                ledger.date = today;
+                ledger.total = 0;
+                ledger.exact.fill(0);
+                ledger.normalKills = ledger.eliteKills = ledger.bossKills = 0;
+                ledger.captures.clear();
+                normalCaptures.clear();
+                eggCaptures.clear();
+                ledger.seen.clear();
+                for (const auto& entry : specials) ledger.seen.insert(entry.guid);
+                normalSeen.clear();
+                for (const auto& entry : normals) normalSeen.insert(entry.guid);
+                normalBaseline = true;
+                resetKilled = true;
+                save = saveNormal = saveEgg = true;
+            }
             for (const auto& entry : specials) {
-                    if (!c.ledger.seen.insert(entry.guid).second) continue;
-                    ++c.ledger.total;
-                    if (entry.special >= 1u && entry.special <= 5u) ++c.ledger.exact[entry.special - 1u];
-                    CaptureEntry capture = entry;
-                    capture.caughtAt = LocalTimeNow();
-                    capture.name = OneLine(capture.name);
-                    capture.desc = OneLine(PetDescription(r, capture.configId));
-                    c.ledger.captures.push_back(std::move(capture));
+                if (!ledger.seen.insert(entry.guid).second) continue;
+                ++ledger.total;
+                if (entry.special >= 1u && entry.special <= 5u) ++ledger.exact[entry.special - 1u];
+                CaptureEntry capture = entry;
+                capture.caughtAt = LocalTimeNow();
+                capture.name = OneLine(capture.name);
+                capture.desc = OneLine(PetDescription(r, capture.configId));
+                ledger.captures.push_back(std::move(capture));
                 save = true;
             }
-            for (auto& capture : c.ledger.captures) {
+            for (auto& capture : ledger.captures) {
                 for (const auto& entry : specials) {
                     if (entry.guid != capture.guid) continue;
                     const auto savedAt = capture.caughtAt;
                     const auto savedDesc = capture.desc;
                     capture = entry;
+                    capture.name = OneLine(capture.name);
+                    capture.desc = OneLine(capture.desc);
                     capture.caughtAt = savedAt;
                     if (capture.desc.empty()) capture.desc = savedDesc;
                     break;
                 }
             }
-  if (!c.normalBaseline) {
-   for (const auto& entry : normals) c.normalSeen.insert(entry.guid);
-   c.normalBaseline = true;
-  } else {
-   for (std::size_t i = 0; i < normals.size(); ++i) {
-    const auto& entry = normals[i];
-    if (!c.normalSeen.insert(entry.guid).second) continue;
-    CaptureEntry capture = entry;
-    if (i < normalObjects.size()) {
-     ReadSixStats(r, normalObjects[i], capture);
-     ReadPetExtras(r, normalObjects[i], capture);
-    }
-    capture.caughtAt = LocalTimeNow();
-    capture.name = OneLine(capture.name);
-    capture.desc = OneLine(PetDescription(r, capture.configId));
-    if (capture.catchLevel == 0) {
-     c.eggCaptures.push_back(std::move(capture));
-     SaveEggCaptures(c);
-     continue;
-    }
-    c.normalCaptures.push_back(std::move(capture));
-    SaveNormalCaptures(c);
-   }
-   for (auto& capture : c.eggCaptures) {
-    for (std::size_t i = 0; i < normals.size(); ++i) {
-     if (normals[i].guid != capture.guid || i >= normalObjects.size()) continue;
-     if (!capture.hasSix) ReadSixStats(r, normalObjects[i], capture);
-     ReadPetExtras(r, normalObjects[i], capture);
-     break;
-    }
-   }
-   std::vector<std::uint64_t> rejectedEggs;
-   for (auto& capture : c.normalCaptures) {
-    for (std::size_t i = 0; i < normals.size(); ++i) {
-     if (normals[i].guid != capture.guid || i >= normalObjects.size()) continue;
-     if (!capture.hasSix) ReadSixStats(r, normalObjects[i], capture);
-     ReadPetExtras(r, normalObjects[i], capture);
-     if (capture.catchLevel == 0) rejectedEggs.push_back(capture.guid);
-     break;
-    }
-   }
-   if (!rejectedEggs.empty()) {
-    c.normalCaptures.erase(std::remove_if(c.normalCaptures.begin(), c.normalCaptures.end(),
-        [&](const CaptureEntry& entry) {
-         return std::find(rejectedEggs.begin(), rejectedEggs.end(), entry.guid) != rejectedEggs.end();
-        }), c.normalCaptures.end());
-    SaveNormalCaptures(c);
-   }
-  }
+            if (!normalBaseline) {
+                for (const auto& entry : normals) normalSeen.insert(entry.guid);
+                normalBaseline = true;
+            } else {
+                for (std::size_t i = 0; i < normals.size(); ++i) {
+                    const auto& entry = normals[i];
+                    if (!normalSeen.insert(entry.guid).second) continue;
+                    CaptureEntry capture = entry;
+                    if (i < normalObjects.size()) {
+                        ReadSixStats(r, normalObjects[i], capture);
+                        ReadPetExtras(r, normalObjects[i], capture);
+                    }
+                    capture.caughtAt = LocalTimeNow();
+                    capture.name = OneLine(capture.name);
+                    capture.desc = OneLine(PetDescription(r, capture.configId));
+                    if (capture.catchLevel == 0) {
+                        eggCaptures.push_back(std::move(capture));
+                        saveEgg = true;
+                    } else {
+                        normalCaptures.push_back(std::move(capture));
+                        saveNormal = true;
+                    }
+                }
+                for (auto& capture : eggCaptures) {
+                    for (std::size_t i = 0; i < normals.size(); ++i) {
+                        if (normals[i].guid != capture.guid || i >= normalObjects.size()) continue;
+                        if (!capture.hasSix) ReadSixStats(r, normalObjects[i], capture);
+                        ReadPetExtras(r, normalObjects[i], capture);
+                        break;
+                    }
+                }
+                std::vector<std::uint64_t> rejectedEggs;
+                for (auto& capture : normalCaptures) {
+                    for (std::size_t i = 0; i < normals.size(); ++i) {
+                        if (normals[i].guid != capture.guid || i >= normalObjects.size()) continue;
+                        if (!capture.hasSix) ReadSixStats(r, normalObjects[i], capture);
+                        ReadPetExtras(r, normalObjects[i], capture);
+                        if (capture.catchLevel == 0) rejectedEggs.push_back(capture.guid);
+                        break;
+                    }
+                }
+                if (!rejectedEggs.empty()) {
+                    normalCaptures.erase(std::remove_if(normalCaptures.begin(), normalCaptures.end(),
+                        [&](const CaptureEntry& entry) {
+                            return std::find(rejectedEggs.begin(), rejectedEggs.end(), entry.guid) != rejectedEggs.end();
+                        }), normalCaptures.end());
+                    saveNormal = true;
+                }
+            }
         }
-            c.waiting = false;
-            if (save) SaveLedger(c);
+
+        bool committed = false;
+        {
+            std::scoped_lock lock(c.mutex);
+            if (c.revision == revision) {
+                c.ledger = std::move(ledger);
+                c.normalCaptures = std::move(normalCaptures);
+                c.eggCaptures = std::move(eggCaptures);
+                c.normalSeen = std::move(normalSeen);
+                c.normalBaseline = normalBaseline;
+                if (resetKilled) c.killedUnits.clear();
+                c.baselineCount = c.ledger.seen.size();
+                c.waiting = false;
+                c.revision = revision + 1u;
+                committed = true;
+            }
         }
+        if (!committed) return;
+        // SaveLedger etc. lock one at a time and snapshot under the state mutex,
+        // then do their disk I/O outside both mutexes.
+        if (saveEgg) SaveEggCaptures(c);
+        if (saveNormal) SaveNormalCaptures(c);
+        if (save) SaveLedger(c);
     } catch (...) {}
 }
 
@@ -1056,22 +1159,25 @@ CabbirdStatusV1 CABBIRD_CALL RecordKillRuntime(void* raw, const CabbirdIl2CppApi
         if (uuid == 0u) {
             try { uuid = r.Read<std::uint64_t>(data, "UUID", "System.UInt64"); } catch (...) {}
         }
-        const auto tick = GetTickCount64();
-        std::scoped_lock lock(c.mutex);
-        if (!c.ledger.baseline) return Ok();
         const auto today = LocalDate();
-        if (c.ledger.date != today) {
-            // Let the next scan rebuild the day baseline from the live captures.
-            c.ledger.baseline = false;
-            c.normalBaseline = false;
-            c.normalSeen.clear();
-            return Ok();
+        {
+            std::scoped_lock lock(c.mutex);
+            if (!c.ledger.baseline) return Ok();
+            if (c.ledger.date != today) {
+                // Let the next scan rebuild the day baseline from the live captures.
+                c.ledger.baseline = false;
+                c.normalBaseline = false;
+                c.normalSeen.clear();
+                ++c.revision;
+                return Ok();
+            }
+            if (uuid != 0u && !c.killedUnits.insert(uuid).second) return Ok();
+            if (boss) ++c.ledger.bossKills;
+            else if (elite) ++c.ledger.eliteKills;
+            else if (normal) ++c.ledger.normalKills;
+            else return Ok();
+            ++c.revision;
         }
-        if (uuid != 0u && !c.killedUnits.insert(uuid).second) return Ok();
-        if (boss) ++c.ledger.bossKills;
-        else if (elite) ++c.ledger.eliteKills;
-        else if (normal) ++c.ledger.normalKills;
-        else return Ok();
         SaveLedger(c);
     } catch (...) {}
     return Ok();
@@ -1079,38 +1185,42 @@ CabbirdStatusV1 CABBIRD_CALL RecordKillRuntime(void* raw, const CabbirdIl2CppApi
 
 using DeathOriginal = void(CABBIRD_CALL*)(void*, void*, const CabbirdMethodInfoV1*);
 
+std::atomic<std::uintptr_t> g_deathPassthrough{};
+std::atomic<std::uintptr_t> g_dyingPassthrough{};
+std::atomic<const CabbirdUnityMethodHookServiceV1*> g_hookService{};
+std::atomic<CabbirdGenerationHandleV1> g_deathHookHandle{};
+std::atomic<CabbirdGenerationHandleV1> g_dyingHookHandle{};
+
 void CABBIRD_CALL DeathDetour(void* self, void* entityHandle,
                               const CabbirdMethodInfoV1* method) noexcept {
-    auto* c = Context::active.load(std::memory_order_acquire);
-    auto original = c ? reinterpret_cast<DeathOriginal>(c->deathPassthrough) : nullptr;
-    if (!c || !original) {
-        if (original) original(self, entityHandle, method);
-        return;
-    }
-    const MethodHookLease lease(c->hooks, c->deathHookInfo.handle);
+    auto original = reinterpret_cast<DeathOriginal>(g_deathPassthrough.load(std::memory_order_acquire));
+    auto* hooks = g_hookService.load(std::memory_order_acquire);
+    const auto handle = g_deathHookHandle.load(std::memory_order_acquire);
+    const MethodHookLease lease(hooks, handle);
     if (lease) {
-        KillPayload payload{c, reinterpret_cast<rt::Object*>(entityHandle)};
-        if (c->hooks && c->hooks->with_runtime)
-            static_cast<void>(c->hooks->with_runtime(c->hooks->user, lease.lease, RecordKillRuntime, &payload));
+        auto* c = Context::active.load(std::memory_order_acquire);
+        if (c && hooks && hooks->with_runtime) {
+            KillPayload payload{c, reinterpret_cast<rt::Object*>(entityHandle)};
+            static_cast<void>(hooks->with_runtime(hooks->user, lease.lease, RecordKillRuntime, &payload));
+        }
     }
-    original(self, entityHandle, method);
+    if (original) original(self, entityHandle, method);
 }
 
 void CABBIRD_CALL DyingDetour(void* self, void* entityHandle,
                              const CabbirdMethodInfoV1* method) noexcept {
-    auto* c = Context::active.load(std::memory_order_acquire);
-    auto original = c ? reinterpret_cast<DeathOriginal>(c->dyingPassthrough) : nullptr;
-    if (!c || !original) {
-        if (original) original(self, entityHandle, method);
-        return;
-    }
-    const MethodHookLease lease(c->hooks, c->dyingHookInfo.handle);
+    auto original = reinterpret_cast<DeathOriginal>(g_dyingPassthrough.load(std::memory_order_acquire));
+    auto* hooks = g_hookService.load(std::memory_order_acquire);
+    const auto handle = g_dyingHookHandle.load(std::memory_order_acquire);
+    const MethodHookLease lease(hooks, handle);
     if (lease) {
-        KillPayload payload{c, reinterpret_cast<rt::Object*>(entityHandle)};
-        if (c->hooks && c->hooks->with_runtime)
-            static_cast<void>(c->hooks->with_runtime(c->hooks->user, lease.lease, RecordKillRuntime, &payload));
+        auto* c = Context::active.load(std::memory_order_acquire);
+        if (c && hooks && hooks->with_runtime) {
+            KillPayload payload{c, reinterpret_cast<rt::Object*>(entityHandle)};
+            static_cast<void>(hooks->with_runtime(hooks->user, lease.lease, RecordKillRuntime, &payload));
+        }
     }
-    original(self, entityHandle, method);
+    if (original) original(self, entityHandle, method);
 }
 
 void EnsureDeathHook(Context& c) noexcept {
@@ -1119,7 +1229,6 @@ void EnsureDeathHook(Context& c) noexcept {
     c.nextDeathHookTry = now + 2000;
     if (!c.hooks || !c.hooks->create || !c.hooks->begin_callback || !c.hooks->end_callback ||
         !c.hooks->with_runtime) return;
-    Context::active.store(&c, std::memory_order_release);
     const auto install = [&](const char* methodName, const char* label,
                              CabbirdUnityMethodHookInfoV1& info, std::uintptr_t& passthrough, void* detour) {
         if (info.handle.id != 0u) return;
@@ -1144,15 +1253,24 @@ void EnsureDeathHook(Context& c) noexcept {
             else { info = {sizeof(info)}; passthrough = 0; }
         } catch (...) {}
     };
-    install("OnEntityDead", "local.special-kibo-daily.kill", c.deathHookInfo, c.deathPassthrough,
+    install("OnEntityDead", "cabbird.special-kibo-daily.kill", c.deathHookInfo, c.deathPassthrough,
             reinterpret_cast<void*>(&DeathDetour));
-    install("OnEntityDying", "local.special-kibo-daily.kill-dying", c.dyingHookInfo, c.dyingPassthrough,
+    install("OnEntityDying", "cabbird.special-kibo-daily.kill-dying", c.dyingHookInfo, c.dyingPassthrough,
             reinterpret_cast<void*>(&DyingDetour));
-    if (c.deathHookInfo.handle.id == 0u && c.dyingHookInfo.handle.id == 0u)
+    if (c.deathHookInfo.handle.id == 0u && c.dyingHookInfo.handle.id == 0u) {
         Context::active.store(nullptr, std::memory_order_release);
+        return;
+    }
+    g_hookService.store(c.hooks, std::memory_order_release);
+    g_deathPassthrough.store(c.deathPassthrough, std::memory_order_release);
+    g_dyingPassthrough.store(c.dyingPassthrough, std::memory_order_release);
+    g_deathHookHandle.store(c.deathHookInfo.handle, std::memory_order_release);
+    g_dyingHookHandle.store(c.dyingHookInfo.handle, std::memory_order_release);
+    Context::active.store(&c, std::memory_order_release);
 }
 
 void ReleaseDeathHook(Context& c) noexcept {
+    Context::active.store(nullptr, std::memory_order_release);
     try {
         if (c.hooks && c.hooks->release) {
             if (c.deathHookInfo.handle.id != 0u)
@@ -1161,7 +1279,11 @@ void ReleaseDeathHook(Context& c) noexcept {
                 static_cast<void>(c.hooks->release(c.hooks->user, c.dyingHookInfo.handle));
         }
     } catch (...) {}
-    Context::active.store(nullptr, std::memory_order_release);
+    g_deathHookHandle.store({}, std::memory_order_release);
+    g_dyingHookHandle.store({}, std::memory_order_release);
+    g_deathPassthrough.store(0, std::memory_order_release);
+    g_dyingPassthrough.store(0, std::memory_order_release);
+    g_hookService.store(nullptr, std::memory_order_release);
     c.deathHookInfo = {sizeof(c.deathHookInfo)};
     c.deathPassthrough = 0;
     c.dyingHookInfo = {sizeof(c.dyingHookInfo)};
@@ -1205,10 +1327,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         while (!directory.empty() && directory.back() == '\0') directory.pop_back();
         const auto pluginDir = std::filesystem::path(std::u8string_view(
             reinterpret_cast<const char8_t*>(directory.data()), directory.size()));
-        // Keep state outside plugins/local.special-kibo-daily: that folder is watched as
+        // Keep state outside plugins/cabbird.special-kibo-daily: that folder is watched as
         // the plugin package, and writing inside it would make Cabbird reload us in a loop.
         c->statePath = pluginDir.parent_path().parent_path() / "config" / "plugins" /
-            "local.special-kibo-daily" / "special-kibo-daily-state.txt";
+            "cabbird.special-kibo-daily" / "special-kibo-daily-state.txt";
         std::error_code mkdirError;
         std::filesystem::create_directories(c->statePath.parent_path(), mkdirError);
  if (!LoadLedger(*c)) c->ledger.date = LocalDate();
@@ -1224,7 +1346,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         auto& c = *static_cast<Context*>(raw);
         const auto title = c.text.Text("window.title", "Kibo Daily");
         CabbirdWindowSpecV1 spec{sizeof(spec)};
-        spec.id = StringView("local.special-kibo-daily");
+        spec.id = StringView("cabbird.special-kibo-daily");
         spec.title = StringView(title);
         spec.initial_width = 390.0f;
         spec.initial_height = 240.0f;
@@ -1243,10 +1365,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         auto& c = *static_cast<Context*>(raw);
         c.running.store(false, std::memory_order_release);
         ReleaseDeathHook(c);
-        {
-            std::scoped_lock lock(c.mutex);
-            SaveLedger(c);
-        }
+        SaveLedger(c);
         CabbirdStatusV1 result = Ok();
         if (c.window.id != 0u) {
             const auto released = c.windows->release_window(c.windows->user, c.window);
@@ -1299,7 +1418,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
  std::vector<CaptureEntry> eggCaptures;
  std::uint64_t selectedNormal{};
  std::uint64_t selectedEgg{};
- std::int32_t playerLevel{};
  std::int32_t selectedLabor{};
         {
             std::scoped_lock lock(c.mutex);
@@ -1312,7 +1430,6 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
   selectedNormal = c.selectedNormal;
   eggCaptures = c.eggCaptures;
   selectedEgg = c.selectedEgg;
-  playerLevel = c.playerLevel;
   selectedLabor = c.selectedLabor;
         }
         {
@@ -1605,7 +1722,6 @@ if (entry.guid == selectedNormal) label2 = "▶ " + label2;
    ui->text(ui->user, StringView(c.text.Text("normal.no_six", "This Kibo has no six-stat data yet.")));
   }
   {
-   char extra[256]{};
    if (chosen2->baseSpeed > 0.0f && chosen2->speed) {
     char value[64]{};
     std::snprintf(value, sizeof(value), "%.0f",
@@ -1752,7 +1868,6 @@ if (entry.guid == selectedEgg) label3 = "▶ " + label3;
     else ui->text(ui->user, StringView(factors3));
    }
    {
-    char extra3[256]{};
    if (chosen3->baseSpeed > 0.0f && chosen3->speed) {
     char value[64]{};
     std::snprintf(value, sizeof(value), "%.0f",
@@ -1867,7 +1982,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR)
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-        StringView("local.special-kibo-daily"), StringView("Kibo Daily"),
+        StringView("cabbird.special-kibo-daily"), StringView("Kibo Daily"),
         StringView("custom"), StringView("1.0.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
