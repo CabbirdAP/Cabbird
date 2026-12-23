@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 2,
+  "id": "local.special-kibo-daily",
+  "name": "Kibo Daily",
+  "description": "Records newly obtained special and ordinary Kibos each day, resets at 04:00 local time, and keeps a separate hatch log.",
+  "author": "custom",
+  "license": "AGPL-3.0-only",
+  "version": "1.0.0",
+  "entry": "plugin.dll",
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "ap"
+  ],
+  "builds": [
+    "ap-*"
+  ],
+  "loadPhase": "game-ready",
+  "services": [
+    {
+      "id": "cabbird.core",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
+    },
+    {
+      "id": "cabbird.unity.method-hook",
+      "minVersion": 1
+    }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "unity-il2cpp",
+    "interop-hook"
+  ]
+}

@@ -288,6 +288,11 @@ cabbird_add_plugin(SpecialKiboMarkers
     PACKAGE_NAME SpecialKiboMarkers)
 target_link_libraries(SpecialKiboMarkers PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(SpecialKiboDaily
+    SOURCES plugins/SpecialKiboDaily/plugin.cpp
+    MANIFEST plugins/SpecialKiboDaily/manifest.json
+    PACKAGE_NAME SpecialKiboDaily)
+
 cabbird_add_plugin(Radar
     SOURCES plugins/Radar/plugin.cpp
     MANIFEST plugins/Radar/manifest.json
