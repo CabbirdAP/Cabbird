@@ -60,6 +60,7 @@ struct CaptureEntry {
     std::uint32_t special{};
     std::int32_t lv{};
     std::uint32_t exp{}, rank{}, favorLv{}, favorVal{}, grade{};
+    std::string gradeLetter;
     std::string caughtAt, name, desc;
     struct SixStat { float base{}, extra{}; };
     std::array<SixStat, 6> six{};
@@ -445,6 +446,34 @@ bool ReadSixStats(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcept
     return CalculateSixStats(r, pet, entry);
 }
 
+std::string ReadPetGradeLetter(rt::Runtime& r, std::uint64_t guid) noexcept {
+    try {
+        auto* getPm = r.TryMethod("Lens.Gameplay.Modules.Azur.AzurWorld", "get_playerMgr",
+            "Azur.Gameplay.PlayerModule.PlayerManager", {}, true);
+        auto* pm = getPm ? r.Invoke(getPm) : nullptr;
+        auto* getMp = pm ? r.TryMethod(r.ClassOf(pm), "get_myPlayerData", "Azur.Gameplay.PlayerModule.MyPlayerData") : nullptr;
+        auto* mp = getMp ? r.Invoke(getMp, pm) : nullptr;
+        auto* getPd = mp ? r.TryMethod(r.ClassOf(mp), "get_petData", "Lens.Gameplay.UI.PetStore") : nullptr;
+        auto* store = getPd ? r.Invoke(getPd, mp) : nullptr;
+        if (!store) return {};
+        auto* method = r.Api().v1.il2cpp_class_get_method_from_name(r.ClassOf(store), "GetPetGradeNew", 1);
+        if (!method) return {};
+        std::uint64_t id = guid;
+        auto* result = r.Invoke(method, store, {&id});
+        if (!result) return {};
+        const int rank = r.Read<std::int32_t>(result, "Item2", "System.Int32");
+        static constexpr std::array<const char*, 9> letters{"F", "E", "D", "C", "B", "A", "S", "SS", "SSS"};
+        if (rank < 1 || rank > 9) return {};
+        return letters[rank - 1];
+    } catch (...) { return {}; }
+}
+
+std::string GradeWithLetter(const CaptureEntry& entry) {
+    std::string out = std::to_string(entry.grade);
+    if (!entry.gradeLetter.empty()) out += " " + entry.gradeLetter;
+    return out;
+}
+
 void ReadPetExtras(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcept {
     try {
         entry.races.clear();
@@ -455,6 +484,7 @@ void ReadPetExtras(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcep
         entry.factorInnate.clear();
         entry.talentNames.clear();
         entry.talentDescriptions.clear();
+        entry.gradeLetter.clear();
         entry.gradeLevels.fill(0);
         std::vector<int> innateFactorIds;
         try {
@@ -666,6 +696,7 @@ void ReadPetExtras(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcep
                 entry.talentDescriptions.push_back(textValue(read("get_talentDescription")));
             }
         } catch (...) {}
+        entry.gradeLetter = ReadPetGradeLetter(r, entry.guid);
     } catch (...) {}
 }
 
@@ -1364,7 +1395,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 ui->text(ui->user, StringView(c.text.Format("capture.base",
                     "Level {0} / EXP {1} / Rank {2}", baseArgs)));
                 const std::string favorLv = std::to_string(chosen->favorLv),
-                    favorVal = std::to_string(chosen->favorVal), grade = std::to_string(chosen->grade);
+                    favorVal = std::to_string(chosen->favorVal), grade = GradeWithLetter(*chosen);
 const std::string_view favorArgs[]{favorLv, favorVal, grade};
 ui->text(ui->user, StringView(c.text.Format("capture.favor",
 "Favor Lv.{0} ({1}) / Grade {2}", favorArgs)));
@@ -1540,7 +1571,7 @@ ui->separator(ui->user);
   ui->text(ui->user, StringView(c.text.Format("capture.base",
       "Level {0} / EXP {1} / Rank {2}", baseArgs2)));
   const std::string favorLv2 = std::to_string(chosen2->favorLv),
-      favorVal2 = std::to_string(chosen2->favorVal), grade2 = std::to_string(chosen2->grade);
+      favorVal2 = std::to_string(chosen2->favorVal), grade2 = GradeWithLetter(*chosen2);
   const std::string_view favorArgs2[]{favorLv2, favorVal2, grade2};
   ui->text(ui->user, StringView(c.text.Format("capture.favor",
       "Favor Lv.{0} ({1}) / Grade {2}", favorArgs2)));
@@ -1676,7 +1707,7 @@ if (!chosen2->laborGrades.empty()) {
    const std::string baseLevel3 = std::to_string(chosen3->lv), baseExp3 = std::to_string(chosen3->exp), baseRank3 = std::to_string(chosen3->rank);
    const std::string_view baseArgs3[]{baseLevel3, baseExp3, baseRank3};
    ui->text(ui->user, StringView(c.text.Format("capture.base", "Level {0} / EXP {1} / Rank {2}", baseArgs3)));
-   const std::string favorLv3 = std::to_string(chosen3->favorLv), favorVal3 = std::to_string(chosen3->favorVal), score3 = std::to_string(chosen3->grade);
+   const std::string favorLv3 = std::to_string(chosen3->favorLv), favorVal3 = std::to_string(chosen3->favorVal), score3 = GradeWithLetter(*chosen3);
    const std::string_view favorArgs3[]{favorLv3, favorVal3, score3};
    ui->text(ui->user, StringView(c.text.Format("capture.favor", "Favor Lv.{0} ({1}) / Grade {2}", favorArgs3)));
    if (chosen3->hasSix) {
