@@ -1,3 +1,5 @@
+#include "calendar_data.hpp"
+
 #include <cabbird/plugin_support/native_runtime.hpp>
 
 #include <cabbird/sdk/cpp.hpp>
@@ -13,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -93,6 +96,52 @@ std::string LocalDate() {
     char date[32]{};
     std::snprintf(date, sizeof(date), "%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
     return date;
+}
+
+std::string CalendarDayText(const cabbird::sdk::Localizer& text, const SYSTEMTIME& now) {
+    std::string out;
+    const auto add = [&](const char* key, const char* fallback) {
+        if (!out.empty()) out += " · ";
+        out += text.Text(key, fallback);
+    };
+    struct FixedHoliday { unsigned month, day; const char* key; const char* fallback; };
+    static constexpr FixedHoliday kFixed[] = {
+        {1, 1, "calendar.fixed.new_year", "New Year's Day"},
+        {2, 14, "calendar.fixed.valentine", "Valentine's Day"},
+        {3, 8, "calendar.fixed.womens_day", "Women's Day"},
+        {3, 12, "calendar.fixed.arbor_day", "Arbor Day"},
+        {4, 1, "calendar.fixed.april_fools", "April Fools' Day"},
+        {5, 1, "calendar.fixed.labour_day", "Labour Day"},
+        {5, 4, "calendar.fixed.youth_day", "Youth Day"},
+        {6, 1, "calendar.fixed.childrens_day", "Children's Day"},
+        {7, 1, "calendar.fixed.party_day", "CPC Founding Day"},
+        {8, 1, "calendar.fixed.army_day", "Army Day"},
+        {9, 10, "calendar.fixed.teachers_day", "Teachers' Day"},
+        {10, 1, "calendar.fixed.national_day", "National Day"},
+        {10, 31, "calendar.fixed.halloween", "Halloween"},
+        {12, 24, "calendar.fixed.christmas_eve", "Christmas Eve"},
+        {12, 25, "calendar.fixed.christmas", "Christmas Day"},
+    };
+    for (const auto& holiday : kFixed)
+        if (holiday.month == now.wMonth && holiday.day == now.wDay) add(holiday.key, holiday.fallback);
+    if (now.wYear >= 1900 && now.wYear <= 2099) {
+        const auto& festivals = skd_calendar::kLunarFestivalMD[now.wYear - 1900];
+        for (std::size_t i = 0; i < 9; ++i) {
+            const unsigned value = festivals[i];
+            if ((value >> 8) == now.wMonth && (value & 0xffu) == now.wDay)
+                add(skd_calendar::kLunarFestivalKeys[i], skd_calendar::kLunarFestivalFallback[i]);
+        }
+    }
+    if (now.wYear >= 1900 && now.wYear <= 2100) {
+        const auto& days = skd_calendar::kSolarTermDays[now.wYear - 1900];
+        for (std::size_t i = 0; i < 24; ++i) {
+            if ((i / 2 + 1) == now.wMonth && days[i] == now.wDay) {
+                add(skd_calendar::kSolarTermKeys[i], skd_calendar::kSolarTermFallback[i]);
+                break;
+            }
+        }
+    }
+    return out;
 }
 
 // The ledger only counts newly seen PetData guids whose special enum is non-zero.
@@ -1456,8 +1505,14 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         {
             SYSTEMTIME now{};
             GetLocalTime(&now);
-            char clock[32]{}, resetIn[32]{};
-            std::snprintf(clock, sizeof(clock), "%02u:%02u:%02u", now.wHour, now.wMinute, now.wSecond);
+            char clock[96]{}, resetIn[32]{};
+            std::snprintf(clock, sizeof(clock), "%04u-%02u-%02u %02u:%02u:%02u",
+                now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+            const std::string celebration = CalendarDayText(c.text, now);
+            if (!celebration.empty()) {
+                const auto used = strlen(clock);
+                std::snprintf(clock + used, sizeof(clock) - used, " · %s", celebration.c_str());
+            }
             const auto seconds = now.wHour * 3600 + now.wMinute * 60 + now.wSecond;
             const auto untilReset = (4 * 3600 - seconds > 0 ? 4 * 3600 - seconds : 4 * 3600 - seconds + 24 * 3600);
             std::snprintf(resetIn, sizeof(resetIn), "%02d:%02d:%02d",
