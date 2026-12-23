@@ -2028,6 +2028,21 @@ if (!chosen3->laborGrades.empty()) {
             const std::string_view breakdownArgs[]{flash, star, color, flashStar, flashColor};
             ui->text(ui->user, StringView(c.text.Format("status.breakdown",
                 "Flash {0} / Star {1} / Color {2} / Flash+Star {3} / Flash+Color {4}", breakdownArgs)));
+            std::uint64_t eggSource = 0, wildSource = 0;
+            std::uint64_t unknownSource = snapshot.total > snapshot.captures.size()
+                ? snapshot.total - snapshot.captures.size() : 0;
+            for (const auto& entry : snapshot.captures) {
+                if (!entry.catchSourceKnown) ++unknownSource;
+                else if (entry.catchLevel == 0) ++eggSource;
+                else ++wildSource;
+            }
+            if (snapshot.total != 0u) {
+                const std::string eggText = std::to_string(eggSource),
+                    wildText = std::to_string(wildSource), unknownText = std::to_string(unknownSource);
+                const std::string_view sourceArgs[]{eggText, wildText, unknownText};
+                ui->text(ui->user, StringView(c.text.Format("status.sources",
+                    "Hatched {0} / Captured {1} / Source unknown {2}", sourceArgs)));
+            }
             if (snapshot.total == 0u)
                 ui->text(ui->user, StringView(c.text.Text("status.none", "No new special Kibos today yet.")));
             const std::string normalKills = std::to_string(snapshot.normalKills),

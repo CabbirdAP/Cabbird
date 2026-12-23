@@ -137,6 +137,7 @@
     "calendar.fixed.national_day": "國慶節",
     "calendar.fixed.halloween": "萬聖節",
     "calendar.fixed.christmas_eve": "平安夜",
-    "calendar.fixed.christmas": "聖誕節"
+    "calendar.fixed.christmas": "聖誕節",
+    "status.sources": "孵蛋獲得 {0} · 捕捉獲得 {1} · 來源未知 {2}"
   }
 }
