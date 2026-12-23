@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -26,6 +27,9 @@ constexpr auto kAccessoryManager = "Azur.Gameplay.PlayerModule.AccessoryManager"
 constexpr auto kSoulManager = "Lens.Gameplay.Modules.BigWorld.SoulEssenceManager";
 constexpr auto kCallback = "Azur.Gameplay.Core.Net.OnNetMsgCallback";
 constexpr auto kLangString = "Lens.Gameplay.Modules.BigWorld.Config.LangString";
+constexpr auto kHomeStore = "Lens.Gameplay.UI.Home.HomeStore";
+constexpr auto kProductModule = "Lens.Gameplay.UI.Home.HomeStoreModule_Product";
+constexpr auto kQuickProductList = "System.Collections.Generic.List<Lens.Gameplay.UI.Home.QuickProductConfigData>";
 
 // Server codes the runner reacts to; the rest are only reported.
 constexpr std::int32_t kTooFrequent = 10208;
@@ -40,6 +44,13 @@ constexpr std::int32_t kSendFailed = -6;
 constexpr std::int32_t kReconcileMismatch = -7;   // essence drop or level did not match the table
 constexpr std::int32_t kFatalEssence = -8;        // a non-whitelisted essence was consumed; latched
 constexpr std::int32_t kLevelUnconfirmed = -9;    // answered but the level never rose by one
+// Craft (make-green) outcomes.
+constexpr std::int32_t kCraftNoDeduct = -10;   // the order was sent but no material was deducted in time
+constexpr std::int32_t kCraftMismatch = -11;   // the material deduction did not match the recipe
+constexpr std::int32_t kCraftNoFinish = -12;   // the crafted item did not arrive in time (still crafting)
+constexpr std::int32_t kCraftQueueBusy = -13;  // the quick-production queue is not idle
+constexpr std::int32_t kProductUnavailable = -14; // the home production module could not be reached
+constexpr std::int32_t kCraftAllSkipped = -15;    // every planned recipe was locked or unaffordable (nothing made)
 
 // Upper bound on reflective item reads done in one Game frame by a runner's pick loop, so a long
 // run of skipped guids cannot stall a single callback; the loop continues on the next frame.
@@ -108,15 +119,80 @@ inline bool ReadBalances(Runtime& r, const equiphelper::Costs& costs, equiphelpe
         out.particleCap[static_cast<std::size_t>(i)] = CurrencyMax(r, mine, equiphelper::kParticleFirst + i);
     }
     out.uni = Currency(r, mine, equiphelper::kUniCurrency);
-    std::set<int> materials;
-    for (const auto& [id, info] : costs.All()) {
-        if (info.rarity > 1) continue;
-        for (const auto& row : info.cost)
-            for (const auto& ci : row)
-                if (ci[0] == 3 && !equiphelper::IsEssence(ci[1])) materials.insert(ci[1]);
-    }
-    for (const int id : materials) out.material[id] = ItemCount(r, bag, id);
+    // The enhance rows cover only the per-level materials of rarity<=1 accessories; the craft recipes'
+    // materials (313001/353000/313013) live solely in the craft section, so this also reads those.
+    // Without them Balances::Material() would return 0 and block every craft plan on "material".
+    for (const int id : equiphelper::BalanceMaterialIds(costs)) out.material[id] = ItemCount(r, bag, id);
     return true;
+}
+
+// best-effort battle check, the same BattleManager.IsInBattle(EntityHandle) the combat and world
+// plugins use (via the controlling entity). Returns true only when the controlling entity is
+// positively in battle; a missing class, no controlling entity or any invoke error degrades to false
+// so the caller still falls back to the home-store/quick-queue gate rather than mis-skipping.
+inline bool InBattle(Runtime& r) {
+    constexpr auto kEntityHandle = "Lens.Gameplay.Modules.BigWorld.EntityHandle";
+    try {
+        const auto* getEntity = r.TryMethod("Lens.Gameplay.Modules.BigWorld.EntityManager",
+            "get_ControllingEntity", kEntityHandle, {}, true);
+        if (!getEntity) return false;
+        auto* handle = r.Invoke(getEntity, nullptr, {});
+        if (!handle || r.TypeName(handle) != kEntityHandle) return false;
+        const auto* isInBattle = r.TryMethod("Lens.Gameplay.Modules.BigWorld.BattleManager",
+            "IsInBattle", "System.Boolean", {kEntityHandle}, true);
+        if (!isInBattle) return false;
+        return r.Value<bool>(r.Invoke(isInBattle, nullptr, {r.Payload(handle)}));
+    } catch (...) { return false; }
+}
+
+// ---------------------------------------------------------------- Home quick-production (craft)
+//
+// The green recipes are made through the home store's production module, the same path the home UI
+// uses: HomeStore.GetStore() -> get_ProductModule(). ReqSimpleProductStart places one order; the
+// quick-production queue must be idle first (OnIsHadIdleQueueWithFastProduct) and the recipe
+// unlocked (QuickProductConfigData.IsLock). The order carries no reward callback: the runner
+// confirms it by the exact material deduction and by the finished item arriving in the bag.
+// TryMethod so a missing HomeStore class during loading returns nullptr instead of throwing out
+// of the caller (the watch would otherwise log an exception rather than a clean "world-not-ready").
+inline Object* ProductModule(Runtime& r) {
+    const auto* getStore = r.TryMethod(kHomeStore, "GetStore", kHomeStore, {}, true);
+    if (!getStore) return nullptr;
+    auto* store = r.Invoke(getStore);
+    return store ? inventory::Call(r, store, "get_ProductModule", kProductModule) : nullptr;
+}
+// True when the quick-production queue has a free slot to take a new order.
+inline bool QuickQueueIdle(Runtime& r, Object* module) {
+    return module != nullptr &&
+        r.Value<bool>(inventory::Call(r, module, "OnIsHadIdleQueueWithFastProduct", "System.Boolean"));
+}
+// Reads the recipe's locked state from the quick-production config list. `found` is set false when
+// the product is not listed; the caller then treats it as unavailable (never crafts it).
+inline bool RecipeUnlocked(Runtime& r, Object* module, int productId, bool& found) {
+    found = false;
+    if (!module) return false;
+    auto* list = inventory::Call(r, module, "GetQuickProductDataList", kQuickProductList);
+    if (!list) return false;
+    for (auto* data : r.Items(list, 4096)) {
+        if (!data || r.Read<std::int32_t>(data, "ProductId", "System.Int32") != productId) continue;
+        found = true;
+        return !r.Read<bool>(data, "IsLock", "System.Boolean");
+    }
+    return false;
+}
+// The current count of owned accessories, used only as context in logs. No reliable accessory cap
+// was found in the dump, so bag-space is backstopped by the per-run craft cap in the window.
+inline int AccessoryCount(Runtime& r, Object* manager) {
+    return manager ? static_cast<int>(Guids(r, manager, Kind::Accessory).size()) : 0;
+}
+// Sends one quick-production order. selectMaterial and the reward callback are both null: the
+// recipe's materials are fixed and the plugin does not rely on the order callback (§5 of the api
+// note). The server deducts the materials at once and later pushes the finished item into the bag.
+inline void SendCraft(Runtime& r, Object* module, int productId) {
+    auto pid = static_cast<std::uint32_t>(productId);
+    std::uint32_t count = 1;
+    inventory::Call(r, module, "ReqSimpleProductStart", "System.Void",
+        {"System.UInt32", "System.UInt32", "System.UInt32[]", "System.Action"},
+        {&pid, &count, nullptr, nullptr});
 }
 
 struct ConfigInfo {
@@ -211,7 +287,7 @@ inline Object* UIntArray(Runtime& r, const std::vector<std::int32_t>& values) {
     return array;
 }
 
-enum class Action : int { Lock = 0, Unlock = 1, Smelt = 2, Upgrade = 3, SmeltPiggy = 4 };
+enum class Action : int { Lock = 0, Unlock = 1, Smelt = 2, Upgrade = 3, SmeltPiggy = 4, Craft = 5 };
 // The piggy smelt uses the same request and settle path as an ordinary smelt; only its candidate
 // test (in the window) differs.
 inline bool SmeltLike(Action action) { return action == Action::Smelt || action == Action::SmeltPiggy; }
@@ -495,6 +571,9 @@ public:
 
     bool Active() const noexcept { return active_; }
     bool Finished() const noexcept { return finished_; }
+    // Consumes the finished flag so a run is settled exactly once however it ended (normal finish,
+    // a Picking-phase cancel or a Tick exception), mirroring CraftRunner::TakeFinished().
+    bool TakeFinished() noexcept { const bool f = finished_; finished_ = false; return f; }
     int Total() const noexcept { return total_; }
     int Done() const noexcept { return done_; }
     int Skipped() const noexcept { return skipped_; }
@@ -695,6 +774,205 @@ private:
     std::int32_t fatalGuid_{};
     int fatalConfig_{}, fatalEssence_{};
     long long fatalAmount_{};
+};
+
+// Timings for the craft runner, all adjustable settings (never written here).
+struct CraftPace {
+    double order{5.0};    // seconds to see the materials deducted after an order is sent
+    double finish{60.0};  // seconds to see the finished item arrive in the bag
+    double delay{1.0};    // seconds between two pieces
+};
+
+// Makes the planned green pieces one at a time through ReqSimpleProductStart. Per piece: it rechecks
+// the recipe is unlocked and the quick-production queue is idle and the materials/essence still
+// hold, snapshots the recipe materials and the accessory guids, sends the order (no reward
+// callback), confirms the order by an exact material deduction within `order` seconds, then waits
+// for a new level-0 accessory of the expected id to arrive within `finish` seconds. A timeout stops
+// the run without resending; a deduction that does not match the recipe stops it as a mismatch. The
+// runner holds no GC handles (the order callback is null), so cleanup never has to release any.
+class CraftRunner final {
+public:
+    void Begin(Runtime& r, std::uint32_t owner, std::vector<equiphelper::CraftStep> steps,
+               const equiphelper::Costs* costs, const equiphelper::EnhanceSettings& enh,
+               const equiphelper::CraftSettings& craft) {
+        static_cast<void>(r);
+        Clear();
+        owner_ = owner; steps_ = std::move(steps); costs_ = costs; enh_ = enh; craft_ = craft;
+        total_ = static_cast<int>(steps_.size());
+        state_ = State::Picking; active_ = true; finished_ = false;
+    }
+    void Tick(Runtime& r, std::uint64_t now, const CraftPace& pace) {
+        if (!active_) return;
+        const auto finishTimeout = static_cast<std::uint64_t>(pace.finish * 1000.0);
+        try {
+            Step(r, now, pace);
+            failingSince_ = 0;
+        } catch (...) {
+            if (active_) {
+                if (failingSince_ == 0) failingSince_ = now;
+                else if (now - failingSince_ >= finishTimeout) Finish(kProductUnavailable);
+            }
+            throw;
+        }
+    }
+    // A cancel ends the run between pieces. A sent order may still finish server-side later (the item
+    // arrives on its own); the runner does not resend and does not cancel the order (forbidden).
+    void Cancel(Runtime&) noexcept { if (active_) Finish(kCancelled); }
+    void Reset(Runtime&) noexcept { Clear(); }
+    void Clear() noexcept {
+        steps_.clear(); costs_ = nullptr; cursor_ = 0;
+        done_ = 0; skipped_ = 0; total_ = 0; code_ = 0; owner_ = 0;
+        resume_ = 0; deadline_ = 0; nextPoll_ = 0; failingSince_ = 0;
+        matBefore_.clear(); guidsBefore_.clear(); locked_.clear(); unlocked_.clear(); cur_ = nullptr; curAccessory_ = 0;
+        state_ = State::Picking; active_ = false; finished_ = false;
+    }
+    bool ReleaseHandles(const CabbirdIl2CppServiceV2*) noexcept { Clear(); return true; }
+    bool HasHandles() const noexcept { return false; }
+
+    bool Active() const noexcept { return active_; }
+    bool Finished() const noexcept { return finished_; }
+    // consumes the finished flag so the outer Tick can run the craft wrap-up exactly once, even
+    // when a throw out of Tick (rethrown after Finish) skipped the in-loop settlement.
+    bool TakeFinished() noexcept { const bool f = finished_; finished_ = false; return f; }
+    int Total() const noexcept { return total_; }
+    int Done() const noexcept { return done_; }
+    int Skipped() const noexcept { return skipped_; }
+    std::int32_t Code() const noexcept { return code_; }
+    int CurrentProduct() const noexcept { return cur_ ? cur_->productId : 0; }
+    int CurrentAccessory() const noexcept { return curAccessory_; }
+
+private:
+    enum class State { Picking, Confirming, Finishing, Pausing };
+    static constexpr std::uint64_t kPollMs = 500;   // throttle the bag reads while waiting (no per-frame heavy work)
+
+    bool AffordOne(Runtime& r, Object* bag, const equiphelper::CraftRecipe& recipe, const equiphelper::CraftStep& step) {
+        for (const auto& ci : recipe.material)
+            if (ItemCount(r, bag, ci[1]) - ci[2] < equiphelper::MaterialReserveFor(craft_, ci[1])) return false;
+        const auto unit = equiphelper::CraftUnitCost(*costs_, step.accessory, step.particle, equiphelper::InternalTarget(enh_.target));
+        for (int i = 0; i < equiphelper::kEssenceCount; ++i) {
+            if (unit.essence[static_cast<std::size_t>(i)] <= 0) continue;
+            const long long have = ItemCount(r, bag, equiphelper::kEssenceFirst + i);
+            if (have - unit.essence[static_cast<std::size_t>(i)] < equiphelper::EssenceReserveFor(enh_, equiphelper::kEssenceFirst + i)) return false;
+        }
+        return true;
+    }
+
+    void Step(Runtime& r, std::uint64_t now, const CraftPace& pace) {
+        if (inventory::Owner(r) != owner_) { Finish(kAccountChanged); return; }
+        // the product module is only needed to place a new order (Picking). While an order is in
+        // flight (Confirming/Finishing) a scene change may briefly take the bag or manager away; the
+        // runner waits for them instead of failing, and the phase deadline still bounds the wait.
+        auto* bag = Bag(r);
+        auto* manager = Manager(r, Kind::Accessory);
+
+        if (state_ == State::Confirming) {
+            if (now < nextPoll_ && now < deadline_) return;
+            if (!bag) { if (now >= deadline_) Finish(kCraftNoDeduct); return; }   // M4
+            nextPoll_ = now + kPollMs;
+            bool allMatch = true, anyDrop = false;
+            for (const auto& ci : cur_->material) {
+                const long long drop = matBefore_[ci[1]] - ItemCount(r, bag, ci[1]);
+                if (drop != 0) anyDrop = true;
+                if (drop != ci[2]) allMatch = false;
+            }
+            if (allMatch) { state_ = State::Finishing; deadline_ = now + static_cast<std::uint64_t>(pace.finish * 1000.0); nextPoll_ = now; return; }
+            if (now >= deadline_) Finish(anyDrop ? kCraftMismatch : kCraftNoDeduct);
+            return;
+        }
+        if (state_ == State::Finishing) {
+            if (now < nextPoll_ && now < deadline_) return;
+            if (!bag || !manager) { if (now >= deadline_) Finish(kCraftNoFinish); return; }   // M4
+            nextPoll_ = now + kPollMs;
+            for (const auto guid : Guids(r, manager, Kind::Accessory)) {
+                if (guidsBefore_.contains(guid)) continue;
+                auto* object = Find(r, manager, Kind::Accessory, guid);
+                if (!object) continue;
+                // any newly-appeared level-0 accessory of the expected id counts as this order's
+                // product. A delayed earlier order (e.g. one that timed out as kCraftNoFinish) that
+                // lands now would be taken as this piece; it is still a fresh blank green the enhance
+                // pass will consume, so the only effect is an off-by-one in which order "finished".
+                if (r.Read<std::int32_t>(object, "accessoryId", "System.Int32") == curAccessory_ &&
+                    r.Read<std::int32_t>(object, "level", "System.Int32") == 0) {
+                    ++done_; ++cursor_;
+                    state_ = State::Pausing;
+                    resume_ = now + static_cast<std::uint64_t>(pace.delay * 1000.0);
+                    return;
+                }
+            }
+            if (now >= deadline_) Finish(kCraftNoFinish);
+            return;
+        }
+        // Pausing / Picking.
+        if (now < resume_) return;
+        // nothing (more) to craft -- e.g. a chain-enhance-only run with no craft steps. Finish
+        // before touching the home production module, which such a "only enhance existing blanks" run
+        // does not need. PickDoneCode() keeps a zero-step run a plain success (code 0).
+        if (cursor_ >= steps_.size()) { Finish(PickDoneCode()); return; }
+        auto* module = ProductModule(r);
+        if (!module || !bag || !manager) { Finish(kProductUnavailable); return; }
+        std::size_t scanned = 0;
+        while (cursor_ < steps_.size()) {
+            if (++scanned > kPickBudget) return;   // cap per-frame reflective reads; resume next frame
+            const auto& step = steps_[cursor_];
+            const auto* recipe = costs_ ? costs_->FindCraft(step.productId) : nullptr;
+            if (!recipe) { ++cursor_; ++skipped_; continue; }
+            // a product already judged locked this run is skipped without re-reading the ~4096-row list.
+            if (locked_.contains(step.productId)) { ++cursor_; ++skipped_; continue; }
+            // Precheck 1a: the quick-production queue must be idle to take a new order.
+            if (!QuickQueueIdle(r, module)) { Finish(kCraftQueueBusy); return; }
+            // Precheck 1b: the recipe must be unlocked and listed (unreadable/absent -> treat as locked).
+            // a product already judged unlocked this run skips the ~4096-row re-read.
+            if (!unlocked_.contains(step.productId)) {
+                bool found = false;
+                if (!RecipeUnlocked(r, module, step.productId, found) || !found) { locked_.insert(step.productId); ++cursor_; ++skipped_; continue; }
+                unlocked_.insert(step.productId);
+            }
+            // Precheck 1c: materials and the essence to enhance this piece still satisfy the plan.
+            if (!AffordOne(r, bag, *recipe, step)) { ++cursor_; ++skipped_; continue; }
+            matBefore_.clear();
+            for (const auto& ci : recipe->material) matBefore_[ci[1]] = ItemCount(r, bag, ci[1]);
+            guidsBefore_.clear();
+            for (const auto guid : Guids(r, manager, Kind::Accessory)) guidsBefore_.insert(guid);
+            cur_ = recipe; curAccessory_ = step.accessory;
+            // commit to Confirming (cur_, matBefore_, guidsBefore_, state_, deadline_, nextPoll_ are
+            // all set) before the order goes out. If ReqSimpleProductStart throws after the request has
+            // reached the server, the state is already Confirming, so the next frames judge the order by
+            // its exact material deduction and the deadline stops it; the order is never resent.
+            state_ = State::Confirming;
+            deadline_ = now + static_cast<std::uint64_t>(pace.order * 1000.0);
+            nextPoll_ = now;
+            SendCraft(r, module, step.productId);
+            return;
+        }
+        Finish(PickDoneCode());
+    }
+    // a run whose every candidate step was skipped (none made, none in flight) ended because the
+    // recipes were all locked or unaffordable, not because it succeeded -- report a distinct code so
+    // the UI shows the reason. A zero-step run (nothing to craft) is a plain success (code 0): the
+    // chained enhance is the real work there, and M2 must not read it as "all skipped".
+    std::int32_t PickDoneCode() const noexcept {
+        return (total_ > 0 && done_ == 0 && skipped_ == total_) ? kCraftAllSkipped : 0;
+    }
+    void Finish(std::int32_t code) noexcept {
+        code_ = code; active_ = false; finished_ = true; state_ = State::Picking;
+    }
+
+    std::vector<equiphelper::CraftStep> steps_;
+    const equiphelper::Costs* costs_{};
+    equiphelper::EnhanceSettings enh_;
+    equiphelper::CraftSettings craft_;
+    std::uint32_t owner_{};
+    std::size_t cursor_{};
+    int done_{}, skipped_{}, total_{}, curAccessory_{};
+    std::int32_t code_{};
+    const equiphelper::CraftRecipe* cur_{};
+    std::map<int, long long> matBefore_;
+    std::set<std::int32_t> guidsBefore_;
+    std::set<int> locked_;   // product ids judged locked this run, skipped without re-reading the list
+    std::set<int> unlocked_; // product ids judged unlocked this run, so the ~4096-row list is read once
+    std::uint64_t resume_{}, deadline_{}, nextPoll_{}, failingSince_{};
+    State state_{State::Picking};
+    bool active_{}, finished_{};
 };
 
 } // namespace equiphelper::game

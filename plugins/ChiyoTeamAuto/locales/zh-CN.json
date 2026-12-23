@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "enabled": "启用自动合轴",
+    "bossonly": "仅 Boss 战触发",
+    "verbose": "记录详细日志",
+    "window.title": "多队伍智能合轴",
+    "plugin.description": "自动识别队伍与定弦，根据战斗场景自适应执行破韧、爆发与循环轮转",
+    "range": "触发距离（米）",
+    "reset": "立即重置 / 停止本轮",
+    "off": "未武装",
+    "idle": "待机等待接敌",
+    "step": "第 {0} 步",
+    "burst": "已交棒爆发",
+    "done": "已暂停或本轮结束，空闲自动恢复或待脱战",
+    "details": "当前角色 / 当前目标 / 编队槽位",
+    "error.lua": "Lua 加载失败，请查看日志",
+    "active": "自动合轴中",
+    "coop": "联机安全锁"
+  }
+}

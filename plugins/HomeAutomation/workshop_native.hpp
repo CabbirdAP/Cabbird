@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -55,6 +56,16 @@ struct EggKind {
     int id{}, free{};  // free: eggs not queued, not hatching and not locked
     std::string name;
 };
+struct HatchingEgg {
+    std::uint32_t guid{};
+    int kind{};
+    int card{};
+    std::vector<int> affixes;
+    std::string name;
+    std::vector<std::string> possible;
+    std::string description;
+    std::string poolProbability;
+};
 struct Stake {
     std::uint32_t guid{};
     int queued{}, max{}, ready{};
@@ -70,19 +81,24 @@ struct CookRecipe {
     std::vector<CookGroup> groups;  // materials whose quality decides the dish
 };
 struct Good {
-    int id{}, out{}, price{};  // price: today's change in percent
+    int id{}, out{}, price{}, type{};  // price: today's change in percent; type: TDCommonItem type
     bool locked{};
     std::string name;
     std::vector<Material> materials;
+    int building{};  // buildId of the facility that offers this recipe
+    std::vector<int> picks;  // chosen optional material per materialSelect group (TDProductsMaterialGroup row ids)
+    std::vector<int> optionItems;  // candidate item ids of the optional material group, for UI switching
 };
 struct Site {
     std::uint32_t guid{};
     int queued{}, max{}, left{}, done{};
+    int building{};  // buildId of the facility this queue belongs to
 };
 // One cooking or goods order. key: the job it belongs to; items/per: materials and amount per unit.
 struct Order {
     int key{}, recipe{}, product{};
     std::vector<int> items, per;
+    std::vector<int> picks;  // ReqNormalProductStart: chosen optional material ids
 };
 enum class Outcome { Sent, Wait, Full, Idle, NoSite };
 struct OrderResult {
@@ -101,6 +117,26 @@ inline std::vector<int> Numbers(const std::string& text, char separator) {
     }
     return result;
 }
+// Element particles (700..708) are currency balances on MyPlayerData, not bag items.
+inline int GoodsHave(Runtime& r, Object* bag, int item) {
+    if (item >= 700 && item <= 708) {
+        auto* player = r.Invoke(r.Method(mill::World, "get_playerMgr", "Azur.Gameplay.PlayerModule.PlayerManager", {}, true));
+        auto* mine = player ? Call(r, player, "get_myPlayerData", "Azur.Gameplay.PlayerModule.MyPlayerData") : nullptr;
+        if (!mine) return 0;
+        auto cid = static_cast<std::int32_t>(item);
+        const auto value = r.Value<std::int64_t>(Call(r, mine, "GetCurrencyNum", "System.Int64", {"System.Int32"}, {&cid}));
+        return static_cast<int>(std::min<std::int64_t>(value, INT32_MAX));
+    }
+    return Have(r, bag, item);
+}
+inline std::string GoodsItemName(Runtime& r, int item) {
+    if (item >= 700 && item <= 708) {
+        static const char* const names[] = {"地元素微粒", "水元素微粒", "火元素微粒", "风元素微粒", "冰元素微粒", "雷元素微粒", "木元素微粒", "光元素微粒", "暗元素微粒"};  // i18n-data: element-particle names from game data
+        return names[item - 700];
+    }
+    return ItemName(r, item);
+}
+
 // TDProducts.material and rewardId are "type#item#count" entries joined by '|'.
 inline std::vector<std::pair<int, int>> Entries(Runtime& r, int product, const char* getter) {
     std::vector<std::pair<int, int>> result;
@@ -176,13 +212,225 @@ public:
         return result;
     }
 
-    std::vector<EggKind> Kinds(Runtime& r) {
+    std::vector<EggKind> Kinds(Runtime& r, const std::vector<int>& affixes = {}) {
         std::map<int, int> free;
         for (const auto& egg : Eggs(r))
-            if (egg.free) ++free[egg.kind];
+            if (egg.free && (affixes.empty() || std::any_of(egg.affixes.begin(), egg.affixes.end(),
+                [&](int affix) { return std::find(affixes.begin(), affixes.end(), affix) != affixes.end(); })))
+                ++free[egg.kind];
         std::vector<EggKind> result;
         for (const auto& [kind, count] : free) result.push_back({kind, count, EggName(r, kind)});
         return result;
+    }
+    std::vector<int> AffixIds(Runtime& r) {
+        std::set<int> ids;
+        // The complete affix table (1..12 in the current build): 资质, 异色,
+        // 闪光 and 星彩, both probability-up and guaranteed variants. Show all
+        // of them even when no currently free egg carries that affix.
+        for (int id = 1; id <= 200; ++id)
+            try { if (Row(r, "TDEggAffix", id)) ids.insert(id); } catch (...) {}
+        return {ids.begin(), ids.end()};
+    }
+    std::string AffixName(Runtime& r, int affix) {
+        try {
+            auto* row = Row(r, "TDEggAffix", affix);
+            if (!row) return {};
+            const auto plain = [](std::string value) {
+                for (std::size_t start = value.find('<'); start != std::string::npos;
+                     start = value.find('<', start)) {
+                    const auto end = value.find('>', start);
+                    if (end == std::string::npos) break;
+                    value.erase(start, end - start + 1);
+                }
+                return value;
+            };
+            const auto read = [&](const char* getter) -> std::string {
+                try {
+                    if (auto* m = r.TryMethod("Azur.Gameplay.Table.TDEggAffix", getter, "System.String", {}, false)) {
+                        const auto value = Text(r, r.Invoke(m, row));
+                        if (!value.empty()) return plain(value);
+                    }
+                } catch (...) {}
+                try {
+                    if (auto* m = r.TryMethod("Azur.Gameplay.Table.TDEggAffix", getter,
+                            "Lens.Gameplay.Modules.BigWorld.Config.LangString", {}, false)) {
+                        auto* localized = r.Invoke(m, row);
+                        if (localized) {
+                            const auto value = Text(r, r.Invoke(
+                                r.Method("Lens.Gameplay.Modules.BigWorld.Config.LangString", "get_value",
+                                    "System.String", {}, false), localized));
+                            if (!value.empty()) return plain(value);
+                        }
+                    }
+                } catch (...) {}
+                return {};
+            };
+            const auto name = read("get_name");
+            const auto affixName = read("get_affixname");
+            const auto text = read("get_affixtxt");
+            // Match the game's own egg tooltip: the coloured category badge
+            // (资质/闪光/星彩) followed by the description. get_name is an
+            // internal short name like "高个体值概率+" and is not shown there.
+            std::string label;
+            if (!affixName.empty() && !text.empty()) label = affixName + "：" + text;
+            else if (!affixName.empty()) label = affixName;
+            else if (!text.empty()) label = text;
+            if (!name.empty()) label = label.empty() ? name : label + "（" + name + "）";
+            return label;
+        } catch (...) {}
+        return {};
+    }
+    std::vector<HatchingEgg> Hatching(Runtime& r) {
+        std::vector<HatchingEgg> result;
+        const auto eggs = Eggs(r);
+        for (const auto& stake : Find(r)) {
+            for (auto* entry : QueueItems(r, stake.data)) {
+                try {
+                    // Incubator entries carry the egg GUID in specialGuid; the
+                    // egg itself is not necessarily returned by GetAllEgg once
+                    // it has been queued.
+                    const auto guid = r.Read<std::uint32_t>(entry, "specialGuid", "System.UInt32");
+                    if (!guid) continue;
+                    const auto egg = std::find_if(eggs.begin(), eggs.end(), [&](const auto& candidate) {
+                        return candidate.guid == guid;
+                    });
+                    if (egg != eggs.end()) {
+                        auto hatching = HatchingEgg{egg->guid, egg->kind, egg->card, egg->affixes,
+                                                     EggName(r, egg->kind), {}, {}, {}};
+                        hatching.description = EggDescription(r, egg->kind);
+                        hatching.possible = PossiblePets(r, egg->kind);
+                        hatching.poolProbability = EggPoolProbability(r, egg->kind);
+                        result.push_back(std::move(hatching));
+                    }
+                    else
+                        result.push_back({guid, 0, 0, {}, {}, {}, {}, {}});
+                } catch (...) {}
+            }
+        }
+        return result;
+    }
+    static std::vector<std::string> PossiblePets(Runtime& r, int eggKind) {
+        std::vector<std::string> result;
+        auto* egg = Row(r, "TDPetEgg", eggKind);
+        if (!egg) return result;
+        // The egg's own hatch pools live in TDEggPoolitem (same id as TDPetEgg).
+        // probList is the rarity rule (egg_prob_list), not a species pool.
+        std::vector<std::pair<int, int>> entries;
+        try {
+            auto* item = Row(r, "TDEggPoolitem", eggKind);
+            if (!item) return result;
+            for (const char* getter : {"get_kipopool1", "get_kipopool2", "get_kipopool3", "get_kipopool4"}) {
+                const auto poolId = Int(r, item, getter);
+                if (poolId <= 0) continue;
+                auto* pool = Row(r, "TDEggPooltype", poolId);
+                if (!pool) continue;
+                auto* rows = Call(r, pool, "get_poolTypeProb",
+                    "System.Collections.Generic.List<System.Collections.Generic.List<System.Int32>>");
+                for (auto* inner : r.Items(rows, 512)) {
+                    try {
+                        const auto pair = r.Ints(inner, 2u);
+                        if (pair.size() >= 2) entries.emplace_back(pair[0], pair[1]);
+                    } catch (...) {}
+                }
+            }
+        } catch (...) {}
+        std::int64_t total{};
+        for (const auto& [petId, weight] : entries) total += weight;
+        for (const auto& [petId, weight] : entries) {
+            try {
+                auto* pet = Row(r, "TDPet", petId);
+                std::string name;
+                if (pet) {
+                    auto* localized = Call(r, pet, "get_name",
+                        "Lens.Gameplay.Modules.BigWorld.Config.LangString");
+                    if (localized) name = Text(r, Call(r, localized, "get_value", "System.String"));
+                }
+                if (name.empty()) name = std::to_string(petId);
+                std::string label = name;
+                if (total > 0) {
+                    const auto percent = 100.0 * static_cast<double>(weight) / static_cast<double>(total);
+                    char suffix[32]{};
+                    std::snprintf(suffix, sizeof(suffix), " %.2f%%", percent);
+                    label += suffix;
+                }
+                result.push_back(std::move(label));
+            } catch (...) {}
+        }
+        return result;
+    }
+
+    static std::string EggDescription(Runtime& r, int eggKind) {
+        auto* row = Row(r, "TDPetEgg", eggKind);
+        if (!row) return {};
+        try {
+            auto* localized = Call(r, row, "get_desc",
+                "Lens.Gameplay.Modules.BigWorld.Config.LangString");
+            if (!localized) return {};
+            auto value = Text(r, Call(r, localized, "get_value", "System.String"));
+            for (std::size_t start = value.find('<'); start != std::string::npos;
+                 start = value.find('<', start)) {
+                const auto end = value.find('>', start);
+                if (end == std::string::npos) break;
+                value.erase(start, end - start + 1);
+            }
+            return value;
+        } catch (...) { return {}; }
+    }
+    static std::string EggPoolProbability(Runtime& r, int eggKind) {
+        try {
+            auto* egg = Row(r, "TDPetEgg", eggKind);
+            if (!egg) return {};
+            const auto poolId = Int(r, egg, "get_probList");
+            auto* pool = poolId > 0 ? Row(r, "TDEggProbList", poolId) : nullptr;
+            if (!pool) return {};
+            std::int64_t total{};
+            for (const char* getter : {"get_probability_SSR", "get_probability_SR",
+                                       "get_probability_R5", "get_probability_R4", "get_probability_R3",
+                                       "get_probability_R2", "get_probability_R1"}) {
+                try {
+                    auto* m = r.TryMethod("Azur.Gameplay.Table.TDEggProbList", getter, "System.Int32", {}, false);
+                    if (m) total += r.Value<std::int32_t>(r.Invoke(m, pool));
+                } catch (...) {}
+            }
+            if (total <= 0) return {};
+            char text[32]{};
+            std::snprintf(text, sizeof(text), "%.2f%%", 100.0 * static_cast<double>(total) / 10000.0);
+            return text;
+        } catch (...) { return {}; }
+    }
+    std::vector<HatchingEgg> GuaranteedFlashEggs(Runtime& r) {
+        std::vector<HatchingEgg> result;
+        for (const auto& egg : Eggs(r))
+            if (egg.free && (std::find(egg.affixes.begin(), egg.affixes.end(), 5) != egg.affixes.end() ||
+                             std::find(egg.affixes.begin(), egg.affixes.end(), 6) != egg.affixes.end()))
+                result.push_back({egg.guid, egg.kind, egg.card, egg.affixes, EggName(r, egg.kind), {}, {}, {}});
+        return result;
+    }
+    // Give only eggs carrying a flash affix (TDEggAffix 5 闪光概率+ or 6 必定闪光)
+    // the prismatic star card (item 1000091). ReqSetEggCatchCard changes a single
+    // egg's chosen hatch card; the game applies the server-confirmed change.
+    void SetPrismaticForSelected(Runtime& r, const std::vector<std::uint32_t>& selected, double confirmWait) {
+        if (selected.empty()) { cardRequests_.clear(); return; }
+        auto* bag = Bag(r);
+        if (!bag || Have(r, bag, 1000091) <= 0) return;
+        auto* manager = r.Invoke(r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_petMgr",
+            "Azur.Gameplay.PlayerModule.PetManager", {}, true));
+        if (!manager) return;
+        const auto now = Clock::now();
+        for (const auto& egg : Eggs(r)) {
+            if (!egg.free || egg.card == 1000091 ||
+                std::find(selected.begin(), selected.end(), egg.guid) == selected.end() ||
+                (std::find(egg.affixes.begin(), egg.affixes.end(), 5) == egg.affixes.end() &&
+                 std::find(egg.affixes.begin(), egg.affixes.end(), 6) == egg.affixes.end())) continue;
+            if (const auto it = cardRequests_.find(egg.guid);
+                it != cardRequests_.end() && Seconds(it->second) < confirmWait) continue;
+            auto guid = egg.guid;
+            auto card = std::uint32_t{1000091};
+            r.Invoke(r.Method("Azur.Gameplay.PlayerModule.PetManager", "ReqSetEggCatchCard", "System.Void",
+                {"System.UInt32", "System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}), manager,
+                {&guid, &card, nullptr});
+            cardRequests_[egg.guid] = now;
+        }
     }
 
     struct TickResult {
@@ -193,7 +441,8 @@ public:
         home_schedule::Wake wake;
     };
     // kinds: egg kinds to hatch, in priority order.
-    TickResult Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait) {
+    TickResult Tick(Runtime& r, const std::vector<int>& kinds, bool collect, double confirmWait,
+                    const std::vector<int>& affixes = {}) {
         auto* module = Products(r, Store(r));
         const auto now = ServerNow(r);
         const auto stakes = Find(r);
@@ -260,7 +509,9 @@ public:
         };
         const auto wanted = [&](const Egg& egg) {
             return egg.free && !refused_.contains(egg.guid) && !cancelled_.contains(egg.guid) &&
-                std::find(kinds.begin(), kinds.end(), egg.kind) != kinds.end();
+                std::find(kinds.begin(), kinds.end(), egg.kind) != kinds.end() &&
+                (affixes.empty() || std::any_of(egg.affixes.begin(), egg.affixes.end(),
+                    [&](int affix) { return std::find(affixes.begin(), affixes.end(), affix) != affixes.end(); }));
         };
         for (const auto& egg : eggs) {
             if (!wanted(egg) || stocked(egg.card)) continue;
@@ -322,6 +573,7 @@ private:
         bool free{};
         std::uint32_t stake{};  // the hatch stake holding it, 0 for none
         int card{};             // the catch card item it hatches with: its own, else the default, 0 for none
+        std::vector<int> affixes;  // PetEggData.affixList
     };
     struct Pending {
         std::uint32_t egg{}, stake{};
@@ -410,6 +662,13 @@ private:
                               r.Read<std::int32_t>(egg, "hatchState", "@enum32") == normal &&
                                   !r.Read<bool>(egg, "lockState", "System.Boolean") && stake == 0,
                               stake, static_cast<int>(card ? card : fallback)});
+            try {
+                auto* affixList = r.Read<Object*>(egg, "affixList",
+                    "System.Collections.Generic.List<System.UInt32>");
+                // Ints() expects System.Int32 elements; affixList is List<UInt32>.
+                for (auto* value : r.Items(affixList, 64))
+                    result.back().affixes.push_back(static_cast<int>(r.Value<std::uint32_t>(value)));
+            } catch (...) {}
         }
         if (cardError && !cards)
             for (auto& egg : result) egg.card = 0;
@@ -426,7 +685,8 @@ private:
     std::set<std::uint32_t> refused_;
     std::set<std::uint32_t> observedQueued_, cancelled_;
     bool baselinePending_{};
-    std::map<std::uint64_t, Clock::time_point> collecting_;
+        std::map<std::uint64_t, Clock::time_point> collecting_;
+        std::map<std::uint32_t, Clock::time_point> cardRequests_;
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -444,7 +704,7 @@ public:
         const auto now = ServerNow(r);
         for (const auto& building : buildings) {
             const auto queue = mill::Progress(r, building.data, now);
-            result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done});
+            result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done, building.id});
         }
         return result;
     }
@@ -498,7 +758,7 @@ public:
             if (wanted <= 0 || refused_.contains(order.key) || order.items.empty()) continue;
             int units = wanted;
             for (std::size_t i{}; i < order.items.size(); ++i)
-                units = std::min(units, order.per[i] > 0 ? Have(r, bag, order.items[i]) / order.per[i] : 0);
+                units = std::min(units, order.per[i] > 0 ? GoodsHave(r, bag, order.items[i]) / order.per[i] : 0);
             std::int32_t product = order.product;
             const auto limit = r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
             units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
@@ -506,7 +766,7 @@ public:
             for (std::size_t i{}; i < buildings.size(); ++i) {
                 const auto& building = buildings[i];
                 if (queued[i] >= MaxQueue(r, module, building.id) || !allowed(building.id, order.recipe)) continue;
-                const auto before = Have(r, bag, order.items.front());
+                const auto before = GoodsHave(r, bag, order.items.front());
                 Send(r, module, cook, building.guid, order, units);
                 pending_ = Pending{order.key, units, order.items.front(), before, building.guid, queued[i], Clock::now()};
                 result.outcome = Outcome::Sent;
@@ -561,7 +821,7 @@ private:
         } else {
             r.Invoke(r.Method(mill::ProductModule, "ReqNormalProductStart", "System.Void",
                 {"System.UInt32", "System.UInt32", "System.UInt32", "System.UInt32[]", "System.Action<System.Int32>"}),
-                module, {&guid, &recipe, &count, UIntArray(r, {}), nullptr});
+                module, {&guid, &recipe, &count, UIntArray(r, order.picks), nullptr});
         }
     }
     // A building is collected once its whole queue is done, never halfway. A request is not repeated for the
@@ -592,8 +852,10 @@ private:
 inline std::vector<Building> CookBuildings(Runtime& r, const Layout& layout) {
     return Buildings(r, {layout.cookGroup, layout.cookShopGroup});
 }
-inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout) {
-    return Buildings(r, {layout.workbenchGroup, layout.studioGroup});
+inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout, bool includeMaterials = false) {
+    if (!includeMaterials) return Buildings(r, {layout.workbenchGroup, layout.studioGroup});
+    // 17/18/19/21: other owned production facilities (furnace, tannery, textile, etc.).
+    return Buildings(r, {layout.workbenchGroup, layout.studioGroup, 17, 18, 19, 21, 4, 7, 8});
 }
 
 // Recipes of every cooking building. sites: recipe -> building ids that list it.
@@ -668,26 +930,88 @@ inline std::vector<Material> CookMaterials(Runtime& r, const CookRecipe& recipe,
 }
 
 // Goods on the goods page of every workbench and studio. sites: recipe -> building ids that list it.
-inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites) {
+inline int MaterialOptionRow(Runtime& r, int group, int item, std::map<std::pair<int,int>, int>& cache) {
+    const auto key = std::make_pair(group, item);
+    if (const auto f = cache.find(key); f != cache.end()) return f->second;
+    int found{};
+    for (int id = 1; id <= 3000 && !found; ++id) {
+        auto* row = Row(r, "TDProductsMaterialGroup", id);
+        if (!row || Int(r, row, "get_materialGroupId") != group) continue;
+        const auto mat = Text(r, Call(r, row, "get_material", "System.String"));
+        if (mat.find("#" + std::to_string(item) + "#") != std::string::npos) found = id;
+    }
+    cache.emplace(key, found);
+    return found;
+}
+inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites, bool includeMaterials, int charcoalWood, const std::vector<std::pair<int,int>>& chosen, std::map<std::pair<int,int>, int>& materialRows) {
     std::vector<Good> result;
     sites.clear();
     auto* module = Products(r, Store(r));
     auto* bag = Bag(r);
     std::set<int> seen;
-    for (const auto& building : GoodsBuildings(r, layout)) {
-        for (auto* config : PageList(r, module, building.id, layout.goodsTab)) {
+    for (const auto& building : GoodsBuildings(r, layout, includeMaterials)) {
+        // Workbench/studio use the trade-goods tab (1008); furnace/tannery/textile list their recipes on tab 0.
+        const auto group = Int(r, Row(r, "TDHomeBuildingProduction", building.id), "get_groupId");
+        const int tab = (group == layout.workbenchGroup || group == layout.studioGroup) ? layout.goodsTab : 0;
+        for (auto* config : PageList(r, module, building.id, tab)) {
             if (!config) continue;
             const auto id = r.Read<std::int32_t>(config, "Id", "System.Int32");
             sites[id].insert(building.id);
             if (!seen.insert(id).second) continue;
             const auto reward = Entries(r, id, "get_rewardId");
-            if (reward.empty() || Int(r, Row(r, "TDCommonItem", reward.front().first), "get_type") != layout.goodsItemType) continue;
+            if (reward.empty()) continue;
+            if (!includeMaterials && Int(r, Row(r, "TDCommonItem", reward.front().first), "get_type") != layout.goodsItemType) continue;
             const auto* name = home_names::Shared().Find(home_names::Item, reward.front().first);
             Good good{id, reward.front().first, r.Read<std::int32_t>(config, "PriceChangePercent", "System.Int32"),
+                      Int(r, Row(r, "TDCommonItem", reward.front().first), "get_type"),
                       r.Read<bool>(config, "IsLock", "System.Boolean"),
                       name ? *name : Text(r, r.Read<Object*>(config, "ItemName", "System.String")), {}};
             for (const auto& [item, count] : Entries(r, id, "get_material"))
-                good.materials.push_back({item, count, ItemName(r, item), Have(r, bag, item)});
+                good.materials.push_back({item, count, GoodsItemName(r, item), GoodsHave(r, bag, item)});
+            // Some recipes use selectable material groups (get_material is empty for these).
+            // Pick the option with the largest craftable count; Refresh re-evaluates as the bag changes.
+            try {
+                auto* product = Row(r, "TDProducts", id);
+                auto* select = product ? Call(r, product, "get_materialSelect", "System.Collections.Generic.List<System.Int32>") : nullptr;
+                for (int groupId : select ? r.Ints(select, 99) : std::vector<std::int32_t>{}) {
+                    std::vector<std::pair<int, int>> options;
+                        // 木炭: always keep both woods in optionItems so the switch button remains
+                    // usable after charcoalWood has been saved as 300000/300001; the saved
+                    // value is applied to 'wanted' below.
+                    if (groupId == 18) options = {{300000, 1}, {300001, 1}};
+                    else if (groupId == 20) { for (int item = 700; item <= 708; ++item) options.emplace_back(item, 1); }
+                    else if (groupId >= 8 && groupId <= 14) {                               // 基础元素微粒
+                        for (int item = 700; item <= 706; ++item) if (item != 700 + (groupId - 8)) options.emplace_back(item, 3);
+                        options.emplace_back(707, 1); options.emplace_back(708, 1);
+                    } else if (groupId == 15) {                                             // 光元素微粒
+                        for (int item = 700; item <= 706; ++item) options.emplace_back(item, 10);
+                        options.emplace_back(708, 3);
+                    } else if (groupId == 16) {                                             // 暗元素微粒
+                        for (int item = 700; item <= 706; ++item) options.emplace_back(item, 10);
+                        options.emplace_back(707, 3);
+                    }
+                    if (options.empty()) continue;
+                    for (const auto& option : options) if (std::find(good.optionItems.begin(), good.optionItems.end(), option.first) == good.optionItems.end()) good.optionItems.push_back(option.first);
+                    int wanted = charcoalWood;
+                    if (groupId != 18) wanted = 0;
+                    for (const auto& choice : chosen) if (choice.first == id) { wanted = choice.second; break; }
+                    if (wanted > 0) {
+                        bool allowed = false;
+                        for (const auto& option : options) if (option.first == wanted) allowed = true;
+                        if (allowed) options = {{wanted, [&](){ for (const auto& option : options) if (option.first == wanted) return option.second; return 0; }()}};
+                    }
+                    std::pair<int, int> best = options.front();
+                    long long bestUnits = -1;
+                    for (const auto& option : options) {
+                        const long long units = option.second > 0 ? GoodsHave(r, bag, option.first) / option.second : 0;
+                        if (units > bestUnits) { bestUnits = units; best = option; }
+                    }
+                    good.materials.push_back({best.first, best.second, GoodsItemName(r, best.first), GoodsHave(r, bag, best.first)});
+                    const int optionRow = MaterialOptionRow(r, groupId, best.first, materialRows);
+                    good.picks.push_back(optionRow > 0 ? optionRow : best.first);
+                }
+            } catch (const std::exception&) { /* optional groups unavailable: fall back to fixed materials only */ }
+            good.building = building.id;
             result.push_back(std::move(good));
         }
     }

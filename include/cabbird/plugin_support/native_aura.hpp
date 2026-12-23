@@ -260,7 +260,9 @@ private:
         std::erase_if(recent_,[&](const auto& item){return now < item.second || now-item.second > 30;});
         // Death state can change after Hit returns (the final damage is processed by the game first).
         // Recheck recently hit monsters on later passes so a real kill is not lost to that timing.
+        // A selected pass reports kills for its target only; the caller credits them to that target.
         for (auto it=recent_.begin(); it!=recent_.end();) {
+            if (selectedTarget && (it->first.id!=selectedTarget->id || it->first.uuid!=selectedTarget->uuid)) { ++it; continue; }
             try {
                 if (now-it->second > .25 && now-it->second <= 8.0 && ConfirmedKill(r,it->first)) {
                     ++result.kills;

@@ -1,0 +1,664 @@
+{
+  "schema": 2,
+  "team": "team1_xiaoyu_meta",
+  "name": "team1_xiaoyu_meta",
+  "source": "solver/cli.py",
+  "roster": [
+    101010,
+    199008,
+    199001
+  ],
+  "loop": true,
+  "options": {
+    "stepTimeout": 6.0,
+    "switchForceAfter": 1.2,
+    "abyssOnly": false,
+    "dungeonOnly": true,
+    "bossOnly": false,
+    "autoBreakFinisher": true
+  },
+  "actions": [
+    {
+      "hero": 101010,
+      "slot": "Kibo",
+      "code": "101010_Q",
+      "wait": "cast",
+      "skillId": 50018502,
+      "timeout": 3.6,
+      "intentionalCancel": true
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "hero": 199008,
+      "code": "FR",
+      "skillId": 19900813,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "code": "FE",
+      "hero": 199008,
+      "slot": "Skill2",
+      "wait": "timeline",
+      "skillId": 19900812,
+      "repeat": 2,
+      "timeout": 4.88
+    },
+    {
+      "hero": 199001,
+      "code": "SR",
+      "skillId": 19900113,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 199001,
+      "slot": "Kibo",
+      "code": "199001_Q",
+      "wait": "cast",
+      "skillId": 50039901,
+      "timeout": 6.0,
+      "intentionalCancel": true
+    },
+    {
+      "code": "XE",
+      "hero": 101010,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "skillId": 10101012,
+      "timeout": 5.13
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "code": "XR",
+      "hero": 101010,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "skillId": 1010100113,
+      "when": {
+        "spMin": 100
+      },
+      "timeout": 6.5
+    },
+    {
+      "code": "D",
+      "hero": 199008,
+      "slot": "Kibo",
+      "wait": "cast",
+      "skillId": 50020601,
+      "timeout": 3.0,
+      "intentionalCancel": true
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "code": "XR",
+      "hero": 101010,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "skillId": 1010100113,
+      "when": {
+        "spMin": 100
+      },
+      "timeout": 6.5
+    },
+    {
+      "code": "XN",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101001,
+      "timeout": 4.4,
+      "repeat": 3
+    },
+    {
+      "code": "X4",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101004,
+      "requireExactSkillId": true,
+      "timeout": 5.3
+    },
+    {
+      "code": "X5",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101005,
+      "requireExactSkillId": true,
+      "timeout": 4.8
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "code": "XN",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101001,
+      "timeout": 4.4,
+      "repeat": 3
+    },
+    {
+      "code": "X4",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101004,
+      "requireExactSkillId": true,
+      "timeout": 5.3
+    },
+    {
+      "code": "X5",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101005,
+      "requireExactSkillId": true,
+      "timeout": 4.8
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "code": "SE",
+      "hero": 199001,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "skillId": 19900112,
+      "timeout": 3.97
+    }
+  ],
+  "opener": [
+    {
+      "hero": 199001,
+      "slot": "Kibo",
+      "code": "199001_Q",
+      "wait": "cast",
+      "skillId": 50039901,
+      "timeout": 6.0,
+      "intentionalCancel": true
+    },
+    {
+      "code": "SE",
+      "hero": 199001,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "skillId": 19900112,
+      "timeout": 3.97
+    },
+    {
+      "hero": 101010,
+      "slot": "Kibo",
+      "code": "101010_Q",
+      "wait": "cast",
+      "skillId": 50018502,
+      "timeout": 3.6,
+      "intentionalCancel": true
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "hero": 199008,
+      "code": "FR",
+      "skillId": 19900813,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "code": "FE",
+      "hero": 199008,
+      "slot": "Skill2",
+      "wait": "timeline",
+      "skillId": 19900812,
+      "repeat": 2,
+      "timeout": 4.88
+    },
+    {
+      "hero": 199001,
+      "code": "SR",
+      "skillId": 19900113,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "code": "XE",
+      "hero": 101010,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "skillId": 10101012,
+      "timeout": 5.13
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "code": "XR",
+      "hero": 101010,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "skillId": 1010100113,
+      "when": {
+        "spMin": 100
+      },
+      "timeout": 6.5
+    },
+    {
+      "code": "D",
+      "hero": 199008,
+      "slot": "Kibo",
+      "wait": "cast",
+      "skillId": 50020601,
+      "timeout": 3.0,
+      "intentionalCancel": true
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XZ",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101010,
+      "when": {
+        "noBuff": 101010129
+      },
+      "timeout": 5.97
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "code": "XR",
+      "hero": 101010,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "skillId": 1010100113,
+      "when": {
+        "spMin": 100
+      },
+      "timeout": 6.5
+    },
+    {
+      "code": "XN",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101001,
+      "timeout": 4.4,
+      "repeat": 3
+    },
+    {
+      "code": "X4",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101004,
+      "requireExactSkillId": true,
+      "timeout": 5.3
+    },
+    {
+      "code": "X5",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101005,
+      "requireExactSkillId": true,
+      "timeout": 4.8
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "code": "XN",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101001,
+      "timeout": 4.4,
+      "repeat": 3
+    },
+    {
+      "code": "X4",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101004,
+      "requireExactSkillId": true,
+      "timeout": 5.3
+    },
+    {
+      "code": "X5",
+      "hero": 101010,
+      "slot": "Attack",
+      "wait": "continuous",
+      "skillId": 10101005,
+      "requireExactSkillId": true,
+      "timeout": 4.8
+    },
+    {
+      "code": "XH",
+      "hero": 101010,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "skillId": 10101042,
+      "directSkill": true,
+      "when": {
+        "buff": 101010129
+      },
+      "fallback": {
+        "code": "XZ",
+        "hero": 101010,
+        "slot": "Skill1",
+        "wait": "lastHit",
+        "skillId": 10101010,
+        "timeout": 5.97
+      },
+      "timeout": 5.47
+    },
+    {
+      "code": "SE",
+      "hero": 199001,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "skillId": 19900112,
+      "timeout": 3.97
+    }
+  ]
+}

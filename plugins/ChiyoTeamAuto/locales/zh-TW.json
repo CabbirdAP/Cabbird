@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "enabled": "啟用自動合軸",
+    "bossonly": "僅 Boss 戰觸發",
+    "verbose": "記錄詳細日誌",
+    "window.title": "多隊伍智慧合軸",
+    "plugin.description": "自動辨識隊伍與定弦，根據戰鬥情境自動調整破韌、爆發與循環輪轉",
+    "range": "觸發距離（公尺）",
+    "reset": "立即重設 / 停止本輪",
+    "off": "未啟用",
+    "idle": "待命中，等待接敵",
+    "step": "第 {0} 步",
+    "burst": "已交棒爆發",
+    "done": "已暫停或本輪結束，空閒自動恢復或待脫戰",
+    "details": "目前角色 / 目前目標 / 編隊欄位",
+    "error.lua": "Lua 載入失敗，請查看執行日誌",
+    "active": "自動合軸中",
+    "coop": "連線安全鎖"
+  }
+}

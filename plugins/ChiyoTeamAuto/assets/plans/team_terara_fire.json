@@ -1,0 +1,210 @@
+{
+  "opener": [
+    {
+      "hero": 101003,
+      "code": "101003_E",
+      "skillId": 10100312,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 3.8
+    },
+    {
+      "hero": 101003,
+      "code": "101003_R",
+      "skillId": 10100313,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 199001,
+      "code": "199001_E",
+      "skillId": 19900112,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 3.97
+    },
+    {
+      "hero": 199001,
+      "code": "199001_R",
+      "skillId": 19900113,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 108001,
+      "code": "108001_R",
+      "skillId": 10800113,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 108001,
+      "code": "108001_H",
+      "skillId": 10800110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "timeout": 6.0
+    },
+    {
+      "hero": 108001,
+      "code": "108001_E",
+      "skillId": 10800112,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 5.93
+    },
+    {
+      "hero": 108001,
+      "code": "108001_H",
+      "skillId": 10800110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "timeout": 6.0
+    },
+    {
+      "hero": 108001,
+      "code": "108001_A5",
+      "skillId": 10800101,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 5,
+      "timeout": 3.17
+    },
+    {
+      "hero": 108001,
+      "code": "108001_H",
+      "skillId": 10800110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "timeout": 6.0
+    }
+  ],
+  "actions": [
+    {
+      "hero": 101003,
+      "code": "101003_E",
+      "skillId": 10100312,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 3.8
+    },
+    {
+      "hero": 101003,
+      "code": "101003_R",
+      "skillId": 10100313,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 199001,
+      "code": "199001_E",
+      "skillId": 19900112,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 3.97
+    },
+    {
+      "hero": 199001,
+      "code": "199001_R",
+      "skillId": 19900113,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 108001,
+      "code": "108001_R",
+      "skillId": 10800113,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 108001,
+      "code": "108001_H",
+      "skillId": 10800110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "timeout": 6.0
+    },
+    {
+      "hero": 108001,
+      "code": "108001_E",
+      "skillId": 10800112,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 5.93
+    },
+    {
+      "hero": 108001,
+      "code": "108001_H",
+      "skillId": 10800110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "timeout": 6.0
+    },
+    {
+      "hero": 108001,
+      "code": "108001_A5",
+      "skillId": 10800101,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 5,
+      "timeout": 3.17
+    },
+    {
+      "hero": 108001,
+      "code": "108001_H",
+      "skillId": 10800110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "timeout": 6.0
+    }
+  ],
+  "schema": 2,
+  "team": "team_terara_fire",
+  "name": "team_terara_fire",
+  "source": "solver/cli.py",
+  "roster": [
+    108001,
+    101003,
+    199001
+  ],
+  "loop": true,
+  "options": {
+    "stepTimeout": 6.0,
+    "switchForceAfter": 1.2,
+    "abyssOnly": false,
+    "dungeonOnly": true,
+    "bossOnly": false,
+    "autoBreakFinisher": true
+  }
+}

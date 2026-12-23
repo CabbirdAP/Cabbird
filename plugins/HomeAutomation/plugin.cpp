@@ -8,15 +8,19 @@
 #include "harvest_voice_mute.hpp"
 #include "mill_panel.hpp"
 #include "workshop_panel.hpp"
+#include "care_panel.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <mutex>
+#include <set>
 
 namespace cabbird::plugins::home {
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, water, harvest, replant, ranch, collect)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, water, harvest, replant, ranch, collect, autoSell, sellChange, sellGoods, replantSeeds)
 }
 
 namespace {
@@ -41,6 +45,7 @@ struct Context {
     cabbird::plugins::home::HarvestVoiceMute voiceMute;
     cabbird::plugins::mill::Panel mill;
     cabbird::plugins::workshop::Panel workshop;
+    kibo_care_embed::Context* care{};
     const CabbirdCoreServiceV1* core{};
     const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdWindowServiceV1* windows{};
@@ -49,10 +54,17 @@ struct Context {
     std::atomic_bool muteSetting{}, muteRewards{}, muteFailed{};  // saved, in effect (hotkey holds), hook error
     std::atomic_bool voiceSetting{}, voiceFailed{};
     std::atomic<std::uint32_t> voiceRevision{}, voiceHandled{};  // settings changed, last reconciled change
-    std::atomic_bool running{}, visible{}, collectRequested{}, farmRequested{}, inventoryRequested{};
+    std::atomic_bool running{}, visible{}, collectRequested{}, farmRequested{}, inventoryRequested{}, sellRequest{}, sellRunning{}, sellScanRequest{};
     std::mutex mutex;
     Settings settings, effective;
     Reading reading;
+    std::vector<cabbird::plugins::home::SeedOption> seedOptions;
+    std::set<std::string> seedGroupsOpen;
+    std::vector<cabbird::plugins::home::SellEntry> sellItems;
+    std::string sellNotice, lastSellNotice;
+    bool sellValid{}, sellBusy{};
+    std::chrono::steady_clock::time_point nextSellScan{}, sellNext{}, sellDeadline{}, sellCloseUntil{};
+    int sellPhase{};
     std::chrono::steady_clock::time_point next;
     bool initialized{};
     std::string lastError, muteError, voiceError;
@@ -68,6 +80,15 @@ void SetToggle(Context& c, bool Settings::* member, bool value, bool transient) 
         c.settings.*member = value;
         c.config.Queue(Json(c.settings));
     }
+}
+
+void SetReplantSeed(Context& c, int item, bool selected) {
+    std::scoped_lock lock(c.mutex);
+    auto& list = c.settings.replantSeeds;
+    const auto it = std::find(list.begin(), list.end(), item);
+    if (selected && it == list.end()) list.push_back(item);
+    else if (!selected && it != list.end()) list.erase(it);
+    c.config.Queue(Json(c.settings));
 }
 
 void SetMute(Context& c, bool value, bool transient) {
@@ -221,6 +242,180 @@ bool PrepareHarvestVoice(Context& c, cabbird::plugins::native::Runtime& runtime)
     } catch (...) { return false; }
 }
 
+std::vector<cabbird::plugins::home::SellEntry> ReadSellEntries(cabbird::plugins::native::Runtime& r, Context& c, std::string& notice) {
+    using namespace cabbird::plugins::home;
+    std::vector<SellEntry> result;
+    auto* store = Static(r, HomeStore, "GetStore", HomeStore);
+    if (!store) { notice = c.text.Text("sell.notice.data_unavailable", "Sellable goods data is not ready"); return result; }
+    auto* exchange = Call(r, store, "get_ExchangeModule", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange");
+    auto* list = Call(r, exchange, "GetAllExchangeItem", "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeExchangeBagItemData>");
+    for (auto* item : r.Items(list, 400)) {
+        SellEntry e;
+        try { e.id = r.Read<int>(item, "id", "System.Int32"); } catch (...) { continue; }
+        try { e.num = r.Read<int>(item, "num", "System.Int32"); } catch (...) {}
+        try { e.change = r.Read<int>(item, "finalPriceChangePercent", "System.Int32"); } catch (...) {}
+        Object* config = nullptr;
+        try {
+            auto* cls = r.Class("Lens.Gameplay.UI.Home.HomeExchangeBagItemData");
+            auto* field = r.Field(cls, "config", "Azur.Gameplay.Table.TDHomeExchangeItem");
+            config = r.New("Azur.Gameplay.Table.TDHomeExchangeItem", false);
+            void* payload = r.Api().v1.il2cpp_object_unbox(config);
+            r.Api().v1.il2cpp_field_get_value(item, field, payload);
+            e.itemId = r.Value<int>(r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeExchangeItem", "get_itemId", "System.Int32"), config));
+        } catch (...) { e.itemId = 0; }
+        if (config) {
+            try {
+                e.price = r.Value<int>(r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeExchangeItem", "get_price", "System.Int32"), config));
+            } catch (...) { e.price = 0; }
+        }
+        if (auto* name = home_names::Shared().Find(home_names::Item, e.itemId)) e.name = *name;
+        else if (auto* name = home_names::Shared().Find(home_names::Item, e.id)) e.name = *name;
+        if (e.name.empty()) e.name = std::string(c.text.Text("sell.item_fallback_prefix", "Goods #")) + std::to_string(e.id);
+        result.push_back(std::move(e));
+    }
+    return result;
+}
+
+void PollSell(cabbird::plugins::native::Runtime& r, Context& c) {
+    try {
+        std::string notice;
+        auto entries = ReadSellEntries(r, c, notice);
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+            if (a.change != b.change) return a.change > b.change;
+            return a.id < b.id;
+        });
+        const auto count = entries.size();
+        bool changed{};
+        {
+            std::scoped_lock lock(c.mutex);
+            changed = !c.sellValid || c.sellItems.size() != count;
+            c.sellItems = std::move(entries); c.sellNotice = std::move(notice); c.sellValid = c.sellNotice.empty();
+        }
+        if (changed && c.sellValid && c.core) {
+            const auto message = "HomeAutomation: sellable goods=" + std::to_string(count);
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+        }
+    } catch (const std::exception& e) {
+        const std::string detail = e.what(); const std::string_view detailArgs[]{detail};
+        std::string error = c.text.Format("sell.notice.list_failed", "Failed to read sellable goods: {0}", detailArgs);
+        { std::scoped_lock lock(c.mutex); c.sellValid = false; c.sellNotice = error; }
+        if (c.core) { const auto message = "HomeAutomation: " + error; c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message)); }
+    } catch (...) {
+        { std::scoped_lock lock(c.mutex); c.sellValid = false; c.sellNotice = c.text.Text("sell.notice.list_failed_short", "Failed to read sellable goods"); }
+        if (c.core) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView("HomeAutomation: cannot read sellable goods list"));
+    }
+}
+
+
+int ExchangeBoxCount(cabbird::plugins::native::Runtime& r, Object* exchange) {
+    auto* box = r.Invoke(r.Method("Lens.Gameplay.UI.Home.HomeStoreModule_Exchange", "get_ExchangeBoxData", "Lens.Gameplay.UI.Home.HomeExchangeBoxData"), exchange);
+    if (!box) return 0;
+    auto* list = r.Ref(box, "itemList", "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeExchangeBoxItemData>");
+    return static_cast<int>(r.Items(list, 300).size());
+}
+
+void DismissSellReward(cabbird::plugins::native::Runtime& r, Context& c, std::chrono::steady_clock::time_point now) {
+    if (!(now < c.sellCloseUntil)) return;
+    for (const char* name : {"pageReward", "PageCommonRewardsTip"}) {
+        try {
+            auto* page = r.String(name);
+            const bool visible = r.Value<bool>(r.Invoke(r.Method("Azur.Gameplay.UI.UIManager", "IsPageShowed", "System.Boolean", {"System.String"}, true), nullptr, {page}));
+            if (!visible) continue;
+            bool immediate = true;
+            r.Invoke(r.Method("Azur.Gameplay.UI.UIManager", "Close", "System.Void", {"System.String", "Azur.Gameplay.UI.UIOptions", "System.Action", "System.Boolean"}, true), nullptr, {page, nullptr, nullptr, &immediate});
+            if (c.core) {
+                const auto message = std::string("HomeAutomation: closed sell reward page ") + name;
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+            }
+        } catch (...) {}
+    }
+}
+
+void ProcessSell(cabbird::plugins::native::Runtime& r, Context& c, const Settings& settings) {
+    const auto now = std::chrono::steady_clock::now();
+    DismissSellReward(r, c, now);
+    if (now < c.sellNext) return;
+    if (c.sellPhase == 0) {
+        if (!c.sellRequest.exchange(false)) return;
+        if (settings.sellGoods.empty()) {
+            c.sellNext = now + std::chrono::milliseconds(500);
+            std::scoped_lock lock(c.mutex);
+            c.sellNotice = c.text.Text("sell.notice.pick_goods", "Tick some goods to sell first");
+            return;
+        }
+        try {
+            using namespace cabbird::plugins::home;
+            auto* store = Static(r, HomeStore, "GetStore", HomeStore);
+            if (!store) {
+                c.sellNext = now + std::chrono::milliseconds(500);
+                std::scoped_lock lock(c.mutex);
+                c.sellNotice = c.text.Text("sell.notice.not_ready", "Sellable goods data is not ready yet; try again later");
+                return;
+            }
+            auto* exchange = Call(r, store, "get_ExchangeModule", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange");
+            auto* all = Call(r, exchange, "GetAllExchangeItem", "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeExchangeBagItemData>");
+            constexpr const char* kBag = "Lens.Gameplay.UI.Home.HomeExchangeBagItemData";
+            int chosenCount = 0;
+            int requested = 0;
+            for (auto* item : r.Items(all, 500)) {
+                auto id = r.Read<int>(item, "id", "System.Int32");
+                auto guid = r.Read<int>(item, "guid", "System.Int32");
+                auto change = r.Read<int>(item, "finalPriceChangePercent", "System.Int32");
+                auto have = r.Read<int>(item, "num", "System.Int32");
+                if (have <= 0) continue;
+                if (std::find(settings.sellGoods.begin(), settings.sellGoods.end(), id) == settings.sellGoods.end()) continue;
+                auto maximum = r.Value<int>(r.Invoke(r.Method("Lens.Gameplay.UI.Home.HomeStoreModule_Exchange", "GetMaxAddableNum", "System.Int32", {kBag}), exchange, {r.Api().v1.il2cpp_object_unbox(item)}));
+                auto amount = std::min(have, maximum);
+                if (amount <= 0) continue;
+                // A null callback is valid; never retain a managed callback without a GC root.
+                r.Invoke(r.Method("Lens.Gameplay.UI.Home.HomeStoreModule_Exchange", "ReqAddExchangeBoxItem", "System.Void", {"System.Int32", "System.Int32", "System.Int32", "System.Action"}), exchange, {&id, &amount, &guid, static_cast<Object*>(nullptr)});
+                ++chosenCount; requested += amount;
+            }
+            if (chosenCount == 0) { c.sellNext = now + std::chrono::milliseconds(3000); std::scoped_lock lock(c.mutex); c.sellNotice = c.text.Text("sell.notice.none_addable", "No ticked goods can be added to the sell box (already at the selling limit or sold out)"); return; }
+            c.sellPhase = 1; c.sellRunning.store(true); c.sellNext = now + std::chrono::milliseconds(150); c.sellDeadline = now + std::chrono::milliseconds(8000);
+            const std::string kinds = std::to_string(chosenCount), pieces = std::to_string(requested);
+            const std::string_view noticeArgs[]{kinds, pieces};
+            std::scoped_lock lock(c.mutex); c.sellNotice = c.text.Format("sell.notice.adding", "Requested {0} kinds / {1} items into the sell box; waiting for response...", noticeArgs);
+        } catch (const std::exception& e) { c.sellNext = now + std::chrono::milliseconds(2500); const std::string detail = e.what(); const std::string_view detailArgs[]{detail};
+            std::scoped_lock lock(c.mutex); c.sellNotice = c.text.Format("sell.notice.add_failed", "Failed to fill the sell box: {0}", detailArgs); }
+        return;
+    }
+    try {
+        using namespace cabbird::plugins::home;
+        auto* store = Static(r, HomeStore, "GetStore", HomeStore);
+        auto* exchange = Call(r, store, "get_ExchangeModule", "Lens.Gameplay.UI.Home.HomeStoreModule_Exchange");
+        const int box = ExchangeBoxCount(r, exchange);
+        if (c.sellPhase == 1) {
+            if (box <= 0) {
+                if (now < c.sellDeadline) { c.sellNext = now + std::chrono::milliseconds(150); return; }
+                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::seconds(3);
+                c.sellScanRequest.store(true);
+                std::scoped_lock lock(c.mutex); c.sellNotice = c.text.Text("sell.notice.add_timeout", "Timed out waiting for items to be added; stopped without selling"); return;
+            }
+            if (c.muteRewards.load()) cabbird::plugins::home::MuteWindow::Open(std::chrono::seconds(15));
+            r.Invoke(r.Method("Lens.Gameplay.UI.Home.HomeStoreModule_Exchange", "ReqSettleImmediately", "System.Void", {"System.Action"}), exchange, {static_cast<Object*>(nullptr)});
+            c.sellPhase = 2; c.sellNext = now + std::chrono::milliseconds(150); c.sellDeadline = now + std::chrono::milliseconds(8000);
+            const std::string boxText = std::to_string(box); const std::string_view boxArgs[]{boxText};
+            std::scoped_lock lock(c.mutex); c.sellNotice = c.text.Format("sell.notice.settling", "Sale submitted ({0} items); waiting for settlement...", boxArgs);
+            return;
+        }
+        if (c.sellPhase == 2) {
+            if (box == 0) {
+                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::seconds(3); c.sellScanRequest.store(true); c.sellCloseUntil = now + std::chrono::seconds(5);
+                { std::scoped_lock lock(c.mutex); c.sellNotice = c.text.Text("sell.notice.settled", "Sale complete; the sell box is empty"); }
+                DismissSellReward(r, c, now);
+            } else if (now < c.sellDeadline) {
+                c.sellNext = now + std::chrono::milliseconds(150);
+            } else {
+                c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::seconds(3);
+                c.sellScanRequest.store(true);
+                std::scoped_lock lock(c.mutex); c.sellNotice = c.text.Text("sell.notice.settle_timeout", "Timed out waiting for settlement; the sell box is not empty; stopped without auto retry");
+            }
+        }
+    } catch (const std::exception& e) { c.sellPhase = 0; c.sellRunning.store(false); c.sellNext = now + std::chrono::milliseconds(5000); std::scoped_lock lock(c.mutex); const std::string detail = e.what(); const std::string_view detailArgs[]{detail};
+            c.sellNotice = c.text.Format("sell.notice.settle_failed", "Sale settlement failed: {0}", detailArgs); }
+}
+
 CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
@@ -263,10 +458,28 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
             if (collect) c.collectRequested.store(true);
             if (farm) c.farmRequested.store(true);
         }
+        if (c.sellScanRequest.exchange(false)) PollSell(runtime, c);
+        ProcessSell(runtime, c, settings);
+        {
+            std::string notice;
+            { std::scoped_lock lock(c.mutex); notice = c.sellNotice; }
+            if (notice != c.lastSellNotice) {
+                c.lastSellNotice = notice;
+                if (c.core && !notice.empty()) {
+                    const auto message = "HomeAutomation: " + notice;
+                    c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(message));
+                }
+            }
+        }
         if (!reading.notice.empty()) {
             const auto message = "HomeAutomation: " + reading.notice;
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
         }
+        try {
+            auto options = cabbird::plugins::home::ListSeeds(runtime, settings.replantSeeds);
+            std::scoped_lock lock(c.mutex);
+            c.seedOptions = std::move(options);
+        } catch (...) {}
         c.initialized = c.native.owner != 0;
         c.lastError.clear();
         { std::scoped_lock lock(c.mutex); c.reading = reading; }
@@ -280,10 +493,11 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
     }
 }
 
-void CABBIRD_CALL Update(void* raw, double) noexcept {
+void CABBIRD_CALL Update(void* raw, double delta) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         if (!c.running.load()) return;
+        if (c.care) kibo_care_embed::Update(c.care, delta);
         c.mill.Update(c.il2cpp);
         c.workshop.Update(c.il2cpp);
         CabbirdWindowStateV1 state{sizeof(state)};
@@ -299,10 +513,10 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         { std::scoped_lock lock(c.mutex); active = c.effective.Active(); }
         const bool voiceChanged = c.voiceRevision.load() != c.voiceHandled.load();
         if (!active && !c.visible.load() && !c.collectRequested.load() && !c.farmRequested.load() &&
-            !c.inventoryRequested.load() && !voiceChanged) return;
+            !c.inventoryRequested.load() && !voiceChanged && !c.sellRequest.load() && !c.sellRunning.load()) return;
         const auto now = std::chrono::steady_clock::now();
         if (now < c.next) return;
-        c.next = now + std::chrono::milliseconds(400);
+        c.next = now + (c.sellRunning.load() ? std::chrono::milliseconds(60) : std::chrono::milliseconds(400));
         static_cast<void>(c.il2cpp->with_runtime_v2(c.il2cpp->user, GameWork, &c));
     } catch (...) { Failure(c, "Home update failed"); }
 }
@@ -313,7 +527,14 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
         c.running.store(false);
         // Every part is cleaned up, even after one of them failed.
         const bool holds = c.hotkeys.ReleaseHolds();
-        c.collectRequested.store(false); c.farmRequested.store(false); c.inventoryRequested.store(false);
+        c.collectRequested.store(false); c.farmRequested.store(false); c.inventoryRequested.store(false); c.sellRequest.store(false); c.sellRunning.store(false);
+        c.sellScanRequest.store(false);
+        {
+            std::scoped_lock lock(c.mutex);
+            c.sellPhase = 0;
+            c.sellNext = c.sellDeadline = c.sellCloseUntil = {};
+            c.sellNotice.clear();
+        }
         const bool hooks = c.mute.Stop();
         const bool voiceHooks = c.voiceMute.Stop();
         bool parts = true;
@@ -326,93 +547,249 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 
+void DrawSellSection(const CabbirdUiServiceV1* ui, Context& c) {
+    if (!ui->separator || !ui->slider_float || !ui->begin_child || !ui->end_child || !ui->text || !ui->button_enabled) return;
+    Settings settings;
+    std::vector<cabbird::plugins::home::SellEntry> items;
+    std::string notice;
+    bool valid;
+    { std::scoped_lock lock(c.mutex); settings = c.settings; items = c.sellItems; notice = c.sellNotice; valid = c.sellValid; }
+    ui->separator(ui->user);
+    ui->text(ui->user, StringView(c.text.Text("sell.title", "Auto sell goods")));
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("sell.scan", "Scan sellable goods")), 0, 0, !c.sellRunning.load()))
+        c.sellScanRequest.store(true);
+    if (!valid && notice.empty()) ui->text(ui->user, StringView(c.text.Text("sell.scan_hint", "Click Scan to read the sellable goods list.")));
+    ui->text(ui->user, StringView(c.text.Text("sell.hint2", "Sorted by today's change, highest first; tick goods and press Sell the ticked goods now to submit.")));
+    if (!notice.empty()) ui->text(ui->user, StringView(notice));
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("sell.action", "Sell the ticked goods now")), 0, 0, valid && !c.sellRunning.load()))
+        c.sellRequest.store(true);
+    const bool listOpen = ui->begin_child(ui->user, StringView("home-auto-sell-list"), 0, 260, 0);
+    if (listOpen) {
+        for (const auto& item : items) {
+            if (item.num <= 0) continue;
+            std::int32_t chosen = std::find(settings.sellGoods.begin(), settings.sellGoods.end(), item.id) != settings.sellGoods.end();
+            const std::string sign = item.change > 0 ? "+" : "";
+            const double factor = static_cast<double>(100 + item.change) / 100.0;
+            const long long unit = item.price > 0 ? std::llround(static_cast<double>(item.price) * factor) : 0;
+            const long long total = unit * static_cast<long long>(item.num);
+            std::string label = item.name + "  x" + std::to_string(item.num);
+            if (item.price > 0) {
+                const std::string unitText = std::to_string(unit), totalText = std::to_string(total);
+                const std::string_view priceArgs[]{unitText, totalText};
+                label += c.text.Format("sell.item.prices", "  Unit price today {0}  Estimated total {1}", priceArgs);
+            }
+            const std::string changeText = sign + std::to_string(item.change) + "%";
+            const std::string_view changeArgs[]{changeText};
+            label += "  " + c.text.Format("sell.item.change", "Change {0}", changeArgs) + "###home-sell-" + std::to_string(item.id);
+            if (ui->checkbox(ui->user, StringView(label), &chosen)) {
+                std::scoped_lock lock(c.mutex);
+                auto& goods = c.settings.sellGoods;
+                auto at = std::find(goods.begin(), goods.end(), item.id);
+                if (chosen) { if (at == goods.end()) goods.push_back(item.id); }
+                else if (at != goods.end()) goods.erase(at);
+                c.config.Queue(Json(c.settings));
+            }
+        }
+    }
+    ui->end_child(ui->user);
+}
+
+std::string SeedGroupName(const std::string& name) {
+    static constexpr std::array<std::string_view, 5> prefixes{  // i18n-data: seed quality prefixes in game item names
+        "普通", "优质", "卓越", "完美", "臻品"};  // i18n-data: seed quality prefixes in game item names
+    for (const auto prefix : prefixes)
+        if (name.size() > prefix.size() && name.compare(0, prefix.size(), prefix.data(), prefix.size()) == 0)
+            return name.substr(prefix.size());
+    return name;
+}
+
+template<class Features, class Farming, class Care>
+void DrawHomeTabs(Context& c, const CabbirdUiServiceV1* ui, Features&& features, Farming&& farming, Care&& care) {
+    if (!ui->begin_tab_bar || !ui->end_tab_bar || !ui->begin_tab_item || !ui->end_tab_item) return;
+    if (!ui->begin_tab_bar(ui->user, StringView("home-automation-tabs"), 0)) return;
+    struct EndBar { const CabbirdUiServiceV1* ui; ~EndBar() { ui->end_tab_bar(ui->user); } } bar{ui};
+    const auto tab = [&](std::string title, auto&& body) {
+        const auto label = title + "###" + title;
+        if (ui->begin_tab_item(ui->user, StringView(label), nullptr, 0, 1)) {
+            struct EndItem { const CabbirdUiServiceV1* ui; ~EndItem() { ui->end_tab_item(ui->user); } } item{ui};
+            body();
+        }
+    };
+    tab(std::string(c.text.Text("tab.features", "Features")), features);
+    tab(std::string(c.text.Text("mill.title", "Stone mill")), [&] { c.mill.Draw(ui); });
+    tab(std::string(c.text.Text("tab.farming", "Farming")), farming);
+    tab(std::string(c.text.Text("workshop.title", "Workshop")), [&] { c.workshop.Draw(ui); });
+    tab(std::string(c.text.Text("tab.care", "Kibo petting")), care);
+    tab(std::string(c.text.Text("tab.auto-sell", "Auto sell")), [&] { DrawSellSection(ui, c); });
+    bool hotkeysDrawn{};
+    tab(std::string(c.text.Text("hotkeys.title", "Hotkeys")), [&] { hotkeysDrawn = true; c.hotkeys.Draw(ui, false); });
+    if (!hotkeysDrawn) c.hotkeys.CancelCapture();
+}
+
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         if (!ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->button_enabled || !ui->text) return;
         const WindowFrame frame(c.windows, c.window);
         c.visible.store(static_cast<bool>(frame));
-        if (!frame) { c.hotkeys.CancelCapture(); return; }
-        c.hotkeys.DrawTabbed(ui, c.text.Text("tab.features", "Features"), [&] {
-            Settings settings;
-            Reading reading;
-            { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; }
-            const auto toggle = [&](const char* key, const char* fallback, bool Settings::* member) {
-                std::int32_t selected = settings.*member;
-                if (ui->checkbox(ui->user, StringView(c.text.Text(key, fallback)), &selected)) {
-                    SetToggle(c, member, selected != 0, false);
-                }
-            };
-            toggle("settings.water", "Auto water", &Settings::water);
-            toggle("settings.harvest", "Auto harvest", &Settings::harvest);
-            toggle("settings.replant", "Auto replant", &Settings::replant);
-            toggle("settings.ranch", "Auto collect ranch", &Settings::ranch);
-            toggle("settings.collect", "Auto collect home rewards", &Settings::collect);
-            std::int32_t mute = c.muteSetting.load();
-            if (ui->checkbox(ui->user, StringView(c.text.Text("settings.mute", "No reward or EXP popups when claiming")), &mute))
-                SetMute(c, mute != 0, false);
-            if (mute && c.muteFailed.load()) {
-                ui->text(ui->user, StringView(c.text.Text("mute.failed", "Reward or EXP popups cannot be muted; check the log")));
-            } else if (mute) {
-                const auto blocked = std::to_string(cabbird::plugins::home::MuteWindow::Blocked());
-                const std::string_view argument[]{blocked};
-                ui->text(ui->user, StringView(c.text.Format("mute.count", "Reward windows muted: {0}", argument)));
-                const auto experience = std::to_string(cabbird::plugins::home::MuteWindow::ExperienceBlocked());
-                const std::string_view experienceArgument[]{experience};
-                ui->text(ui->user, StringView(c.text.Format("mute.exp_count", "Home EXP popups muted: {0}", experienceArgument)));
-            }
-            std::int32_t voice = c.voiceSetting.load();
-            if (ui->checkbox(ui->user, StringView(c.text.Text("settings.harvest-voice", "Mute automatic harvest voices")), &voice))
-                SetHarvestVoice(c, voice != 0);
-            if (voice && c.voiceFailed.load())
-                ui->text(ui->user, StringView(c.text.Text("voice.failed", "Automatic harvest voices cannot be muted; check the log")));
-            if (ui->button_enabled(ui->user, StringView(c.text.Text("action.farm", "Water, harvest and replant")), 0, 0, reading.valid))
-                c.farmRequested.store(true);
-            if (ui->button_enabled(ui->user, StringView(c.text.Text("action.collect", "Collect home rewards")), 0, 0, reading.valid))
-                c.collectRequested.store(true);
-            if (ui->button_enabled(ui->user, StringView(c.text.Text("action.inventory", "Plant the most abundant inventory seed")), 0, 0, reading.valid))
-                c.inventoryRequested.store(true);
-            if (reading.valid) {
-                std::array<std::string, 4> counts;
-                std::array<std::string_view, 4> countArguments;
-                for (std::size_t i{}; i < counts.size(); ++i) {
-                    counts[i] = std::to_string(reading.crops[i]);
-                    countArguments[i] = counts[i];
-                }
-                ui->text(ui->user, StringView(c.text.Format("farm.counts",
-                    "Growing {0} / Dry {1} / Ready {2} / Empty {3}", countArguments)));
-                const auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count();
-                const auto countdown = [&](std::uint64_t finish) {
-                    const auto remaining = finish > static_cast<std::uint64_t>(now) ? finish - now : 0;
-                    char display[48]{};
-                    std::snprintf(display, sizeof(display), "%llu:%02llu:%02llu", remaining / 3600,
-                        (remaining / 60) % 60, remaining % 60);
-                    return std::string(display);
+        if (!frame) {
+            c.hotkeys.CancelCapture();
+            if (c.care) kibo_care_embed::WindowHidden(*c.care);
+            return;
+        }
+        bool careDrawn{};
+        DrawHomeTabs(c, ui,
+            [&] {
+                Settings settings;
+                Reading reading;
+                { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; }
+                const auto toggle = [&](const char* key, const char* fallback, bool Settings::* member) {
+                    std::int32_t selected = settings.*member;
+                    if (ui->checkbox(ui->user, StringView(c.text.Text(key, fallback)), &selected))
+                        SetToggle(c, member, selected != 0, false);
                 };
-                if (reading.nextCrop) {
-                    const auto time = countdown(reading.nextCrop);
-                    const std::string_view argument[]{time};
-                    ui->text(ui->user, StringView(c.text.Format("farm.next", "Next crop: {0}", argument)));
+                toggle("settings.ranch", "Auto collect ranch", &Settings::ranch);
+                toggle("settings.collect", "Auto collect home rewards", &Settings::collect);
+                std::int32_t mute = c.muteSetting.load();
+                if (ui->checkbox(ui->user, StringView(c.text.Text("settings.mute", "No reward or EXP popups when claiming")), &mute))
+                    SetMute(c, mute != 0, false);
+                if (mute && c.muteFailed.load()) {
+                    ui->text(ui->user, StringView(c.text.Text("mute.failed", "Reward or EXP popups cannot be muted; check the log")));
+                } else if (mute) {
+                    const auto blocked = std::to_string(cabbird::plugins::home::MuteWindow::Blocked());
+                    const std::string_view argument[]{blocked};
+                    ui->text(ui->user, StringView(c.text.Format("mute.count", "Reward windows muted: {0}", argument)));
+                    const auto experience = std::to_string(cabbird::plugins::home::MuteWindow::ExperienceBlocked());
+                    const std::string_view experienceArgument[]{experience};
+                    ui->text(ui->user, StringView(c.text.Format("mute.exp_count", "Home EXP popups muted: {0}", experienceArgument)));
                 }
-                if (reading.ranchDrops || reading.eggs) {
-                    const auto drops = std::to_string(reading.ranchDrops), eggs = std::to_string(reading.eggs);
-                    const std::string_view arguments[]{drops, eggs};
-                    ui->text(ui->user, StringView(c.text.Format("ranch.counts", "Ranch drops {0} / Eggs {1}", arguments)));
+                if (ui->button_enabled(ui->user, StringView(c.text.Text("action.collect", "Collect home rewards")), 0, 0, reading.valid))
+                    c.collectRequested.store(true);
+                if (reading.valid) {
+                    const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    if (reading.ranchDrops || reading.eggs) {
+                        const auto drops = std::to_string(reading.ranchDrops), eggs = std::to_string(reading.eggs);
+                        const std::string_view arguments[]{drops, eggs};
+                        ui->text(ui->user, StringView(c.text.Format("ranch.counts", "Ranch drops {0} / Eggs {1}", arguments)));
+                    }
+                    for (const auto& product : reading.production) {
+                        const auto amount = std::to_string(product.amount), total = std::to_string(product.total);
+                        auto status = product.claimable ? std::string(c.text.Text("production.claimable", "Ready to collect")) : std::string{};
+                        if (status.empty()) {
+                            if (product.finish) {
+                                const auto remaining = product.finish > static_cast<std::uint64_t>(now) ? product.finish - now : 0;
+                                char display[48]{};
+                                std::snprintf(display, sizeof(display), "%llu:%02llu:%02llu", remaining / 3600,
+                                    (remaining / 60) % 60, remaining % 60);
+                                status = display;
+                            } else status = c.text.Text("production.active", "Producing");
+                        }
+                        const std::string_view arguments[]{product.name, amount, total, status};
+                        ui->text(ui->user, StringView(c.text.Format("production.row", "{0} / {1} of {2} / {3}", arguments)));
+                    }
                 }
-                for (const auto& product : reading.production) {
-                    const auto amount = std::to_string(product.amount), total = std::to_string(product.total);
-                    const auto status = product.claimable || (product.finish && product.finish <= static_cast<std::uint64_t>(now))
-                        ? c.text.Text("production.claimable", "Ready to collect") : product.finish
-                        ? countdown(product.finish) : c.text.Text("production.active", "Producing");
-                    const std::string_view arguments[]{product.name, amount, total, status};
-                    ui->text(ui->user, StringView(c.text.Format("production.row", "{0} / {1} of {2} / {3}", arguments)));
+                if (reading.failed) ui->text(ui->user,
+                    StringView(c.text.Text("action.failed", "Cannot run home actions; check the log")));
+            },
+            [&] {
+                Settings settings;
+                Reading reading;
+                std::set<std::string> seedGroupsOpen;
+                { std::scoped_lock lock(c.mutex); settings = c.settings; reading = c.reading; seedGroupsOpen = c.seedGroupsOpen; }
+                const auto toggle = [&](const char* key, const char* fallback, bool Settings::* member) {
+                    std::int32_t selected = settings.*member;
+                    if (ui->checkbox(ui->user, StringView(c.text.Text(key, fallback)), &selected))
+                        SetToggle(c, member, selected != 0, false);
+                };
+                toggle("settings.water", "Auto water", &Settings::water);
+                toggle("settings.harvest", "Auto harvest", &Settings::harvest);
+                toggle("settings.replant", "Auto replant", &Settings::replant);
+                if (settings.replant) {
+                    std::vector<cabbird::plugins::home::SeedOption> options;
+                    std::vector<int> selected;
+                    {
+                        std::scoped_lock lock(c.mutex);
+                        options = c.seedOptions;
+                        selected = c.settings.replantSeeds;
+                    }
+                    ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_hint",
+                        "Replant only these seeds (leave all unchecked for the original automatic choice)")));
+                    std::vector<std::pair<std::string, std::vector<cabbird::plugins::home::SeedOption>>> groups;
+                    for (const auto& option : options) {
+                        const auto group = SeedGroupName(option.name);
+                        auto at = std::find_if(groups.begin(), groups.end(),
+                            [&](const auto& entry) { return entry.first == group; });
+                        if (at == groups.end()) {
+                            groups.push_back({group, {}});
+                            at = std::prev(groups.end());
+                        }
+                        at->second.push_back(option);
+                    }
+                    for (const auto& [group, members] : groups) {
+                        const auto picked = std::count_if(members.begin(), members.end(), [&](const auto& option) {
+                            return std::find(selected.begin(), selected.end(), option.itemId) != selected.end();
+                        });
+                        std::string label = group + " (" + std::to_string(picked) + "/" + std::to_string(members.size()) + ")";
+                        label += seedGroupsOpen.count(group) ? " ▲##farm-seed-group-" : " ▼##farm-seed-group-";
+                        label += group;
+                        if (ui->button(ui->user, StringView(label), 0, 0)) {
+                            {
+                                std::scoped_lock lock(c.mutex);
+                                if (c.seedGroupsOpen.count(group)) c.seedGroupsOpen.erase(group);
+                                else c.seedGroupsOpen.insert(group);
+                            }
+                            if (seedGroupsOpen.count(group)) seedGroupsOpen.erase(group);
+                            else seedGroupsOpen.insert(group);
+                        }
+                        if (!seedGroupsOpen.count(group)) continue;
+                        for (const auto& option : members) {
+                            std::int32_t checked = std::find(selected.begin(), selected.end(), option.itemId) != selected.end() ? 1 : 0;
+                            std::string label = option.name + " ×" + std::to_string(option.count) + "##farm-seed-" + std::to_string(option.itemId);
+                            if (ui->checkbox(ui->user, StringView(label), &checked))
+                                SetReplantSeed(c, option.itemId, checked != 0);
+                        }
+                    }
+                    if (options.empty())
+                        ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_empty", "No seeds in the bag")));
                 }
-            }
-            if (reading.failed) ui->text(ui->user,
-                StringView(c.text.Text("action.failed", "Cannot run home actions; check the log")));
-        }, c.text.Text("mill.title", "Stone mill"), [&] { c.mill.Draw(ui); },
-           c.text.Text("workshop.title", "Workshop"), [&] { c.workshop.Draw(ui); });
+                std::int32_t voice = c.voiceSetting.load();
+                if (ui->checkbox(ui->user, StringView(c.text.Text("settings.harvest-voice", "Mute automatic harvest voices")), &voice))
+                    SetHarvestVoice(c, voice != 0);
+                if (voice && c.voiceFailed.load())
+                    ui->text(ui->user, StringView(c.text.Text("voice.failed", "Automatic harvest voices cannot be muted; check the log")));
+                if (ui->button_enabled(ui->user, StringView(c.text.Text("action.farm", "Water, harvest and replant")), 0, 0, reading.valid))
+                    c.farmRequested.store(true);
+                if (ui->button_enabled(ui->user, StringView(c.text.Text("action.inventory", "Plant the most abundant inventory seed")), 0, 0, reading.valid))
+                    c.inventoryRequested.store(true);
+                if (reading.valid) {
+                    std::array<std::string, 4> counts;
+                    std::array<std::string_view, 4> countArguments;
+                    for (std::size_t i{}; i < counts.size(); ++i) {
+                        counts[i] = std::to_string(reading.crops[i]);
+                        countArguments[i] = counts[i];
+                    }
+                    ui->text(ui->user, StringView(c.text.Format("farm.counts",
+                        "Growing {0} / Dry {1} / Ready {2} / Empty {3}", countArguments)));
+                    if (reading.nextCrop) {
+                        const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                        const auto remaining = reading.nextCrop > static_cast<std::uint64_t>(now) ? reading.nextCrop - now : 0;
+                        char display[48]{};
+                        std::snprintf(display, sizeof(display), "%llu:%02llu:%02llu", remaining / 3600,
+                            (remaining / 60) % 60, remaining % 60);
+                        const std::string_view argument[]{std::string_view(display)};
+                        ui->text(ui->user, StringView(c.text.Format("farm.next", "Next crop: {0}", argument)));
+                    }
+                }
+                if (reading.failed) ui->text(ui->user,
+                    StringView(c.text.Text("action.failed", "Cannot run home actions; check the log")));
+            },
+            [&] {
+                careDrawn = true;
+                if (c.care) kibo_care_embed::DrawTab(*c.care, ui);
+            });
+        if (!careDrawn && c.care) kibo_care_embed::WindowHidden(*c.care);
     } catch (...) {}
 }
 
@@ -434,7 +811,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         const auto boolean = Json{{"type", "boolean"}};
         auto configured = c->config.Bind(host, "home-automation-settings", ObjectSchema({
             {"water", boolean}, {"harvest", boolean}, {"replant", boolean},
-            {"ranch", boolean}, {"collect", boolean}}));
+            {"ranch", boolean}, {"collect", boolean}, {"autoSell", boolean},
+            {"sellChange", {{"type", "integer"}, {"minimum", 0}, {"maximum", 100}}},
+            {"sellGoods", {{"type", "array"}, {"maxItems", 2000}, {"items", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2147483647}}}}},
+            {"replantSeeds", {{"type", "array"}, {"maxItems", 1000}, {"items", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2147483647}}}}}}));
         if (!Succeeded(configured)) return configured;
         try { if (const auto saved = c->config.Read()) c->settings = saved->get<Settings>(); }
         catch (...) { c->core->log(c->core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
@@ -466,6 +846,13 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (!Succeeded(configured)) return configured;
         configured = c->lifecycle->register_stop_cleanup(c->lifecycle->user, Cleanup, c.get(), &c->cleanup);
         if (!Succeeded(configured)) return configured;
+        void* careRaw{};
+        const auto careStatus = kibo_care_embed::Load(host, &careRaw);
+        if (!Succeeded(careStatus)) {
+            static_cast<void>(c->lifecycle->unregister_stop_cleanup(c->lifecycle->user, c->cleanup));
+            return careStatus;
+        }
+        c->care = static_cast<kibo_care_embed::Context*>(careRaw);
         *output = c.release();
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -484,6 +871,15 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         if (Succeeded(status)) {
             c.running.store(true);
             c.voiceRevision.fetch_add(2);  // reconcile the saved voice preference once the worker runs
+            if (c.care) {
+                const auto careStatus = kibo_care_embed::Start(c.care);
+                if (!Succeeded(careStatus)) {
+                    c.running.store(false);
+                    static_cast<void>(c.windows->release_window(c.windows->user, c.window));
+                    c.window = {};
+                    return careStatus;
+                }
+            }
         }
         return status;
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
@@ -492,13 +888,17 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         c.running.store(false);
+        bool careStopped = true;
+        if (c.care) {
+            careStopped = Succeeded(kibo_care_embed::Stop(c.care, 0));
+        }
         const bool hotkeysSaved = c.hotkeys.Stop();
         const bool saved = c.config.Stop();
         const bool muteSaved = c.muteConfig.Stop();
         const bool voiceSaved = c.voiceConfig.Stop();
         const bool millSaved = c.mill.Stop();
         const bool workshopSaved = c.workshop.Stop();
-        if (c.initialized || !hotkeysSaved || !saved || !muteSaved || !voiceSaved || !millSaved || !workshopSaved) return Status(CABBIRD_STATUS_V1_FAILED);
+        if (c.initialized || !careStopped || !hotkeysSaved || !saved || !muteSaved || !voiceSaved || !millSaved || !workshopSaved) return Status(CABBIRD_STATUS_V1_FAILED);
         if (c.cleanup.id) {
             const auto status = c.lifecycle->unregister_stop_cleanup(c.lifecycle->user, c.cleanup);
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
@@ -512,7 +912,16 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         return Ok();
     } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
-void CABBIRD_CALL Unload(void* raw) noexcept { try { delete static_cast<Context*>(raw); } catch (...) {} }
+void CABBIRD_CALL Unload(void* raw) noexcept {
+    try {
+        auto& c = *static_cast<Context*>(raw);
+        if (c.care) {
+            kibo_care_embed::Unload(c.care);
+            c.care = nullptr;
+        }
+        delete &c;
+    } catch (...) {}
+}
 } // namespace
 
 CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPluginDescriptorV1* descriptor) {
@@ -520,6 +929,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation"), StringView("Home Automation"),
-        StringView("Cabbird / Sakuya"), StringView("1.4.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Cabbird / Sakuya / YuFermion (Kibo Care)"), StringView("1.4.2"),
+        Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

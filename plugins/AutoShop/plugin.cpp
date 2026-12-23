@@ -27,11 +27,12 @@ using namespace cabbird::plugins;
 using Object = native::Object;
 using Clock = std::chrono::steady_clock;
 
-// Game currency ids (TDCurrency rows) that select the two shop tabs.
+// Game currency ids (TDCurrency rows) that select the shop tabs.
 constexpr std::int32_t kHomeCoin = 103;  // home shop coin
 constexpr std::int32_t kUni = 2;         // Uni
 constexpr std::int32_t kCurrencyCost = 10; // TDGoods.costId entry type for currencies
 constexpr std::int32_t kNpcShopType = 2;   // TDShopGroup.shopType of NPC shops
+constexpr std::int32_t kTreasureShopType = 6;  // TDShopGroup.shopType of 闪亮奇珍 (farm shop group)
 constexpr auto kReplyTimeout = std::chrono::seconds(6);
 constexpr auto kTick = std::chrono::milliseconds(200);
 constexpr auto kBalanceRefresh = std::chrono::seconds(1);
@@ -41,10 +42,13 @@ constexpr std::size_t kMaxTableRows = 100000;
 constexpr std::uint32_t kDefaultKeep = 10000;
 constexpr std::uint32_t kMaxKeep = 2000000000;
 
-enum Tab : int { Home = 0, Uni = 1 };
-constexpr std::int32_t Currency(Tab tab) { return tab == Home ? kHomeCoin : kUni; }
+enum Tab : int { Home = 0, Uni = 1, Treasure = 2 };
+constexpr std::int32_t Currency(Tab tab) { return tab == Uni ? kUni : kHomeCoin; }
 
-struct Goods final { std::int32_t id{}, price{}, currency{}, limit{}; std::string name; };
+struct Goods final {
+    std::int32_t id{}, price{}, currency{}, limit{}, original_price{}, discount_percent{};
+    std::string name, limit_label;
+};
 struct Shop final { std::int32_t id{}; Tab tab{}; std::string name; std::vector<Goods> goods; };
 
 struct Settings final {
@@ -56,7 +60,7 @@ struct Settings final {
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, tab, goods, keep_home, keep_uni, buy_on_login)
 Json Schema() {
-    return ObjectSchema({{"tab", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1}}},
+    return ObjectSchema({{"tab", {{"type", "integer"}, {"minimum", 0}, {"maximum", 2}}},
         {"buy_on_login", {{"type", "boolean"}}},
         {"goods", {{"type", "array"}, {"maxItems", kMaxSelected}, {"uniqueItems", true},
             {"items", {{"type", "integer"}, {"minimum", 1}}}}},
@@ -100,8 +104,8 @@ struct Context final {
     bool login_handled{};
     Clock::time_point next_login_check{};
     Counters counters;
-    std::array<std::string, 2> currency_names;          // per Tab, from TDCurrencyTable
-    std::array<std::optional<double>, 2> balances;      // per Tab, from the Lua player store
+    std::array<std::string, 3> currency_names;          // per Tab, from TDCurrencyTable
+    std::array<std::optional<double>, 3> balances;      // per Tab, from the Lua player store
     // Game thread only.
     Run run;
     Clock::time_point next_tick{}, next_balance{};
@@ -184,7 +188,8 @@ std::vector<Shop> LoadCatalog(native::Runtime& runtime, CatalogStats& stats) {
     stats.groups = group_ids.size();
     for (const auto group_id : group_ids) {
         auto* group = t.Row("Azur.Gameplay.Table.TDShopGroupTable", group_id);
-        if (t.Bool(group, "get_isMall") || t.Int(group, "get_shopType") != kNpcShopType) continue;
+        const auto shop_type = t.Int(group, "get_shopType");
+        if (t.Bool(group, "get_isMall") || (shop_type != kNpcShopType && shop_type != kTreasureShopType)) continue;
         ++stats.npc_groups;
         for (const auto shop_id : t.Ints(group, "get_shopList")) {
             if (!seen_shops.insert(shop_id).second) continue;
@@ -192,7 +197,7 @@ std::vector<Shop> LoadCatalog(native::Runtime& runtime, CatalogStats& stats) {
             auto* shop = t.Row("Azur.Gameplay.Table.TDShopTable", shop_id);
             if (!shop) continue;  // dangling id in the group's shop list
             const auto name = t.Lang(shop, "get_shopName");
-            Shop home{shop_id, Home, name, {}}, uni{shop_id, Uni, name, {}};
+            Shop home{shop_id, Home, name, {}}, uni{shop_id, Uni, name, {}}, treasure{shop_id, Treasure, name, {}};
             std::set<std::int32_t> seen_goods;
             for (const auto goods_id : t.Ints(shop, "get_goodsList")) {
                 if (!seen_goods.insert(goods_id).second) continue;
@@ -204,12 +209,27 @@ std::vector<Shop> LoadCatalog(native::Runtime& runtime, CatalogStats& stats) {
                 if (cost.size() != 1 || cost[0].size() != 3 || cost[0][0] != kCurrencyCost || cost[0][2] < 0) continue;
                 const auto limit = t.Int(goods, "get_goodsNum");
                 if (limit <= 0) continue;
-                Goods entry{goods_id, cost[0][2], cost[0][1], limit, t.Lang(goods, "get_goodsName")};
-                if (entry.currency == kHomeCoin) { home.goods.push_back(std::move(entry)); ++stats.kept; }
-                else if (entry.currency == kUni) { uni.goods.push_back(std::move(entry)); ++stats.kept; }
+                Goods entry{goods_id, cost[0][2], cost[0][1], limit, 0, 0, t.Lang(goods, "get_goodsName"), {}};
+                const auto original_price = t.Int(goods, "get_specialPrice");
+                if (original_price > entry.price && original_price > 0) {
+                    entry.original_price = original_price;
+                    entry.discount_percent = std::clamp(
+                        static_cast<std::int32_t>(std::lround((original_price - entry.price) * 100.0 / original_price)), 0, 100);
+                }
+                entry.limit_label = t.Lang(goods, "get_limitTxt");
+                if (const auto placeholder = entry.limit_label.find("{0}"); placeholder != std::string::npos)
+                    entry.limit_label.replace(placeholder, 3, std::to_string(limit));
+                if (entry.currency == kHomeCoin) {
+                    if (shop_type == kTreasureShopType) treasure.goods.push_back(std::move(entry));
+                    else home.goods.push_back(std::move(entry));
+                    ++stats.kept;
+                } else if (entry.currency == kUni && shop_type == kNpcShopType) {
+                    uni.goods.push_back(std::move(entry)); ++stats.kept;
+                }
             }
             if (!home.goods.empty()) shops.push_back(std::move(home));
             if (!uni.goods.empty()) shops.push_back(std::move(uni));
+            if (!treasure.goods.empty()) shops.push_back(std::move(treasure));
         }
     }
     return shops;
@@ -391,7 +411,7 @@ void Step(Context& c, Store& store, Clock::time_point now) {
     {
         std::scoped_lock lock(c.mutex);  // edits made during the run apply from the next goods
         selected = std::find(c.settings.goods.begin(), c.settings.goods.end(), job.goods) != c.settings.goods.end();
-        keep = static_cast<double>(job.tab == Home ? c.settings.keep_home : c.settings.keep_uni);
+        keep = static_cast<double>(job.tab == Uni ? c.settings.keep_uni : c.settings.keep_home);
     }
     if (!selected) { run.jobs.pop_front(); Skip(c, job, "unticked during the run"); return; }
     const double stock = std::min(store.Stock(job.shop, job.goods), static_cast<double>(job.limit));
@@ -433,12 +453,24 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
             if (check_login)
                 c.next_login_check = now + std::chrono::seconds(c.login_handled ? 1 : 5);
         }
-        if (c.scan.exchange(false) || retry_catalog) {
+        const bool scan_pending = c.scan.load() || retry_catalog;
+        if (scan_pending) {
+            // Reading TDShopGroupTable before the game's player/Lua state is ready calls
+            // TDBaseTable.RefreshDataR before the table is registered ("未找到配置表:shop_group").
+            // That leaves the shared table with count=0 and also blanks the in-game shop UI.
+            // Wait for the player store to be ready before the first catalog access.
+            bool ready = false;
+            try {
+                xlua::Values probe(runtime);
+                ready = ReadPlayerState(probe) == PlayerState::Ready;
+            } catch (...) {}
+            if (!ready) return Ok();
+            c.scan.exchange(false);
             CatalogStats stats;
             auto catalog = LoadCatalog(runtime, stats);
             Tables tables(runtime);
-            std::array<std::string, 2> names;
-            for (const auto tab : {Home, Uni})  // a missing row leaves the name empty; the label then shows the balance alone
+            std::array<std::string, 3> names;
+            for (const auto tab : {Home, Uni, Treasure})  // a missing row leaves the name empty; the label then shows the balance alone
                 if (auto* row = tables.Row("Azur.Gameplay.Table.TDCurrencyTable", Currency(tab))) names[tab] = tables.Lang(row, "get_name");
             Log(c, "catalog groups=" + std::to_string(stats.groups) + " npc_groups=" + std::to_string(stats.npc_groups) +
                 " shops=" + std::to_string(stats.shops) + " goods=" + std::to_string(stats.goods) +
@@ -471,8 +503,10 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
         if (!buying && !refresh && !auto_start) return Ok();
         Store store(values);
         if (refresh || auto_start) {
-            const std::array<std::optional<double>, 2> balances{
-                store.Balance(Currency(Home), auto_start), store.Balance(Currency(Uni), auto_start)};
+            const auto home_balance = store.Balance(Currency(Home), auto_start);
+            const auto uni_balance = store.Balance(Currency(Uni), auto_start);
+            // Home and Shining Treasures both use kHomeCoin; query that balance once.
+            const std::array<std::optional<double>, 3> balances{home_balance, uni_balance, home_balance};
             std::scoped_lock lock(c.mutex);
             c.balances = balances;
         }
@@ -555,8 +589,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         tab_button(Home, c.text.Text("tab.home", "Home"));
         ui->same_line(ui->user, 0, -1);
         tab_button(Uni, c.text.Text("tab.uni", "Uni shops"));
+        ui->same_line(ui->user, 0, -1);
+        tab_button(Treasure, c.text.Text("tab.treasure", "Shining treasures"));
         // Currency reserve of the active tab.
-        auto& keep = c.settings.tab == Home ? c.settings.keep_home : c.settings.keep_uni;
+        auto& keep = c.settings.tab == Uni ? c.settings.keep_uni : c.settings.keep_home;
         ui->text(ui->user, StringView(c.text.Text("settings.keep", "Keep at least")));
         ui->same_line(ui->user, 0, -1);
         ui->set_next_item_width(ui->user, 140);
@@ -588,7 +624,23 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             for (const auto& goods : shop.goods) {
                 ui->table_next_row(ui->user);
                 ui->table_next_column(ui->user);
-                ui->text(ui->user, StringView(goods.name));  // game data
+                std::string label = goods.name + "  [";
+                auto append_original = [&]() {
+                    const std::string word = c.text.Text("goods.original", "Original");
+                    const std::string price = std::to_string(goods.original_price);
+                    const std::string discount = std::to_string(goods.discount_percent);
+                    const std::array<std::string_view, 3> original_args{word, price, discount};
+                    label += c.text.Format("goods.original_suffix", ", {0} {1}, -{2}%", original_args);
+                };
+                if (goods.price == 0) {
+                    label += c.text.Text("goods.free", "Free");
+                    if (goods.original_price > 0) append_original();
+                } else {
+                    label += std::to_string(goods.price);
+                    if (goods.original_price > goods.price) append_original();
+                }
+                label += "]  " + goods.limit_label;
+                ui->text(ui->user, StringView(label));
                 ui->table_next_column(ui->user);
                 auto& selected = c.settings.goods;
                 const auto found = std::find(selected.begin(), selected.end(), goods.id);
@@ -630,7 +682,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
                 std::erase_if(saved.goods, [](std::int32_t id) { return id <= 0; });
                 std::sort(saved.goods.begin(), saved.goods.end());
                 saved.goods.erase(std::unique(saved.goods.begin(), saved.goods.end()), saved.goods.end());
-                if ((saved.tab == Home || saved.tab == Uni) && saved.goods.size() <= kMaxSelected && saved.keep_home <= kMaxKeep &&
+                if ((saved.tab == Home || saved.tab == Uni || saved.tab == Treasure) && saved.goods.size() <= kMaxSelected && saved.keep_home <= kMaxKeep &&
                     saved.keep_uni <= kMaxKeep)
                     c->settings = std::move(saved);
             }
@@ -684,6 +736,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.auto-shop"), StringView("Auto Shop"), StringView("Cabbird / Compeador"),
-        StringView("1.1.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("1.2.1"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

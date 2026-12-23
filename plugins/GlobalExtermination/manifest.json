@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 2,
+  "id": "yandifei.global-extermination",
+  "name": "Global Extermination",
+  "description": "Cycles Kibo spawn groups across Newbud Valley and Ferris City-State, clears loaded ordinary Kibo through the game's damage pipeline, never kills special Kibo (Nebula Eo, Fluffy Brini, shiny, color variant, astral), and leaves bosses off by default. Routes: whole map or butterfly/bat.",
+  "author": "yandifei",
+  "license": "AGPL-3.0-only",
+  "version": "0.41.5",
+  "entry": "plugin.dll",
+  "api": {
+    "major": 1,
+    "minMinor": 0,
+    "maxMinor": 0
+  },
+  "games": [
+    "ap"
+  ],
+  "builds": [
+    "ap-*"
+  ],
+  "loadPhase": "game-ready",
+  "services": [
+    {
+      "id": "cabbird.core",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.ui",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.window",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.localization",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.json",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.profile",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.il2cpp",
+      "minVersion": 2
+    },
+    {
+      "id": "cabbird.unity.player",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.player-teleport",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.player-motion",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.unity.method-hook",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.dump",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.game-lifecycle",
+      "minVersion": 1
+    }
+  ],
+  "capabilities": [
+    "ui",
+    "ui-window",
+    "configuration",
+    "json",
+    "unity-il2cpp",
+    "unity-player-snapshot",
+    "unity-player-teleport",
+    "unity-player-motion",
+    "interop-hook",
+    "unity-dump"
+  ]
+}

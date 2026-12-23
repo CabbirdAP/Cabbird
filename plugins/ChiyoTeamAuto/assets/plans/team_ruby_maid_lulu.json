@@ -1,0 +1,983 @@
+{
+  "opener": [
+    {
+      "hero": 112001,
+      "code": "112001_E",
+      "skillId": 11200112,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "breakRole": true,
+      "timeout": 5.32
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Z",
+      "skillId": 11200110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "breakRole": true,
+      "skillIndex": 1,
+      "confirmSkillId": 11200141,
+      "commitFrame": 4,
+      "quickCharge": true,
+      "independentRepeat": true,
+      "timeout": 5.95
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Q",
+      "skillId": 50055801,
+      "slot": "Kibo",
+      "wait": "cast",
+      "breakRole": true,
+      "timeout": 2.0,
+      "intentionalCancel": true
+    },
+    {
+      "hero": 112001,
+      "code": "112001_R",
+      "skillId": 11200113,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "breakRole": true,
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Z",
+      "skillId": 11200110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "breakRole": true,
+      "skillIndex": 1,
+      "confirmSkillId": 11200141,
+      "commitFrame": 4,
+      "quickCharge": true,
+      "independentRepeat": true,
+      "timeout": 5.95
+    },
+    {
+      "hero": 108002,
+      "code": "108002_E",
+      "skillId": 10800212,
+      "slot": "Skill2",
+      "wait": "timeline",
+      "timeout": 6.0
+    },
+    {
+      "hero": 108002,
+      "code": "108002_Z",
+      "skillId": 10800210,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "when": {
+        "gradeMax": 3
+      },
+      "timeout": 4.5
+    },
+    {
+      "hero": 108002,
+      "code": "108002_Q",
+      "skillId": 50026001,
+      "slot": "Kibo",
+      "wait": "cast",
+      "timeout": 2.0,
+      "intentionalCancel": true
+    },
+    {
+      "hero": 108002,
+      "code": "108002_R",
+      "skillId": 10800213,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 108002,
+      "code": "108002_Z",
+      "skillId": 10800210,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "when": {
+        "gradeMin": 4
+      },
+      "timeout": 4.5
+    },
+    {
+      "hero": 112001,
+      "code": "112001_E",
+      "skillId": 11200112,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "breakRole": true,
+      "when": {
+        "bossNotBroken": true
+      },
+      "timeout": 5.32
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Z",
+      "skillId": 11200110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "breakRole": true,
+      "skillIndex": 1,
+      "confirmSkillId": 11200141,
+      "commitFrame": 4,
+      "quickCharge": true,
+      "independentRepeat": true,
+      "when": {
+        "bossNotBroken": true
+      },
+      "timeout": 5.95
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Z",
+      "skillId": 11200110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "breakRole": true,
+      "skillIndex": 1,
+      "confirmSkillId": 11200141,
+      "commitFrame": 4,
+      "quickCharge": true,
+      "independentRepeat": true,
+      "when": {
+        "bossNotBroken": true
+      },
+      "timeout": 5.95
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Z",
+      "skillId": 11200110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "breakRole": true,
+      "skillIndex": 1,
+      "confirmSkillId": 11200141,
+      "commitFrame": 4,
+      "quickCharge": true,
+      "independentRepeat": true,
+      "when": {
+        "bossNotBroken": true
+      },
+      "timeout": 5.95
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Z",
+      "skillId": 11200110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "breakRole": true,
+      "skillIndex": 1,
+      "confirmSkillId": 11200141,
+      "commitFrame": 4,
+      "quickCharge": true,
+      "independentRepeat": true,
+      "when": {
+        "bossNotBroken": true
+      },
+      "timeout": 5.95
+    },
+    {
+      "hero": 103002,
+      "code": "103002_H_fire",
+      "skillId": 10300210,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 850,
+      "timeout": 2.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_Q",
+      "skillId": 50076601,
+      "slot": "Kibo",
+      "wait": "cast",
+      "timeout": 1.5,
+      "intentionalCancel": true
+    },
+    {
+      "hero": 103002,
+      "code": "103002_R",
+      "skillId": 10300213,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 103002,
+      "code": "103002_E_sustain",
+      "skillId": 10300212,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "when": {
+        "noBuff": 103002438
+      },
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_H_reload",
+      "skillId": 10300210,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 850,
+      "when": {
+        "buffMax": 103002047,
+        "buffStacksMax": 2
+      },
+      "timeout": 2.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_E",
+      "skillId": 10300212,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    }
+  ],
+  "actions": [
+    {
+      "hero": 112001,
+      "code": "112001_E",
+      "skillId": 11200112,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "breakRole": true,
+      "timeout": 5.32
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Z",
+      "skillId": 11200110,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "breakRole": true,
+      "skillIndex": 1,
+      "confirmSkillId": 11200141,
+      "commitFrame": 4,
+      "quickCharge": true,
+      "independentRepeat": true,
+      "timeout": 5.95
+    },
+    {
+      "hero": 112001,
+      "code": "112001_Q",
+      "skillId": 50055801,
+      "slot": "Kibo",
+      "wait": "cast",
+      "breakRole": true,
+      "timeout": 2.0,
+      "intentionalCancel": true
+    },
+    {
+      "hero": 108002,
+      "code": "108002_E",
+      "skillId": 10800212,
+      "slot": "Skill2",
+      "wait": "timeline",
+      "timeout": 6.0
+    },
+    {
+      "hero": 108002,
+      "code": "108002_Z",
+      "skillId": 10800210,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "when": {
+        "gradeMax": 3
+      },
+      "timeout": 4.5
+    },
+    {
+      "hero": 108002,
+      "code": "108002_Q",
+      "skillId": 50026001,
+      "slot": "Kibo",
+      "wait": "cast",
+      "timeout": 2.0,
+      "intentionalCancel": true
+    },
+    {
+      "hero": 108002,
+      "code": "108002_R",
+      "skillId": 10800213,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "when": {
+        "bossNotBroken": true,
+        "spMin": 100
+      },
+      "timeout": 6.5
+    },
+    {
+      "hero": 108002,
+      "code": "108002_Z",
+      "skillId": 10800210,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 900,
+      "when": {
+        "gradeMin": 4
+      },
+      "timeout": 4.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_H_fire",
+      "skillId": 10300210,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 850,
+      "timeout": 2.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_Q",
+      "skillId": 50076601,
+      "slot": "Kibo",
+      "wait": "cast",
+      "timeout": 1.5,
+      "intentionalCancel": true
+    },
+    {
+      "hero": 103002,
+      "code": "103002_R",
+      "skillId": 10300213,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 103002,
+      "code": "103002_E_sustain",
+      "skillId": 10300212,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "when": {
+        "noBuff": 103002438
+      },
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_H_reload",
+      "skillId": 10300210,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 850,
+      "when": {
+        "buffMax": 103002047,
+        "buffStacksMax": 2
+      },
+      "timeout": 2.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_E",
+      "skillId": 10300212,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    },
+    {
+      "hero": 103002,
+      "code": "103002_A",
+      "skillId": 10300201,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "when": {
+        "buff": 103002047,
+        "buffStacksMin": 1
+      },
+      "independentRepeat": true,
+      "timeout": 3.5
+    }
+  ],
+  "schema": 2,
+  "team": "team_ruby_maid_lulu",
+  "name": "team_ruby_maid_lulu",
+  "source": "solver/cli.py",
+  "roster": [
+    103002,
+    112001,
+    108002
+  ],
+  "loop": true,
+  "options": {
+    "stepTimeout": 6.0,
+    "switchForceAfter": 1.2,
+    "abyssOnly": false,
+    "dungeonOnly": true,
+    "bossOnly": false,
+    "autoBreakFinisher": true
+  }
+}

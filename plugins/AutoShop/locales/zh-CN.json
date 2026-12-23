@@ -3,7 +3,7 @@
   "locale": "zh-CN",
   "messages": {
     "window.title": "自动购买",
-    "plugin.description": "从家园与尤尼商店购买已勾选的商品",
+    "plugin.description": "从家园、闪亮奇珍与尤尼商店购买已勾选的商品",
     "action.start": "开始",
     "action.stop": "停止",
     "action.scan": "扫描",
@@ -13,6 +13,10 @@
     "settings.buy_on_login": "上线后自动购买",
     "settings.keep": "保留至少",
     "settings.balance": "{0}，剩余 {1}",
-    "settings.balance_only": "剩余 {0}"
+    "settings.balance_only": "剩余 {0}",
+    "tab.treasure": "闪亮奇珍",
+    "goods.original": "原价",
+    "goods.free": "免费",
+    "goods.original_suffix": "，{0} {1}，-{2}%"
   }
 }

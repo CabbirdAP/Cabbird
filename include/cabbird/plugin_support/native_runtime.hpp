@@ -60,6 +60,12 @@ struct Cache {
     std::map<std::tuple<ClassInfo*, std::string, std::string, std::vector<std::string>, bool>, const MethodInfo*> methods;
     std::map<std::tuple<ClassInfo*, std::string, std::string, bool>, FieldInfo*> fields;
     std::map<FieldInfo*, FieldShape> field_shapes;
+    void Clear() {
+        classes.clear();
+        methods.clear();
+        fields.clear();
+        field_shapes.clear();
+    }
 };
 
 class Runtime {

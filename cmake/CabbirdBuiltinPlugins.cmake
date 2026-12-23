@@ -142,6 +142,12 @@ cabbird_add_plugin(EasyRotation
     PACKAGE_NAME EasyRotation)
 target_link_libraries(EasyRotation PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(ChiyoTeamAuto
+    SOURCES plugins/ChiyoTeamAuto/plugin.cpp
+    MANIFEST plugins/ChiyoTeamAuto/manifest.json
+    PACKAGE_NAME ChiyoTeamAuto)
+target_link_libraries(ChiyoTeamAuto PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(CombatTools
     SOURCES plugins/CombatTools/plugin.cpp
     MANIFEST plugins/CombatTools/manifest.json
@@ -485,6 +491,14 @@ list(REMOVE_ITEM object_inspector_compile_options /EHsc /W4)
 set_property(TARGET ObjectInspector PROPERTY COMPILE_OPTIONS "${object_inspector_compile_options}")
 target_compile_options(ObjectInspector PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:/W4 /utf-8 /EHa>)
 set_property(TARGET ObjectInspector PROPERTY DISABLE_PRECOMPILE_HEADERS ON)
+
+cabbird_add_plugin(GlobalExtermination
+    SOURCES plugins/GlobalExtermination/plugin.cpp
+    MANIFEST plugins/GlobalExtermination/manifest.json
+    PACKAGE_NAME GlobalExtermination)
+target_link_libraries(GlobalExtermination PRIVATE nlohmann_json::nlohmann_json)
+target_compile_definitions(GlobalExtermination PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(GlobalExtermination PRIVATE /utf-8)
 
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>

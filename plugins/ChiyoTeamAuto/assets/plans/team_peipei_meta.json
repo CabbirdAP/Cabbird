@@ -1,0 +1,228 @@
+{
+  "opener": [
+    {
+      "hero": 112002,
+      "code": "112002_Q",
+      "skillId": 50013402,
+      "slot": "Kibo",
+      "wait": "cast",
+      "timeout": 2.0,
+      "intentionalCancel": true
+    },
+    {
+      "hero": 112002,
+      "code": "112002_E",
+      "skillId": 11200212,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 5.7
+    },
+    {
+      "hero": 112002,
+      "code": "112002_R",
+      "skillId": 11200213,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 101007,
+      "code": "101007_E",
+      "skillId": 10100712,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 6.0
+    },
+    {
+      "hero": 101007,
+      "code": "101007_R",
+      "skillId": 10100713,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 101008,
+      "code": "101008_R",
+      "skillId": 10100813,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 101008,
+      "code": "101008_A3",
+      "skillId": 10100801,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "timeout": 3.55
+    },
+    {
+      "hero": 101008,
+      "code": "101008_Z",
+      "skillId": 10100810,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 650,
+      "timeout": 4.5
+    },
+    {
+      "hero": 101008,
+      "code": "101008_E",
+      "skillId": 10100812,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 6.0
+    },
+    {
+      "hero": 101008,
+      "code": "101008_A3",
+      "skillId": 10100801,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "timeout": 3.55
+    },
+    {
+      "hero": 101008,
+      "code": "101008_Z",
+      "skillId": 10100810,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 650,
+      "timeout": 4.5
+    }
+  ],
+  "actions": [
+    {
+      "hero": 112002,
+      "code": "112002_Q",
+      "skillId": 50013402,
+      "slot": "Kibo",
+      "wait": "cast",
+      "timeout": 2.0,
+      "intentionalCancel": true
+    },
+    {
+      "hero": 112002,
+      "code": "112002_E",
+      "skillId": 11200212,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 5.7
+    },
+    {
+      "hero": 112002,
+      "code": "112002_R",
+      "skillId": 11200213,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 101007,
+      "code": "101007_E",
+      "skillId": 10100712,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 6.0
+    },
+    {
+      "hero": 101007,
+      "code": "101007_R",
+      "skillId": 10100713,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 101008,
+      "code": "101008_R",
+      "skillId": 10100813,
+      "slot": "UltraSkill",
+      "wait": "end",
+      "timeout": 6.5,
+      "when": {
+        "spMin": 100
+      }
+    },
+    {
+      "hero": 101008,
+      "code": "101008_A3",
+      "skillId": 10100801,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "timeout": 3.55
+    },
+    {
+      "hero": 101008,
+      "code": "101008_Z",
+      "skillId": 10100810,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 650,
+      "timeout": 4.5
+    },
+    {
+      "hero": 101008,
+      "code": "101008_E",
+      "skillId": 10100812,
+      "slot": "Skill2",
+      "wait": "lastHit",
+      "timeout": 6.0
+    },
+    {
+      "hero": 101008,
+      "code": "101008_A3",
+      "skillId": 10100801,
+      "slot": "Attack",
+      "wait": "continuous",
+      "repeat": 3,
+      "timeout": 3.55
+    },
+    {
+      "hero": 101008,
+      "code": "101008_Z",
+      "skillId": 10100810,
+      "slot": "Skill1",
+      "wait": "lastHit",
+      "holdMs": 650,
+      "timeout": 4.5
+    }
+  ],
+  "schema": 2,
+  "team": "team_peipei_meta",
+  "name": "team_peipei_meta",
+  "source": "solver/cli.py",
+  "roster": [
+    101008,
+    101007,
+    112002
+  ],
+  "loop": true,
+  "options": {
+    "stepTimeout": 6.0,
+    "switchForceAfter": 1.2,
+    "abyssOnly": false,
+    "dungeonOnly": true,
+    "bossOnly": false,
+    "autoBreakFinisher": true
+  }
+}

@@ -6,6 +6,7 @@
 #include "action_pacing.hpp"
 #include "harvest_voice_mute.hpp"
 #include "reward_mute.hpp"
+#include "cabbird/plugin_support/home_names.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,8 +21,20 @@ namespace cabbird::plugins::home {
 using native::Object;
 using native::Runtime;
 
+struct SellEntry {
+    int id{}, itemId{}, num{}, change{}, price{};
+    std::string name, quality;
+};
+struct SeedOption {
+    int itemId{}, count{};
+    std::string name;
+};
 struct Settings {
     bool water{}, harvest{}, replant{}, ranch{}, collect{};
+    bool autoSell{};                  // independent opt-in: never changes existing home actions
+    int sellChange{};                 // minimum final price-change percentage
+    std::vector<int> sellGoods;       // explicitly selected exchange item ids
+    std::vector<int> replantSeeds;    // seed item ids allowed for replanting; empty = old automatic choice
     bool Active() const { return water || harvest || replant || ranch || collect; }
 };
 struct Reading {
@@ -102,6 +115,60 @@ inline std::uint32_t InventorySeed(Runtime& r) {
         if (id <= 0 || !r.Value<bool>(r.Invoke(seed, nullptr, {&id}))) continue;
         const auto count = r.Value<std::int32_t>(Call(r, bag, "getItemNumByItemId", "System.Int32", {"System.Int32"}, {&id}));
         if (count > amount) { best = id; amount = count; }
+    }
+    return static_cast<std::uint32_t>(best);
+}
+inline std::string SeedItemName(Runtime& r, std::int32_t item) {
+    if (const auto* name = home_names::Shared().Find(home_names::Item, item)) return *name;
+    try {
+        bool errors{};
+        auto* row = r.Invoke(r.Method("Azur.Gameplay.Table.TDCommonItemTable", "GetData",
+            "Azur.Gameplay.Table.TDCommonItem", {"System.Int32", "System.Boolean"}, true),
+            nullptr, {&item, &errors});
+        if (row) {
+            auto* name = Call(r, row, "get_name", "Lens.Gameplay.Modules.BigWorld.Config.LangString");
+            auto value = r.View().ReadString(Call(r, name, "get_value", "System.String"));
+            if (value && !value->empty()) return *value;
+        }
+    } catch (...) {}
+    return "Seed #" + std::to_string(item);
+}
+inline std::vector<SeedOption> ListSeeds(Runtime& r, const std::vector<int>& selected) {
+    std::vector<SeedOption> result;
+    std::map<std::int32_t, int> counts;
+    try {
+        auto* bag = Static(r, World, "get_BagMgr", "Azur.Gameplay.PlayerModule.BagManager");
+        native::Require(bag != nullptr, "Inventory is not active");
+        auto* dictionary = Call(r, bag, "getAllItem",
+            "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.PlayerModule.BagManager.BagItemData>");
+        const auto* seed = r.Method("Azur.Gameplay.Table.TDHomeSeedsTable", "IsSeed", "System.Boolean", {"System.Int32"}, true);
+        for (auto* key : r.Keys(dictionary, 4096)) {
+            auto id = r.Value<std::int32_t>(key);
+            if (id <= 0 || !r.Value<bool>(r.Invoke(seed, nullptr, {&id}))) continue;
+            const auto count = r.Value<std::int32_t>(Call(r, bag, "getItemNumByItemId", "System.Int32", {"System.Int32"}, {&id}));
+            if (count > 0) counts[id] = count;
+        }
+    } catch (...) {}
+    for (const auto id : selected) if (id > 0 && !counts.count(id)) counts[id] = 0;
+    for (const auto& [id, count] : counts)
+        result.push_back({id, count, SeedItemName(r, id)});
+    return result;
+}
+// Seed config id for the most abundant chosen seed that is actually in the bag.
+inline std::uint32_t ChosenSeed(Runtime& r, const std::vector<int>& wanted) {
+    if (wanted.empty()) return 0;
+    auto* bag = Static(r, World, "get_BagMgr", "Azur.Gameplay.PlayerModule.BagManager");
+    native::Require(bag != nullptr, "Inventory is not active");
+    const auto* seed = r.Method("Azur.Gameplay.Table.TDHomeSeedsTable", "IsSeed", "System.Boolean", {"System.Int32"}, true);
+    std::int32_t best{}, bestCount{};
+    for (auto id : wanted) {
+        if (id <= 0 || !r.Value<bool>(r.Invoke(seed, nullptr, {&id}))) continue;
+        const auto count = r.Value<std::int32_t>(Call(r, bag, "getItemNumByItemId", "System.Int32", {"System.Int32"}, {&id}));
+        if (count <= bestCount) continue;
+        const auto config = SeedConfig(r, id);
+        if (!config) continue;
+        best = static_cast<std::int32_t>(config);
+        bestCount = count;
     }
     return static_cast<std::uint32_t>(best);
 }
@@ -297,9 +364,13 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
             Call(r, crop, "Req_Water", "System.Void", {"System.Boolean"}, {&quiet}); ++careSent;
         } else if (settings.replant && current == 0 && Due(state.plant, id, now)) {
             if (careSent >= careLimit) continue;
-            if (!seedLoaded) { seed = SelectedSeed(r, store, state, now, inventoryPlanted); seedLoaded = true; }
+            if (!seedLoaded) {
+                if (!settings.replantSeeds.empty()) seed = ChosenSeed(r, settings.replantSeeds);
+                else seed = SelectedSeed(r, store, state, now, inventoryPlanted);
+                seedLoaded = true;
+            }
             if (inventoryPlanted) continue;
-            if (!seed) for (auto* candidate : builds) {
+            if (!seed && settings.replantSeeds.empty()) for (auto* candidate : builds) {
                 if (!candidate) continue;
                 auto* other = r.Ref(candidate, "crop", Crop);
                 if (!other) continue;
