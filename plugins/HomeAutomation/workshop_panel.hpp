@@ -177,10 +177,16 @@ public:
         if (profile) {
             try {
                 const auto& value = profile.value();
-                const auto read = [&](const char* key) { return static_cast<std::int32_t>(value.Value(key, INT32_MAX)); };
+                const auto read = [&](const char* key) {
+                    const auto raw = value.Value(key, INT32_MAX);
+                    if (raw == 0 || raw == static_cast<std::uint32_t>(INT32_MAX))
+                        throw std::runtime_error("unsupported profile layout field: " + std::string(key));
+                    return static_cast<std::int32_t>(raw);
+                };
                 layout_ = {read("cookGroupId"), read("cookShopGroupId"), read("workbenchGroupId"), read("studioGroupId"),
                            read("goodsTabId"), read("goodsItemType"),
-                           {read("leatherGroupId"), read("textileGroupId"), read("smeltGroupId")}};
+                           {read("leatherGroupId"), read("textileGroupId"), read("smeltGroupId")},
+                           read("prismaticCatchCardId")};
             } catch (const std::exception& error) { layoutError_ = error.what(); }
         } else layoutError_ = profile.error();
         return sdk::Ok();
@@ -363,9 +369,14 @@ private:
         return true;
     }
     // Cooking targets are kept per dish and star quality, so a dish can cook several qualities at once.
-    static int CookKey(int recipe, int quality) { return recipe * 8 + quality; }
-    static int KeyRecipe(int key) { return key / 8; }
-    static int KeyQuality(int key) { return key % 8; }
+    static constexpr int kCookKeyStride = 8;
+    static_assert(kQualities < kCookKeyStride, "cooking key stride must exceed the quality count");
+    static int CookKey(int recipe, int quality) {
+        native::Require(quality >= 1 && quality <= kQualities, "cooking quality out of range: " + std::to_string(quality) + " (recipe " + std::to_string(recipe) + ")");
+        return recipe * kCookKeyStride + quality;
+    }
+    static int KeyRecipe(int key) { return key / kCookKeyStride; }
+    static int KeyQuality(int key) { return key % kCookKeyStride; }
     static bool Valid(const Settings& s) {
         const auto id = [](int value) { return value >= 1 && value <= kMaximumId; };
         const auto quality = [](int value) { return value >= 1 && value <= kQualities; };
@@ -424,11 +435,16 @@ private:
     }
     static std::string Label(int id, const std::string& name) { return name.empty() ? std::to_string(id) : name; }
     // Meaningful tag for different egg kinds that share an identical localized name.
-    static const char* EggTag(int id) {
-        if (id >= 30102001 && id <= 30102009) return "新芽山谷";
-        if (id >= 30202001 && id <= 30202009) return "弗利斯城邦";
-        if (id == 30101001) return "普通获得";
-        if (id == 30101002) return "栗栗花";
+    struct EggTagText { const char* key; const char* english; };
+    static const EggTagText* EggTag(int id) {
+        static constexpr EggTagText kSproutValley{"workshop.egg.tag.sprout_valley", "Sprout Valley"};
+        static constexpr EggTagText kFlissCity{"workshop.egg.tag.fliss_city", "Fliss City"};
+        static constexpr EggTagText kCommon{"workshop.egg.tag.common", "Common"};
+        static constexpr EggTagText kLiliFlower{"workshop.egg.tag.lili_flower", "Lili Flower"};
+        if (id >= 30102001 && id <= 30102009) return &kSproutValley;
+        if (id >= 30202001 && id <= 30202009) return &kFlissCity;
+        if (id == 30101001) return &kCommon;
+        if (id == 30101002) return &kLiliFlower;
         return nullptr;
     }
     static std::string AffixBrief(const EggKind& kind) {
@@ -440,8 +456,8 @@ private:
         return result;
     }
     // Same-name eggs carrying different affixes are split into separate rows, so label each row
-    // with its affixes (or "无词条" for the plain same-name eggs). Other duplicate names get a tag.
-    static void DistinguishEggNames(std::vector<EggKind>& kinds) {
+    // with its affixes (or the no-affix label for the plain same-name eggs). Other duplicate names get a tag.
+    void DistinguishEggNames(std::vector<EggKind>& kinds) const {
         std::map<int, int> perKind;
         std::map<std::string, int> counts;
         for (const auto& kind : kinds) {
@@ -451,9 +467,11 @@ private:
         for (auto& kind : kinds) {
             if (kind.name.empty()) continue;
             if (perKind[kind.id] > 1) {
-                kind.name += kind.signature.empty() ? "（无词条）" : "（" + AffixBrief(kind) + "）";
+                if (kind.signature.empty()) kind.name += T("workshop.egg.no_affix", " (no affix)");
+                else kind.name += F("workshop.egg.with_affix", " ({0})", {AffixBrief(kind)});
             } else if (counts.at(kind.name) > 1) {
-                if (const auto* tag = EggTag(kind.id)) kind.name += "（" + std::string(tag) + "）";
+                if (const auto* tag = EggTag(kind.id))
+                    kind.name += F("workshop.egg.with_affix", " ({0})", {T(tag->key, tag->english)});
                 else kind.name += " (" + std::to_string(kind.id) + ")";
             }
         }
@@ -643,7 +661,8 @@ private:
     std::optional<home_schedule::Wake> TickHatch(Runtime& r) {
         const auto [sent, collected, cancelled, skipped, missingCard, cardError, wake] =
             hatchery_.Tick(r, hatchRun_.eggKinds, hatchRun_.eggPicks, settingsSeen_.hatchCollect != 0,
-                           settingsSeen_.confirmWait, settingsSeen_.eggAffixFilter, hatchRun_.eggPrismatic);
+                           settingsSeen_.confirmWait, settingsSeen_.eggAffixFilter, hatchRun_.eggPrismatic,
+                           layout_.prismaticCatchCardId);
         if (!cardError.empty() && !hatchCardWarned_) {
             hatchCardWarned_ = true;
             Log("catch cards unreadable, hatching without the card check: " + cardError);
@@ -1069,11 +1088,9 @@ private:
         const auto pickMatches = [](const EggPick& pick, const EggKind& kind) {
             return pick.kind == kind.id && pick.affixes == kind.signature;
         };
-        // Shiny affixes (ids 5/6, labels 闪光(…)) are the ones that may hatch with the prismatic card.
+        // Shiny affixes are flagged from TDEggAffix.affixtype, never from the localized label.
         const auto hasShiny = [](const EggKind& kind) {
-            return std::any_of(kind.affixes.begin(), kind.affixes.end(), [](const EggAffixTag& tag) {
-                return tag.id == 5 || tag.id == 6 || tag.name.find("闪光") != std::string::npos;
-            });
+            return std::any_of(kind.affixes.begin(), kind.affixes.end(), [](const EggAffixTag& tag) { return tag.shiny; });
         };
         const auto isSelected = [&](const EggKind& kind) {
             if (!s.eggPicks.empty() || s.eggKinds.empty())

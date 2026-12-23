@@ -48,6 +48,7 @@ inline constexpr int kShopCount = 3;
 struct Layout {
     std::int32_t cookGroup{}, cookShopGroup{}, workbenchGroup{}, studioGroup{}, goodsTab{}, goodsItemType{};
     std::array<std::int32_t, kShopCount> shopGroups{};  // leather (18), textile (19), smelting (17)
+    std::int32_t prismaticCatchCardId{};                // 幻彩的星结卡 item id from the package Profile
 };
 
 struct Material {
@@ -57,6 +58,7 @@ struct Material {
 };
 struct EggAffixTag {
     int id{}, count{};  // count: free eggs of this kind carrying the affix
+    bool shiny{};       // TDEggAffix.affixtype marks the shiny category (5/6): may use the prismatic card
     std::string name;   // display label, uniqueness disambiguated within the list
 };
 struct EggKind {
@@ -214,9 +216,17 @@ public:
             ++kind.free;
             kind.freeAffixes.push_back(signature);
         }
-        const auto& tableTexts = AllAffixTexts(r);
+        // Read the affix texts of every affix carried by the eggs currently in the home. No
+        // cross-session cache: a different session (or a table reload) must not keep stale text.
+        std::map<int, AffixText> tableTexts;
         std::map<std::string, int> shortCounts;
-        for (const auto& [id, text] : tableTexts) ++shortCounts[text.shortName];
+        for (const auto& egg : eggs)
+            for (const int tagId : egg.affixes) {
+                if (tableTexts.contains(tagId)) continue;
+                auto text = AffixName(r, tagId);
+                if (!text.shortName.empty() && text.shortName.front() != '#') ++shortCounts[text.shortName];
+                tableTexts.emplace(tagId, std::move(text));
+            }
         std::map<int, std::string> labels;
         for (const auto& [kindId, variants] : free)
             for (const auto& [signature, kind] : variants)
@@ -239,7 +249,11 @@ public:
         for (auto& [kindId, variants] : free)
             for (auto& [signature, kind] : variants) {
                 kind.name = EggName(r, kindId);
-                for (const int tagId : signature) kind.affixes.push_back({tagId, kind.free, labels[tagId]});
+                for (const int tagId : signature) {
+                    const auto found = tableTexts.find(tagId);
+                    const bool shiny = found != tableTexts.end() && found->second.shiny;
+                    kind.affixes.push_back({tagId, kind.free, shiny, labels[tagId]});
+                }
                 std::sort(kind.affixes.begin(), kind.affixes.end(), [](const EggAffixTag& a, const EggAffixTag& b) {
                     return a.count != b.count ? a.count > b.count : a.id < b.id;
                 });
@@ -259,7 +273,7 @@ public:
     // both in priority order.
     TickResult Tick(Runtime& r, const std::vector<int>& kinds, const std::vector<EggPick>& picks,
                     bool collect, double confirmWait, const std::vector<int>& affixFilter = {},
-                    const std::vector<EggPick>& prismatic = {}) {
+                    const std::vector<EggPick>& prismatic = {}, int prismaticCard = 0) {
         auto* module = Products(r, Store(r));
         const auto now = ServerNow(r);
         const auto stakes = Find(r);
@@ -338,7 +352,7 @@ public:
                 return pick.kind == egg.kind && pick.affixes == signature;
             });
         };
-        const auto cardOf = [&](const Egg& egg) { return wantsPrismatic(egg) ? kPrismaticCard : egg.card; };
+        const auto cardOf = [&](const Egg& egg) { return wantsPrismatic(egg) ? prismaticCard : egg.card; };
         const auto wanted = [&](const Egg& egg) {
             if (!egg.free || refused_.contains(egg.guid) || cancelled_.contains(egg.guid)) return false;
             const bool byPick = std::any_of(picks.begin(), picks.end(), [&](const EggPick& pick) {
@@ -375,7 +389,7 @@ public:
             const auto at = std::find_if(eggs.begin(), eggs.end(), [&](const Egg& e) { return e.guid == pendingCard_->egg; });
             if (at == eggs.end() || !at->free || at->stake != 0) {
                 pendingCard_.reset();
-            } else if (at->card == kPrismaticCard) {
+            } else if (at->card == prismaticCard) {
                 pendingCard_.reset();
                 if (wanted(*at) && stocked(cardOf(*at))) chosen = &*at;
             } else if (Seconds(pendingCard_->sent) < confirmWait) {
@@ -411,12 +425,13 @@ public:
             return result;
         }
         // The chosen egg needs the prismatic card: ask the game to set that egg's catch card first.
-        if (wantsPrismatic(*chosen) && chosen->card != kPrismaticCard) {
+        if (wantsPrismatic(*chosen) && chosen->card != prismaticCard) {
+            native::Require(prismaticCard > 0, "prismatic catch card id is missing from the compatibility profile");
             auto* manager = r.Invoke(r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_petMgr",
                 "Azur.Gameplay.PlayerModule.PetManager", {}, true));
             native::Require(manager != nullptr, "Kibo manager is not active");
             auto eggGuid = chosen->guid;
-            auto cardId = static_cast<std::uint32_t>(kPrismaticCard);
+            auto cardId = static_cast<std::uint32_t>(prismaticCard);
             r.Invoke(r.Method("Azur.Gameplay.PlayerModule.PetManager", "ReqSetEggCatchCard", "System.Void",
                 {"System.UInt32", "System.UInt32", "Azur.Gameplay.Core.Net.OnNetMsgCallback"}),
                 manager, {&eggGuid, &cardId, nullptr});
@@ -446,7 +461,8 @@ public:
     [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
 
 private:
-    static constexpr int kPrismaticCard = 1000091;  // 幻彩的星结卡
+    // TDEggAffix.affixtype for the shiny affixes (ids 5 and 6); language independent.
+    static constexpr int kShinyAffixCategory = 3;
     struct PendingCard {
         std::uint32_t egg{};
         Clock::time_point sent;
@@ -569,6 +585,7 @@ private:
     }
     struct AffixText {
         std::string shortName, detail;
+        bool shiny{};
     };
     static std::string PlainText(std::string text) {
         std::string result;
@@ -594,22 +611,9 @@ private:
         const auto detail = read("get_name");
         if (shortName.empty()) shortName = detail;
         if (shortName.empty()) shortName = "#" + std::to_string(id);
-        return {shortName, detail};
-    }
-    // The egg affix table is static during a session: read every row once so a
-    // variant is labelled by its detail even when its sibling is not currently present.
-    static const std::map<int, AffixText>& AllAffixTexts(Runtime& r) {
-        static std::map<int, AffixText> texts;
-        static bool loaded{};
-        if (!loaded) {
-            loaded = true;
-            for (int id = 1; id <= 64; ++id) {
-                auto text = AffixName(r, id);
-                if (!text.shortName.empty() && text.shortName.front() == '#') continue;
-                texts.emplace(id, std::move(text));
-            }
-        }
-        return texts;
+        int category{};
+        try { category = Int(r, row, "get_affixtype"); } catch (...) {}
+        return {shortName, detail, category == kShinyAffixCategory};
     }
 
     std::optional<Pending> pending_;
@@ -822,9 +826,12 @@ inline std::vector<CookRecipe> CookRecipes(Runtime& r, const Layout& layout, std
         }
         for (const auto& output : Pairs(r, row, "get_productId"))
             if (output.size() >= 2) recipe.qualities.push_back(output[0]);
+        const bool listed = !recipe.qualities.empty();
         std::sort(recipe.qualities.begin(), recipe.qualities.end());
         recipe.qualities.erase(std::unique(recipe.qualities.begin(), recipe.qualities.end()), recipe.qualities.end());
-        if (recipe.qualities.empty())
+        // Some table rows list a non-star quality (0); only 1..5 are selectable star levels.
+        std::erase_if(recipe.qualities, [](int quality) { return quality < 1 || quality > 5; });
+        if (!listed)
             for (int quality = 1; quality <= 5; ++quality) recipe.qualities.push_back(quality);
         result.push_back(std::move(recipe));
     }

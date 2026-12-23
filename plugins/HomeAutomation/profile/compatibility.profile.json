@@ -16,7 +16,8 @@
     "goodsItemType": 315,
     "leatherGroupId": 18,
     "textileGroupId": 19,
-    "smeltGroupId": 17
+    "smeltGroupId": 17,
+    "prismaticCatchCardId": 1000091
   },
   "symbols": []
 }
