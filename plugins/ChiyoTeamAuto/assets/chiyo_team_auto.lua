@@ -51,9 +51,10 @@ local function enumerate(array,visit)
   while it:MoveNext() do visit(i,it.Current) i=i+1 end
 end
 local function each(array, visit)
-  if array == nil then return end
+  if array == nil then return false, "missing collection" end
   local ok,err=pcall(enumerate,array,visit)
   if not ok then report("enumerate", err) end
+  return ok,err
 end
 local function worldPosition(handle)
   local p = get(get(get(handle, "entity"), "transform"), "worldPosition")
@@ -102,30 +103,22 @@ function chiyo0.fireStacks(data)
   local stacks = 0
   local invalid = false
 
-  local ok, err = pcall(function()
-    each(list, function(_, el)
-      if el ~= nil and el.elementConfigId == chiyo0.FIRE_BUFF then
-        local n = number(el.numberLayers)
+  local ok = each(list, function(_, el)
+    if el ~= nil and el.elementConfigId == chiyo0.FIRE_BUFF then
+      local n = number(el.numberLayers)
 
-        if type(n) ~= "number" or n ~= n
-          or n < 0 or n > 6 or n ~= math.floor(n) then
-          invalid = true
-          return
-        end
-
-        if n > stacks then
-          stacks = n
-        end
+      if type(n) ~= "number" or n ~= n
+        or n < 0 or n > 6 or n ~= math.floor(n) then
+        invalid = true
+        return
       end
-    end)
+
+      if n > stacks then
+        stacks = n
+      end
+    end
   end)
-
-  if not ok then
-    report("chiyoFireStacks", err)
-    return nil
-  end
-
-  if invalid then return nil end
+  if not ok or invalid then return nil end
   return stacks
 end
 
@@ -159,7 +152,7 @@ function chiyo0.queueEmpty(s)
 end
 
 local function isQueueReady(cur,nextId)
-  return (cur~=nil and cur<=0) or chiyo0.queueEmpty({nextId=nextId})
+  return not nextId or nextId<=0 or (cur and cur>0 and nextId==cur)
 end
 
 local defaults={
@@ -320,14 +313,18 @@ end
 local paths={preloaded={}}
 function paths.readText(name,limit)
   local text=paths.preloaded[name]
-  if not text then
+  if not text and not paths.authoritative then
     local full=(paths.pluginDir or "Cabbird/plugins/ChiyoTeamAuto/")..name
     local ok,value=pcall(function()
       local system=CS.System
       if system.IO.File.Exists(full) then
+        local length=tonumber(system.IO.FileInfo(full).Length)
+        if not length then return end
+        if length>limit then return false end
         return system.IO.File.ReadAllText(full,system.Text.Encoding.UTF8)
       end
     end)
+    if ok and value==false then error("file over size limit",0) end
     if ok then text=value end
     if not text and io and io.open then
       local opened,file=pcall(io.open,full,"rb")
@@ -412,6 +409,8 @@ do
     check(getmetatable(p.actions)==arrayTag and #p.actions>=1 and #p.actions<=128,"invalid actions")
     if p.opener==nil then p.opener=setmetatable({},arrayTag) end
     check(getmetatable(p.opener)==arrayTag and #p.opener<=64,"invalid opener")
+    -- wait accepts lastHit, interrupt, cast, end, full, timeline, continuous, pet.
+    -- Solver metadata intentionalCancel and breakRole have no runtime effect.
     local function action(i,a,parent)
       check(object(a),"invalid action")
       if parent then
@@ -444,6 +443,7 @@ do
             check(type(v)=="number" and v%1==0 and v>=0 and v<=6,"invalid "..k)
           elseif k=="buffStacksMax" then check(v==0 or integer(v),"invalid buffStacksMax")
           elseif k=="bossBroken" or k=="bossNotBroken" then check(type(v)=="boolean","invalid "..k)
+          elseif k=="wpRatioMin" then check(type(v)=="number" and v>=0 and v<=1,"invalid wpRatioMin")
           elseif k=="spMin" or k=="wpMax" then
             check(type(v)=="number" and v>=0 and v<math.huge and (k~="spMin" or v<=200),"invalid "..k)
           else error("unknown predicate "..k,0) end
@@ -470,12 +470,49 @@ do
       if a.wait==nil then a.wait="timeline" end
       check(waits[a.wait],prefix.."wait")
       if a["repeat"]==nil then a["repeat"]=1 end
-      check(integer(a["repeat"]) and a["repeat"]<=(a.slot=="Attack" and 5 or 4),prefix.."repeat")
+      check(integer(a["repeat"]) and a["repeat"]<=(a.slot=="Attack" and 6 or 4),prefix.."repeat")
       check(a.directSkill==nil or type(a.directSkill)=="boolean",prefix.."directSkill")
       check(not a.directSkill or a.skillId~=nil,prefix.."directSkill requires skillId")
     end
     for i,a in ipairs(p.opener) do action(i,a) end
     for i,a in ipairs(p.actions) do action(i,a) end
+    local ab=p.adaptiveBreak
+    if ab~=nil then
+      check(object(ab),"invalid adaptiveBreak")
+      if ab.enabled==nil then ab.enabled=true end
+      check(type(ab.enabled)=="boolean","invalid adaptiveBreak.enabled")
+      local function scalar(k,default,ratio,positive)
+        if ab[k]==nil then ab[k]=default end
+        local v=ab[k]
+        check(v==nil or (type(v)=="number" and v>=0 and v<math.huge
+          and (not ratio or v<=1) and (not positive or v>0)),"invalid adaptiveBreak."..k)
+      end
+      scalar("holdWp")
+      scalar("holdWpRatio",nil,true)
+      scalar("preBreakBuffer")
+      scalar("commitFloorWp")
+      scalar("commitFloorRatio",nil,true)
+      scalar("maxHoldSec",28,false,true)
+      scalar("maxCommitSec",25,false,true)
+      scalar("executeHpRatio",0.12,true)
+      scalar("carryReadySp")
+      check(ab.carryHero==nil or allowed[ab.carryHero],"invalid carryHero")
+      check(ab.readySp==nil or object(ab.readySp),"invalid readySp")
+      local thresholds={}
+      for key,v in pairs(ab.readySp or {}) do
+        local id=tonumber(key)
+        check(allowed[id] and not thresholds[id] and type(v)=="number" and v>=0 and v<math.huge,"invalid readySp entry")
+        thresholds[id]=v
+      end
+      ab.readySp=thresholds
+      for _,k in ipairs({"opener","build","hold","commit","commitBreak","burst"}) do
+        if ab[k]==nil then ab[k]=setmetatable({},arrayTag) end
+        local seq=ab[k]
+        check(getmetatable(seq)==arrayTag and #seq<=128 and
+          (not ab.enabled or k=="opener" or k=="commitBreak" or #seq>0),"invalid adaptiveBreak."..k)
+        for i,a in ipairs(seq) do action(i,a) end
+      end
+    end
     return p
   end
   local function read(file,manifest)
@@ -494,10 +531,15 @@ do
     table.sort(sorted)
     return table.concat(sorted,",")
   end
+  function genericRunner.allowed(o,abyss,inDungeon)
+    if o.abyssOnly==true then return abyss end
+    if o.dungeonOnly==true or (o.dungeonOnly==nil and o.abyssOnly==nil) then return inDungeon end
+    return true
+  end
   function genericRunner.openWorld(rotationPlan)
     local function allowed(plan)
       local o=plan and plan.options
-      return o and (o.dungeonOnly==false or o.abyssOnly==false)
+      return o and genericRunner.allowed(o,false,false)
     end
     if allowed(rotationPlan) then return true end
     for _,plans in ipairs({library,legacy}) do
@@ -554,6 +596,7 @@ do
   end
   local function autoSynthesizePlan(ids,k,live,controlled)
     local carry,best
+    local living={}
     local owned={}
     local all=optional(function() return _G.L_HeroStore:getAllHero() end)
     if type(all)=="table" then
@@ -562,30 +605,32 @@ do
         if id then owned[id]=h end
       end
     end
-    local function stat(d,h,attr,field)
-      local v=optional(function() return _G.C_AttributeManager:GetAttValueByHeroGuid(h.guid,attr) end)
-        or optional(function() return d.aliveProperty[field] end)
-      return tonumber(v)
+    local function storedStat(h,attr)
+      return optional(function() return tonumber(_G.C_AttributeManager:GetAttValueByHeroGuid(h.guid,attr)) end)
     end
     for _,id in ipairs(ids) do
       local d=live[id]
       local h=owned[id] or optional(function() return _G.L_HeroStore:getHeroByConfigId(id) end)
       local hp=optional(function() return tonumber(d.aliveProperty.hp) end)
-      if not hp or hp>0 then
-        local atk=stat(d,h,1,"atk") or stat(d,h,1,"attack")
-        local mastery=stat(d,h,229,"mastery") or 0
-        local level=optional(function() return tonumber(h.lv) end) or optional(function() return tonumber(d.level) end) or 0
+      if d and (not hp or hp>0) then
+        living[#living+1]=id
+        local atk=optional(function() return tonumber(d.aliveProperty.atk) end)
+          or optional(function() return tonumber(d.aliveProperty.attack) end) or storedStat(h,1)
+        local mastery=optional(function() return tonumber(d.aliveProperty.mastery) end) or storedStat(h,229) or 0
+        local level=optional(function() return tonumber(d.level) end) or optional(function() return tonumber(h.lv) end) or 0
         local score=atk and atk>0 and atk*(1+mastery/1000) or level-10000
         if not best or score>best or (score==best and id==controlled) then carry,best=id,score end
       end
     end
-    if not carry then return end
+    if not carry then cold[k]=nil return end
+    local signature=carry..":"..table.concat(living,",")
+    if cold[k] and cold[k].signature==signature then return cold[k] end
     local actions,supports=setmetatable({},arrayTag),{}
     local function add(id,slot,wait,timeout,n)
       actions[#actions+1]={hero=id,slot=slot,code=slot,wait=wait,timeout=timeout,["repeat"]=n,
         when=slot=="UltraSkill" and {spMin=100} or nil}
     end
-    for _,id in ipairs(ids) do
+    for _,id in ipairs(living) do
       if id~=carry then
         supports[#supports+1]=id
         add(id,"Skill2","lastHit",3.5)
@@ -602,32 +647,45 @@ do
         for _,sid in ipairs(skills) do if integer(sid) and sid%100==10 then heavy=sid break end end
       end
     end
-    if integer(heavy) and heavy%100==10 then add(carry,"Skill1","end",3) end
-    add(carry,"Skill2","timeline",3.5)
-    add(carry,"UltraSkill","end",5.5)
-    add(carry,"Attack","continuous",4.5,4)
-    add(carry,"Skill2","timeline",3.5)
-    add(carry,"Attack","continuous",4,3)
+    if carry==104001 then
+      add(carry,"Q","pet",2)
+      add(carry,"UltraSkill","end",6.5)
+      add(carry,"Attack","continuous",6,4)
+      add(carry,"Skill2","lastHit",6)
+      add(carry,"Attack","continuous",6,6)
+      actions[#actions+1]={hero=carry,slot="Skill1",code="104001_H",skillId=10400110,wait="cast",holdMs=400,
+        intentionalCancel=true,timeout=6,when={buffMax=104001132,buffStacksMax=3}}
+    else
+      add(carry,"Q","pet",2)
+      if integer(heavy) and heavy%100==10 then add(carry,"Skill1","lastHit",3) end
+      add(carry,"Skill2","timeline",3.5)
+      add(carry,"UltraSkill","end",5.5)
+      add(carry,"Attack","continuous",4.5,4)
+      add(carry,"Skill2","timeline",3.5)
+      add(carry,"Attack","continuous",4,3)
+    end
     local plan=validate({schema=2,team=k,name="AutoColdStart_"..k,loop=true,
       roster=setmetatable(ids,arrayTag),actions=actions,
-      options={abyssOnly=true,bossOnly=false,stepTimeout=6,switchForceAfter=1.2}})
-    plan.carry=carry
+      options={dungeonOnly=true,bossOnly=false,stepTimeout=6,switchForceAfter=1.2}})
+    plan.carry,plan.signature=carry,signature
     cold[k]=plan
     logs[#logs+1]="Igeneric auto-synthesized plan "..plan.name.." carry="..carry.." supports="..table.concat(supports,",")
     return plan
   end
-  function genericRunner.route(map,abyss,controlled,getLive)
+  function genericRunner.route(map,abyss,inDungeon,controlled,getLive,handles)
     local ids,k=roster(map)
     local plan=library[k]
     local team2=not plan and k==defaults.rosterKey
     if not team2 and not plan then
       plan=legacy[k]
-      if not plan and cfg.enabled and abyss==true and #ids>=1 and #ids<=4 and map[controlled] then
-        plan=cold[k] or autoSynthesizePlan(ids,k,getLive(),controlled)
+      if not plan and cfg.enabled and (abyss or inDungeon) and #ids>=1 and #ids<=4 and map[controlled] then
+        plan=autoSynthesizePlan(ids,k,getLive(handles),controlled)
       end
     end
     if genericRunner.currentKey~=k or genericRunner.plan~=plan then
-      state={phase=0}
+      if not (state.phase=="D" and state.generic and state.manual and map[controlled] and plan and plan.signature) then
+        state={phase=0}
+      end
       genericRunner.currentKey=k
     end
     genericRunner.plan=plan
@@ -645,6 +703,17 @@ local function field(o,k)
   if o then return optional(readProp,o,k) end
 end
 local coop={}
+local scanEntities
+local tickSeq=0
+local function coopRestricted()
+  return coop.enabled and (coop.locked or coop.unknown)
+end
+local function coopBlocked(data)
+  if not coop.enabled then return false end
+  if coop.locked then return true end
+  if data and coop.checkedTick~=tickSeq then scanEntities(data) end
+  return coop.locked or coop.unknown
+end
 function coop.snapshot(heroes,active)
   local own={}
   local complete=type(heroes)=="table"
@@ -675,13 +744,15 @@ function coop.observe(h,e,active)
     end
   end
   coop.locked=true
-  logs[#logs+1]="Icoop safety lock active: disabled quickCharge and forceSwitch"
+  logs[#logs+1]="Icoop safety lock active"
 end
 
-local function formation(abyss,activeData)
+local cache={}
+local function formation(abyss,activeData,inDungeon)
   local fm,pm=manager("L_FormationManager"),manager("L_PlayerManager")
   if not fm or not pm then coop.own=nil return {}, "fm="..type(fm).." pm="..type(pm) end
   local heroes=invoke(pm,"getAllHeroCsEntity")
+  cache.heroHandles=heroes
   coop.snapshot(heroes,activeData)
   local controlled=number(activeData and activeData.configId)
   local live,keys,guids,liveIds={},{},{},{}
@@ -759,8 +830,8 @@ local function formation(abyss,activeData)
       values[i]=detail
       if match and not id then unresolved=true end
       if match and not seen[match] then matched=matched+1 seen[match]=true end
-      -- A store row can fill missing metadata only for a verified live GUID in Abyss.
-      if id and not map[id] and (abyss~=true or match) then
+      -- A store row can fill missing metadata only for a verified live GUID when dungeon handles exist.
+      if id and not map[id] and (not inDungeon or #keys==0 or match) then
         map[id]={id=id,slot=i-1}
         if i<=3 then team[id==112001 and 1 or id==104001 and 3 or 2]=map[id] end
       end
@@ -779,7 +850,7 @@ local function formation(abyss,activeData)
   end
   resolve(optional(function() return fm:getAllPosData(t,idx) end),false,t,idx)
   direct(t,idx)
-  if abyss==true and #keys>0 and score<#keys*2 then
+  if (abyss==true or inDungeon==true) and #keys>0 and score<#keys*2 then
     table.sort(keys)
     local sig=table.concat(keys,",")..":"..tostring(t)..":"..tostring(idx)
     local c=formationCache
@@ -820,7 +891,6 @@ local function formation(abyss,activeData)
 end
 
 local wp,broken,targetId,pinned,bossData,activeData
-local cache={}
 local function lockId(data) return data.lockTarget.entity.data.entityId end
 local function distanceTo(h,p)
   local q=worldPosition(h)
@@ -834,6 +904,65 @@ local function liveTarget(h,camp)
   local d=get(get(h,"entity"),"data")
   if d and number(get(d,"campType"))~=camp and (number(get(get(d,"aliveProperty"),"hp")) or 0)>0 then return d end
 end
+-- Native break is a short pulse. Track the refill on the pinned target,
+-- independently of scan handles (which are replaced every 150 ms).
+local function observeRefill(id,value,raw)
+  if cache.wpTarget~=id then
+    cache.wpTarget,cache.peakWp=id,0
+    cache.breakRecovering,cache.breakSignal=false,false
+  end
+  local valid=value and value>=0 and value<math.huge
+  if valid then cache.peakWp=math.max(cache.peakWp,value) end
+  local signal=raw==true or (value and value<=0)
+  if cache.breakRecovering then
+    -- A native pulse may precede WP reaching zero. Track the falling edge
+    -- separately so the final damage packet cannot end recovery prematurely.
+    if valid then
+      if cache.awaitingZero and value<=cache.breakHighWp then
+        cache.breakHighWp=value
+        cache.awaitingZero=value>0
+      else
+        cache.awaitingZero=false
+        cache.breakHighWp=math.max(cache.breakHighWp,value)
+      end
+    end
+    if now-cache.breakStartAt>=20 or (valid and
+        (value>=cache.peakWp*0.995 or value<cache.breakHighWp-250)) then
+      cache.breakRecovering=false
+    end
+  elseif cache.peakWp>0 and signal and not cache.breakSignal then
+    cache.breakRecovering=true
+    cache.breakStartAt,cache.breakHighWp=now,valid and value or 0
+    cache.awaitingZero=valid and value>0
+  end
+  -- A stuck native signal must not restart the timeout every frame.
+  cache.breakSignal=signal
+end
+
+local function isBroken()
+  return broken==true or (type(wp)=="number" and wp<=0 and (cache.peakWp or 0)>0)
+    or (bossData~=nil and cache.breakRecovering==true)
+end
+
+scanEntities=function(data,visitMonster)
+  local ok,entities=pcall(BigWorld.EntityManager.GetAllEntities)
+  if not ok then
+    report("GetAllEntities",entities)
+  else
+    ok=each(entities,function(_,h)
+      local e=h.entity
+      local kind=e and e.className
+      if kind=="HeroEntity" and coop.enabled and not coop.locked then coop.observe(h,e,data) end
+      if kind=="MonsterEntity" and visitMonster then visitMonster(h,e) end
+    end)
+  end
+  if coop.enabled then
+    coop.unknown=not ok
+    coop.checkedTick=tickSeq
+  end
+  return ok
+end
+
 local function nearest(handle,data,generic)
   local lock=optional(lockId,data)
   local p=worldPosition(handle)
@@ -841,38 +970,46 @@ local function nearest(handle,data,generic)
   local best,target=math.huge,nil
   local scan=cache.scan
   if p and camp and scan and scan.lock==lock and scan.camp==camp and scan.generic==generic
-      and now>=scan.at and now-scan.at<0.15 and (not pinned or pinned==scan.id) then
-    target,scan.invalid=liveTarget(scan.handle,camp)
-    if target and get(target,"entityId")==scan.id and
-        (scan.closest==scan.handle or liveTarget(scan.closest,camp)) then
-      -- Retain nearest distance even when the pinned target is farther away.
-      best=distanceTo(scan.closest,p)
+      and now>=scan.at and now-scan.at<0.15 then
+    -- An empty scan has no actionable target and expires with its ownership check.
+    if scan.empty and (not coop.enabled or scan.ownershipChecked) then return math.huge,scan.meta end
+    if not pinned or pinned==scan.id then
+      target,scan.invalid=liveTarget(scan.handle,camp)
+      if target and get(target,"entityId")==scan.id and
+          (scan.closest==scan.handle or liveTarget(scan.closest,camp)) then
+        best=distanceTo(scan.closest,p)
+      end
     end
   end
-  if best==math.huge then
-    local candidate,locked,tracked,closest
+  if best<math.huge then
+    -- Reuse cached monster handles on ordinary ticks; sensitive actions verify
+    -- live ownership on demand via coopBlocked(d).
+    if coop.enabled and not coop.locked and (coop.unknown or not scan.ownershipChecked) then
+      if scanEntities(data) then scan.ownershipChecked=true end
+    end
+  else
+    local candidate,locked,tracked,closest,skippedInvalid
     local monsters,hostile,alive=0,0,0
-    if p and camp then
-      each(BigWorld.EntityManager.GetAllEntities(),function(_,h)
-        local e=get(h,"entity")
-        local kind=get(e,"className")
-        if kind=="HeroEntity" and coop.enabled and not coop.locked then coop.observe(h,e,data) end
-        if kind~="MonsterEntity" then return end
-        monsters=monsters+1
-        if scan and h==scan.handle and scan.invalid then return end
-        local d=get(e,"data")
-        local other=number(get(d,"campType"))
-        if not other or other==camp then return end
-        hostile=hostile+1
-        if (number(get(get(d,"aliveProperty"),"hp")) or 0)<=0 then return end
-        alive=alive+1
-        candidate=h
-        local eid=get(d,"entityId")
-        if eid and eid==lock then locked=h end
-        if eid and eid==pinned then tracked=h end
-        local distance=distanceTo(h,p)
-        if distance<best then best,closest=distance,h end
-      end)
+    local ok=p and camp and scanEntities(data,function(h,e)
+      monsters=monsters+1
+      if scan and h==scan.handle and scan.invalid then skippedInvalid=true return end
+      local d=get(e,"data")
+      local other=number(get(d,"campType"))
+      if not other or other==camp then return end
+      hostile=hostile+1
+      if (number(get(get(d,"aliveProperty"),"hp")) or 0)<=0 then return end
+      alive=alive+1
+      candidate=h
+      local eid=get(d,"entityId")
+      if eid and eid==lock then locked=h end
+      if eid and eid==pinned then tracked=h end
+      local distance=distanceTo(h,p)
+      if distance<best then best,closest=distance,h end
+    end)
+    coop.unknown=not ok
+    if not ok then
+      cache.scan=nil
+      return math.huge,"entity scan unavailable",true
     end
     local selected
     if generic then selected=tracked or locked or closest
@@ -880,8 +1017,12 @@ local function nearest(handle,data,generic)
     target=get(get(selected,"entity"),"data")
     scan={at=now,handle=selected,closest=closest,id=get(target,"entityId"),lock=lock,camp=camp,generic=generic,
       meta=string.format("camp=%s pos=%s monsters=%d hostile=%d alive=%d",tostring(camp),tostring(p~=nil),monsters,hostile,alive)}
+    scan.empty=alive==0 and not skippedInvalid
+    scan.ownershipChecked=coop.enabled
     cache.scan=scan
   end
+  scan.nearestDist=best
+  scan.selectedDist=scan.handle and distanceTo(scan.handle,p) or nil
   bossData=target
   if target then
     targetId=scan.id
@@ -890,27 +1031,21 @@ local function nearest(handle,data,generic)
     local preBreak=tonumber((optional(readProp,prop,"preBreakThreshold")))
     local weak=optional(readProp,target,"IsWeaknessPointBreak")
     local combo=optional(readProp,target,"IsInBreakCombineState")
-    if type(wp)=="number" and type(preBreak)=="number" and preBreak>0 then
-      if wp<=0 then genericRunner.wpRecovering=true
-      elseif wp>preBreak then genericRunner.wpRecovering=false end
-    end
+    broken=weak
+    observeRefill(targetId or target,wp,weak)
     local preReady=type(wp)=="number" and wp>0 and type(preBreak)=="number" and preBreak>0
-      and wp<=preBreak and not genericRunner.wpRecovering
+      and wp<=preBreak
     genericRunner.preBreak=preBreak
     genericRunner.breakCombine=combo==true or preReady
     if not genericRunner.breakCombine then genericRunner.jointTarget,genericRunner.jointTries,genericRunner.jointAt=nil,0,0 end
-    broken=weak
   end
-  return best,scan.meta
+  return scan.selectedDist or scan.nearestDist,scan.meta
 end
 
 local function remaining()
-  return pinned and targetId==pinned and type(wp)=="number" and wp>0 and wp<math.huge and broken~=true
+  return pinned and targetId==pinned and type(wp)=="number" and wp>0 and wp<math.huge and not isBroken()
 end
 
-local function isBroken()
-  return broken==true or (type(wp)=="number" and wp<=0)
-end
 
 local maxWp
 local function observeBreak(s)
@@ -938,9 +1073,9 @@ local function sample(v)
   if type(v)=="number" and v>-math.huge and v<math.huge then return string.format("%.6g",v) end
   return "?"
 end
-local function liveHeroes()
+local function liveHeroes(handles)
   local byId={}
-  local all=optional(function() return _G.L_PlayerManager:getAllHeroCsEntity() end)
+  local all=handles or optional(function() return _G.L_PlayerManager:getAllHeroCsEntity() end)
   if type(all)=="table" then
     for _,h in pairs(all) do
       local d=field(field(h,"entity"),"data") or field(h,"data")
@@ -952,12 +1087,46 @@ local function liveHeroes()
   if id then byId[id]=activeData end
   return byId
 end
-local function telemetry()
-  local team=liveHeroes()
-  local function sp(id)
-    local d=team[id]
-    return sample(field(field(d,"aliveProperty"),"sp") or field(field(d,"skillProperty"),"sp"))
+local function heroSp(id,team)
+  local data=team[id]
+  return number(field(field(data,"aliveProperty"),"sp") or field(field(data,"skillProperty"),"sp"))
+end
+
+local function teamSp()
+  local team=liveHeroes(cache.heroHandles)
+  local roster=genericRunner.plan and genericRunner.plan.roster or cache.roster
+  if not roster then
+    roster={}
+    for id in pairs(team) do roster[#roster+1]=id end
+    table.sort(roster)
   end
+  local values={}
+  for i,id in ipairs(roster) do
+    values[i]=id..":"..sample(heroSp(id,team))
+  end
+  return table.concat(values,",")
+end
+
+local function combatSample()
+  local prop=field(bossData,"aliveProperty")
+  local pre=genericRunner.preBreak
+  local margin=type(wp)=="number" and type(pre)=="number" and wp-pre or nil
+  log(string.format("telemetry broken=%s rawBroken=%s wp=%s peakWp=%s preBreak=%s margin=%s hp=%s/%s totalHp=%s/%s hpBar=%s/%s teamSp=%s phase=%s",
+    tostring(isBroken()),tostring(broken),sample(wp),sample(cache.peakWp),sample(pre),sample(margin),
+    sample(field(prop,"hp")),sample(field(prop,"maxHp")),sample(field(prop,"TotalHp")),
+    sample(field(prop,"totalMaxHp")),sample(field(prop,"hpIndex")),sample(field(prop,"hpCount")),teamSp(),genericRunner.abPhase or state.stage or "-"))
+end
+
+local function probeCombat(event)
+  if not cfg.verbose then return end
+  local down=isBroken()
+  if not event and cache.down==down and now<(cache.nextProbe or 0) then return end
+  cache.down,cache.nextProbe=down,now+2
+  cache.roster=genericRunner.plan and genericRunner.plan.roster
+  optional(combatSample)
+end
+
+local function telemetry()
   local function cd(slot)
     local sk=optional(function() return activeData.skillProperty:GetSkillBySlot(slot) end)
     return sample(optional(function() return chiyo0.fpNumber(sk.coolDown.coolTime) end))
@@ -972,13 +1141,15 @@ local function telemetry()
   local alive=field(activeData,"aliveProperty")
   local atk=field(alive,"atk") or field(alive,"attack") or field(alive,"atkFinal")
   local slots=field(BigWorld,"ESkillSlotType")
-  return string.format(" stageT=%s stageSource=%s sp=%s,%s,%s cd=%s,%s,%s bossHp=%s atk=%s",
-    sample(stage),type(stage)=="number" and source or "?",sp(112001),sp(108002),sp(104001),
+  return string.format(" stageT=%s stageSource=%s teamSp=%s cd=%s,%s,%s bossHp=%s atk=%s",
+    sample(stage),type(stage)=="number" and source or "?",teamSp(),
     cd(number(field(slots,"Skill2"))),cd(number(field(slots,"UltraSkill"))),cd(5),
     sample(field(field(bossData,"aliveProperty"),"hp")),sample(atk))
 end
 
 local function transition(n,reason)
+  if n==0 then genericRunner.resetBreak() end
+  if n==0 then cache.wpTarget,cache.peakWp,cache.breakRecovering=nil,0,false end
   if n==1 then pinned=pinned or targetId end
   if n==0 or n=="D" then pinned=nil end
   local meta=cfg.verbose and optional(telemetry)
@@ -1020,13 +1191,13 @@ local function readTimeline(player)
   if not opened then
     opened=true
     for _,name in ipairs({"InjectToTargetBehaviorV2","InjectToTargetKeyFrameBehavior",
-      "InjectToTargetElementBehavior","CreateBulletBehavior","EventBridgeBehavior"}) do
+      "InjectToTargetElementBehavior","CreateBulletBehavior","InjectToOwnElementBehavior","BoardCastBehavior","EventBridgeBehavior"}) do
       pcall(function() xlua.private_accessible(BigWorld[name]) end)
     end
   end
   local steps=peek(player,"GetSkillPlayer",true)
   if not steps then return end
-  local last,interrupt,continuous
+  local last,interrupt,continuous,release
   local it=steps:GetEnumerator()
   while it:MoveNext() do
     local b=peek(it.Current,"Value")
@@ -1036,6 +1207,8 @@ local function readTimeline(player)
       if kind:find("InjectToTarget") or kind:find("CreateBullet") or kind:find("IndependentSkill") then
         if type(finish)~="number" or finish<start or not (finish<math.huge) then finish=start end
         last=math.max(last or 0,finish)
+      elseif kind=="InjectToOwnElementBehavior" or kind=="BoardCastBehavior" then
+        release=math.max(release or 0,tonumber(finish) or start)
       elseif kind=="EventBridgeBehavior" then
         local t=tostring(peek(b,"m_type"))
         if t:find("^InterruptSkill") then interrupt=math.min(interrupt or start,start) end
@@ -1045,7 +1218,7 @@ local function readTimeline(player)
       end
     end
   end
-  return {last=last,interrupt=interrupt,continuous=continuous}
+  return {last=last,interrupt=interrupt,continuous=continuous,cancelOpen=interrupt and math.max(interrupt,release or 0)}
 end
 
 local function motion(d,cur)
@@ -1098,14 +1271,44 @@ do
     end)
   end
 
+  function genericRunner.resetBreak()
+    genericRunner.abPhase,genericRunner.abEnteredAt,genericRunner.abSteps=nil,nil,nil
+    genericRunner.abCommitLoop=false
+    genericRunner.abTarget=nil
+    genericRunner.resumeAfterUlt=nil
+  end
+
   local function selectStep(index,rep,previous)
     local p=genericRunner.plan
     local stage=previous.stage or (#p.opener>0 and "opener" or "loop")
-    if stage=="opener" and index>#p.opener then
+    if not genericRunner.abSteps and stage=="opener" and index>#p.opener then
       stage,index="loop",1
       log("generic opener complete -> loop")
+      probeCombat(true)
     end
-    if index>#p.actions and stage=="loop" then
+    if genericRunner.abSteps and index>#genericRunner.abSteps then
+      index=1
+      if genericRunner.abPhase=="OPENER_SETUP" then
+        stage="loop"
+        previous={start=previous.start}
+        local ab=p.adaptiveBreak
+        if isBroken() then
+          genericRunner.abPhase,genericRunner.abEnteredAt,genericRunner.abCommitLoop="BURST_BROKEN",now,false
+          genericRunner.abSteps=ab.burst
+          if cfg.verbose then log("phase OPENER_SETUP -> BURST_BROKEN reason=opener_broken wp="..sample(wp).." teamSp="..teamSp()) end
+        else
+          genericRunner.abPhase,genericRunner.abEnteredAt="BREAK_COMMIT",now
+          local push=#ab.commitBreak>0
+          genericRunner.abCommitLoop=push
+          genericRunner.abSteps=push and ab.commitBreak or ab.commit
+          if cfg.verbose then log("phase OPENER_SETUP -> BREAK_COMMIT reason=opener_commit wp="..sample(wp).." teamSp="..teamSp()) end
+        end
+      elseif genericRunner.abPhase=="BREAK_COMMIT" and not genericRunner.abCommitLoop and #p.adaptiveBreak.commitBreak>0 then
+        genericRunner.abCommitLoop=true
+        genericRunner.abSteps=p.adaptiveBreak.commitBreak
+        if cfg.verbose then log("generic break_commit -> commitBreak") end
+      end
+    elseif not genericRunner.abSteps and index>#p.actions and stage=="loop" then
       if p.loop==false then
         transition("D","generic complete")
         state.generic=true
@@ -1113,11 +1316,15 @@ do
       end
       index=1
       log("generic loop -> 1")
+      probeCombat(true)
     end
-    local a=rep>1 and previous.action or (stage=="opener" and p.opener or p.actions)[index]
+    local a=rep>1 and previous.action or (genericRunner.abSteps or (stage=="opener" and p.opener or p.actions))[index]
     local prior=rep>1 and previous.pending
-    state={previousId=prior and prior.confirmedId,previousStart=prior and prior.started,
-      phase="G",stage=stage,action=a,generic=true,index=index,rep=rep,entered=now,readyAt=now,
+    state={observedHero=state.observedHero,switchTarget=state.switchTarget,switchAt=state.switchAt,switchFrom=state.switchFrom,
+      pauseAt=previous.pauseAt,pauseWp=previous.pauseWp,pauseSp=previous.pauseSp,pauseHero=previous.pauseHero,
+      pauseTarget=previous.pauseTarget,probeDelay=previous.probeDelay,
+      previousId=prior and prior.confirmedId,previousStart=prior and prior.started,
+      phase="G",lightTarget=previous.lightTarget,stage=stage,action=a,generic=true,index=index,rep=rep,entered=now,readyAt=now,
       idleFailures=previous.idleFailures or 0,failedHp=previous.failedHp,start=previous.start or now,control=previous.control==true and previous.owner==a.hero,owner=a.hero}
   end
 
@@ -1141,6 +1348,18 @@ do
     return cap,frame
   end
 
+  -- Ready also reflects release state for benched heroes. Only trust cooldown evidence.
+  local function offFieldCooling(cd)
+    if not cd then return end
+    local charges=number(get(cd,"currentChargeCount")) or number(get(cd,"chargeCount")) or 0
+    local inCD=optional(callMethod,cd,"InCD")
+    local cool=chiyo0.fpNumber(get(cd,"coolTime"))
+    if charges<=0 and (inCD==true or (cool and cool>0.05)) then
+      return string.format("off-field cooldown -> skip (inCD=%s ready=%s cool=%s charges=%s)",
+        tostring(inCD),tostring((optional(callMethod,cd,"Ready"))),sample(cool),charges)
+    end
+  end
+
   local function cooling(cd)
     if not cd then return false end
     local charges=number(get(cd,"currentChargeCount")) or number(get(cd,"chargeCount")) or 0
@@ -1152,6 +1371,10 @@ do
   local frameCache={}
   local function genericTimeline(player,id,sub)
     local t=optional(function() return readTimeline(player) end) or {}
+    -- Some live players expose only the bridge, or no hit track at all.
+    -- Preserve the full normal 04/05 hit windows in that case.
+    if id==10400104 and not t.last then t.last=50 end
+    if id==10400105 and not t.last then t.last=102 end
     if type(sub)~="number" or sub<0 then return t end
     local key=id.."#"..sub
     local info=frameCache[key]
@@ -1253,7 +1476,16 @@ do
       and not a.directSkill and not a.requireExactSkillId
   end
 
+  local function dodgingAttack(a,cur)
+    return a.slot=="Attack" and cur>0 and (cur==a.hero*100+14 or cur==a.hero*100+24)
+  end
+
+  local function clearIdle(s)
+    s.idleFailures,s.pauseAt,s.probeDelay=0,nil,nil
+  end
+
   local function retryCast(s,a,req,d,cur)
+    if s.probeDelay or dodgingAttack(a,cur) then return end
     if not retrySlots[a.slot] or cur==req.id or req.retries>=4 or now-req.lastTry<0.12 then return end
     local sync=d.skillSyncInfo
     if not isQueueReady(cur,sync.nextSkillId) or sync.curSkillId~=cur then return end
@@ -1284,14 +1516,109 @@ do
     log(s.label.." retry #"..req.retries.." id="..req.id.."#"..req.index.." cur="..cur.." accepted="..tostring(ok and result~=false))
   end
 
-  local function waitAction(s,a,req,d,cur,finish,failed,inRange)
+  -- Keep the dodge on the original request. Phase changes discard the whole
+  -- request, so a delayed follow-up can never escape into the next phase.
+  local function nextAttack(s,a,d)
+    if a.slot=="Attack" then
+      if s.rep<a["repeat"] then return a,s.index,s.rep+1 end
+    elseif a.slot=="Skill2" and s.rep==a["repeat"] then
+      local p=genericRunner.plan
+      local steps=genericRunner.abSteps or (s.stage=="opener" and p.opener or p.actions)
+      local index=s.index+1
+      local b=steps[index]
+      if b and b.hero==104001 and b.slot=="UltraSkill" and b.when and b.when.spMin then
+        local sp=number(field(field(d,"aliveProperty"),"sp") or field(field(d,"skillProperty"),"sp")) or 0
+        if sp<b.when.spMin then
+          index=index+1
+          b=steps[index]
+        end
+      end
+      if b and b.hero==104001 and b.slot=="Attack" and not b.when
+          and not b.directSkill and not b.requireExactSkillId then return b,index,1 end
+    end
+  end
+
+  local function evadeBlock(d,dist)
+    if coopBlocked(d) then return "coop_locked" end
+    if dist>math.min(8,cfg.triggerRange) then return "distance" end
+    local sk=liveSkill(d,"EvadeBack")
+    local cd=field(sk,"coolDown")
+    local n=number(field(cd,"currentChargeCount"))
+    if not n or not (n>=1 and n<math.huge and n==math.floor(n)) then return "no_charge" end
+    if number(field(sk,"id"))~=10400124 or number(field(liveSkill(d,"EvadeAttack"),"id"))~=10400115
+        or field(sk,"CanReleaseState")~=true then return "unavailable" end
+    local ready=invoke(sk,"Ready")
+    if ready~=true and (ready==false or invoke(cd,"Ready")~=true or invoke(cd,"InCD")~=false) then
+      return "not_ready"
+    end
+  end
+
+  local function tryEvade(s,a,req,h,d,cur,sub,frame,dist)
+    if req.triedEvade or sub~=0 or frame<0 or a.directSkill or a.requireExactSkillId then return end
+    local isE=cur==10400112 and a.slot=="Skill2"
+    local bridge=req.timeline.continuous
+    if isE then
+      if frame<25 then return end
+    elseif a.slot=="Attack" and (cur==10400101 or cur==10400102) then
+      local open,last=req.timeline.cancelOpen,req.timeline.last
+      -- Wait through the final hit. A 4-6 tick dodge can still gain time with five frames left.
+      if not open or not last or not bridge or frame<math.max(open,last+1) or bridge.from-frame<=4 then return end
+    else return end
+    local label=isE and "chiyo E dodge-cancel" or "chiyo Attack dodge-cancel"
+    local why=not nextAttack(s,a,d) and "next_not_attack" or evadeBlock(d,dist)
+    if why then
+      req.triedEvade=true
+      log(label.." skip "..why)
+      return
+    end
+    if isE then
+      local before=req.beforeFire
+      if not before or (before<6 and (chiyo0.fireStacks(d) or 0)<=before) then return end
+    end
+    local sync=d.skillSyncInfo
+    if sync.curSkillId~=cur then return end
+    if not isQueueReady(cur,sync.nextSkillId) and (isE or sync.nextSkillId~=bridge.skillId
+        or sync.nextSkillIndex~=bridge.skillIndex) then return end
+    req.triedEvade=true
+    local ok,res=pcall(BigWorld.SkillUtility.CastNextSkill,h,10400124,0)
+    if ok and res~=false then
+      req.dodge={sent=now}
+      log(label.." frame="..frame)
+      return true
+    end
+    log(label.." rejected")
+  end
+
+  local function followEvade(req,h,d,cur,dist)
+    local dodge=req.dodge
+    if not dodge.started and cur~=10400124 then
+      return (cur==req.confirmedId or cur<=0) and now-dodge.sent<0.25
+    end
+    if cur==10400115 then return now-dodge.sent<0.85 end
+    if cur~=10400124 or now-dodge.sent>=0.65 then return false end
+    if not dodge.started then dodge.started=now dodge.ticks=0 end
+    if dodge.ticks>=3 and not dodge.asked and not coopBlocked(d)
+        and dist<=math.min(8,cfg.triggerRange) and isQueueReady(cur,d.skillSyncInfo.nextSkillId)
+        and number(field(liveSkill(d,"EvadeAttack"),"id"))==10400115 then
+      dodge.asked=true
+      local ok,res=pcall(BigWorld.SkillUtility.CastNextSkill,h,10400115,0)
+      log("chiyo EvadeAttack accepted="..tostring(ok and res~=false))
+    end
+    dodge.ticks=dodge.ticks+1
+    return true
+  end
+
+  local function waitAction(s,a,req,d,cur,finish,failed,inRange,h,dist)
     local pet=a.slot~="UltraSkill" and a.wait=="pet"
     if not req.started then
-      local confirmed=cur==req.id or (not req.fallback and a.skillId and cur==a.skillId)
-      if a.slot=="Attack" and cur>0 and math.floor(cur/100)==a.hero then
-        confirmed=confirmed or cur%100<=9 or (cur%100>=40 and cur%100<=49)
+      local confirmed=cur==a.skillId
+      if not (a.requireExactSkillId and a.skillId) then
+        confirmed=cur==req.id or (not req.fallback and confirmed)
+        if a.slot=="Attack" and cur>0 and math.floor(cur/100)==a.hero then
+          confirmed=confirmed or cur%100<=9 or (cur%100>=40 and cur%100<=49)
+        end
+        if req.repeatCast and math.floor(cur/1000)==a.hero and cur%1000<100 then confirmed=true end
       end
-      if req.repeatCast and math.floor(cur/1000)==a.hero and cur%1000<100 then confirmed=true end
       if a.confirmSkillId and cur==a.confirmSkillId then confirmed=true end
       -- A repeated stage may share its predecessor's ID. Its old tail is not a new cast.
       if req.previous==cur and confirmed and not pet then
@@ -1304,17 +1631,22 @@ do
       if pet then confirmed=petConfirmed(d,cur,req) end
       if not confirmed then
         if now-req.sent>=(pet and 0.25 or (req.direct or req.repeatCast) and 0.35 or 0.65) then
+          if pet then return finish("pet submitted (unconfirmed)") end
           return failed("confirm timeout cur="..tostring(cur))
         end
         if inRange and not pet and not a.quickCharge and not a.commitFrame then retryCast(s,a,req,d,cur) end
         return
       end
-      s.idleFailures=0
+      clearIdle(s)
       req.confirmedId=cur
       req.started=now
     end
     local elapsed=now-req.started
-    if a.quickCharge and coop.enabled and coop.locked then
+    if a.quickCharge and not req.assisted and not req.coopTap and coopBlocked(d) then
+      -- An interrupted ownership check blocks assistance until a clean scan.
+      if coop.locked then req.coopTap=true end
+    end
+    if a.quickCharge and (req.coopTap or coopRestricted()) then
       -- Accept the natural tap or its derived release. Never wait for a forced bridge.
       if cur~=req.confirmedId then
         if cur~=a.confirmSkillId then return finish("co-op tap ended") end
@@ -1323,7 +1655,7 @@ do
       if elapsed>=math.min(2.2,(a.timeout or 6)*0.8) then return finish("co-op tap cap") end
       return
     end
-    if a.quickCharge and inRange then assistCharge(req,a,d,cur) end
+    if a.quickCharge and not req.assisted and inRange then assistCharge(req,a,d,cur) end
     if a.confirmSkillId and cur==a.confirmSkillId and req.confirmedId~=cur then
       req.confirmedId,req.timeline=cur,nil
     end
@@ -1342,6 +1674,27 @@ do
       if cur~=req.id then return failed("charge interrupted") end
       return
     end
+    -- A queued heavy may survive a swap, but a dodge before release cancels it.
+    if a.slot=="Skill1" and req.beforeFire and req.beforeFire<6 and a.wait=="cast" then
+      local fire=chiyo0.fireStacks(d)
+      if fire and fire>req.beforeFire then return finish("ghost fire gained") end
+      if cur==req.confirmedId then
+        local player,sub,frame=motion(d,cur)
+        local timeline=genericTimeline(player,cur,sub)
+        if timeline and timeline.last and frame and frame>=timeline.last then return finish("heavy last hit") end
+        if elapsed<2.2 then return end
+        return finish("heavy effect cap")
+      end
+      if elapsed<0.4 or cur>0 and (cur%100==14 or cur%100==24) then
+        if fire and not s.fireRetry then
+          s.fireRetry=true
+          s.pending=nil
+          log(s.label.." heavy interrupted before ghost fire -> retry once")
+          return
+        end
+        return finish("heavy interrupted",true)
+      end
+    end
     -- CastNextSkill is a one-shot queue operation. Never re-submit to simulate a hold.
     if a.holdMs and elapsed<a.holdMs/1000 then return end
     if a.wait=="cast" then return finish("cast confirmed") end
@@ -1349,7 +1702,24 @@ do
       if elapsed>=4/60 then return finish("pet confirmed") end
       return
     end
-    if cur~=req.confirmedId then return finish("ended") end
+    if req.dodge then
+      if followEvade(req,h,d,cur,dist) then return end
+      req.dodge=nil
+    end
+    if cur~=req.confirmedId then
+      -- A normal may already be running (including E directly into 04).
+      -- Adopt it as one rep instead of submitting a duplicate Attack.
+      if a.hero==104001 and cur>=10400101 and cur<=10400105 then
+        local nxt,nextIndex,nextRep=nextAttack(s,a,d)
+        if nxt then
+          log(s.label.." advance chain continued "..cur)
+          selectStep(nextIndex,nextRep,s)
+          state.pending={id=cur,confirmedId=cur,started=now,sent=now,retries=0}
+          return
+        end
+      end
+      return finish("ended")
+    end
     local player,sub,frame=motion(d,cur)
     if not req.timeline or req.sub~=sub then
       req.sub=sub
@@ -1362,6 +1732,7 @@ do
     end
     local t=req.timeline
     local at=type(frame)=="number" and frame or -1
+    if a.hero==104001 and (a.slot=="Attack" or a.slot=="Skill2") and tryEvade(s,a,req,h,d,cur,sub,at,dist) then return end
     local last=t.last or 0
     local done
     if a.wait=="lastHit" or a.wait=="interrupt" then
@@ -1425,9 +1796,12 @@ do
       if grade<(w.gradeMin or 0) or grade>(w.gradeMax or 6) then return "grade" end
     end
     local known=type(wp)=="number" and wp==wp and math.abs(wp)<math.huge
+    if w.wpRatioMin and (not known or (cache.peakWp or 0)<=0 or wp<cache.peakWp*w.wpRatioMin) then
+      return "wpRatioMin"
+    end
     if w.wpMax and (not known or wp>w.wpMax) then return "wpMax" end
     if w.bossBroken~=nil or w.bossNotBroken then
-      if not known and broken==nil then return "break unknown" end
+      if not known and broken==nil and not isBroken() then return "break unknown" end
       if w.bossBroken~=nil and isBroken()~=w.bossBroken then return "bossBroken" end
       if w.bossNotBroken and isBroken() then return "bossNotBroken" end
     end
@@ -1509,13 +1883,15 @@ do
     end
     -- Let queued shots settle before a pet finisher takes the same input window.
     if s.pending and not s.pending.started and rubyAttack(s.action) then return false end
-    if not genericRunner.breakCombine or options.autoBreakFinisher==false or dist>cfg.triggerRange
+    if genericRunner.abPhase and not (genericRunner.abPhase=="BREAK_COMMIT" and (genericRunner.abCommitLoop or #(genericRunner.plan.adaptiveBreak.commitBreak or {})==0)) then return false end
+    if isBroken() or not genericRunner.breakCombine or options.autoBreakFinisher==false or dist>cfg.triggerRange
       or not cur or not isQueueReady(cur,sync.nextSkillId) then return false end
     local key=targetId or bossData
     if genericRunner.jointTarget==key or now<(genericRunner.jointAt or 0) then return false end
     local ult=number(field(liveSkill(d,"UltraSkill"),"id"))
     if s.pending and ((s.action and s.action.slot=="UltraSkill") or (ult and s.pending.id==ult)) then return false end
     if cur==ult then return false end
+    if coopBlocked(d) then return false end
     local pm=manager("L_PlayerManager")
     if type(field(pm,"firePetBreakSkill"))=="function" then
       local ok,res=pcall(function() return pm:firePetBreakSkill() end)
@@ -1592,12 +1968,117 @@ do
     end
   end
 
+  local phaseSteps={OPENER_SETUP="opener",BUILD="build",HOLD_PREP="hold",BREAK_COMMIT="commit",BURST_BROKEN="burst"}
+
+  local function bossHpRatio()
+    local prop=field(bossData,"aliveProperty")
+    local hp,total=number(field(prop,"TotalHp")),number(field(prop,"totalMaxHp"))
+    if hp and hp>=0 and total and total>0 then return hp/total end
+    if (number(field(prop,"hpCount")) or 0)>1 or (number(field(prop,"hpIndex")) or 0)>0 then return nil end
+    hp,total=number(field(prop,"hp")),number(field(prop,"maxHp"))
+    if hp and hp>=0 and total and total>0 then return hp/total end
+    return nil
+  end
+
+  local function allReadySp(ab,team)
+    for id,threshold in pairs(ab.readySp) do
+      if (heroSp(id,team) or 0)<threshold then return false end
+    end
+    return true
+  end
+
+  local function enterAbPhase(ab,phase,why,hold)
+    local g=genericRunner
+    if cfg.verbose then
+      log(string.format("phase %s -> %s reason=%s wp=%s holdWp=%s hpRatio=%s teamSp=%s",
+        g.abPhase or state.stage,phase,why,sample(wp),sample(hold),sample(bossHpRatio()),teamSp()))
+    end
+    g.abPhase,g.abEnteredAt,g.abCommitLoop=phase,now,false
+    g.abSteps=ab[phaseSteps[phase]]
+    -- Drop pending casts and retry counters, but keep tracking control changes.
+    selectStep(1,1,{stage=phase=="OPENER_SETUP" and "opener" or "loop",start=state.start})
+  end
+
+  local function scheduleBreak(ab,s)
+    if s.lightTarget then return end
+    local g=genericRunner
+    -- Give an accepted ultimate its confirmation tick before changing ownership.
+    if s.pending and s.action.slot=="UltraSkill" then return end
+    local key=targetId or bossData
+    local valid=ab and ab.enabled and (cache.peakWp or 0)>0 and type(wp)=="number"
+    if s.stage=="opener" and not g.abPhase then
+      if valid and not g.abPhase and #ab.opener>0 then
+        g.abTarget=key
+        local pre=g.preBreak
+        local hold=math.max(ab.holdWp or 0,pre and pre>0 and pre+(ab.preBreakBuffer or 0) or 0,
+          cache.peakWp*(ab.holdWpRatio or 0))
+        enterAbPhase(ab,isBroken() and "BURST_BROKEN" or "OPENER_SETUP","opener_start",hold)
+      end
+      return
+    end
+    if g.abPhase and (not valid or g.abTarget~=key) then
+      g.resetBreak()
+      selectStep(1,1,{stage="loop",start=s.start})
+    end
+    if not valid then return end
+    g.abTarget=key
+    local pre=g.preBreak
+    local hold=math.max(ab.holdWp or 0,pre and pre>0 and pre+(ab.preBreakBuffer or 0) or 0,
+      cache.peakWp*(ab.holdWpRatio or 0))
+    if not g.abPhase then enterAbPhase(ab,isBroken() and "BURST_BROKEN" or "BUILD","start",hold) end
+    local phase=g.abPhase
+    local elapsed=now-g.abEnteredAt
+    if isBroken() then
+      if phase~="BURST_BROKEN" then
+        enterAbPhase(ab,"BURST_BROKEN",phase=="BREAK_COMMIT" and "break_achieved"
+          or phase=="OPENER_SETUP" and "opener_broken"
+          or phase=="HOLD_PREP" and "surprise_break" or "broken",hold)
+      end
+    elseif phase=="OPENER_SETUP" then
+      return
+    elseif phase=="BURST_BROKEN" then
+      enterAbPhase(ab,"BUILD","break_ended",hold)
+    elseif phase=="BREAK_COMMIT" then
+      if elapsed>=ab.maxCommitSec then enterAbPhase(ab,"BUILD","max_commit",hold) end
+    elseif phase=="HOLD_PREP" and hold>0 and wp>hold*1.15 then
+      enterAbPhase(ab,"BUILD","wp_recovered",hold)
+    elseif phase=="HOLD_PREP" or (hold>0 and wp<=hold) then
+      local ratio=bossHpRatio()
+      local team=liveHeroes(cache.heroHandles)
+      local floor=math.max(ab.commitFloorWp or 0,cache.peakWp*(ab.commitFloorRatio or 0))
+      local carry=ab.carryHero
+      if ab.executeHpRatio>0 and ratio and ratio<=ab.executeHpRatio then
+        enterAbPhase(ab,"BREAK_COMMIT","execute",hold)
+      elseif allReadySp(ab,team) then
+        enterAbPhase(ab,"BREAK_COMMIT","sp_ready",hold)
+      elseif phase=="BUILD" then
+        enterAbPhase(ab,"HOLD_PREP","wp_hold",hold)
+      elseif elapsed>=ab.maxHoldSec then
+        enterAbPhase(ab,"BREAK_COMMIT","max_hold",hold)
+      elseif floor>0 and wp<=floor and (carry and (heroSp(carry,team) or 0)>=(ab.carryReadySp or ab.readySp[carry] or 95) or not carry) then
+        enterAbPhase(ab,"BREAK_COMMIT","wp_floor",hold)
+      end
+    end
+  end
+
   function genericRunner.run(h,d,byHero,dist,boss,resumed,abyss)
     local p=genericRunner.plan
+    local hero=number(d.configId)
     if state.phase=="D" and state.generic then
-      if not (resumed and state.manual) then return end
+      if not state.manual then return end
+      if not resumed then
+        local cur=number(field(d.skillSyncInfo,"curSkillId")) or 0
+        if hero~=state.manualHero or cur>0 or dist>math.max(cfg.triggerRange,16) then
+          state.manualHero,state.manualIdleAt=hero,nil
+          return
+        end
+        state.manualIdleAt=state.manualIdleAt or now
+        if now-state.manualIdleAt<2.5 then return end
+      end
+      genericRunner.resetBreak()
       selectStep(1,1,{stage="loop"})
-      log("wave resume after manual switch -> loop")
+      state.observedHero=hero
+      log(resumed and "wave resume after manual switch -> loop" or "manual yield idle -> resume loop")
     end
     if state.phase~="G" then
       if state.phase~=0 then transition(0,"party changed") end
@@ -1605,20 +2086,62 @@ do
       local fast=boss~=true and (not wp or wp<=0) and p.options.skipOpenerOnNoBreak~=false and #p.actions>0
       local light
       if not fast and (boss==true or (wp and wp>0)) then light=lightEntry(p,d,abyss) end
-      selectStep(light or 1,1,{stage=(fast or light) and "loop" or nil})
+      selectStep(light or 1,1,{lightTarget=light and (targetId or bossData),stage=(fast or light) and "loop" or nil})
       if fast then log("engage trash (no break bar) -> loop") end
       log("generic engage team="..p.team)
+      probeCombat(true)
     end
     local s=state
+    if resumed or s.lightTarget~=(targetId or bossData) then s.lightTarget=nil end
     if pinned~=targetId then
       pinned=targetId
-      s.idleFailures=0
+      if not s.pauseAt then clearIdle(s) end
       log("generic target="..tostring(pinned))
     end
     local a=s.action
-    local hero=number(d.configId)
     s.label=s.label or string.format("generic step=%d rep=%d code=%s hero=%d slot=%s",
       s.index,s.rep,a.code or "-",a.hero,a.slot)
+    local previousHero=s.observedHero
+    local team
+    s.observedHero=hero
+    if hero==s.switchTarget then
+      s.switchTarget=nil
+    elseif previousHero and hero~=previousHero then
+      if s.switchAt and now-s.switchAt<0.4 and hero==s.switchFrom and not (s.pending and s.pending.started) then
+        s.control,s.switchTarget=false,nil
+        log(s.label.." switch drift -> retry")
+      else
+        team=liveHeroes(cache.heroHandles)
+        local prev=team[previousHero]
+        local prevHp=number(field(field(prev,"aliveProperty"),"hp"))
+        if not prev or (prevHp and prevHp<=0) then
+          log("hero unavailable switch -> continue")
+          s.control,s.switchTarget,s.pending=false,nil,nil
+        else
+          transition("D","manual switch")
+          state.manual,state.generic=true,true
+          state.manualHero,state.manualIdleAt=hero,nil
+          return
+        end
+      end
+    elseif s.switchTarget and now-s.switchAt>=0.4 then
+      s.switchTarget=nil
+    end
+    if resumed and genericRunner.abPhase then genericRunner.resumeAfterUlt=true end
+    if (resumed and state.stage=="opener" or genericRunner.resumeAfterUlt) and
+        not (genericRunner.abPhase and s.pending and a.slot=="UltraSkill") then
+      genericRunner.resetBreak()
+      selectStep(1,1,{stage="loop"})
+      log("wave resume opener -> loop")
+      return genericRunner.run(h,d,byHero,dist,boss,false,abyss)
+    end
+    if p.adaptiveBreak or genericRunner.abPhase then
+      scheduleBreak(p.adaptiveBreak,s)
+      s=state
+      a=s.action
+      s.label=s.label or string.format("generic step=%d rep=%d code=%s hero=%d slot=%s",
+        s.index,s.rep,a.code or "-",a.hero,a.slot)
+    end
     local function finish(why,skip)
       log(s.label.." advance "..why)
       -- A confirmed FR authorizes the adjacent FE follow-up even though FE1 starts CD.
@@ -1636,29 +2159,22 @@ do
       else selectStep(s.index+1,1,s) end
       if mapleR and state.action and state.action.skillId==19900812 then state.mapleR=true end
     end
-    if s.control and hero~=a.hero and s.switchAt and now-s.switchAt<0.4 and not (s.pending and s.pending.started) then
-      -- Preserve unconfirmed submissions across transient switch rollback.
-      s.control=false
-      log(s.label.." switch drift -> retry")
-    end
-    if s.control and hero~=a.hero then
-      transition("D","manual switch")
-      state.manual=true
-      state.generic=true
-      return
-    end
-    if resumed and state.stage=="opener" then
-      selectStep(1,1,{stage="loop"})
-      log("wave resume opener -> loop")
-      return genericRunner.run(h,d,byHero,dist,boss,false,abyss)
-    end
-    if genericRunner.joint(s,h,d,dist,p.options) then return end
     -- Results screens can leave battle flags and the previous target visible.
     local hp=field(field(bossData,"aliveProperty"),"hp")
-    if s.idleFailures>=6 then
-      if s.failedHp==hp and (number(field(d.skillSyncInfo,"curSkillId")) or 0)<=0 then return end
-      s.idleFailures,s.entered=0,now
+    local threshold=genericRunner.abPhase and 3 or 6
+    local sp=field(field(d,"aliveProperty"),"sp") or field(field(d,"skillProperty"),"sp")
+    if s.pauseAt then
+      if hp~=s.failedHp or (number(d.skillSyncInfo.curSkillId) or 0)>0 or targetId~=s.pauseTarget
+          or wp~=s.pauseWp or (hero==s.pauseHero and sp~=s.pauseSp) then
+        clearIdle(s)
+        s.entered=now
+        log("generic resumed on combat progress")
+      elseif s.idleFailures>=threshold then
+        if now-s.pauseAt<s.probeDelay then return end
+        s.idleFailures,s.entered=threshold-1,now
+      end
     end
+    if genericRunner.joint(s,h,d,dist,p.options) then return end
     local combatRange=math.max(cfg.triggerRange,a.slot=="Attack" and 16 or 22)
     if a.when and not s.pending and (s.rep==1 or a.independentRepeat) and dist<=combatRange then
       local why=gate(a.when,hero==a.hero and d or liveHeroes()[a.hero],a.hero)
@@ -1692,10 +2208,10 @@ do
       end
     end
     if now-s.entered>=timeout then
-      if rubyAttack(a) then
+      if rubyAttack(a) or genericRunner.abPhase then
         local sync=d.skillSyncInfo
         log(s.label.." timeout pending="..tostring(s.pending~=nil).." cur="..tostring(sync.curSkillId)
-          .." next="..tostring(sync.nextSkillId).." dist="..tostring(dist))
+          .." next="..tostring(sync.nextSkillId).." dist="..tostring(dist).." frame="..tostring(sync.curFrame).." phase="..tostring(genericRunner.abPhase))
       end
       return finish("step timeout",true)
     end
@@ -1719,32 +2235,47 @@ do
       if not pet or (number(field(pet,"id")) or 0)<=0 or type(field(manager("L_PlayerManager"),"firePetSkill"))~="function" then
         return finish("skip no_pet",true)
       end
-      if cooling(field(pet,"coolDown")) then
-        return finish(hero==a.hero and "skip cooldown" or "off-field cooldown -> skip",true)
+      local cd=field(pet,"coolDown")
+      if hero~=a.hero then
+        local reason=offFieldCooling(cd)
+        if reason then return finish(reason,true) end
+      elseif cooling(cd) then
+        return finish("skip cooldown",true)
       end
     end
     if hero~=a.hero then
-      if not s.pending and (s.rep==1 or a.independentRepeat) and a.slot=="Skill2" then
-        local target=liveHeroes()[a.hero]
-        -- A shared skill property cannot establish which hero owns the cooldown.
-        local other=field(target,"skillProperty")~=field(d,"skillProperty") and liveSkill(target,a.slot) or nil
-        if cooling(field(other,"coolDown")) then return finish("off-field cooldown -> skip",true) end
+      if not byHero[a.hero] then return finish("skip hero_dead",true) end
+      local ready=empty and now>=s.readyAt
+      if not s.offFieldChecked or ready then
+        s.offFieldChecked=true
+        local target=(team or liveHeroes(cache.heroHandles))[a.hero]
+        local targetHp=number(field(field(target,"aliveProperty"),"hp"))
+        if targetHp and targetHp<=0 then
+          return finish("skip hero_dead",true)
+        end
+        if not s.pending and (s.rep==1 or a.independentRepeat) and a.slot=="Skill2" then
+          -- A shared skill property cannot establish which hero owns the cooldown.
+          local other=field(target,"skillProperty")~=field(d,"skillProperty") and liveSkill(target,a.slot) or nil
+          local reason=offFieldCooling(field(other,"coolDown"))
+          if reason then return finish(reason,true) end
+        end
       end
-      if not empty or now<s.readyAt then return end
+      if not ready then return end
       s.attempts=(s.attempts or 0)+1
       s.firstSwitch=s.firstSwitch or now
-      local force=not (coop.enabled and coop.locked) and not s.forced and s.attempts>=4 and now-s.firstSwitch>=p.options.switchForceAfter
+      local force=not s.forced and s.attempts>=4 and now-s.firstSwitch>=p.options.switchForceAfter and not coopBlocked(d)
       if force then s.forced=true end
-      s.switchAt=now
+      s.switchAt,s.switchFrom,s.switchTarget=now,hero,a.hero
       s.readyAt=now+0.20
       local slot=byHero[a.hero].slot
       local ok=pcall(function() manager("L_FormationManager"):switchMyPlayerMainControl(slot,force,false,false) end)
+      if not ok then s.switchTarget=nil end
       log(s.label.." switch slot="..slot.." force="..tostring(force).." ok="..tostring(ok))
       return
     end
     s.control=true
     local function failed(why)
-      if a.quickCharge and coop.enabled and coop.locked then return finish("skip co-op tap "..why,true) end
+      if a.quickCharge and coopBlocked(d) then return finish("skip co-op tap "..why,true) end
       if a.quickCharge or a.commitFrame~=nil then
         if (s.chargeRetries or 0)>=2 then return finish("skip "..why.." retries exhausted",true) end
         s.chargeRetries=(s.chargeRetries or 0)+1
@@ -1760,7 +2291,11 @@ do
       if cur<=0 and why:find("confirm timeout",1,true) then
         s.idleFailures=(s.failedHp==hp and s.idleFailures or 0)+1
         s.failedHp=hp
-        if s.idleFailures>=6 then log("generic paused after repeated idle timeouts") end
+        if s.idleFailures>=threshold and not s.pauseAt then
+          s.pauseAt,s.pauseWp,s.pauseSp,s.pauseHero,s.pauseTarget=now,wp,sp,hero,targetId
+          s.probeDelay=3
+          log("generic paused after repeated idle timeouts")
+        end
       end
       if s.pending.repeatCast and not s.retryId then
         s.retryId=s.pending.id
@@ -1779,7 +2314,14 @@ do
       end
       return finish("skip "..why,true)
     end
-    if s.pending then return waitAction(s,a,s.pending,d,cur,finish,failed,dist<=combatRange) end
+    if a.directSkill and coopBlocked(d) then return finish("skip co-op direct skill",true) end
+    if s.pending then return waitAction(s,a,s.pending,d,cur,finish,failed,dist<=combatRange,h,dist) end
+    if s.fireRetry then
+      if cur>0 and (cur%100==14 or cur%100==24) then return end
+      local _,ready,release=chiyo0.skillReady(d,a.slot)
+      if ready~="ready" or release==false then return end
+      s.readyWaitAt=nil
+    end
     -- A committed derived hit may still be playing across reps and action boundaries.
     -- Wait only through its actual hits (lastHit+2), not its 265-frame cosmetic pose tail.
     if a.confirmSkillId and cur==a.confirmSkillId then
@@ -1789,14 +2331,13 @@ do
       if type(frame)~="number" or frame<goal then return end
     end
     -- Never spam Attack during an active dodge/EvadeBack (prevents EasyRotation dodge-cancel moonwalking out of range).
-    if a.slot=="Attack" and (cur==hero*100+14 or cur==hero*100+24) then
+    if dodgingAttack(a,cur) then
       s.readyAt=math.max(s.readyAt or 0,now+0.35)
       return
     end
     if now<(s.readyAt or 0) and (a.quickCharge or a.commitFrame~=nil or a.slot=="Attack") then return end
     if s.waitIdle and cur>0 and now-s.waitIdle<0.45 then return end
     s.waitIdle=nil
-    local sp=optional(function() return d.aliveProperty.sp end) or optional(function() return d.skillProperty.sp end)
     if a.slot=="UltraSkill" and type(sp)=="number" and sp<99.5 then return finish("skip low_sp sp="..sp,true) end
     if not empty then return end
     local id,index,cd=nil,a.skillIndex,nil
@@ -1804,7 +2345,9 @@ do
     local bridging=false
     if a.directSkill then
       id=s.fallback or a.skillId
-    elseif a.slot=="Attack" and cur>0 then
+    -- Switch-in entry animations (*21) are immediately cancelable by Attack;
+    -- do not wait through their ~180-frame cosmetic tail.
+    elseif a.slot=="Attack" and cur>0 and cur~=hero*100+21 then
       local player,sub,frame=motion(d,cur)
       local timeline=genericTimeline(player,cur,sub)
       local cont=timeline.continuous
@@ -1852,7 +2395,7 @@ do
         if cooling(cd) then return finish("skip cooldown",true) end
         local skill=a.slot=="Skill1" or a.slot=="Skill2"
         local grace=skill and 0.40 or 0.55
-        if (skill and rel==false) or s.switchAt then
+        if (skill and rel==false) or (s.switchAt and s.switchAt>=s.entered) then
           s.readyWaitAt=s.readyWaitAt or now
           if now-s.readyWaitAt<grace then return end
         end
@@ -1860,6 +2403,7 @@ do
       if why=="no_skill" or why=="no_slot" or why=="no_prop" then id=a.skillId
       elseif why~="ready" then return finish("skip "..why,true) end
     end
+    if a.requireExactSkillId and a.skillId and id~=a.skillId then return finish("attack chain broken -> skip",true) end
     if a.slot=="Attack" and not a.directSkill and not bridging and a.skillId then
       local base=number(field(liveSkill(d,"Attack"),"id"))
       if base and base>0 and base~=a.skillId then
@@ -1876,7 +2420,12 @@ do
       return
     end
     h=handle
-    s.pending={index=index,retries=0,lastTry=now,repeatCast=repeatCast,id=id or a.skillId,sent=now,direct=a.directSkill and not s.fallback,
+    -- Count backoff from dispatch, even if a busy queue delayed the probe.
+    if s.pauseAt then
+      s.pauseAt,s.probeDelay=now,math.min(10,s.probeDelay*2)
+    end
+    local checkFire=a.skillId==10400110 or id==10400112
+    s.pending={beforeFire=checkFire and chiyo0.fireStacks(d) or nil,index=index,retries=0,lastTry=now,repeatCast=repeatCast,id=id or a.skillId,sent=now,direct=a.directSkill and not s.fallback,
       fallback=s.fallback,base=chiyo0.fpNumber(get(cd,"coolTime"))}
     if cur>0 and (cur==id or cur==a.skillId or cur==a.confirmSkillId or a.slot=="Attack" or repeatCast) then
       local _,sub,frame=motion(d,cur)
@@ -1889,12 +2438,13 @@ do
     end)
     if a.slot=="Q" then
       -- A void return is normal. Only the pet, not the hero, needs to start a skill.
-      local confirmed=petConfirmed(d,nil,s.pending)
-      if (ok and result~=false) or confirmed then
-        if confirmed then s.idleFailures=0 end
-        return finish("cast confirmed (pet confirmed)")
+      if not ok or result==false then return finish("skip pet rejected",true) end
+      if petConfirmed(d,nil,s.pending) then
+        clearIdle(s)
+        return finish("pet confirmed")
       end
-      return finish("skip pet rejected",true)
+      if a.wait~="pet" then return finish("cast submitted") end
+      return
     end
     if not ok or (result==false and (a.quickCharge or a.commitFrame or a.directSkill or repeatCast or not retrySlots[a.slot])) then
       return failed("rejected")
@@ -1913,7 +2463,7 @@ local function currentMapId()
     or valid(optional(function() return BigWorld.WorldManager.curMapId end))
 end
 
-local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp,abyss)
+local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp,abyss,scanFailed)
   if not cfg.enabled then lastBlock=nil return end
   -- Check the selected plan before either runner can switch, cast or resume.
   team2=team2 and not genericRunner.plan
@@ -1921,7 +2471,7 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
   local options=plan and plan.options or {}
   local bossOnly = cfg.bossOnly == true or options.bossOnly == true
   local maps=options.mapIds
-  local denied=options.dungeonOnly~=false and options.abyssOnly~=false and inDungeon~=true
+  local denied=not genericRunner.allowed(options,abyss,inDungeon)
   if denied or (maps and #maps>0) then
     if denied and lastBlock=="not_in_dungeon" and state.phase==0 then return end
     local mapId=currentMapId()
@@ -1937,6 +2487,10 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
     end
   end
   if not h then return blocked("no_control",details) end
+  if scanFailed then
+    state.waveGraceAt,state.manualIdleAt=nil,nil
+    return
+  end
   local reason
   if kibo==true then reason="kibo"
   elseif kibo~=false then reason="kibo_unknown"
@@ -1960,6 +2514,7 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
   local resumed=state.waveGraceAt~=nil
   if resumed and now-state.waveGraceAt>=2.5 then return blocked("wave_timeout",details) end
   state.waveGraceAt=nil
+  if cfg.verbose and state.phase=="G" then probeCombat(false) end
   if not team2 then return genericRunner.run(h,d,byHero,dist,boss,resumed,abyss) end
   if state.generic then
     transition(0,"Team 2 restored")
@@ -2006,8 +2561,8 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
     if now >= (s.retryAt or 0) then
       s.attempts=(s.attempts or 0)+1
       s.firstSwitch=s.firstSwitch or now
-      local force=not (coop.enabled and coop.locked) and not s.forced and s.attempts>=4 and cur~=11200110
-        and (cur<=0 or now-s.firstSwitch>=1.2)
+      local force=not s.forced and s.attempts>=4 and cur~=11200110
+        and (cur<=0 or now-s.firstSwitch>=1.2) and not coopBlocked(d)
       if force then s.forced=true end
       s.retryAt=now+0.20
       local ok,result=pcall(function()
@@ -2309,7 +2864,8 @@ local function run(h,d,team,dist,details,byHero,inDungeon,team2,kibo,inB,boss,hp
 end
 
 local M={}
-function M.preload(files)
+function M.preload(files,authoritative)
+  paths.authoritative=authoritative==true
   paths.preloaded={}
   for key,text in pairs(files) do
     paths.preloaded[key:gsub("\\","/")]=text
@@ -2317,9 +2873,57 @@ function M.preload(files)
   reloadPlan=true
   return "preloaded"
 end
+local sceneProbe={}
+local function extraDungeon()
+  local t=gameTime()
+  local wt=optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.proxyCenter.curWorldType end)
+  local world=tostring(wt):lower()
+  local sm=optional(function() return CS.UnityEngine.SceneManagement.SceneManager end)
+  local active=sm and optional(function() return sm.GetActiveScene() end)
+  local name=field(active,"name")
+  if sceneProbe.world==world and sceneProbe.name==name and sceneProbe.at
+      and t>=sceneProbe.at and t-sceneProbe.at<0.5 then return sceneProbe.hit end
+  sceneProbe.at,sceneProbe.world,sceneProbe.name=t,world,name
+  local hit,tag=false,nil
+  local function matches(words)
+    for word in words:gmatch("%S+") do if world:find(word,1,true) then return true end end
+  end
+  local function checkScene(sc,n)
+    if type(n)~="string" or field(sc,"isLoaded")==false then return false end
+    local lo=n:lower()
+    if lo:find("dungeon",1,true) or lo:find("_trial_",1,true) or lo:find("reedboundary_02",1,true) then
+      hit,tag=true,"scene="..n
+      return true
+    end
+  end
+  -- BigWorld also hosts additive activity scenes.
+  if not matches("openworld open_world neutralfield neutral_field town city home dorm main lobby") then
+    if matches("scenario dungeon trial campaign activity tower challenge instance arena") then
+      hit,tag=true,"worldType="..tostring(wt)
+    elseif sm and not checkScene(active,name) then
+      local count=number(field(sm,"sceneCount")) or 0
+      for i=0,math.min(count,32)-1 do
+        local sc=optional(function() return sm.GetSceneAt(i) end)
+        if checkScene(sc,field(sc,"name")) then break end
+      end
+    end
+  end
+  sceneProbe.hit,sceneProbe.tag=hit,tag
+  if hit then
+    if sceneProbe.logged~=tag then
+      sceneProbe.logged=tag
+      logs[#logs+1]="Iscene dungeon detected ("..tag..") mapId="..tostring(currentMapId())
+    end
+  else
+    sceneProbe.logged=nil
+  end
+  return hit
+end
+
 function M.reset()
+  genericRunner.resetBreak()
   state={phase=0}
-  lastBlock,pinned,cache=nil,nil,{}
+  lastBlock,pinned,cache,sceneProbe=nil,nil,{},{}
   genericRunner.jointTarget,genericRunner.jointTries,genericRunner.jointAt=nil,0,0
   return "reset"
 end
@@ -2341,6 +2945,7 @@ end
 local lastError
 function M.tick(fresh)
   if not cfg.enabled then lastBlock=nil return "0","" end
+  tickSeq=tickSeq+1
   logs,fault={},nil
   if fresh or reloadPlan then
     reloadPlan=false
@@ -2357,11 +2962,12 @@ function M.tick(fresh)
         " name="..(rotation.name or "custom").." finisher="..rotation.finisherStep.." burst="..rotation.burstStep
     end
   end
-  if state.phase==0 then genericRunner.jointTarget,genericRunner.jointTries,genericRunner.jointAt,genericRunner.wpRecovering=nil,0,0,false end
+  if state.phase==0 then genericRunner.jointTarget,genericRunner.jointTries,genericRunner.jointAt=nil,0,0 end
   genericRunner.breakCombine=false
   wp,broken,targetId=nil,nil,nil
   if fresh or state.phase==0 then pinned=nil end
   if fresh then state={phase=0} end
+  if state.phase==0 then genericRunner.resetBreak() end
   local details=""
   local engaged=state.phase~=0
   local ok,err=pcall(function()
@@ -2369,8 +2975,8 @@ function M.tick(fresh)
     local abyssFlag=optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.abyssMgr.isInAbyss end)
     local abyss=abyssFlag==true
     local dungeonFlag=abyss or optional(function() return CS.Lens.Gameplay.Modules.Azur.AzurWorld.DungeonMgr:CheckIsDungeonScene() end)
-    local inDungeon=dungeonFlag==true
-    if abyssFlag==false and dungeonFlag==false then coop.locked=false end
+    local inDungeon=dungeonFlag==true or extraDungeon()
+    if abyssFlag==false and not inDungeon then coop.locked=false end
     if not inDungeon and not genericRunner.anyOpenWorldPlan then
       if lastBlock=="not_in_dungeon" and state.phase==0 then return end
       cache={}
@@ -2396,26 +3002,36 @@ function M.tick(fresh)
     local f=cache.formation
     if not f or f.id~=id or f.abyss~=abyss or f.dungeon~=inDungeon or not f.map[id]
         or now<f.at or now-f.at>=0.5 then
-      if f and (f.abyss~=abyss or f.dungeon~=inDungeon or not f.map[id]) then cache.scan=nil end
-      local team,source,map=formation(abyss,d)
+      if f and (f.id~=id or f.abyss~=abyss or f.dungeon~=inDungeon or not f.map[id]) then cache.scan=nil end
+      local team,source,map=formation(abyss,d,inDungeon)
       map=map or {}
       local previous=genericRunner.currentKey
-      local team2=genericRunner.route(map,inDungeon,id,liveHeroes)
-      if previous~=genericRunner.currentKey then pinned,lastBlock,cache.scan=nil,nil,nil end
-      local function slot(i) return team[i] and team[i].slot or "-" end
+      local team2=genericRunner.route(map,abyss,inDungeon,id,liveHeroes,cache.heroHandles)
+      if previous~=genericRunner.currentKey then
+        pinned,lastBlock,cache.scan=nil,nil,nil
+        if genericRunner.abPhase then
+          genericRunner.resetBreak()
+          if state.phase=="G" then state={phase=0} end
+        end
+      end
+      local slots={}
+      for hero,entry in pairs(map) do
+        slots[#slots+1]=string.format("%d:%d",entry.slot,hero)
+      end
+      table.sort(slots) -- Formation slots are single digits (0 through 3).
       f={id=id,abyss=abyss,dungeon=inDungeon,at=now,team=team,map=map,team2=team2,
-         slots=string.format("%s %s %s",slot(1),slot(2),slot(3)),source=source}
+         slots=table.concat(slots," "),source=source}
       cache.formation=f
     end
     local selected=genericRunner.plan or (f.team2 and rotation)
     coop.enabled=inDungeon and not (selected and selected.options and selected.options.coopLock==false)
-    local dist,scan=nearest(h,d,genericRunner.plan~=nil)
+    local dist,scan,scanFailed=nearest(h,d,genericRunner.plan~=nil)
     if cache.scan~=f.scan then
       f.scan=cache.scan
       f.info=string.format("hero=%s dist=%.2f slots=%s %s %s",id,dist,f.slots,f.source,scan)
     end
     details=tostring(id).." / "..(dist<math.huge and string.format("%.2fm",dist) or "-").." / "..f.slots
-    run(h,d,f.team,dist,f.info,f.map,inDungeon,f.team2,kibo,inB,boss,hp,abyss)
+    run(h,d,f.team,dist,f.info,f.map,inDungeon,f.team2,kibo,inB,boss,hp,abyss,scanFailed)
   end)
   if engaged and state.phase==0 then cache={} end
   activeData,bossData=nil,nil
@@ -2426,7 +3042,7 @@ function M.tick(fresh)
   end
   if fault and fault~=lastError then logs[#logs+1]="W"..fault end
   lastError=fault
-  if coop.enabled and coop.locked then details="|"..details end
+  if coopRestricted() then details="|"..details end
   return state.phase..details,table.concat(logs,"\n")
 end
 function M.release()

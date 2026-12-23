@@ -12,7 +12,8 @@
   "options": {
     "stepTimeout": 6.0,
     "switchForceAfter": 1.2,
-    "abyssOnly": true,
+    "abyssOnly": false,
+    "dungeonOnly": true,
     "bossOnly": false,
     "autoBreakFinisher": true
   },

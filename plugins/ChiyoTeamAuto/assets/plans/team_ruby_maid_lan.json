@@ -556,10 +556,11 @@
       "skillId": 10101413,
       "slot": "UltraSkill",
       "wait": "end",
-      "timeout": 6.5,
       "when": {
+        "bossNotBroken": true,
         "spMin": 100
-      }
+      },
+      "timeout": 6.5
     },
     {
       "hero": 103002,
@@ -916,7 +917,8 @@
   "options": {
     "stepTimeout": 6.0,
     "switchForceAfter": 1.2,
-    "abyssOnly": true,
+    "abyssOnly": false,
+    "dungeonOnly": true,
     "bossOnly": false,
     "autoBreakFinisher": true
   }

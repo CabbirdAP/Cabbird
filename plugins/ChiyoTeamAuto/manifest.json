@@ -5,7 +5,7 @@
   "description": "Auto-detects party roster and constellations, adapting opener, break-finisher, and loop rotation to dungeon difficulty.",
   "author": "qingsiweisan",
   "license": "AGPL-3.0-only",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

@@ -139,7 +139,7 @@ std::string PreloadChunk(const Context& c) {
     std::string code = "return CabbirdChiyoTeamAuto.preload({";
     for (const auto& [key, text] : c.preloadedFiles)
         code += "[" + LuaString(key) + "]=" + LuaString(text) + ",";
-    return code + "})";
+    return code + "}, true)";
 }
 
 std::string ConfigureChunk(const Settings& s, const std::string& pluginDir) {
@@ -199,12 +199,12 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV1* api) 
                 Fail(c, "module install failed: " + (error.empty() ? std::string("unexpected result") : error), true);
                 return Status(CABBIRD_STATUS_V1_FAILED);
             }
+            c.loaded = true;
             if (!c.lua.Evaluate(runtime, PreloadChunk(c), values, error) || values.empty() || values.front() != "preloaded") {
                 Fail(c, "plan preload failed: " + error, true);
                 return Status(CABBIRD_STATUS_V1_FAILED);
             }
             c.installed = true;
-            c.loaded = true;
             c.configured = false;
         }
         if (!c.configured || !(c.sent == tick.settings)) {
@@ -342,14 +342,17 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         auto label = !settings.enabled ? c.text.Text("off", "Disarmed") :
             phase == 'G' ? c.text.Text("active", "Active rotation") :
             phase == 'B' ? c.text.Text("burst", "Burst handoff") :
-            phase == 'D' ? c.text.Text("done", "Done, leave battle or rearm") :
-            phase >= '1' && phase <= '7' ? c.text.Text("step", "Step") + " " + phase :
+            phase == 'D' ? c.text.Text("done", "Paused or done, auto-resumes when idle or leave battle") :
+            phase >= '1' && phase <= '7' ? c.text.Format("step", "Step {0}", std::array{std::string_view(&phase, 1)}) :
             c.text.Text("idle", "Waiting for combat");
         ui->text(ui->user, StringView(label));
-        ui->text(ui->user, StringView(c.text.Text("details", "Current hero / nearest target / party slots")));
         const bool locked = status.size() > 1 && status[1] == '|';
         if (locked) ui->text(ui->user, StringView(c.text.Text("coop", "Co-op safe lock")));
-        if (status.size() > 1) ui->text(ui->user, StringView(status.substr(locked ? 2 : 1)));
+        const auto offset = locked ? 2U : 1U;
+        if (status.find_first_not_of(" \t\r\n\f\v", offset) != std::string::npos) {
+            ui->text(ui->user, StringView(c.text.Text("details", "Current hero / current target / party slots")));
+            ui->text(ui->user, StringView(status.substr(offset)));
+        }
         if (c.failed.load()) ui->text(ui->user, StringView(c.text.Text("error.lua", "Lua module failed, see the runtime log")));
         if (reset || !(settings == before)) {
             std::scoped_lock lock(c.mutex);
@@ -455,6 +458,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("qingsiweisan.chiyo-team-auto"), StringView("Adaptive Team Rotation"), StringView("qingsiweisan"),
-        StringView("0.1.0"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("0.2.0"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
