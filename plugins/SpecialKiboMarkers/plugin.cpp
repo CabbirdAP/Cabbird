@@ -419,6 +419,9 @@ CabbirdStatusV1 LoadSettings(Context& c, const CabbirdHostApiV1* host) {
                 if (!legacy->is_number_integer()) throw std::runtime_error("scanOnEnter must be an integer");
                 c.automatic.store(*legacy != 0);
             }
+            // Drop the temporary A/B selector while keeping the user's auto-scan choice.
+            if (saved->contains("riderSubject") && !c.config.Queue({{"autoScan", c.automatic.load()}}))
+                return Status(CABBIRD_STATUS_V1_FAILED);
         }
     } catch (...) {
         c.automatic.store(true);
@@ -456,7 +459,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui = Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto required_ui = offsetof(CabbirdUiServiceV1, text_wrapped)
+            + sizeof(decltype(CabbirdUiServiceV1::text_wrapped));
+        c->ui = ui && ui->struct_size >= required_ui ? ui.get() : nullptr;
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->input = Query<CabbirdInputServiceV1>(host, CABBIRD_INPUT_SERVICE_V1_ID);
         if (!c->core || !c->core->log || !c->core->read_memory || !c->core->write_memory ||
@@ -537,7 +543,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     descriptor->id = StringView("cabbird.special-kibo-markers");
     descriptor->name = StringView("Special Kibo Markers");
-    descriptor->author = StringView("Cabbird"); descriptor->version = StringView("1.1.7");
+    descriptor->author = StringView("Cabbird"); descriptor->version = StringView("1.1.9");
     descriptor->on_load = Load; descriptor->on_start = Start; descriptor->on_stop = Stop;
     descriptor->on_unload = Unload; descriptor->on_update = Update; descriptor->on_draw = Draw;
     return Ok();

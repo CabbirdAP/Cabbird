@@ -4,6 +4,7 @@
   "messages": {
     "window.title": "特殊奇波標記",
     "plugin.description": "可在進入與切換地圖時自動掃描，或按 F9 手動掃描全圖特殊奇波",
+    "log.scan-entity": "特殊奇波掃描實體：{0}",
     "option.auto": "進入地圖時自動掃描",
     "action.scan": "掃描一次（F9）",
     "action.stop": "停止",
