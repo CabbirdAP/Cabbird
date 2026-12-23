@@ -468,10 +468,8 @@ std::string ReadPetGradeLetter(rt::Runtime& r, std::uint64_t guid) noexcept {
     } catch (...) { return {}; }
 }
 
-std::string GradeWithLetter(const CaptureEntry& entry) {
-    std::string out = std::to_string(entry.grade);
-    if (!entry.gradeLetter.empty()) out += " " + entry.gradeLetter;
-    return out;
+std::string GradePrefix(const CaptureEntry& entry) {
+    return entry.gradeLetter.empty() ? std::string{} : entry.gradeLetter + " ";
 }
 
 void ReadPetExtras(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcept {
@@ -1395,10 +1393,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 ui->text(ui->user, StringView(c.text.Format("capture.base",
                     "Level {0} / EXP {1} / Rank {2}", baseArgs)));
                 const std::string favorLv = std::to_string(chosen->favorLv),
-                    favorVal = std::to_string(chosen->favorVal), grade = GradeWithLetter(*chosen);
-const std::string_view favorArgs[]{favorLv, favorVal, grade};
+                    favorVal = std::to_string(chosen->favorVal), grade = std::to_string(chosen->grade);
+const std::string gradePrefix = GradePrefix(*chosen);
+const std::string_view favorArgs[]{favorLv, favorVal, grade, gradePrefix};
 ui->text(ui->user, StringView(c.text.Format("capture.favor",
-"Favor Lv.{0} ({1}) / Grade {2}", favorArgs)));
+"Favor Lv.{0} ({1}) / Grade {3}{2}", favorArgs)));
 if (chosen->hasSix) {
     const auto names = StatNames(c.text);
     ui->text(ui->user, StringView(c.text.Text("detail.six", "Six stats")));
@@ -1571,10 +1570,11 @@ ui->separator(ui->user);
   ui->text(ui->user, StringView(c.text.Format("capture.base",
       "Level {0} / EXP {1} / Rank {2}", baseArgs2)));
   const std::string favorLv2 = std::to_string(chosen2->favorLv),
-      favorVal2 = std::to_string(chosen2->favorVal), grade2 = GradeWithLetter(*chosen2);
-  const std::string_view favorArgs2[]{favorLv2, favorVal2, grade2};
+      favorVal2 = std::to_string(chosen2->favorVal), grade2 = std::to_string(chosen2->grade);
+  const std::string gradePrefix2 = GradePrefix(*chosen2);
+  const std::string_view favorArgs2[]{favorLv2, favorVal2, grade2, gradePrefix2};
   ui->text(ui->user, StringView(c.text.Format("capture.favor",
-      "Favor Lv.{0} ({1}) / Grade {2}", favorArgs2)));
+      "Favor Lv.{0} ({1}) / Grade {3}{2}", favorArgs2)));
   if (chosen2->hasSix) {
    const auto sixNames = StatNames(c.text);
    ui->text(ui->user, StringView(c.text.Text("detail.six", "Six stats")));
@@ -1707,9 +1707,10 @@ if (!chosen2->laborGrades.empty()) {
    const std::string baseLevel3 = std::to_string(chosen3->lv), baseExp3 = std::to_string(chosen3->exp), baseRank3 = std::to_string(chosen3->rank);
    const std::string_view baseArgs3[]{baseLevel3, baseExp3, baseRank3};
    ui->text(ui->user, StringView(c.text.Format("capture.base", "Level {0} / EXP {1} / Rank {2}", baseArgs3)));
-   const std::string favorLv3 = std::to_string(chosen3->favorLv), favorVal3 = std::to_string(chosen3->favorVal), score3 = GradeWithLetter(*chosen3);
-   const std::string_view favorArgs3[]{favorLv3, favorVal3, score3};
-   ui->text(ui->user, StringView(c.text.Format("capture.favor", "Favor Lv.{0} ({1}) / Grade {2}", favorArgs3)));
+   const std::string favorLv3 = std::to_string(chosen3->favorLv), favorVal3 = std::to_string(chosen3->favorVal), score3 = std::to_string(chosen3->grade);
+   const std::string gradePrefix3 = GradePrefix(*chosen3);
+   const std::string_view favorArgs3[]{favorLv3, favorVal3, score3, gradePrefix3};
+   ui->text(ui->user, StringView(c.text.Format("capture.favor", "Favor Lv.{0} ({1}) / Grade {3}{2}", favorArgs3)));
    if (chosen3->hasSix) {
     const auto sixNames3 = StatNames(c.text);
     static constexpr std::array<const char*, 9> letters3{
