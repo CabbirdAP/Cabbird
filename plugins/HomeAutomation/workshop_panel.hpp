@@ -84,7 +84,7 @@ struct Settings {
     int cookCollect{1};
     int cookAnyQuality{};    // selected recipes keep cooking whichever quality currently has enough materials
     int goodsMode{0};  // 0 manual targets, 1 every good whose price rises today
-    int goodsMaterials{};  // legacy persisted view hint; tabs use render-only goodsView_
+    int goodsMaterials{};  // legacy persisted field kept for config compatibility; unused
     int charcoalWood{};  // 0 auto; 300000 soft wood, 300001 hard wood (legacy single-recipe pick)
     std::vector<GoodsPick> goodsPicks;  // explicit optional material choice per recipe
     std::vector<GoodsJob> goods;
@@ -114,6 +114,7 @@ class Panel final {
         Settings settings;
         int detail{};  // Refresh: the cooking recipe whose materials are shown
         bool resumed{};  // Start: picked up from the last session
+        int goodsCategory{};  // goods tab (0..5), resume bitmask (-1..63), or -1 unfiltered
     };
     struct Home { bool seen{}, waiting{}; };  // a run's sites: worked with once; gone now, waiting for the home to load
     struct Shared {
@@ -133,8 +134,7 @@ class Panel final {
         std::array<int, kQualities> detailPossible{};
         std::vector<Good> goods;
         std::vector<Site> benches;
-        int goodsCategory{-1};  // category of the active goods run (render-only tab comparison)
-        std::map<int, int> cookLeft, goodsLeft;
+            std::map<int, int> cookLeft, goodsLeft;
         std::map<int, int> goodsStoppedLeft;  // remaining targets captured when the user stops a goods category
         std::uint64_t goodsStopVersion{};
         std::uint64_t hatched{}, cooked{}, crafted{}, collected{};
@@ -194,6 +194,7 @@ public:
     }
     void Cleanup() {
         hatching_ = cooking_ = crafting_ = false;
+        materialRows_.clear();
         work_.clear();
         hatchery_.Reset();
         cook_.Reset();
@@ -284,7 +285,6 @@ private:
             return it == jobs.end() ? 0 : it->units;
         };
         auto run = settings_;
-        run.goodsMaterials = saved.goodsCategory;
         for (auto& job : run.cook) {
             int legacyLeft = -1;
             std::vector<int> stars(kQualities, 0);
@@ -321,7 +321,7 @@ private:
         if (saved.hatch && !run.eggKinds.empty()) resumed_.push_back({Kind::StartHatch, run, 0, true});
         if (saved.cook && (anyCook(run.cook) || run.cookCollect)) resumed_.push_back({Kind::StartCook, run, 0, true});
         if (saved.goods && (run.goodsMode == 1 || anyGoods(run.goods) || run.goodsCollect))
-            resumed_.push_back({Kind::StartGoods, run, 0, true});
+            resumed_.push_back({Kind::StartGoods, run, 0, true, saved.goodsCategory});
         if (saved.goods && run.goodsMode == 1) {
             std::map<int, int> goodsLeft;
             for (const auto& job : saved.goodsLeft) goodsLeft[job.recipe] = job.units;
@@ -544,24 +544,14 @@ private:
         for (const int affix : local_.eggAffixes) local_.affixNames[affix] = hatchery_.AffixName(r, affix);
         local_.hatchingEggs = hatchery_.Hatching(r);
         local_.guaranteedFlashEggs = hatchery_.GuaranteedFlashEggs(r);
-        {
-            static bool allAffixLogged{};
-            if (!allAffixLogged) {
-                allAffixLogged = true;
-                for (int id = 1; id <= 200; ++id) {
-                    try { if (Row(r, "TDEggAffix", id)) hatchery_.AffixName(r, id); } catch (...) {}
-                }
-            }
-        }
         local_.kinds = hatchery_.Kinds(r, settings.eggAffixes);
-        DumpPetEggFields(r);
         DistinguishEggNames(local_.kinds);
         local_.recipes = CookRecipes(r, layout_, cookSites_);
         local_.pots = cook_.Sites(r, CookBuildings(r, layout_));
         std::vector<std::pair<int, int>> goodsChoices;
         for (const auto& pick : settings.goodsPicks) goodsChoices.emplace_back(pick.recipe, pick.item);
         if (settings.charcoalWood == 300000 || settings.charcoalWood == 300001) goodsChoices.emplace_back(301002, settings.charcoalWood);
-        local_.goods = Goods(r, layout_, goodsSites_, true, settings.charcoalWood, goodsChoices);
+        local_.goods = Goods(r, layout_, goodsSites_, true, settings.charcoalWood, goodsChoices, materialRows_);
 
         local_.benches = goods_.Sites(r, GoodsBuildings(r, layout_, true));
         local_.cookPossible.clear();
@@ -744,7 +734,7 @@ private:
             [&](int key) {
                 const int quality = StarKeyQuality(key);
                 return quality > 0 ? RecipeName(StarKeyRecipe(key)) + " " +
-                    F("workshop.cook.star", "{0}星", {std::to_string(quality)}) : RecipeName(key);
+                    F("workshop.cook.star", "{0}-star", {std::to_string(quality)}) : RecipeName(key);
             }, kCookMessages);
         if (!cooking_ || cookHome_.waiting) return std::nullopt;
         return result.wake;
@@ -866,7 +856,7 @@ private:
             break;
         case Kind::StartGoods: {
             const bool fresh = !crafting_;
-            const int value = command.settings.goodsMaterials;
+            const int value = command.goodsCategory;
             goodsRun_ = settingsSeen_ = command.settings;
             nextTick_ = {};
             if (fresh) {
@@ -907,7 +897,7 @@ private:
             break;
         }
         case Kind::StopGoods: {
-            const int category = command.settings.goodsMaterials;
+            const int category = command.goodsCategory;
             local_.goodsStoppedLeft.clear();
             for (auto it = local_.goodsLeft.begin(); it != local_.goodsLeft.end();) {
                 const auto good = std::find_if(local_.goods.begin(), local_.goods.end(), [&](const Good& e) { return e.id == it->first; });
@@ -937,58 +927,6 @@ private:
                     std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(settingsSeen_.interval)));
             break;
         }
-    }
-    // Read-only probe of the game's own 概率说明 page. It only inspects active
-    // CellPetEggInfoProbability components; no hook and no game mutation.
-    static void ProbeProbabilityPage(Runtime& r) noexcept {
-        static Clock::time_point last{};
-        const auto now = Clock::now();
-        if (now - last < std::chrono::milliseconds(500)) return;
-        last = now;
-        try {
-            auto* find = r.TryMethod("UnityEngine.Object", "FindObjectsOfType", "UnityEngine.Object[]",
-                {"System.Type"}, true);
-            if (!find) return;
-            auto* arr = r.Invoke(find, nullptr, {r.SystemType("Lens.Gameplay.UI.CellPetEggInfoProbability")});
-            const auto cells = r.Items(arr, 256);
-            std::ofstream out("C:/cabbird-work/egg_probability_ui.log");
-            out << "count=" << cells.size() << "\n";
-            try {
-                auto* monos = r.Invoke(find, nullptr, {r.SystemType("UnityEngine.MonoBehaviour")});
-                std::map<std::string, int> histogram;
-                for (auto* obj : r.Items(monos, 20000)) {
-                    const auto type = r.TypeName(obj);
-                    if (type.find("Egg") != std::string::npos || type.find("Prob") != std::string::npos ||
-                        type.find("Pet") != std::string::npos) ++histogram[type];
-                }
-                out << "active_ui_types:\n";
-                for (const auto& [type, count] : histogram) out << "  " << count << " " << type << "\n";
-            } catch (...) {}
-            for (auto* cell : cells) {
-                try {
-                    out << "CELL " << r.TypeName(cell) << "\n";
-                    auto* list = r.Read<Object*>(cell, "m_petIdList",
-                        "System.Collections.Generic.List<System.Int32>");
-                    const auto ids = r.Ints(list, 256);
-                    out << "  m_petIdList=" << ids.size() << ":";
-                    for (const int id : ids) out << " " << id;
-                    out << "\n";
-                    try {
-                        auto* text = r.Ref(cell, "m_txtProbabilityValue", "@ref");
-                        out << "  m_txtProbabilityValue=" << (text ? r.TypeName(text) : "null") << "\n";
-                    } catch (...) {}
-                } catch (...) {}
-            }
-        } catch (...) {}
-    }
-    static CabbirdStatusV1 CABBIRD_CALL ProbeWork(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
-        auto& p = *static_cast<Panel*>(raw);
-        try {
-            if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
-            Runtime runtime(*api, &p.metadata_);
-            ProbeProbabilityPage(runtime);
-            return sdk::Ok();
-        } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
     }
     static CabbirdStatusV1 CABBIRD_CALL Work(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
         auto& p = *static_cast<Panel*>(raw);
@@ -1042,8 +980,7 @@ private:
             p.local_.hatching = p.hatching_;
             p.local_.cooking = p.cooking_;
             p.local_.crafting = p.crafting_;
-            p.local_.goodsCategory = p.crafting_ ? p.goodsRun_.goodsMaterials : -1;
-            p.SaveResume();
+                p.SaveResume();
             ++p.local_.version;
             return sdk::Ok();
         } catch (...) {
@@ -1055,7 +992,7 @@ private:
     // ------------------------------------------------------------------------------------------
     // Render domain
 
-    void Send(Kind kind) { auto sent = settings_; sent.goodsMaterials = goodsView_; outbox_.push_back({kind, sent, detail_, false}); }
+    void Send(Kind kind) { outbox_.push_back({kind, settings_, detail_, false, goodsView_}); }
     void Exchange() {
         std::unique_lock guard(lock_, std::try_to_lock);
         if (!guard) return;
@@ -1128,23 +1065,23 @@ private:
         Check(T("workshop.hatch.collect", "Collect hatched kibo"), s.hatchCollect);
         {
             const auto header = std::string(hatchPrismaticOpen_ ? "- " : "+ ") +
-                T("workshop.hatch.prismatic_section", "幻彩星结卡指定蛋") + " (" +
+                T("workshop.hatch.prismatic_section", "Eggs assigned prismatic star cards") + " (" +
                 std::to_string(shown_.guaranteedFlashEggs.size()) + ")##hatch-prismatic-toggle";
             if (Button(header)) hatchPrismaticOpen_ = !hatchPrismaticOpen_;
             if (hatchPrismaticOpen_) {
                 if (shown_.guaranteedFlashEggs.empty()) {
-                    Text(T("workshop.hatch.prismatic_none", "当前没有带「必定闪光」词条的可孵蛋"));
+                    Text(T("workshop.hatch.prismatic_none", "No hatchable eggs have the guaranteed-shiny or shiny-rate affix"));
                 } else {
-                    Text(T("workshop.hatch.prismatic_select", "选择用幻彩星结卡的必定闪光蛋："));
+                    Text(T("workshop.hatch.prismatic_select", "Choose eggs to use prismatic star cards on:"));
                     for (const auto& egg : shown_.guaranteedFlashEggs) {
                         const bool chosen = std::find(s.prismaticEggGuids.begin(), s.prismaticEggGuids.end(), egg.guid) !=
                             s.prismaticEggGuids.end();
                         int selected = chosen ? 1 : 0;
                         std::string affixTag;
                         if (std::find(egg.affixes.begin(), egg.affixes.end(), 6) != egg.affixes.end())
-                            affixTag += "【必定闪光】";
+                            affixTag += T("workshop.hatch.affix_guaranteed_shiny", "[Guaranteed shiny]");
                         if (std::find(egg.affixes.begin(), egg.affixes.end(), 5) != egg.affixes.end())
-                            affixTag += "【闪光概率+】";
+                            affixTag += T("workshop.hatch.affix_shiny_rate", "[Shiny rate+]");
                         auto label = egg.name + affixTag + (egg.card == 1000091
                             ? T("workshop.hatch.current_prismatic", " [prismatic star card]") : std::string{}) +
                             "##prismatic-egg-" + std::to_string(egg.guid);
@@ -1154,13 +1091,13 @@ private:
                             if (!selected && chosen) std::erase(s.prismaticEggGuids, egg.guid);
                         }
                     }
-                    if (Button(T("workshop.hatch.prismatic_clear", "清空星彩卡选择"))) s.prismaticEggGuids.clear();
+                    if (Button(T("workshop.hatch.prismatic_clear", "Clear prismatic star card selection"))) s.prismaticEggGuids.clear();
                 }
             }
         }
         {
             const auto header = std::string(hatchHatchingOpen_ ? "- " : "+ ") +
-                T("workshop.hatch.current_section", "当前正在孵化的蛋") + " (" +
+                T("workshop.hatch.current_section", "Eggs currently hatching") + " (" +
                 std::to_string(shown_.hatchingEggs.size()) + ")##hatch-current-toggle";
             if (Button(header)) hatchHatchingOpen_ = !hatchHatchingOpen_;
             if (hatchHatchingOpen_) {
@@ -1177,12 +1114,12 @@ private:
                         if (!egg.description.empty())
                             Text(F("workshop.hatch.current_possible", "      {0}", {egg.description}));
                         if (!egg.poolProbability.empty())
-                            Text(F("workshop.hatch.current_pool_probability", "      蛋自带概率：{0}", {egg.poolProbability}));
+                            Text(F("workshop.hatch.current_pool_probability", "      Egg probability: {0}", {egg.poolProbability}));
                         if (!egg.possible.empty()) {
                             std::string possible;
                             for (const auto& name : egg.possible)
-                                possible += (possible.empty() ? "" : "、") + name;
-                            Text(F("workshop.hatch.current_hatchable", "      可孵化：{0}", {possible}));
+                                possible += (possible.empty() ? "" : ", ") + name;
+                            Text(F("workshop.hatch.current_hatchable", "      Hatchable: {0}", {possible}));
                         }
                     }
                 }
@@ -1190,7 +1127,7 @@ private:
         }
         if (!shown_.eggAffixes.empty()) {
             const auto header = std::string(hatchAffixOpen_ ? "- " : "+ ") +
-                T("workshop.hatch.affix_section", "词条筛选") + " (" +
+                T("workshop.hatch.affix_section", "Affix filter") + " (" +
                 std::to_string(s.eggAffixes.size()) + ")##hatch-affix-toggle";
             if (Button(header)) hatchAffixOpen_ = !hatchAffixOpen_;
             if (hatchAffixOpen_) {
@@ -1211,7 +1148,7 @@ private:
         }
         {
             const auto header = std::string(hatchEggKindsOpen_ ? "- " : "+ ") +
-                T("workshop.hatch.kinds_section", "待孵化蛋种类") + " (" +
+                T("workshop.hatch.kinds_section", "Hatchable egg types") + " (" +
                 std::to_string(shown_.kinds.size()) + ")##hatch-kinds-toggle";
             if (Button(header)) hatchEggKindsOpen_ = !hatchEggKindsOpen_;
             if (!hatchEggKindsOpen_) return;
@@ -1325,8 +1262,8 @@ private:
                 const auto* counts = scan == shown_.cookScan.end() ? nullptr : &scan->second;
                 int quality = job ? job->quality : 1;
                 if (Column()) {
-                    if (job && HasStarTargets(*job)) Text(T("workshop.col.star", "星级"));
-                    else if (s.cookAnyQuality) Text(T("workshop.cook.auto_quality", "自动"));
+                    if (job && HasStarTargets(*job)) Text(T("workshop.col.star", "Stars"));
+                    else if (s.cookAnyQuality) Text(T("workshop.cook.auto_quality", "Auto"));
                     else if (running) Text(job && job->custom ? T("workshop.cook.custom", "Custom") : std::to_string(quality));
                     else if (QualityButtons("cook-quality-" + id, quality, counts)) {
                         if (auto* edit = EditCook(s, recipe.id)) edit->quality = quality;
@@ -1399,11 +1336,11 @@ private:
         if (!job) return;
         if (s.cookAnyQuality) {
             Text(T("workshop.cook.any_quality_hint",
-                "不限等级已开启：在上方「目标」列填总份数。优先用最高星级材料做最高星级菜品，材料不够时自动降一级继续。"));
+                "Any-quality mode: enter the total in the Target column above. The highest-star ingredients make the highest-star dish first; if they run short, it steps down one quality."));
         } else {
-            Text(T("workshop.cook.detail_hint", "在对应星级输入数量后，这里会显示该星级的材料"));
+            Text(T("workshop.cook.detail_hint", "Enter a quantity at a star level to see that level's ingredients"));
             for (int q = 1; q <= kQualities; ++q) {
-                const auto star = F("workshop.cook.star", "{0}星", {std::to_string(q)}) +
+                const auto star = F("workshop.cook.star", "{0}-star", {std::to_string(q)}) +
                     "##cook-star-" + std::to_string(recipe->id) + "-" + std::to_string(q);
                 if (Selected(star, detailQuality_ == q)) detailQuality_ = q;
                 SameLine();
@@ -1420,7 +1357,7 @@ private:
                 }
                 SameLine();
                 const int possible = shown_.detail == detail_ ? shown_.detailPossible[q - 1] : -1;
-                Text(F("workshop.cook.can_make", "可{0}",
+                Text(F("workshop.cook.can_make", "Can make {0}",
                     {possible >= 0 ? std::to_string(possible) : std::string{"-"}}));
             }
             if (shown_.detail == detail_) {
@@ -1549,7 +1486,7 @@ private:
                 }
                 if (Column()) {
                     if (good.optionItems.size() > 1) {
-                        if (Button(materials + T("workshop.goods.material_switch", " [换材料]") + "##goods-mat-" + id)) {
+                        if (Button(materials + T("workshop.goods.material_switch", " [Change materials]") + "##goods-mat-" + id)) {
                             int current = good.materials.empty() ? 0 : good.materials.back().item;
                             auto at = std::find(good.optionItems.begin(), good.optionItems.end(), current);
                             int next = good.optionItems.front();
@@ -1679,6 +1616,7 @@ private:
 
     // Game-owned.
     native::Cache metadata_;
+    std::map<std::pair<int, int>, int> materialRows_;
     Hatchery hatchery_;
     Producer cook_, goods_;
     std::map<int, std::set<int>> cookSites_, goodsSites_;

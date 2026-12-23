@@ -131,7 +131,7 @@ inline std::string SeedItemName(Runtime& r, std::int32_t item) {
             if (value && !value->empty()) return *value;
         }
     } catch (...) {}
-    return "种子 #" + std::to_string(item);
+    return "Seed #" + std::to_string(item);
 }
 inline std::vector<SeedOption> ListSeeds(Runtime& r, const std::vector<int>& selected) {
     std::vector<SeedOption> result;

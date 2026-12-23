@@ -51,7 +51,7 @@ CabbirdStatusV1 MakeStatus(std::uint32_t code) noexcept {
 
 struct MethodHookSlot {
     CabbirdUnityMethodHookInfoV1 info{sizeof(info)};
-    std::uintptr_t passthrough{};
+    std::atomic<std::uintptr_t> passthrough{};
     const CabbirdMethodInfoV1* method{};
     bool attempted{};
 };
@@ -288,7 +288,8 @@ void CABBIRD_CALL StartCaressDetour(rt::Object* self, rt::Object* heroEntity, rt
                                     const CabbirdMethodInfoV1* method) noexcept {
     auto* c = g_active.load(std::memory_order_acquire);
     if (!c) return;
-    const auto original = reinterpret_cast<StartCaressFn>(c->caressHook.passthrough);
+    const auto original = reinterpret_cast<StartCaressFn>(
+        c->caressHook.passthrough.load(std::memory_order_acquire));
     if (!original) return;
 
     const MethodHookLease lease(c->methodHooks, c->caressHook.info.handle);
@@ -339,7 +340,7 @@ void ReleaseMethodHook(Context& c) noexcept {
         static_cast<void>(c.methodHooks->release(c.methodHooks->user, c.caressHook.info.handle));
     }
     c.caressHook.info = {sizeof(c.caressHook.info)};
-    c.caressHook.passthrough = 0u;
+    c.caressHook.passthrough.store(0u, std::memory_order_release);
     c.caressHook.method = nullptr;
 }
 
@@ -382,20 +383,20 @@ void SyncMethodHook(Context& c, const CabbirdIl2CppApiV2& api, const Settings& s
                       StringView(CareEngine::kHomeModuleCaress), StringView("StartCaress"),
                       StringView("System.Void"), paramTypes, 2u};
         req.detour = reinterpret_cast<void*>(&StartCaressDetour);
-        req.passthrough = &c.caressHook.passthrough;
+        req.passthrough = reinterpret_cast<std::uintptr_t*>(&c.caressHook.passthrough);
         req.label = StringView("io.github.yufermion.kibo-care.start-caress");
         c.caressHook.method = method;
 
         const auto status = c.methodHooks->create(c.methodHooks->user, &req, &c.caressHook.info);
-        if (!Succeeded(status) || c.caressHook.info.handle.id == 0u || c.caressHook.passthrough == 0u) {
+        if (!Succeeded(status) || c.caressHook.info.handle.id == 0u || c.caressHook.passthrough.load(std::memory_order_acquire) == 0u) {
             c.caressHook.info = {sizeof(c.caressHook.info)};
-            c.caressHook.passthrough = 0u;
+            c.caressHook.passthrough.store(0u, std::memory_order_release);
             c.caressHook.method = nullptr;
             LogWarningOnce(c, "HomeModule_Caress.StartCaress hook unavailable on this build; using hotkey and window triggers");
         }
     } catch (...) {
         c.caressHook.info = {sizeof(c.caressHook.info)};
-        c.caressHook.passthrough = 0u;
+        c.caressHook.passthrough.store(0u, std::memory_order_release);
         c.caressHook.method = nullptr;
     }
 }

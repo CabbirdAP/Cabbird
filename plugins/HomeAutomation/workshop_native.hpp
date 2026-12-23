@@ -17,7 +17,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
-#include <fstream>
 #include <map>
 #include <optional>
 #include <set>
@@ -132,7 +131,7 @@ inline int GoodsHave(Runtime& r, Object* bag, int item) {
 }
 inline std::string GoodsItemName(Runtime& r, int item) {
     if (item >= 700 && item <= 708) {
-        static const char* const names[] = {"地元素微粒", "水元素微粒", "火元素微粒", "风元素微粒", "冰元素微粒", "雷元素微粒", "木元素微粒", "光元素微粒", "暗元素微粒"};
+        static const char* const names[] = {"地元素微粒", "水元素微粒", "火元素微粒", "风元素微粒", "冰元素微粒", "雷元素微粒", "木元素微粒", "光元素微粒", "暗元素微粒"};  // i18n-data: element-particle names from game data
         return names[item - 700];
     }
     return ItemName(r, item);
@@ -269,10 +268,6 @@ public:
             const auto name = read("get_name");
             const auto affixName = read("get_affixname");
             const auto text = read("get_affixtxt");
-            try {
-                std::ofstream log("C:/cabbird-work/affix_name_debug.log", std::ios::app);
-                log << affix << " name=[" << name << "] affixName=[" << affixName << "] text=[" << text << "]\n";
-            } catch (...) {}
             // Match the game's own egg tooltip: the coloured category badge
             // (资质/闪光/星彩) followed by the description. get_name is an
             // internal short name like "高个体值概率+" and is not shown there.
@@ -358,11 +353,6 @@ public:
         auto* row = Row(r, "TDPetEgg", eggKind);
         if (!row) return {};
         try {
-            try {
-                std::ofstream dbg("C:/cabbird-work/egg_pool_debug.log", std::ios::app);
-                dbg << "egg=" << eggKind << " probList=" << Int(r, row, "get_probList")
-                    << " rule=" << Int(r, row, "get_petBuilderRuleId") << "\n";
-            } catch (...) {}
             auto* localized = Call(r, row, "get_desc",
                 "Lens.Gameplay.Modules.BigWorld.Config.LangString");
             if (!localized) return {};
@@ -852,136 +842,6 @@ private:
 inline std::vector<Building> CookBuildings(Runtime& r, const Layout& layout) {
     return Buildings(r, {layout.cookGroup, layout.cookShopGroup});
 }
-// Temporary one-shot diagnostics for the 1.4.0-custom hatch filters: the
-// custom package has no source, so read the real PetEggData/TDPetEgg fields
-// from the running game once instead of guessing their names.
-inline void DumpPetEggFields(Runtime& r) noexcept {
-    static bool done{};
-    if (done) return;
-    try {
-        using FieldsFn = void*(*)(void*, void**);
-        using FieldNameFn = const char*(*)(void*);
-        static auto fieldsFn = reinterpret_cast<FieldsFn>(
-            GetProcAddress(GetModuleHandleW(L"GameAssembly.dll"), "il2cpp_class_get_fields"));
-        static auto fieldNameFn = reinterpret_cast<FieldNameFn>(
-            GetProcAddress(GetModuleHandleW(L"GameAssembly.dll"), "il2cpp_field_get_name"));
-        if (!fieldsFn || !fieldNameFn) { done = true; return; }
-        std::ofstream out("C:/cabbird-work/egg_fields.log");
-        for (const char* type : {"Lens.Gameplay.UI.PetEggData", "Azur.Gameplay.Table.TDPetEgg"}) {
-            out << "CLASS " << type << "\n";
-            for (auto* c = r.Class(type); c; c = r.Api().v1.il2cpp_class_get_parent(c)) {
-                void* iterator{};
-                while (auto* f = fieldsFn(c, &iterator)) {
-                    if (const char* name = fieldNameFn(f))
-                        out << "  " << name << " : "
-                            << r.TypeName(r.Api().v1.il2cpp_field_get_type(
-                                static_cast<CabbirdFieldInfoV1*>(f))) << "\n";
-                }
-                void* methodIterator{};
-                while (auto* m = r.Api().v1.il2cpp_class_get_methods(c, &methodIterator)) {
-                    if (const char* methodName = r.Api().v1.il2cpp_method_get_name(m)) {
-                        out << "  METHOD " << methodName << " : "
-                            << r.TypeName(r.Api().v1.il2cpp_method_get_return_type(m)) << "\n";
-                    }
-                }
-            }
-        }
-        // Find the game's affix-name table: registry classes whose names or
-        // accessors mention Affix/Talent/Dna.
-        auto& a = r.Api();
-        auto* domain = a.v1.il2cpp_domain_get();
-        std::size_t imageCount{};
-        auto** images = a.v1.il2cpp_domain_get_assemblies(domain, &imageCount);
-        if (images) {
-            for (std::size_t ai = 0; ai < imageCount; ++ai) {
-                auto* image = a.v1.il2cpp_assembly_get_image(images[ai]);
-                if (!image) continue;
-                const char* imageName = a.v1.il2cpp_image_get_name(image);
-                const auto classCount = a.il2cpp_image_get_class_count(image);
-                for (std::size_t ci = 0; ci < classCount; ++ci) {
-                    auto* c = a.il2cpp_image_get_class(image, ci);
-                    if (!c) continue;
-                    const char* cn = a.il2cpp_class_get_name(c);
-                    const char* ns = a.il2cpp_class_get_namespace(c);
-                    if (!cn) continue;
-                    std::string full = (ns && *ns ? std::string(ns) + "." : std::string()) + cn;
-                    if (full.find("Affix") == std::string::npos && full.find("affix") == std::string::npos &&
-                        full.find("Talent") == std::string::npos && full.find("Dna") == std::string::npos &&
-                        full.find("Builder") == std::string::npos && full.find("Prob") == std::string::npos &&
-                        full.find("Pool") == std::string::npos)
-                        continue;
-                    out << "CANDIDATE " << full << " [" << (imageName ? imageName : "?") << "]\n";
-                    void* fm{};
-                    while (auto* f = fieldsFn(c, &fm)) {
-                        if (const char* name = fieldNameFn(f))
-                            out << "  FIELD " << name << " : "
-                                << r.TypeName(a.v1.il2cpp_field_get_type(
-                                    static_cast<CabbirdFieldInfoV1*>(f))) << "\n";
-                    }
-                    void* mm{};
-                    while (auto* m = a.v1.il2cpp_class_get_methods(c, &mm)) {
-                        if (const char* name = a.v1.il2cpp_method_get_name(m))
-                            out << "  METHOD " << name << "/" << a.v1.il2cpp_method_get_param_count(m) << "\n";
-                    }
-                }
-            }
-        }
-        for (const char* type : {"Lens.Gameplay.UI.PetStore", "Azur.Gameplay.PlayerModule.PetManager",
-                                 "Azur.Gameplay.Table.TDEggProbList",
-                                 "Azur.Gameplay.Table.TDEggPoolitem",
-                                 "Azur.Gameplay.Table.TDEggPooltype"}) {
-            try {
-                out << "TYPEMETHODS " << type << "\n";
-                for (auto* c = r.Class(type); c; c = r.Api().v1.il2cpp_class_get_parent(c)) {
-                    void* mm{};
-                    while (auto* m = r.Api().v1.il2cpp_class_get_methods(c, &mm)) {
-                        if (const char* name = r.Api().v1.il2cpp_method_get_name(m)) {
-                            out << "  METHOD " << name << "/" << r.Api().v1.il2cpp_method_get_param_count(m) << ":";
-                            for (std::uint32_t pi = 0; pi < r.Api().v1.il2cpp_method_get_param_count(m); ++pi)
-                                out << (pi ? "," : "") << r.TypeName(r.Api().v1.il2cpp_method_get_param(m, pi));
-                            out << "\n";
-                        }
-                    }
-                }
-            } catch (...) {}
-        }
-        try {
-            auto* probRow = Row(r, "TDEggProbList", 3001);
-            out << "PROBROW " << (probRow ? "yes" : "no") << "\n";
-            for (auto* probRowCandidate : {probRow, Row(r, "TDEggPoolitem", 3001), Row(r, "TDEggPooltype", 3001)}) {
-                auto* probRow = probRowCandidate;
-                if (!probRow) continue;
-                out << "ROWTYPE " << r.TypeName(probRow) << "\n";
-                void* pm{};
-                while (auto* m = r.Api().v1.il2cpp_class_get_methods(r.Api().v1.il2cpp_object_get_class(probRow), &pm)) {
-                    const char* mn = r.Api().v1.il2cpp_method_get_name(m);
-                    if (!mn || std::string_view(mn).rfind("get_", 0) != 0) continue;
-                    auto* value = r.Invoke(m, probRow);
-                    const auto kind = value ? r.TypeName(value) : std::string{"null"};
-                    out << "PROBVAL " << mn << " [" << kind << "]";
-                    if (value) {
-                        if (kind == "System.Int32") out << "=" << r.Value<std::int32_t>(value);
-                        else if (kind.find("[]") != std::string::npos ||
-                                 kind.find("List<") != std::string::npos ||
-                                 kind.find("Dictionary<") != std::string::npos) {
-                            for (auto* item : r.Items(value, 128)) {
-                                try { out << " " << r.Value<std::int32_t>(item); }
-                                catch (...) {
-                                    out << " [";
-                                    try { for (auto* inner : r.Items(item, 64)) out << " " << r.Value<std::int32_t>(inner); }
-                                    catch (...) { out << " " << r.TypeName(item); }
-                                    out << " ]";
-                                }
-                            }
-                        }
-                    }
-                    out << "\n";
-                }
-            }
-        } catch (...) {}
-        done = true;
-    } catch (...) {}
-}
 inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout, bool includeMaterials = false) {
     if (!includeMaterials) return Buildings(r, {layout.workbenchGroup, layout.studioGroup});
     // 17/18/19/21: other owned production facilities (furnace, tannery, textile, etc.).
@@ -1060,8 +920,7 @@ inline std::vector<Material> CookMaterials(Runtime& r, const CookRecipe& recipe,
 }
 
 // Goods on the goods page of every workbench and studio. sites: recipe -> building ids that list it.
-inline int MaterialOptionRow(Runtime& r, int group, int item) {
-    static std::map<std::pair<int,int>, int> cache;
+inline int MaterialOptionRow(Runtime& r, int group, int item, std::map<std::pair<int,int>, int>& cache) {
     const auto key = std::make_pair(group, item);
     if (const auto f = cache.find(key); f != cache.end()) return f->second;
     int found{};
@@ -1074,7 +933,7 @@ inline int MaterialOptionRow(Runtime& r, int group, int item) {
     cache.emplace(key, found);
     return found;
 }
-inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites, bool includeMaterials = false, int charcoalWood = 0, const std::vector<std::pair<int,int>>& chosen = {}) {
+inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites, bool includeMaterials, int charcoalWood, const std::vector<std::pair<int,int>>& chosen, std::map<std::pair<int,int>, int>& materialRows) {
     std::vector<Good> result;
     sites.clear();
     auto* module = Products(r, Store(r));
@@ -1106,8 +965,7 @@ inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, s
                 auto* select = product ? Call(r, product, "get_materialSelect", "System.Collections.Generic.List<System.Int32>") : nullptr;
                 for (int groupId : select ? r.Ints(select, 99) : std::vector<std::int32_t>{}) {
                     std::vector<std::pair<int, int>> options;
-                    auto allElements = [&](int per) { for (int item = 700; item <= 708; ++item) options.emplace_back(item, per); };
-                    // 木炭: always keep both woods in optionItems so the switch button remains
+                        // 木炭: always keep both woods in optionItems so the switch button remains
                     // usable after charcoalWood has been saved as 300000/300001; the saved
                     // value is applied to 'wanted' below.
                     if (groupId == 18) options = {{300000, 1}, {300001, 1}};
@@ -1139,7 +997,7 @@ inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, s
                         if (units > bestUnits) { bestUnits = units; best = option; }
                     }
                     good.materials.push_back({best.first, best.second, GoodsItemName(r, best.first), GoodsHave(r, bag, best.first)});
-                    const int optionRow = MaterialOptionRow(r, groupId, best.first);
+                    const int optionRow = MaterialOptionRow(r, groupId, best.first, materialRows);
                     good.picks.push_back(optionRow > 0 ? optionRow : best.first);
                 }
             } catch (const std::exception&) { /* optional groups unavailable: fall back to fixed materials only */ }
