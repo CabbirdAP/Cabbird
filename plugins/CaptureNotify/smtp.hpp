@@ -23,20 +23,97 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace capture_notify::smtp {
 
-// Namespace-scoped atomic avoids function-local static init under /Zc:threadSafeInit-.
-inline std::atomic<bool> g_wsaStarted{false};
-
-inline void WsaInit() {
-    if (!g_wsaStarted.exchange(true, std::memory_order_acq_rel)) {
+// Scoped Winsock reference (WSAStartup/WSACleanup are reference-counted per process).
+class WsaScope final {
+public:
+    WsaScope() noexcept {
         WSADATA data{};
-        WSAStartup(MAKEWORD(2, 2), &data);
+        started_ = (WSAStartup(MAKEWORD(2, 2), &data) == 0);
     }
+    ~WsaScope() {
+        if (started_) WSACleanup();
+    }
+    WsaScope(const WsaScope&) = delete;
+    WsaScope& operator=(const WsaScope&) = delete;
+    explicit operator bool() const noexcept { return started_; }
+
+private:
+    bool started_{false};
+};
+
+// Cooperative cancellation for blocking SMTP socket operations during plugin Stop/Unload.
+struct CancelToken final {
+    std::atomic_bool cancelled{false};
+    std::mutex lock;
+    SOCKET activeSocket{INVALID_SOCKET};
+
+    void Reset() noexcept {
+        std::scoped_lock guard(lock);
+        cancelled.store(false, std::memory_order_release);
+        activeSocket = INVALID_SOCKET;
+    }
+
+    bool IsCancelled() const noexcept { return cancelled.load(std::memory_order_acquire); }
+
+    bool RegisterSocket(SOCKET s) noexcept {
+        std::scoped_lock guard(lock);
+        if (cancelled.load(std::memory_order_acquire)) return false;
+        activeSocket = s;
+        return true;
+    }
+
+    void UnregisterSocket(SOCKET s) noexcept {
+        std::scoped_lock guard(lock);
+        if (activeSocket == s) activeSocket = INVALID_SOCKET;
+    }
+
+    void Cancel() noexcept {
+        std::scoped_lock guard(lock);
+        cancelled.store(true, std::memory_order_release);
+        if (activeSocket != INVALID_SOCKET) {
+            shutdown(activeSocket, SD_BOTH);
+        }
+    }
+};
+
+inline bool IsValidSmtpHost(std::string_view host) noexcept {
+    if (host.empty() || host.size() > 255) return false;
+    for (unsigned char ch : host) {
+        if (ch <= 0x20 || ch >= 0x7F) return false;
+    }
+    return true;
+}
+
+// Reject CR/LF, angle brackets, control chars, and whitespace to prevent SMTP command/header injection.
+inline bool IsValidSmtpAddress(std::string_view addr) noexcept {
+    if (addr.empty() || addr.size() > 254) return false;
+    std::size_t atCount = 0;
+    std::size_t atPos = std::string_view::npos;
+    for (std::size_t i = 0; i < addr.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(addr[i]);
+        if (ch <= 0x20 || ch >= 0x7F || ch == '<' || ch == '>' || ch == '\r' || ch == '\n') return false;
+        if (ch == '@') {
+            ++atCount;
+            atPos = i;
+        }
+    }
+    return atCount == 1 && atPos > 0 && atPos + 1 < addr.size();
+}
+
+inline std::wstring Utf8ToWide(std::string_view text) {
+    if (text.empty()) return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), needed);
+    return out;
 }
 
 inline std::string Base64(const unsigned char* data, std::size_t size) {
@@ -68,23 +145,30 @@ inline std::string Base64(std::string_view text) {
     return Base64(reinterpret_cast<const unsigned char*>(text.data()), text.size());
 }
 
-inline std::string HexStatus(SECURITY_STATUS status) {
+inline std::string HexStatus(unsigned long status) {
     char buf[24]{};
-    std::snprintf(buf, sizeof buf, "0x%08lX", static_cast<unsigned long>(status));
+    std::snprintf(buf, sizeof buf, "0x%08lX", status);
     return buf;
 }
 
-// One blocking TLS connection. Every operation is bounded by 15 s socket timeouts
-// and runs on the plugin's background sender thread only.
+// One blocking TLS connection with full Schannel + CryptoAPI certificate & hostname validation.
+// Every operation is bounded by timeouts and cooperative cancellation, running on the sender thread only.
 class TlsSocket final {
 public:
-    TlsSocket() = default;
+    explicit TlsSocket(CancelToken* cancel = nullptr) : cancel_(cancel) {}
     ~TlsSocket() { Close(); }
     TlsSocket(const TlsSocket&) = delete;
     TlsSocket& operator=(const TlsSocket&) = delete;
 
     bool Connect(const std::string& host, std::uint16_t port, std::string& error) {
-        WsaInit();
+        if (!wsa_) {
+            error = "WSAStartup failed";
+            return false;
+        }
+        if (IsCancelled()) {
+            error = "SMTP operation cancelled";
+            return false;
+        }
         addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
@@ -97,6 +181,7 @@ public:
         }
         SOCKET connected = INVALID_SOCKET;
         for (auto* it = result; it; it = it->ai_next) {
+            if (IsCancelled()) break;
             SOCKET s = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
             if (s == INVALID_SOCKET) continue;
             u_long nonblock = 1;
@@ -104,16 +189,27 @@ public:
             const int rc = connect(s, it->ai_addr, static_cast<int>(it->ai_addrlen));
             bool ok = rc == 0;
             if (!ok && WSAGetLastError() == WSAEWOULDBLOCK) {
-                fd_set writable;
-                FD_ZERO(&writable);
-                FD_SET(s, &writable);
-                timeval tv{10, 0};
-                if (select(0, nullptr, &writable, nullptr, &tv) > 0) {
-                    int soError = 0;
-                    int length = sizeof(soError);
-                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &length) == 0 &&
-                        soError == 0)
-                        ok = true;
+                // Poll in 200 ms slices so StopWorker() can abort promptly during connect().
+                for (int slice = 0; slice < 50; ++slice) {
+                    if (IsCancelled()) break;
+                    fd_set writable;
+                    fd_set failed;
+                    FD_ZERO(&writable);
+                    FD_ZERO(&failed);
+                    FD_SET(s, &writable);
+                    FD_SET(s, &failed);
+                    timeval tv{0, 200000};
+                    const int sel = select(0, nullptr, &writable, &failed, &tv);
+                    if (sel > 0) {
+                        int soError = 0;
+                        int length = sizeof(soError);
+                        if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &length) == 0 &&
+                            soError == 0 && FD_ISSET(s, &writable)) {
+                            ok = true;
+                        }
+                        break;
+                    }
+                    if (sel < 0) break;
                 }
             }
             if (!ok) {
@@ -125,12 +221,17 @@ public:
             DWORD timeout = 15000;
             setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
             setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof timeout);
+            if (cancel_ && !cancel_->RegisterSocket(s)) {
+                closesocket(s);
+                break;
+            }
             connected = s;
             break;
         }
         freeaddrinfo(result);
         if (connected == INVALID_SOCKET) {
-            error = "TCP connect to " + host + ":" + portText + " failed";
+            error = IsCancelled() ? "SMTP operation cancelled"
+                                  : ("TCP connect to " + host + ":" + portText + " failed");
             return false;
         }
         sock_ = connected;
@@ -141,6 +242,10 @@ public:
     bool Write(std::string_view data, std::string& error) {
         if (!contextReady_) {
             error = "TLS is not connected";
+            return false;
+        }
+        if (IsCancelled()) {
+            error = "SMTP operation cancelled";
             return false;
         }
         std::size_t offset = 0;
@@ -166,7 +271,7 @@ public:
             for (const auto& buffer : buffers) {
                 if (buffer.cbBuffer > 0 && buffer.pvBuffer) {
                     if (!SendRaw(buffer.pvBuffer, buffer.cbBuffer)) {
-                        error = "TLS send failed";
+                        error = IsCancelled() ? "SMTP operation cancelled" : "TLS send failed";
                         return false;
                     }
                 }
@@ -177,6 +282,7 @@ public:
     }
 
     bool ReadLine(std::string& line, std::string& error) {
+        static constexpr std::size_t kMaxPlainBuffer = 65536;
         for (;;) {
             const auto newline = plain_.find('\n');
             if (newline != std::string::npos) {
@@ -185,6 +291,10 @@ public:
                 plain_.erase(0, newline + 1);
                 if (line.size() > 8192) line.resize(8192);
                 return true;
+            }
+            if (plain_.size() > kMaxPlainBuffer) {
+                error = "SMTP reply line exceeded buffer limit";
+                return false;
             }
             if (!FillPlain(error)) return false;
         }
@@ -200,6 +310,7 @@ public:
             credentialReady_ = false;
         }
         if (sock_ != INVALID_SOCKET) {
+            if (cancel_) cancel_->UnregisterSocket(sock_);
             shutdown(sock_, SD_SEND);
             closesocket(sock_);
             sock_ = INVALID_SOCKET;
@@ -209,9 +320,12 @@ public:
     }
 
 private:
+    bool IsCancelled() const noexcept { return cancel_ && cancel_->IsCancelled(); }
+
     bool SendRaw(const void* data, std::size_t size) {
         const char* cursor = static_cast<const char*>(data);
         while (size > 0) {
+            if (IsCancelled()) return false;
             const int chunk = static_cast<int>(std::min<std::size_t>(size, 1u << 20));
             const int sent = send(sock_, cursor, chunk, 0);
             if (sent <= 0) return false;
@@ -222,6 +336,9 @@ private:
     }
 
     bool RecvSome(std::vector<unsigned char>& out) {
+        if (IsCancelled()) return false;
+        static constexpr std::size_t kMaxEncryptedBuffer = 262144;
+        if (out.size() >= kMaxEncryptedBuffer) return false;
         unsigned char buffer[16384];
         const int got = recv(sock_, reinterpret_cast<char*>(buffer), sizeof buffer, 0);
         if (got <= 0) return false;
@@ -229,16 +346,76 @@ private:
         return true;
     }
 
+    bool VerifyPeerCertificate(std::string& error) {
+        PCCERT_CONTEXT cert = nullptr;
+        const SECURITY_STATUS qst =
+            QueryContextAttributesA(&context_, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert);
+        if (qst != SEC_E_OK || !cert) {
+            error = "TLS server certificate missing (" + HexStatus(static_cast<unsigned long>(qst)) + ")";
+            return false;
+        }
+        struct CertGuard {
+            PCCERT_CONTEXT ctx;
+            ~CertGuard() {
+                if (ctx) CertFreeCertificateContext(ctx);
+            }
+        } certGuard{cert};
+
+        const std::wstring wideHost = Utf8ToWide(host_);
+        if (wideHost.empty()) {
+            error = "TLS target hostname is invalid";
+            return false;
+        }
+
+        CERT_CHAIN_PARA chainPara{};
+        chainPara.cbSize = sizeof(chainPara);
+        PCCERT_CHAIN_CONTEXT chain = nullptr;
+        if (!CertGetCertificateChain(nullptr, cert, nullptr, cert->hCertStore, &chainPara, 0, nullptr, &chain) ||
+            !chain) {
+            error = "TLS certificate chain build failed (" + HexStatus(GetLastError()) + ")";
+            return false;
+        }
+        struct ChainGuard {
+            PCCERT_CHAIN_CONTEXT ctx;
+            ~ChainGuard() {
+                if (ctx) CertFreeCertificateChain(ctx);
+            }
+        } chainGuard{chain};
+
+        SSL_EXTRA_CERT_CHAIN_POLICY_PARA sslPolicy{};
+        sslPolicy.cbSize = sizeof(sslPolicy);
+        sslPolicy.dwAuthType = AUTHTYPE_SERVER;
+        sslPolicy.fdwChecks = 0;
+        sslPolicy.pwszServerName = const_cast<LPWSTR>(wideHost.c_str());
+
+        CERT_CHAIN_POLICY_PARA policyPara{};
+        policyPara.cbSize = sizeof(policyPara);
+        policyPara.pvExtraPolicyPara = &sslPolicy;
+
+        CERT_CHAIN_POLICY_STATUS policyStatus{};
+        policyStatus.cbSize = sizeof(policyStatus);
+
+        if (!CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &policyPara, &policyStatus)) {
+            error = "TLS certificate policy verification failed (" + HexStatus(GetLastError()) + ")";
+            return false;
+        }
+        if (policyStatus.dwError != 0) {
+            error = "TLS server certificate rejected (" + HexStatus(policyStatus.dwError) + ")";
+            return false;
+        }
+        return true;
+    }
+
     bool Handshake(std::string& error) {
         SCHANNEL_CRED cred{};
         cred.dwVersion = SCHANNEL_CRED_VERSION;
         cred.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
-        cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION;
+        cred.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION;
         TimeStamp expiry{};
         SECURITY_STATUS st = AcquireCredentialsHandleA(nullptr, const_cast<char*>(UNISP_NAME_A),
             SECPKG_CRED_OUTBOUND, nullptr, &cred, nullptr, nullptr, &credential_, &expiry);
         if (st != SEC_E_OK) {
-            error = "TLS credential init failed (" + HexStatus(st) + ")";
+            error = "TLS credential init failed (" + HexStatus(static_cast<unsigned long>(st)) + ")";
             return false;
         }
         credentialReady_ = true;
@@ -248,6 +425,10 @@ private:
         std::vector<unsigned char> input;
         bool first = true;
         for (int round = 0; round < 32; ++round) {
+            if (IsCancelled()) {
+                error = "SMTP operation cancelled";
+                return false;
+            }
             SecBuffer inBuffers[2]{};
             SecBufferDesc inDesc{SECBUFFER_VERSION, 2, inBuffers};
             PSecBufferDesc pInput = nullptr;
@@ -264,13 +445,13 @@ private:
             DWORD attributes = 0;
             TimeStamp tokenExpiry{};
             st = InitializeSecurityContextA(&credential_, first ? nullptr : &context_,
-                first ? const_cast<char*>(host_.c_str()) : nullptr, kRequested, 0, SECURITY_NATIVE_DREP, pInput,
+                const_cast<char*>(host_.c_str()), kRequested, 0, SECURITY_NATIVE_DREP, pInput,
                 0, first ? &context_ : nullptr, &outDesc, &attributes, &tokenExpiry);
             if (outBuffer.cbBuffer > 0 && outBuffer.pvBuffer) {
                 const bool sent = SendRaw(outBuffer.pvBuffer, outBuffer.cbBuffer);
                 FreeContextBuffer(outBuffer.pvBuffer);
                 if (!sent) {
-                    error = "TLS handshake send failed";
+                    error = IsCancelled() ? "SMTP operation cancelled" : "TLS handshake send failed";
                     return false;
                 }
             }
@@ -298,7 +479,7 @@ private:
                     input.clear();
                 }
                 if (!RecvSome(input)) {
-                    error = "TLS handshake receive failed";
+                    error = IsCancelled() ? "SMTP operation cancelled" : "TLS handshake receive failed";
                     return false;
                 }
                 first = false;
@@ -306,17 +487,20 @@ private:
             }
             if (st == SEC_E_INCOMPLETE_MESSAGE) {
                 if (!RecvSome(input)) {
-                    error = "TLS handshake receive failed";
+                    error = IsCancelled() ? "SMTP operation cancelled" : "TLS handshake receive failed";
                     return false;
                 }
                 first = false;
                 continue;
             }
-            error = "TLS handshake failed (" + HexStatus(st) + ")";
+            error = "TLS handshake failed (" + HexStatus(static_cast<unsigned long>(st)) + ")";
             return false;
         }
         if (!contextReady_) {
             error = "TLS handshake did not complete";
+            return false;
+        }
+        if (!VerifyPeerCertificate(error)) {
             return false;
         }
         SecPkgContext_StreamSizes sizes{};
@@ -330,7 +514,12 @@ private:
     }
 
     bool FillPlain(std::string& error) {
+        static constexpr std::size_t kMaxPlainBuffer = 65536;
         for (int guard = 0; guard < 64; ++guard) {
+            if (IsCancelled()) {
+                error = "SMTP operation cancelled";
+                return false;
+            }
             if (!encrypted_.empty()) {
                 SecBuffer buffers[4]{};
                 buffers[0].BufferType = SECBUFFER_DATA;
@@ -346,11 +535,16 @@ private:
                 } else if (st == SEC_E_OK || st == SEC_I_CONTEXT_EXPIRED || st == SEC_I_RENEGOTIATE) {
                     std::vector<unsigned char> extra;
                     for (const auto& buffer : buffers) {
-                        if (buffer.BufferType == SECBUFFER_DATA && buffer.cbBuffer > 0 && buffer.pvBuffer)
+                        if (buffer.BufferType == SECBUFFER_DATA && buffer.cbBuffer > 0 && buffer.pvBuffer) {
+                            if (plain_.size() + buffer.cbBuffer > kMaxPlainBuffer + 8192) {
+                                error = "SMTP response exceeded buffer limit";
+                                return false;
+                            }
                             plain_.append(static_cast<const char*>(buffer.pvBuffer), buffer.cbBuffer);
-                        else if (buffer.BufferType == SECBUFFER_EXTRA && buffer.cbBuffer > 0 &&
-                                 buffer.cbBuffer <= encrypted_.size())
+                        } else if (buffer.BufferType == SECBUFFER_EXTRA && buffer.cbBuffer > 0 &&
+                                   buffer.cbBuffer <= encrypted_.size()) {
                             extra.assign(encrypted_.end() - buffer.cbBuffer, encrypted_.end());
+                        }
                     }
                     encrypted_.swap(extra);
                     if (st == SEC_I_CONTEXT_EXPIRED) {
@@ -364,12 +558,12 @@ private:
                     if (!plain_.empty()) return true;
                     if (!encrypted_.empty()) continue;
                 } else {
-                    error = "TLS decrypt failed (" + HexStatus(st) + ")";
+                    error = "TLS decrypt failed (" + HexStatus(static_cast<unsigned long>(st)) + ")";
                     return false;
                 }
             }
             if (!RecvSome(encrypted_)) {
-                error = "TLS receive failed";
+                error = IsCancelled() ? "SMTP operation cancelled" : "TLS receive failed";
                 return false;
             }
         }
@@ -377,6 +571,8 @@ private:
         return false;
     }
 
+    WsaScope wsa_;
+    CancelToken* cancel_{nullptr};
     SOCKET sock_{INVALID_SOCKET};
     std::string host_;
     CredHandle credential_{};
@@ -483,9 +679,21 @@ struct Mail {
     std::string body;
 };
 
-inline bool SendMail(const Mail& mail, std::string& error) {
+inline bool SendMail(const Mail& mail, std::string& error, CancelToken* cancel = nullptr) {
     try {
-        TlsSocket socket;
+        if (!IsValidSmtpHost(mail.host)) {
+            error = "Invalid SMTP host";
+            return false;
+        }
+        if (!IsValidSmtpAddress(mail.from)) {
+            error = "Invalid sender email address";
+            return false;
+        }
+        if (!IsValidSmtpAddress(mail.to)) {
+            error = "Invalid recipient email address";
+            return false;
+        }
+        TlsSocket socket(cancel);
         if (!socket.Connect(mail.host, mail.port, error)) return false;
         Reply reply;
         if (!ReadReply(socket, reply, error)) return false;

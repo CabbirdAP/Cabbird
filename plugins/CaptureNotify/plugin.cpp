@@ -94,7 +94,7 @@ struct Settings {
     int filterByRouteList{};
 
     // 1. SMTP Mail
-    int smtpEnabled{1};
+    int smtpEnabled{};
     std::string smtpHost{"smtp.qq.com"};
     std::uint32_t smtpPort{465};
     std::string sender;
@@ -308,10 +308,13 @@ struct Context {
     std::vector<Outgoing> fresh;
 
     // Sender thread
+    static constexpr std::size_t kMaxQueueSize = 64;
     std::mutex queueLock;
     std::condition_variable queueCv;
     std::deque<Outgoing> queue;
-    bool stopWorker{};
+    std::atomic_bool stopWorker{false};
+    capture_notify::smtp::CancelToken smtpCancel;
+    capture_notify::http::CancelToken httpCancel;
     std::thread worker;
 
     // UI thread state (Draw only)
@@ -900,7 +903,7 @@ void RecordHistory(Context& c, const std::string& stamp, bool ok, const std::str
     while (c.history.size() > 8) c.history.pop_back();
 }
 
-bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, const std::string& title,
+bool SendOneChannel(Context& c, const Settings& s, const std::string& ch, const std::string& title,
                     const std::string& body, std::string& labelOut, std::string& error) {
     labelOut = ChannelName(c, ch);
     if (ch == "smtp") {
@@ -920,7 +923,7 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
         mail.to = recipient.empty() ? sender : recipient;
         mail.subject = title;
         mail.body = body;
-        return capture_notify::smtp::SendMail(mail, error);
+        return capture_notify::smtp::SendMail(mail, error, &c.smtpCancel);
     }
     if (ch == "serverchan") {
         const std::string key = Trim(s.serverChanKey);
@@ -928,7 +931,7 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.key_missing", "SendKey is empty");
             return false;
         }
-        return capture_notify::http::SendServerChan(key, title, body, error);
+        return capture_notify::http::SendServerChan(key, title, body, error, &c.httpCancel);
     }
     if (ch == "pushplus") {
         const std::string token = Trim(s.pushPlusToken);
@@ -936,7 +939,8 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.token_missing", "Token is empty");
             return false;
         }
-        return capture_notify::http::SendPushPlus(token, Trim(s.pushPlusTopic), title, body, error);
+        return capture_notify::http::SendPushPlus(token, Trim(s.pushPlusTopic), title, body, error,
+            "https://www.pushplus.plus/send", &c.httpCancel);
     }
     if (ch == "bark") {
         const std::string url = Trim(s.barkUrl);
@@ -944,7 +948,7 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.bark_missing", "Bark URL or device key is empty");
             return false;
         }
-        return capture_notify::http::SendBark(url, Trim(s.barkGroup), Trim(s.barkSound), title, body, error);
+        return capture_notify::http::SendBark(url, Trim(s.barkGroup), Trim(s.barkSound), title, body, error, &c.httpCancel);
     }
     if (ch == "wecom") {
         const std::string url = Trim(s.weComWebhook);
@@ -952,7 +956,7 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.webhook_missing", "Webhook URL is empty");
             return false;
         }
-        return capture_notify::http::SendWeCom(url, title, body, error);
+        return capture_notify::http::SendWeCom(url, title, body, error, &c.httpCancel);
     }
     if (ch == "dingtalk") {
         const std::string url = Trim(s.dingTalkWebhook);
@@ -960,7 +964,7 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.webhook_missing", "Webhook URL is empty");
             return false;
         }
-        return capture_notify::http::SendDingTalk(url, title, body, error);
+        return capture_notify::http::SendDingTalk(url, title, body, error, &c.httpCancel);
     }
     if (ch == "feishu") {
         const std::string url = Trim(s.feishuWebhook);
@@ -968,7 +972,7 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.webhook_missing", "Webhook URL is empty");
             return false;
         }
-        return capture_notify::http::SendFeishu(url, title, body, error);
+        return capture_notify::http::SendFeishu(url, title, body, error, &c.httpCancel);
     }
     if (ch == "discord") {
         const std::string url = Trim(s.discordWebhook);
@@ -976,7 +980,7 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.webhook_missing", "Webhook URL is empty");
             return false;
         }
-        return capture_notify::http::SendDiscord(url, title, body, error);
+        return capture_notify::http::SendDiscord(url, title, body, error, &c.httpCancel);
     }
     if (ch == "telegram") {
         const std::string token = Trim(s.telegramToken);
@@ -985,7 +989,7 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.tg_missing", "Bot token or Chat ID is empty");
             return false;
         }
-        return capture_notify::http::SendTelegram(Trim(s.telegramApi), token, chat, title, body, error);
+        return capture_notify::http::SendTelegram(Trim(s.telegramApi), token, chat, title, body, error, &c.httpCancel);
     }
     if (ch == "custom") {
         const std::string url = Trim(s.customWebhook);
@@ -993,10 +997,27 @@ bool SendOneChannel(const Context& c, const Settings& s, const std::string& ch, 
             error = c.text.Text("error.webhook_missing", "Webhook URL is empty");
             return false;
         }
-        return capture_notify::http::SendCustomWebhook(url, title, body, error);
+        return capture_notify::http::SendCustomWebhook(url, title, body, error, &c.httpCancel);
     }
     error = "Unknown channel";
     return false;
+}
+
+void EnqueueOne(Context& c, Outgoing item) {
+    std::size_t dropped = 0;
+    {
+        std::scoped_lock guard(c.queueLock);
+        while (c.queue.size() >= Context::kMaxQueueSize) {
+            c.queue.pop_front();
+            ++dropped;
+        }
+        c.queue.push_back(std::move(item));
+    }
+    if (dropped > 0) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            "CaptureNotify: send queue full, dropped " + std::to_string(dropped) + " oldest message(s)");
+    }
+    c.queueCv.notify_one();
 }
 
 void WorkerLoop(Context* ctx) {
@@ -1005,15 +1026,17 @@ void WorkerLoop(Context* ctx) {
         std::deque<Outgoing> batch;
         {
             std::unique_lock lock(c.queueLock);
-            c.queueCv.wait(lock, [&c] { return c.stopWorker || !c.queue.empty(); });
-            if (c.stopWorker && c.queue.empty()) return;
+            c.queueCv.wait(lock, [&c] { return c.stopWorker.load(std::memory_order_acquire) || !c.queue.empty(); });
+            if (c.stopWorker.load(std::memory_order_acquire) && c.queue.empty()) return;
             const bool immediate = !c.queue.empty() && c.queue.front().test;
             if (!immediate) {
-                c.queueCv.wait_for(lock, std::chrono::milliseconds(800), [&c] { return c.stopWorker; });
+                c.queueCv.wait_for(lock, std::chrono::milliseconds(800),
+                                   [&c] { return c.stopWorker.load(std::memory_order_acquire); });
             }
             batch.swap(c.queue);
         }
-        if (batch.empty() || c.stopWorker) continue;
+        if (c.stopWorker.load(std::memory_order_acquire)) return;
+        if (batch.empty()) continue;
 
         Settings s;
         { std::scoped_lock guard(c.lock); s = c.settings; }
@@ -1034,7 +1057,7 @@ void WorkerLoop(Context* ctx) {
         const std::string sep = c.text.Text("common.sep", ", ");
 
         for (const auto& testItem : singleTests) {
-            if (c.stopWorker) return;
+            if (c.stopWorker.load(std::memory_order_acquire)) return;
             std::string label, err;
             const std::string title = c.text.Text("push.test_title", "Capture Notify Test");
             const std::string body = "[" + stamp + "] " + testItem.text;
@@ -1043,7 +1066,7 @@ void WorkerLoop(Context* ctx) {
                 const auto msg = c.text.Format("status.test_ok", "Test sent: {0}", args);
                 RecordHistory(c, stamp, true, msg, {});
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "CaptureNotify: " + msg);
-            } else {
+            } else if (!c.stopWorker.load(std::memory_order_acquire)) {
                 std::string_view args[]{label, err};
                 const auto msg = c.text.Format("status.test_fail", "Test failed ({0}): {1}", args);
                 RecordHistory(c, stamp, false, {}, msg);
@@ -1089,11 +1112,12 @@ void WorkerLoop(Context* ctx) {
         std::vector<std::string> okChannels;
         std::vector<std::string> failDetails;
         for (const auto& ch : channels) {
-            if (c.stopWorker) return;
+            if (c.stopWorker.load(std::memory_order_acquire)) return;
             std::string label, err;
             if (SendOneChannel(c, s, ch, title, body, label, err)) {
                 okChannels.push_back(label);
             } else {
+                if (c.stopWorker.load(std::memory_order_acquire)) return;
                 failDetails.push_back(label + "(" + err + ")");
             }
         }
@@ -1127,15 +1151,19 @@ void WorkerLoop(Context* ctx) {
 void StopWorker(Context& c) {
     {
         std::scoped_lock guard(c.queueLock);
-        c.stopWorker = true;
+        c.stopWorker.store(true, std::memory_order_release);
     }
+    c.smtpCancel.Cancel();
+    c.httpCancel.Cancel();
     c.queueCv.notify_all();
     if (c.worker.joinable()) c.worker.join();
     {
         std::scoped_lock guard(c.queueLock);
-        c.stopWorker = false;
+        c.stopWorker.store(false, std::memory_order_release);
         c.queue.clear();
     }
+    c.smtpCancel.Reset();
+    c.httpCancel.Reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -1209,11 +1237,7 @@ void QueueSingleTest(Context& c, const char* channelId) {
     const auto name = ChannelName(c, channelId);
     std::string_view args[]{name};
     const auto body = c.text.Format("push.test_single_body", "Test notification from Capture Notify ({0})", args);
-    {
-        std::scoped_lock guard(c.queueLock);
-        c.queue.push_back(Outgoing{body, true, channelId});
-    }
-    c.queueCv.notify_one();
+    EnqueueOne(c, Outgoing{body, true, channelId});
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,11 +1270,22 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         }
         if (!s.enabled) c.dexBaseline = false;
         if (!c.fresh.empty()) {
+            std::size_t dropped = 0;
             {
                 std::scoped_lock guard(c.queueLock);
-                for (auto& item : c.fresh) c.queue.push_back(std::move(item));
+                for (auto& item : c.fresh) {
+                    while (c.queue.size() >= Context::kMaxQueueSize) {
+                        c.queue.pop_front();
+                        ++dropped;
+                    }
+                    c.queue.push_back(std::move(item));
+                }
             }
             c.fresh.clear();
+            if (dropped > 0) {
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                    "CaptureNotify: send queue full, dropped " + std::to_string(dropped) + " oldest message(s)");
+            }
             c.queueCv.notify_one();
         }
     } catch (...) {}
@@ -1333,11 +1368,7 @@ void DrawOverviewTab(Context& c, Settings& s, const std::vector<std::string>& en
     const auto testAllLabel = c.text.Text("button.test_all", "Test all enabled channels") + "###cn-test-all";
     if (ui->button_enabled(ui->user, StringView(testAllLabel), -1.0f, 0.0f, enabledNames.empty() ? 0 : 1)) {
         const auto testBody = c.text.Text("push.test_all_body", "Test notification from Capture Notify");
-        {
-            std::scoped_lock guard(c.queueLock);
-            c.queue.push_back(Outgoing{testBody, true, {}});
-        }
-        c.queueCv.notify_one();
+        EnqueueOne(c, Outgoing{testBody, true, {}});
     }
 
     if (!lastSuccess.empty() || !lastError.empty()) {
@@ -1542,7 +1573,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         int en = s.customEnabled;
         const auto enLbl = c.text.Text("channel.enable", "Enable") + "###ch-custom-en";
         if (ui->checkbox(ui->user, StringView(enLbl), &en)) s.customEnabled = en;
-        LabeledInput(ui, c.text.Text("field.webhook_url", "Webhook URL"), "###in-custom-url", c.bufCustom, s.customWebhook);
+        LabeledInput(ui, c.text.Text("field.webhook_url", "Webhook URL"), "###in-custom-url", c.bufCustom, s.customWebhook, CABBIRD_UI_TEXT_INPUT_V1_PASSWORD);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-custom";
         if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "custom");
@@ -1766,9 +1797,11 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
         const auto status = c.windows->register_window(c.windows->user, &spec, &c.window);
         if (!Succeeded(status)) return status;
         c.running.store(true);
+        c.smtpCancel.Reset();
+        c.httpCancel.Reset();
         {
             std::scoped_lock guard(c.queueLock);
-            c.stopWorker = false;
+            c.stopWorker.store(false, std::memory_order_release);
         }
         try {
             c.worker = std::thread(WorkerLoop, &c);

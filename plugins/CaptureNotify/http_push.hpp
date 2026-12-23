@@ -13,14 +13,83 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <string_view>
 
 namespace capture_notify::http {
 
 using Json = nlohmann::json;
+
+// Cooperative cancellation for blocking WinHTTP calls during plugin Stop/Unload.
+// Every tracked handle is closed exactly once (either by Cancel() or by RAII scope exit).
+struct CancelToken final {
+    std::atomic_bool cancelled{false};
+    std::mutex lock;
+    HINTERNET session{};
+    HINTERNET connect{};
+    HINTERNET request{};
+
+    void Reset() noexcept {
+        std::scoped_lock guard(lock);
+        cancelled.store(false, std::memory_order_release);
+        session = nullptr;
+        connect = nullptr;
+        request = nullptr;
+    }
+
+    bool IsCancelled() const noexcept { return cancelled.load(std::memory_order_acquire); }
+
+    bool Attach(HINTERNET& slot, HINTERNET handle) noexcept {
+        if (!handle) return false;
+        bool reject = false;
+        {
+            std::scoped_lock guard(lock);
+            if (cancelled.load(std::memory_order_acquire)) {
+                reject = true;
+            } else {
+                slot = handle;
+            }
+        }
+        if (reject) {
+            WinHttpCloseHandle(handle);
+            return false;
+        }
+        return true;
+    }
+
+    void CloseSlot(HINTERNET& slot) noexcept {
+        HINTERNET handle = nullptr;
+        {
+            std::scoped_lock guard(lock);
+            handle = slot;
+            slot = nullptr;
+        }
+        if (handle) WinHttpCloseHandle(handle);
+    }
+
+    void Cancel() noexcept {
+        HINTERNET r = nullptr;
+        HINTERNET c = nullptr;
+        HINTERNET s = nullptr;
+        {
+            std::scoped_lock guard(lock);
+            cancelled.store(true, std::memory_order_release);
+            r = request;
+            request = nullptr;
+            c = connect;
+            connect = nullptr;
+            s = session;
+            session = nullptr;
+        }
+        if (r) WinHttpCloseHandle(r);
+        if (c) WinHttpCloseHandle(c);
+        if (s) WinHttpCloseHandle(s);
+    }
+};
 
 inline std::wstring Utf8ToWide(std::string_view text) {
     if (text.empty()) return {};
@@ -42,18 +111,42 @@ struct Response {
 
 struct Handle {
     HINTERNET h{};
+    CancelToken* token{};
+    HINTERNET* slot{};
     Handle() = default;
-    explicit Handle(HINTERNET v) : h(v) {}
-    ~Handle() {
-        if (h) WinHttpCloseHandle(h);
+    Handle(HINTERNET v, CancelToken* t, HINTERNET* s) : h(v), token(t), slot(s) {
+        if (token && slot) {
+            if (!token->Attach(*slot, v)) {
+                h = nullptr;
+                token = nullptr;
+                slot = nullptr;
+            }
+        }
     }
+    ~Handle() { Reset(); }
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
-    explicit operator bool() const { return h != nullptr; }
+    void Reset() noexcept {
+        if (token && slot) {
+            token->CloseSlot(*slot);
+            token = nullptr;
+            slot = nullptr;
+            h = nullptr;
+        } else if (h) {
+            WinHttpCloseHandle(h);
+            h = nullptr;
+        }
+    }
+    explicit operator bool() const noexcept { return h != nullptr; }
 };
 
-inline bool PostJson(const std::string& url, const std::string& jsonBody, Response& out, std::string& error) {
+inline bool PostJson(const std::string& url, const std::string& jsonBody, Response& out, std::string& error,
+                     CancelToken* cancel = nullptr) {
     out = {};
+    if (cancel && cancel->IsCancelled()) {
+        error = "HTTP request cancelled";
+        return false;
+    }
     const std::wstring wurl = Utf8ToWide(url);
     if (wurl.empty()) {
         error = "URL is empty or invalid UTF-8";
@@ -84,41 +177,64 @@ inline bool PostJson(const std::string& url, const std::string& jsonBody, Respon
 
     // Bypass system proxies for local endpoints (e.g. NapCat / OneBot / localhost adapters).
     const DWORD accessType = IsLoopbackHost(host) ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
-    Handle session(WinHttpOpen(L"CabbirdCaptureNotify/1.0", accessType, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    if (!session && accessType == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
-        session.h = WinHttpOpen(L"CabbirdCaptureNotify/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET rawSession = WinHttpOpen(L"CabbirdCaptureNotify/1.0", accessType, WINHTTP_NO_PROXY_NAME,
+                                       WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!rawSession && accessType == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY) {
+        rawSession = WinHttpOpen(L"CabbirdCaptureNotify/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
-    if (!session) {
+    if (!rawSession) {
         error = "WinHttpOpen failed (" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    Handle session(rawSession, cancel, cancel ? &cancel->session : nullptr);
+    if (!session) {
+        error = "HTTP request cancelled";
         return false;
     }
 
     WinHttpSetTimeouts(session.h, 10000, 10000, 15000, 15000);
 
-    Handle connect(WinHttpConnect(session.h, host.c_str(), parts.nPort, 0));
+    HINTERNET rawConnect = WinHttpConnect(session.h, host.c_str(), parts.nPort, 0);
+    if (!rawConnect) {
+        error = (cancel && cancel->IsCancelled()) ? "HTTP request cancelled"
+                                                  : ("WinHttpConnect failed (" + std::to_string(GetLastError()) + ")");
+        return false;
+    }
+    Handle connect(rawConnect, cancel, cancel ? &cancel->connect : nullptr);
     if (!connect) {
-        error = "WinHttpConnect failed (" + std::to_string(GetLastError()) + ")";
+        error = "HTTP request cancelled";
         return false;
     }
 
     const DWORD flags = (parts.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    Handle request(WinHttpOpenRequest(connect.h, L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
+    HINTERNET rawRequest = WinHttpOpenRequest(connect.h, L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                              WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!rawRequest) {
+        error = (cancel && cancel->IsCancelled())
+                    ? "HTTP request cancelled"
+                    : ("WinHttpOpenRequest failed (" + std::to_string(GetLastError()) + ")");
+        return false;
+    }
+    Handle request(rawRequest, cancel, cancel ? &cancel->request : nullptr);
     if (!request) {
-        error = "WinHttpOpenRequest failed (" + std::to_string(GetLastError()) + ")";
+        error = "HTTP request cancelled";
         return false;
     }
 
     const wchar_t* headers = L"Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n";
     if (!WinHttpSendRequest(request.h, headers, static_cast<DWORD>(-1L), const_cast<char*>(jsonBody.data()),
             static_cast<DWORD>(jsonBody.size()), static_cast<DWORD>(jsonBody.size()), 0)) {
-        error = "WinHttpSendRequest failed (" + std::to_string(GetLastError()) + ")";
+        error = (cancel && cancel->IsCancelled())
+                    ? "HTTP request cancelled"
+                    : ("WinHttpSendRequest failed (" + std::to_string(GetLastError()) + ")");
         return false;
     }
 
     if (!WinHttpReceiveResponse(request.h, nullptr)) {
-        error = "WinHttpReceiveResponse failed (" + std::to_string(GetLastError()) + ")";
+        error = (cancel && cancel->IsCancelled())
+                    ? "HTTP request cancelled"
+                    : ("WinHttpReceiveResponse failed (" + std::to_string(GetLastError()) + ")");
         return false;
     }
 
@@ -129,6 +245,10 @@ inline bool PostJson(const std::string& url, const std::string& jsonBody, Respon
     out.status = static_cast<int>(statusCode);
 
     for (;;) {
+        if (cancel && cancel->IsCancelled()) {
+            error = "HTTP request cancelled";
+            return false;
+        }
         DWORD available = 0;
         if (!WinHttpQueryDataAvailable(request.h, &available) || available == 0) break;
         if (out.body.size() >= 65536) break;
@@ -182,11 +302,11 @@ inline std::string ResolveBarkUrl(const std::string& keyOrUrl) {
 
 // 1. ServerChan (Turbo & ServerChan^3)
 inline bool SendServerChan(const std::string& key, const std::string& title, const std::string& body,
-                           std::string& error) {
+                           std::string& error, CancelToken* cancel = nullptr) {
     const std::string url = ResolveServerChanUrl(key);
     const Json payload{{"title", title}, {"desp", body}};
     Response resp;
-    if (!PostJson(url, payload.dump(), resp, error)) return false;
+    if (!PostJson(url, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
@@ -205,11 +325,12 @@ inline bool SendServerChan(const std::string& key, const std::string& title, con
 // 2. PushPlus
 inline bool SendPushPlus(const std::string& token, const std::string& topic, const std::string& title,
                          const std::string& body, std::string& error,
-                         const std::string& endpoint = "https://www.pushplus.plus/send") {
+                         const std::string& endpoint = "https://www.pushplus.plus/send",
+                         CancelToken* cancel = nullptr) {
     Json payload{{"token", token}, {"title", title}, {"content", body}, {"template", "txt"}};
     if (!topic.empty()) payload["topic"] = topic;
     Response resp;
-    if (!PostJson(endpoint, payload.dump(), resp, error)) return false;
+    if (!PostJson(endpoint, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
@@ -227,13 +348,14 @@ inline bool SendPushPlus(const std::string& token, const std::string& topic, con
 
 // 3. Bark (iOS)
 inline bool SendBark(const std::string& keyOrUrl, const std::string& group, const std::string& sound,
-                     const std::string& title, const std::string& body, std::string& error) {
+                     const std::string& title, const std::string& body, std::string& error,
+                     CancelToken* cancel = nullptr) {
     const std::string url = ResolveBarkUrl(keyOrUrl);
     Json payload{{"title", title}, {"body", body}};
     if (!group.empty()) payload["group"] = group;
     if (!sound.empty()) payload["sound"] = sound;
     Response resp;
-    if (!PostJson(url, payload.dump(), resp, error)) return false;
+    if (!PostJson(url, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
@@ -251,10 +373,10 @@ inline bool SendBark(const std::string& keyOrUrl, const std::string& group, cons
 
 // 4. WeCom group webhook
 inline bool SendWeCom(const std::string& webhook, const std::string& title, const std::string& body,
-                      std::string& error) {
+                      std::string& error, CancelToken* cancel = nullptr) {
     const Json payload{{"msgtype", "text"}, {"text", {{"content", title + "\n" + body}}}};
     Response resp;
-    if (!PostJson(webhook, payload.dump(), resp, error)) return false;
+    if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
@@ -272,10 +394,10 @@ inline bool SendWeCom(const std::string& webhook, const std::string& title, cons
 
 // 5. DingTalk group webhook
 inline bool SendDingTalk(const std::string& webhook, const std::string& title, const std::string& body,
-                         std::string& error) {
+                         std::string& error, CancelToken* cancel = nullptr) {
     const Json payload{{"msgtype", "text"}, {"text", {{"content", title + "\n" + body}}}};
     Response resp;
-    if (!PostJson(webhook, payload.dump(), resp, error)) return false;
+    if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
@@ -293,10 +415,10 @@ inline bool SendDingTalk(const std::string& webhook, const std::string& title, c
 
 // 6. Feishu group webhook
 inline bool SendFeishu(const std::string& webhook, const std::string& title, const std::string& body,
-                       std::string& error) {
+                       std::string& error, CancelToken* cancel = nullptr) {
     const Json payload{{"msgtype", "text"}, {"content", {{"text", title + "\n" + body}}}};
     Response resp;
-    if (!PostJson(webhook, payload.dump(), resp, error)) return false;
+    if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
@@ -315,10 +437,10 @@ inline bool SendFeishu(const std::string& webhook, const std::string& title, con
 
 // 7. Discord webhook
 inline bool SendDiscord(const std::string& webhook, const std::string& title, const std::string& body,
-                        std::string& error) {
+                        std::string& error, CancelToken* cancel = nullptr) {
     const Json payload{{"content", "**" + title + "**\n" + body}};
     Response resp;
-    if (!PostJson(webhook, payload.dump(), resp, error)) return false;
+    if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "Discord HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
@@ -328,13 +450,14 @@ inline bool SendDiscord(const std::string& webhook, const std::string& title, co
 
 // 8. Telegram bot
 inline bool SendTelegram(const std::string& apiBase, const std::string& botToken, const std::string& chatId,
-                         const std::string& title, const std::string& body, std::string& error) {
+                         const std::string& title, const std::string& body, std::string& error,
+                         CancelToken* cancel = nullptr) {
     std::string base = apiBase.empty() ? "https://api.telegram.org" : apiBase;
     while (!base.empty() && base.back() == '/') base.pop_back();
     const std::string url = base + "/bot" + botToken + "/sendMessage";
     const Json payload{{"chat_id", chatId}, {"text", title + "\n" + body}};
     Response resp;
-    if (!PostJson(url, payload.dump(), resp, error)) return false;
+    if (!PostJson(url, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "Telegram HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
@@ -351,11 +474,11 @@ inline bool SendTelegram(const std::string& apiBase, const std::string& botToken
 
 // 9. Custom JSON webhook (NapCat / OneBot / ntfy / generic)
 inline bool SendCustomWebhook(const std::string& webhook, const std::string& title, const std::string& body,
-                              std::string& error) {
+                              std::string& error, CancelToken* cancel = nullptr) {
     const std::string combined = title + "\n" + body;
     const Json payload{{"title", title}, {"content", body}, {"text", combined}, {"message", combined}};
     Response resp;
-    if (!PostJson(webhook, payload.dump(), resp, error)) return false;
+    if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
         error = "Webhook HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
         return false;
