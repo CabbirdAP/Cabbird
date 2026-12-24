@@ -268,7 +268,7 @@
     "workshop.hatch.kinds_section": "待孵化蛋種類",
     "workshop.cook.any_quality_hint": "不限等級已開啟：在上方「目標」列填總份數優先使用最高星級材料製作最高星級菜品，材料不夠時自動降一級繼續",
     "workshop.cook.auto_quality": "自動",
-    "settings.replant_seeds_hint": "固定補種：只補勾選的種子；全部不勾選時，沿用原本的自動選種",
+    "settings.replant_seeds_hint": "固定補種：給種子輸入補種數量（0 或留空 = 不補種；全部為 0 時沿用原本的自動選種）；種子倉庫的「開始」按這裡填寫的種子與數量補進倉庫",
     "settings.replant_seeds_empty": "背包裡沒有種子",
     "tab.farming": "耕作",
     "settings.replant_seeds_toggle": "固定補種種子",
@@ -320,6 +320,18 @@
     "sell.item.prices": "  今日單價 {0}  預計總價 {1}",
     "sell.item.change": "  漲幅 {0}",
     "workshop.hatch.affix_guaranteed_shiny": "【必定閃光】",
-    "workshop.hatch.affix_shiny_rate": "【閃光機率+】"
+    "workshop.hatch.affix_shiny_rate": "【閃光機率+】",
+    "settings.clear_seed_warehouse": "一鍵清空種子倉庫",
+    "cabin.title": "種子倉庫",
+    "cabin.slot_empty": "待添加",
+    "cabin.start": "開始",
+    "cabin.applying": "正在寫入種子倉庫…",
+    "cabin.log": "種子倉庫日誌",
+    "cabin.log_added": "新增成功：",
+    "cabin.log_failed": "新增失敗：",
+    "cabin.log_capped": "（配置 {0}，按持有封頂）",
+    "cabin.log_missing": "（背包沒有）",
+    "cabin.log_none": "無",
+    "cabin.star": "{0}星"
   }
 }
