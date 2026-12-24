@@ -34,7 +34,8 @@ struct Settings {
     bool autoSell{};                  // independent opt-in: never changes existing home actions
     int sellChange{};                 // minimum final price-change percentage
     std::vector<int> sellGoods;       // explicitly selected exchange item ids
-    std::vector<int> replantSeeds;    // seed item ids allowed for replanting; empty = old automatic choice
+    std::vector<int> replantSeeds;    // configured seed order (also old allowed-list)
+    std::vector<int> replantCounts;   // amounts parallel to replantSeeds; 0 means not used
     bool Active() const { return water || harvest || replant || ranch || collect; }
 };
 struct Reading {
@@ -70,6 +71,7 @@ struct State {
     std::set<std::uint32_t> manualSent;  // building requests already sent by the open manual batch
     std::uint8_t collectRetryFailures{};  // one per-building retry, then use the game's own "collect all"
     home_pacing::WaveTimer harvestWave, ranchWave;
+    bool replantArmed{};  // set only by the Start button
 
     void Clear() { *this = {}; }
 };
@@ -155,6 +157,153 @@ inline std::vector<SeedOption> ListSeeds(Runtime& r, const std::vector<int>& sel
     return result;
 }
 // Seed config id for the most abundant chosen seed that is actually in the bag.
+
+// Seed warehouse of the farming cabin: 12 slots, filled in order (6 per row).
+constexpr int kSeedWarehouseSlots = 12;
+struct SeedWarehouseSlot {
+    int item{}, count{}, star{};
+    std::string name;
+};
+
+inline std::string NullableFieldText(Runtime& r, Object* object, const char* field) {
+    try {
+        auto* cls = r.Api().v1.il2cpp_object_get_class(object);
+        auto* type = r.Api().v1.il2cpp_type_get_object(r.Api().v1.il2cpp_class_get_type(cls));
+        auto flags = r.Enum("System.Reflection.BindingFlags", "Instance") |
+            r.Enum("System.Reflection.BindingFlags", "Public") |
+            r.Enum("System.Reflection.BindingFlags", "NonPublic");
+        auto* name = r.String(field);
+        auto* info = r.Invoke(r.Method("System.Type", "GetField", "System.Reflection.FieldInfo",
+            {"System.String", "System.Reflection.BindingFlags"}), type, {name, &flags});
+        auto* boxed = info ? r.Invoke(r.Method("System.Reflection.FieldInfo", "GetValue", "System.Object",
+            {"System.Object"}), info, {object}) : nullptr;
+        auto* text = boxed ? r.Invoke(r.Method("System.Object", "ToString", "System.String"), boxed) : nullptr;
+        if (const auto value = r.View().ReadString(text)) return *value;
+    } catch (...) {}
+    return {};
+}
+inline int NullableFieldInt(Runtime& r, Object* object, const char* field) {
+    try { return std::stoi(NullableFieldText(r, object, field)); } catch (...) { return 0; }
+}
+inline std::uint64_t NullableFieldU64(Runtime& r, Object* object, const char* field) {
+    try { return std::stoull(NullableFieldText(r, object, field)); } catch (...) { return 0; }
+}
+
+inline Object* SeedWarehouseAutoData(Runtime& r) {
+    auto* store = Static(r, HomeStore, "GetStore", HomeStore);
+    if (!store) return nullptr;
+    auto* builds = Call(r, store, "GetBuildDatas",
+        "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeBuildData>");
+    if (!builds) return nullptr;
+    for (auto* build : r.Items(builds, 4096)) {
+        if (!build) continue;
+        auto* autoData = r.Read<Object*>(build, "auto", "@ref");
+        if (!autoData) continue;
+        if (!r.Read<Object*>(autoData, "seeds", "@ref")) continue;
+        return autoData;
+    }
+    return nullptr;
+}
+
+inline std::vector<SeedWarehouseSlot> SeedWarehouseSnapshot(Runtime& r) {
+    std::vector<SeedWarehouseSlot> result;
+    auto* autoData = SeedWarehouseAutoData(r);
+    if (!autoData) return result;
+    auto* seeds = r.Read<Object*>(autoData, "seeds", "@ref");
+    if (!seeds) return result;
+    for (auto* cell : r.Items(seeds, kSeedWarehouseSlots)) {
+        if (!cell) continue;
+        const int item = NullableFieldInt(r, cell, "itemId");
+        if (item <= 0) continue;
+        SeedWarehouseSlot slot;
+        slot.item = item;
+        slot.count = NullableFieldInt(r, cell, "itemNum");
+        try {
+            std::int32_t id = item;
+            auto* config = r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeSeedsTable", "GetConfigByItemId",
+                "Azur.Gameplay.Table.TDHomeSeeds", {"System.Int32"}, true), nullptr, {&id});
+            if (config) {
+                slot.star = r.Value<std::int32_t>(r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeSeeds",
+                    "get_cropStar", "System.Int32"), config));
+                auto* lang = r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeSeeds", "get_cropName",
+                    "Lens.Gameplay.Modules.BigWorld.Config.LangString"), config);
+                auto* value = lang ? r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.Config.LangString",
+                    "get_value", "System.String"), lang) : nullptr;
+                if (const auto text = r.View().ReadString(value)) slot.name = *text;
+            }
+        } catch (...) {}
+        if (slot.name.empty()) slot.name = SeedItemName(r, item);
+        result.push_back(std::move(slot));
+    }
+    return result;
+}
+
+inline int ClearSeedWarehouse(Runtime& r) {
+    auto* autoData = SeedWarehouseAutoData(r);
+    if (!autoData) return 0;
+    auto* seeds = r.Read<Object*>(autoData, "seeds", "@ref");
+    if (!seeds) return 0;
+    struct Cell { std::uint32_t item{}, count{}; std::uint64_t guid{}; };
+    std::vector<Cell> cells;
+    for (auto* cell : r.Items(seeds, kSeedWarehouseSlots)) {
+        if (!cell) continue;
+        const int item = NullableFieldInt(r, cell, "itemId");
+        if (item <= 0) continue;
+        cells.push_back({static_cast<std::uint32_t>(item),
+            static_cast<std::uint32_t>(NullableFieldInt(r, cell, "itemNum")),
+            NullableFieldU64(r, cell, "guid")});
+    }
+    if (cells.empty()) return 0;
+    auto op = r.Enum("Protocal.Cs.HomeOperateAutoWorkType", "HoawtDel");
+    const auto* request = r.Method("Lens.Gameplay.UI.Home.HomeBuildAutoData", "Req_OperateSeed", "System.Void",
+        {"Protocal.Cs.HomeOperateAutoWorkType", "System.UInt32", "System.UInt32", "System.UInt64",
+         "Azur.Gameplay.Core.Net.OnNetMsgCallback"});
+    for (auto& cell : cells) {
+        auto item = cell.item; auto count = cell.count; auto guid = cell.guid;
+        r.Invoke(request, autoData, {&op, &item, &count, &guid, nullptr});
+    }
+    return static_cast<int>(cells.size());
+}
+
+inline int AddSeedWarehouse(Runtime& r, const std::vector<int>& items, const std::vector<int>& amounts,
+                            std::vector<int>* appliedItems, std::vector<int>* appliedAmounts) {
+    if (items.empty()) return 0;
+    auto* bag = Static(r, World, "get_BagMgr", "Azur.Gameplay.PlayerModule.BagManager");
+    if (!bag) return 0;
+    auto* dictionary = Call(r, bag, "getAllItem",
+        "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.PlayerModule.BagManager.BagItemData>");
+    auto* autoData = SeedWarehouseAutoData(r);
+    if (!dictionary || !autoData) return 0;
+    auto op = r.Enum("Protocal.Cs.HomeOperateAutoWorkType", "HoawtAdd");
+    const auto* request = r.Method("Lens.Gameplay.UI.Home.HomeBuildAutoData", "Req_OperateSeed", "System.Void",
+        {"Protocal.Cs.HomeOperateAutoWorkType", "System.UInt32", "System.UInt32", "System.UInt64",
+         "Azur.Gameplay.Core.Net.OnNetMsgCallback"});
+    int added = 0;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const int id = items[i];
+        const int want = i < amounts.size() ? amounts[i] : 0;
+        if (id <= 0 || want <= 0) continue;
+        std::int32_t key = id;
+        const bool present = r.Value<bool>(Call(r, dictionary, "ContainsKey", "System.Boolean",
+            {"System.Int32"}, {&key}));
+        if (!present) continue;  // not in bag: skip and keep going with the next seed
+        auto* entry = Call(r, dictionary, "get_Item",
+            "Azur.Gameplay.PlayerModule.BagManager.BagItemData", {"System.Int32"}, {&key});
+        if (!entry) continue;
+        const int bagCount = r.Read<std::int32_t>(entry, "itemNum", "System.Int32");
+        if (bagCount <= 0) continue;
+        const int amount = std::min(want, bagCount);
+        std::uint32_t itemArg = static_cast<std::uint32_t>(id);
+        std::uint32_t numArg = static_cast<std::uint32_t>(amount);
+        std::uint64_t guidArg = r.Read<std::uint64_t>(entry, "guid", "System.UInt64");
+        r.Invoke(request, autoData, {&op, &itemArg, &numArg, &guidArg, nullptr});
+        ++added;
+        if (appliedItems) appliedItems->push_back(id);
+        if (appliedAmounts) appliedAmounts->push_back(amount);
+    }
+    return added;
+}
+
 inline std::uint32_t ChosenSeed(Runtime& r, const std::vector<int>& wanted) {
     if (wanted.empty()) return 0;
     auto* bag = Static(r, World, "get_BagMgr", "Azur.Gameplay.PlayerModule.BagManager");
@@ -362,7 +511,7 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
             if (careSent >= careLimit) continue;
             state.water[id] = now + 5000;
             Call(r, crop, "Req_Water", "System.Void", {"System.Boolean"}, {&quiet}); ++careSent;
-        } else if (settings.replant && current == 0 && Due(state.plant, id, now)) {
+        } else if (settings.replant && (state.replantArmed || force) && current == 0 && Due(state.plant, id, now)) {
             if (careSent >= careLimit) continue;
             if (!seedLoaded) {
                 if (!settings.replantSeeds.empty()) seed = ChosenSeed(r, settings.replantSeeds);

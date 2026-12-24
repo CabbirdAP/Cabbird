@@ -16,11 +16,13 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdio>
 #include <mutex>
 #include <set>
 
 namespace cabbird::plugins::home {
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, water, harvest, replant, ranch, collect, autoSell, sellChange, sellGoods, replantSeeds)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, water, harvest, replant, ranch, collect, autoSell, sellChange, sellGoods, replantSeeds, replantCounts)
 }
 
 namespace {
@@ -60,6 +62,14 @@ struct Context {
     Reading reading;
     std::vector<cabbird::plugins::home::SeedOption> seedOptions;
     std::set<std::string> seedGroupsOpen;
+    bool replantSeedsExpanded{};  // master fold for the seed quantity list (default collapsed)
+    // Our own seed-warehouse feature state.
+    std::atomic_bool clearSeedWarehouseRequested{}, startSeedWarehouseRequested{}, seedWarehouseBusy{}, replantArmed{};
+    int seedApplyStage{};  // 0 idle, 1 waiting for the warehouse to empty, 2 adding
+    std::int64_t seedApplyDeadline{};
+    std::vector<int> seedApplyItems, seedApplyAmounts;
+    std::vector<std::string> seedApplyLabels, seedWarehouseLogAdded, seedWarehouseLogFailed;
+    std::vector<cabbird::plugins::home::SeedWarehouseSlot> seedWarehouseSlots;
     std::vector<cabbird::plugins::home::SellEntry> sellItems;
     std::string sellNotice, lastSellNotice;
     bool sellValid{}, sellBusy{};
@@ -82,12 +92,25 @@ void SetToggle(Context& c, bool Settings::* member, bool value, bool transient) 
     }
 }
 
-void SetReplantSeed(Context& c, int item, bool selected) {
+void SetReplantQuantity(Context& c, int item, int count) {
     std::scoped_lock lock(c.mutex);
     auto& list = c.settings.replantSeeds;
+    auto& counts = c.settings.replantCounts;
+    counts.resize(list.size(), 0);
     const auto it = std::find(list.begin(), list.end(), item);
-    if (selected && it == list.end()) list.push_back(item);
-    else if (!selected && it != list.end()) list.erase(it);
+    if (count > 0) {
+        if (it == list.end()) {
+            if (list.size() >= static_cast<std::size_t>(cabbird::plugins::home::kSeedWarehouseSlots)) return;
+            list.push_back(item);
+            counts.push_back(count);
+        } else {
+            counts[static_cast<std::size_t>(it - list.begin())] = count;
+        }
+    } else if (it != list.end()) {
+        const auto index = static_cast<std::size_t>(it - list.begin());
+        list.erase(it);
+        if (index < counts.size()) counts.erase(counts.begin() + static_cast<std::ptrdiff_t>(index));
+    }
     c.config.Queue(Json(c.settings));
 }
 
@@ -423,6 +446,8 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         cabbird::plugins::native::Runtime runtime(*api, &c.metadata);
         Settings settings;
         { std::scoped_lock lock(c.mutex); settings = c.effective; }
+        if (!settings.replant) c.replantArmed.store(false);
+        c.native.replantArmed = c.replantArmed.load() && settings.replant;
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         const bool mute = c.muteRewards.load();
@@ -480,6 +505,113 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
             std::scoped_lock lock(c.mutex);
             c.seedOptions = std::move(options);
         } catch (...) {}
+
+        if (reading.valid && !reading.failed) {
+            try {
+                using cabbird::plugins::home::SeedWarehouseSlot;
+                const auto samePlan = [](const std::vector<SeedWarehouseSlot>& cells,
+                                         const std::vector<int>& items, const std::vector<int>& amounts) {
+                    if (cells.size() != items.size() || cells.size() != amounts.size()) return false;
+                    for (std::size_t i = 0; i < cells.size(); ++i)
+                        if (cells[i].item != items[i] || cells[i].count != amounts[i]) return false;
+                    return true;
+                };
+                const auto logLine = [&](CabbirdCoreLogLevelV1 level, const std::string& message) {
+                    if (c.core && c.core->log) c.core->log(c.core->user, level, StringView(message));
+                };
+                if (c.clearSeedWarehouseRequested.exchange(false)) {
+                    const auto cleared = cabbird::plugins::home::ClearSeedWarehouse(runtime);
+                    logLine(CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                        "HomeAutomation: seed warehouse cleared " + std::to_string(cleared) + " cells");
+                }
+                if (c.startSeedWarehouseRequested.exchange(false) && c.seedApplyStage == 0) {
+                    std::vector<int> items, amounts;
+                    std::vector<std::string> labels;
+                    {
+                        std::scoped_lock lock(c.mutex);
+                        const auto& seeds = c.settings.replantSeeds;
+                        const auto& counts = c.settings.replantCounts;
+                        for (std::size_t i = 0; i < seeds.size(); ++i) {
+                            if (i >= counts.size() || counts[i] <= 0) continue;
+                            items.push_back(seeds[i]); amounts.push_back(counts[i]);
+                        }
+                    }
+                    if (items.size() > static_cast<std::size_t>(cabbird::plugins::home::kSeedWarehouseSlots)) {
+                        items.resize(cabbird::plugins::home::kSeedWarehouseSlots);
+                        amounts.resize(cabbird::plugins::home::kSeedWarehouseSlots);
+                    }
+                    for (const int item : items)
+                        labels.push_back(cabbird::plugins::home::SeedItemName(runtime, item));
+                    if (items.empty()) {
+                        c.replantArmed.store(true);
+                        logLine(CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                            "HomeAutomation: automatic replant armed (no fixed seed quantity)");
+                    } else {
+                        const auto current = cabbird::plugins::home::SeedWarehouseSnapshot(runtime);
+                        if (samePlan(current, items, amounts)) {
+                            c.replantArmed.store(true);
+                            logLine(CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                                "HomeAutomation: seed warehouse already matches; replant armed");
+                        } else {
+                            c.seedApplyItems = items;
+                            c.seedApplyAmounts = amounts;
+                            c.seedApplyLabels = std::move(labels);
+                            c.seedApplyDeadline = now + 15000;
+                            c.seedWarehouseBusy.store(true);
+                            if (!current.empty()) {
+                                const auto cleared = cabbird::plugins::home::ClearSeedWarehouse(runtime);
+                                logLine(CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                                    "HomeAutomation: seed warehouse cleared for refill: " + std::to_string(cleared));
+                                c.seedApplyStage = 1;
+                            } else {
+                                c.seedApplyStage = 2;
+                            }
+                        }
+                    }
+                }
+                if (c.seedApplyStage == 1) {
+                    const auto current = cabbird::plugins::home::SeedWarehouseSnapshot(runtime);
+                    if (current.empty()) c.seedApplyStage = 2;
+                    else if (now >= c.seedApplyDeadline) {
+                        logLine(CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                            "HomeAutomation: seed warehouse did not clear in time; order not applied");
+                        c.seedApplyStage = 0;
+                        c.seedWarehouseBusy.store(false);
+                        c.seedApplyItems.clear(); c.seedApplyAmounts.clear(); c.seedApplyLabels.clear();
+                    }
+                }
+                if (c.seedApplyStage == 2) {
+                    std::vector<int> applied, appliedAmounts;
+                    try {
+                        cabbird::plugins::home::AddSeedWarehouse(runtime, c.seedApplyItems, c.seedApplyAmounts,
+                            &applied, &appliedAmounts);
+                    } catch (const std::exception& e) {
+                        logLine(CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                            std::string("HomeAutomation: adding seeds failed: ") + e.what());
+                    }
+                    std::vector<std::string> added, failed;
+                    for (std::size_t i = 0; i < c.seedApplyItems.size(); ++i) {
+                        const bool ok = std::find(applied.begin(), applied.end(), c.seedApplyItems[i]) != applied.end();
+                        (ok ? added : failed).push_back(i < c.seedApplyLabels.size()
+                            ? c.seedApplyLabels[i] : std::string("#") + std::to_string(c.seedApplyItems[i]));
+                    }
+                    {
+                        std::scoped_lock lock(c.mutex);
+                        c.seedWarehouseLogAdded = std::move(added);
+                        c.seedWarehouseLogFailed = std::move(failed);
+                    }
+                    c.replantArmed.store(true);
+                    c.seedWarehouseBusy.store(false);
+                    c.seedApplyStage = 0;
+                    c.seedApplyItems.clear(); c.seedApplyAmounts.clear(); c.seedApplyLabels.clear();
+                }
+                try {
+                    auto slots = cabbird::plugins::home::SeedWarehouseSnapshot(runtime);
+                    std::scoped_lock lock(c.mutex);
+                    c.seedWarehouseSlots = std::move(slots);
+                } catch (...) {}
+            } catch (...) {}
+        }
         c.initialized = c.native.owner != 0;
         c.lastError.clear();
         { std::scoped_lock lock(c.mutex); c.reading = reading; }
@@ -513,7 +645,9 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         { std::scoped_lock lock(c.mutex); active = c.effective.Active(); }
         const bool voiceChanged = c.voiceRevision.load() != c.voiceHandled.load();
         if (!active && !c.visible.load() && !c.collectRequested.load() && !c.farmRequested.load() &&
-            !c.inventoryRequested.load() && !voiceChanged && !c.sellRequest.load() && !c.sellRunning.load()) return;
+            !c.inventoryRequested.load() && !voiceChanged && !c.sellRequest.load() && !c.sellRunning.load() &&
+            !c.clearSeedWarehouseRequested.load() && !c.startSeedWarehouseRequested.load() &&
+            !c.seedWarehouseBusy.load()) return;
         const auto now = std::chrono::steady_clock::now();
         if (now < c.next) return;
         c.next = now + (c.sellRunning.load() ? std::chrono::milliseconds(60) : std::chrono::milliseconds(400));
@@ -529,8 +663,15 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
         const bool holds = c.hotkeys.ReleaseHolds();
         c.collectRequested.store(false); c.farmRequested.store(false); c.inventoryRequested.store(false); c.sellRequest.store(false); c.sellRunning.store(false);
         c.sellScanRequest.store(false);
+        c.clearSeedWarehouseRequested.store(false);
+        c.startSeedWarehouseRequested.store(false);
+        c.seedWarehouseBusy.store(false);
+        c.replantArmed.store(false);
+        c.seedApplyStage = 0;
+        c.seedApplyItems.clear(); c.seedApplyAmounts.clear(); c.seedApplyLabels.clear();
         {
             std::scoped_lock lock(c.mutex);
+            c.seedWarehouseSlots.clear(); c.seedWarehouseLogAdded.clear(); c.seedWarehouseLogFailed.clear();
             c.sellPhase = 0;
             c.sellNext = c.sellDeadline = c.sellCloseUntil = {};
             c.sellNotice.clear();
@@ -707,51 +848,139 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 toggle("settings.replant", "Auto replant", &Settings::replant);
                 if (settings.replant) {
                     std::vector<cabbird::plugins::home::SeedOption> options;
-                    std::vector<int> selected;
+                    std::vector<int> order, amounts;
+                    std::vector<cabbird::plugins::home::SeedWarehouseSlot> slots;
+                    std::vector<std::string> logAdded, logFailed;
                     {
                         std::scoped_lock lock(c.mutex);
                         options = c.seedOptions;
-                        selected = c.settings.replantSeeds;
+                        order = c.settings.replantSeeds;
+                        amounts = c.settings.replantCounts;
+                        slots = c.seedWarehouseSlots;
+                        logAdded = c.seedWarehouseLogAdded;
+                        logFailed = c.seedWarehouseLogFailed;
                     }
+                    const auto quantityOf = [&](int item) {
+                        const auto it = std::find(order.begin(), order.end(), item);
+                        if (it == order.end()) return 0;
+                        const auto index = static_cast<std::size_t>(it - order.begin());
+                        return index < amounts.size() ? amounts[index] : 0;
+                    };
+                    const auto noLog = std::string(c.text.Text("seedwarehouse.log_none", "None"));
+                    const auto joinLabels = [&](const std::vector<std::string>& values) {
+                        if (values.empty()) return noLog;
+                        std::string joined;
+                        for (const auto& value : values) joined += (joined.empty() ? "" : ", ") + value;
+                        return joined;
+                    };
                     ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_hint",
-                        "Replant only these seeds (leave all unchecked for the original automatic choice)")));
-                    std::vector<std::pair<std::string, std::vector<cabbird::plugins::home::SeedOption>>> groups;
-                    for (const auto& option : options) {
-                        const auto group = SeedGroupName(option.name);
-                        auto at = std::find_if(groups.begin(), groups.end(),
-                            [&](const auto& entry) { return entry.first == group; });
-                        if (at == groups.end()) {
-                            groups.push_back({group, {}});
-                            at = std::prev(groups.end());
-                        }
-                        at->second.push_back(option);
-                    }
-                    for (const auto& [group, members] : groups) {
-                        const auto picked = std::count_if(members.begin(), members.end(), [&](const auto& option) {
-                            return std::find(selected.begin(), selected.end(), option.itemId) != selected.end();
-                        });
-                        std::string label = group + " (" + std::to_string(picked) + "/" + std::to_string(members.size()) + ")";
-                        label += seedGroupsOpen.count(group) ? " ▲##farm-seed-group-" : " ▼##farm-seed-group-";
-                        label += group;
-                        if (ui->button(ui->user, StringView(label), 0, 0)) {
-                            {
-                                std::scoped_lock lock(c.mutex);
-                                if (c.seedGroupsOpen.count(group)) c.seedGroupsOpen.erase(group);
-                                else c.seedGroupsOpen.insert(group);
+                        "Enter a replant quantity for each seed (0 or blank = not used; up to 12, in the order entered). Click Start to apply and arm replanting.")));
+                    const bool canInput = ui->input_text != nullptr;
+                    const std::string foldLabel = c.replantSeedsExpanded
+                        ? c.text.Text("settings.replant_seeds_collapse", "Collapse seed settings")
+                        : c.text.Text("settings.replant_seeds_expand", "Expand seed settings");
+                    if (ui->button(ui->user, StringView(foldLabel), 0, 0))
+                        c.replantSeedsExpanded = !c.replantSeedsExpanded;
+                    if (c.replantSeedsExpanded) {
+                        std::vector<std::pair<std::string, std::vector<const cabbird::plugins::home::SeedOption*>>> groups;
+                        for (const auto& option : options) {
+                            const auto group = SeedGroupName(option.name);
+                            auto at = std::find_if(groups.begin(), groups.end(),
+                                [&](const auto& entry) { return entry.first == group; });
+                            if (at == groups.end()) {
+                                groups.push_back({group, {}});
+                                at = std::prev(groups.end());
                             }
-                            if (seedGroupsOpen.count(group)) seedGroupsOpen.erase(group);
-                            else seedGroupsOpen.insert(group);
+                            at->second.push_back(&option);
                         }
-                        if (!seedGroupsOpen.count(group)) continue;
-                        for (const auto& option : members) {
-                            std::int32_t checked = std::find(selected.begin(), selected.end(), option.itemId) != selected.end() ? 1 : 0;
-                            std::string label = option.name + " ×" + std::to_string(option.count) + "##farm-seed-" + std::to_string(option.itemId);
-                            if (ui->checkbox(ui->user, StringView(label), &checked))
-                                SetReplantSeed(c, option.itemId, checked != 0);
+                        for (const auto& [group, members] : groups) {
+                            const auto filled = std::count_if(members.begin(), members.end(),
+                                [&](const auto* option) { return quantityOf(option->itemId) > 0; });
+                            std::string label = group + " (" + std::to_string(filled) + "/" +
+                                std::to_string(members.size()) + ")";
+                            const bool opened = seedGroupsOpen.count(group) != 0;
+                            label += opened ? "  ▼##replant-group-" : "  ▶##replant-group-";
+                            label += group;
+                            if (ui->button(ui->user, StringView(label), 0, 0)) {
+                                {
+                                    std::scoped_lock lock(c.mutex);
+                                    if (c.seedGroupsOpen.count(group)) c.seedGroupsOpen.erase(group);
+                                    else c.seedGroupsOpen.insert(group);
+                                }
+                                if (seedGroupsOpen.count(group)) seedGroupsOpen.erase(group);
+                                else seedGroupsOpen.insert(group);
+                            }
+                            if (!seedGroupsOpen.count(group)) continue;
+                            for (const auto* option : members) {
+                                const int quantity = quantityOf(option->itemId);
+                                ui->text(ui->user, StringView(option->name + "  x" + std::to_string(option->count)));
+                                if (canInput) {
+                                    char buffer[32]{};
+                                    if (quantity > 0) std::snprintf(buffer, sizeof(buffer), "%d", quantity);
+                                    ui->same_line(ui->user, 0.0f, -1.0f);
+                                    const auto key = "##replant-qty-" + std::to_string(option->itemId);
+                                    if (ui->input_text(ui->user, StringView(key), buffer, sizeof(buffer), 0u)) {
+                                        int value = 0;
+                                        if (std::sscanf(buffer, "%d", &value) != 1) value = 0;
+                                        if (value < 0) value = 0;
+                                        if (value != quantity) SetReplantQuantity(c, option->itemId, value);
+                                    }
+                                }
+                            }
                         }
                     }
                     if (options.empty())
                         ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_empty", "No seeds in the bag")));
+                    if (ui->button_enabled(ui->user,
+                            StringView(c.text.Text("settings.clear_seed_warehouse", "Clear seed warehouse")),
+                            0, 0, !c.seedWarehouseBusy.load()))
+                        c.clearSeedWarehouseRequested.store(true);
+                    ui->same_line(ui->user, 0.0f, -1.0f);
+                    if (ui->button_enabled(ui->user, StringView(c.text.Text("seedwarehouse.start", "Start")),
+                            0, 0, !c.seedWarehouseBusy.load()))
+                        c.startSeedWarehouseRequested.store(true);
+                    ui->same_line(ui->user, 0.0f, -1.0f);
+                    ui->text(ui->user, StringView(c.text.Text(
+                        c.replantArmed.load() ? "seedwarehouse.armed" : "seedwarehouse.not_started",
+                        c.replantArmed.load() ? "Replanting started" : "Not started: click Start to enable replanting")));
+                    if (c.seedWarehouseBusy.load())
+                        ui->text(ui->user, StringView(c.text.Text("seedwarehouse.applying", "Writing the seed warehouse...")));
+                    if (ui->separator) ui->separator(ui->user);
+                    ui->text(ui->user, StringView(c.text.Text("seedwarehouse.title", "Seed warehouse")));
+                    const bool table = ui->begin_table && ui->table_next_row && ui->table_next_column && ui->end_table;
+                    const auto cellText = [&](int slot) {
+                        std::string cell = std::to_string(slot + 1) + ". ";
+                        if (static_cast<std::size_t>(slot) < slots.size()) {
+                            cell += slots[static_cast<std::size_t>(slot)].name;
+                            if (slots[static_cast<std::size_t>(slot)].star > 0) {
+                                const std::string number = std::to_string(slots[static_cast<std::size_t>(slot)].star);
+                                const std::string_view args[]{number};
+                                cell += " " + c.text.Format("seedwarehouse.star", "{0} star", args);
+                            }
+                            cell += " x" + std::to_string(slots[static_cast<std::size_t>(slot)].count);
+                        } else {
+                            cell += c.text.Text("seedwarehouse.empty_slot", "Empty");
+                        }
+                        return cell;
+                    };
+                    if (table && ui->begin_table(ui->user, StringView("seedwarehouse-grid"), 6, 0u, 0.0f, 0.0f)) {
+                        for (int slot = 0; slot < cabbird::plugins::home::kSeedWarehouseSlots; ++slot) {
+                            if (slot % 6 == 0) ui->table_next_row(ui->user);
+                            if (!ui->table_next_column(ui->user)) continue;
+                            ui->text(ui->user, StringView(cellText(slot)));
+                        }
+                        ui->end_table(ui->user);
+                    } else {
+                        std::string row;
+                        for (int slot = 0; slot < cabbird::plugins::home::kSeedWarehouseSlots; ++slot) {
+                            if (slot % 6 == 0 && slot > 0) { ui->text(ui->user, StringView(row)); row.clear(); }
+                            row += (row.empty() ? "" : "  |  ") + cellText(slot);
+                        }
+                        if (!row.empty()) ui->text(ui->user, StringView(row));
+                    }
+                    ui->text(ui->user, StringView(c.text.Text("seedwarehouse.log_title", "Seed warehouse log")));
+                    ui->text(ui->user, StringView(std::string(c.text.Text("seedwarehouse.log_added", "Added: ")) + joinLabels(logAdded)));
+                    ui->text(ui->user, StringView(std::string(c.text.Text("seedwarehouse.log_failed", "Failed: ")) + joinLabels(logFailed)));
                 }
                 std::int32_t voice = c.voiceSetting.load();
                 if (ui->checkbox(ui->user, StringView(c.text.Text("settings.harvest-voice", "Mute automatic harvest voices")), &voice))
@@ -814,11 +1043,32 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             {"ranch", boolean}, {"collect", boolean}, {"autoSell", boolean},
             {"sellChange", {{"type", "integer"}, {"minimum", 0}, {"maximum", 100}}},
             {"sellGoods", {{"type", "array"}, {"maxItems", 2000}, {"items", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2147483647}}}}},
-            {"replantSeeds", {{"type", "array"}, {"maxItems", 1000}, {"items", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2147483647}}}}}}));
+            {"replantSeeds", {{"type", "array"}, {"maxItems", 1000}, {"items", {{"type", "integer"}, {"minimum", 1}, {"maximum", 2147483647}}}}},
+            {"replantCounts", {{"type", "array"}, {"maxItems", 1000}, {"items", {{"type", "integer"}, {"minimum", 0}, {"maximum", 999999999}}}}}}));
         if (!Succeeded(configured)) return configured;
         try { if (const auto saved = c->config.Read()) c->settings = saved->get<Settings>(); }
         catch (...) { c->core->log(c->core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
             StringView("HomeAutomation: invalid saved settings; using defaults")); }
+        {
+            // 1.4.3 uses replantSeeds as the ordered (positive-count) plan. Older configs stored
+            // a checkbox list without counts; entries without a positive count are unused.
+            auto& seeds = c->settings.replantSeeds;
+            auto& counts = c->settings.replantCounts;
+            std::vector<int> keptSeeds, keptCounts;
+            const auto aligned = std::min(seeds.size(), counts.size());
+            for (std::size_t i = 0; i < aligned && keptSeeds.size() <
+                     static_cast<std::size_t>(cabbird::plugins::home::kSeedWarehouseSlots); ++i) {
+                if (seeds[i] > 0 && counts[i] > 0) {
+                    keptSeeds.push_back(seeds[i]);
+                    keptCounts.push_back(counts[i]);
+                }
+            }
+            if (keptSeeds != seeds || keptCounts != counts) {
+                seeds = std::move(keptSeeds);
+                counts = std::move(keptCounts);
+                c->config.Queue(Json(c->settings));
+            }
+        }
         c->effective = c->settings;
         configured = c->muteConfig.Bind(host, "home-automation-reward-windows", ObjectSchema({{"mute", boolean}}));
         if (!Succeeded(configured)) return configured;
@@ -929,7 +1179,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation"), StringView("Home Automation"),
-        StringView("Cabbird / Sakuya / YuFermion (Kibo Care)"), StringView("1.4.2"),
+        StringView("Cabbird / Sakuya / YuFermion (Kibo Care)"), StringView("1.4.3"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

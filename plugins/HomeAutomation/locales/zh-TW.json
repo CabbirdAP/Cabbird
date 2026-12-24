@@ -268,7 +268,7 @@
     "workshop.hatch.kinds_section": "待孵化蛋種類",
     "workshop.cook.any_quality_hint": "不限等級已開啟：在上方「目標」列填總份數優先使用最高星級材料製作最高星級菜品，材料不夠時自動降一級繼續",
     "workshop.cook.auto_quality": "自動",
-    "settings.replant_seeds_hint": "固定補種：只補勾選的種子；全部不勾選時，沿用原本的自動選種",
+    "settings.replant_seeds_hint": "自動補種總開關：給種子填寫補種數量（0 或留空 = 不使用，最多 12 個，按填寫先後順序）；點「開始」寫入種子倉庫並啟用補種；",
     "settings.replant_seeds_empty": "背包裡沒有種子",
     "tab.farming": "耕作",
     "settings.replant_seeds_toggle": "固定補種種子",
@@ -320,6 +320,20 @@
     "sell.item.prices": "  今日單價 {0}  預計總價 {1}",
     "sell.item.change": "  漲幅 {0}",
     "workshop.hatch.affix_guaranteed_shiny": "【必定閃光】",
-    "workshop.hatch.affix_shiny_rate": "【閃光機率+】"
+    "workshop.hatch.affix_shiny_rate": "【閃光機率+】",
+    "settings.clear_seed_warehouse": "一鍵清空種子倉庫",
+    "seedwarehouse.start": "開始",
+    "seedwarehouse.armed": "已開始補種",
+    "seedwarehouse.not_started": "尚未開始：點「開始」後才開始補種",
+    "seedwarehouse.applying": "正在寫入種子倉庫…",
+    "seedwarehouse.title": "種子倉庫",
+    "seedwarehouse.star": "{0}星",
+    "seedwarehouse.empty_slot": "待添加",
+    "seedwarehouse.log_title": "種子倉庫日誌",
+    "seedwarehouse.log_added": "新增成功：",
+    "seedwarehouse.log_failed": "新增失敗：",
+    "seedwarehouse.log_none": "無",
+    "settings.replant_seeds_expand": "展開種子設定",
+    "settings.replant_seeds_collapse": "收起種子設定"
   }
 }
