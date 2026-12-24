@@ -51,6 +51,7 @@ constexpr std::int32_t kCraftNoFinish = -12;   // the crafted item did not arriv
 constexpr std::int32_t kCraftQueueBusy = -13;  // the quick-production queue is not idle
 constexpr std::int32_t kProductUnavailable = -14; // the home production module could not be reached
 constexpr std::int32_t kCraftAllSkipped = -15;    // every planned recipe was locked or unaffordable (nothing made)
+constexpr std::int32_t kInBattle = -16;           // the player entered combat; the run stopped before sending (not a failure)
 
 // Upper bound on reflective item reads done in one Game frame by a runner's pick loop, so a long
 // run of skipped guids cannot stall a single callback; the loop continues on the next frame.
@@ -126,11 +127,18 @@ inline bool ReadBalances(Runtime& r, const equiphelper::Costs& costs, equiphelpe
     return true;
 }
 
-// best-effort battle check, the same BattleManager.IsInBattle(EntityHandle) the combat and world
-// plugins use (via the controlling entity). Returns true only when the controlling entity is
-// positively in battle; a missing class, no controlling entity or any invoke error degrades to false
-// so the caller still falls back to the home-store/quick-queue gate rather than mis-skipping.
-inline bool InBattle(Runtime& r) {
+// Several independent battle readings. controlling is the controlling entity's own
+// BattleManager.IsInBattle(EntityHandle); mine is BattleRelationUtil.IsInMyBusinessBattle(), added
+// because enhance was observed to go unanswered while an enemy was targeting the player and
+// IsInBattle still read false (whether mine covers that state is confirmed by the no-reply log).
+// field/kibo/boss are the global battle-type flags, read for the diagnostic log only; their exact
+// meaning is unverified, so they never gate.
+// Each reading has its own try/catch: a missing class, no controlling entity or any invoke error
+// degrades that one reading to false, so an unreadable probe can never falsely report "in battle".
+struct BattleProbe { bool controlling{}, mine{}, field{}, kibo{}, boss{}; };
+
+// The controlling entity's own battle flag (BattleManager.IsInBattle(EntityHandle)).
+inline bool ProbeControllingBattle(Runtime& r) {
     constexpr auto kEntityHandle = "Lens.Gameplay.Modules.BigWorld.EntityHandle";
     try {
         const auto* getEntity = r.TryMethod("Lens.Gameplay.Modules.BigWorld.EntityManager",
@@ -143,6 +151,33 @@ inline bool InBattle(Runtime& r) {
         if (!isInBattle) return false;
         return r.Value<bool>(r.Invoke(isInBattle, nullptr, {r.Payload(handle)}));
     } catch (...) { return false; }
+}
+// A static, parameterless, bool-returning reading on `cls`. An absent method or invoke error -> false.
+inline bool ProbeStaticFlag(Runtime& r, std::string_view cls, std::string_view method) {
+    try {
+        const auto* fn = r.TryMethod(cls, method, "System.Boolean", {}, true);
+        if (!fn) return false;
+        return r.Value<bool>(r.Invoke(fn, nullptr, {}));
+    } catch (...) { return false; }
+}
+inline BattleProbe ProbeBattle(Runtime& r) {
+    constexpr auto kBattleManager = "Lens.Gameplay.Modules.BigWorld.BattleManager";
+    BattleProbe p;
+    p.controlling = ProbeControllingBattle(r);
+    // IsInMyBusinessBattle has a FightSetInfo overload too; the empty parameter list selects the
+    // parameterless one (TryMethod matches on param count, so the two never collide).
+    p.mine = ProbeStaticFlag(r, "Lens.Gameplay.Modules.BigWorld.BattleRelationUtil", "IsInMyBusinessBattle");
+    p.field = ProbeStaticFlag(r, kBattleManager, "IsInFieldBattle");
+    p.kibo = ProbeStaticFlag(r, kBattleManager, "IsInKiBoBattle");
+    p.boss = ProbeStaticFlag(r, kBattleManager, "IsInBossBattle");
+    return p;
+}
+// The gate the runners and the watch use: the controlling entity is in battle, or the player is in
+// a battle that concerns them. The global field/kibo/boss flags are diagnostic only and never
+// gate. Short-circuits, so it reads `mine` only when `controlling` is false.
+inline bool InBattle(Runtime& r) {
+    return ProbeControllingBattle(r) ||
+        ProbeStaticFlag(r, "Lens.Gameplay.Modules.BigWorld.BattleRelationUtil", "IsInMyBusinessBattle");
 }
 
 // ---------------------------------------------------------------- Home quick-production (craft)
@@ -558,7 +593,7 @@ public:
         guids_.clear(); costs_ = nullptr; cursor_ = 0;
         done_ = 0; skipped_ = 0; total_ = 0; busy_ = 0; code_ = 0; pendingCode_ = 0;
         resume_ = 0; deadline_ = 0; failingSince_ = 0; owner_ = 0;
-        fromLevel_ = 0; config_ = 0; row_.clear(); before_ = {};
+        fromLevel_ = 0; config_ = 0; row_.clear(); before_ = {}; noReplyProbe_ = {};
         state_ = State::Picking; active_ = false; finished_ = false;
         // fatal_ and its details are deliberately kept so the window can latch until reload.
     }
@@ -578,6 +613,8 @@ public:
     int Done() const noexcept { return done_; }
     int Skipped() const noexcept { return skipped_; }
     std::int32_t Code() const noexcept { return code_; }
+    // The battle probes read when the reply window lapsed; meaningful only when Code() == kNoReply.
+    const BattleProbe& NoReplyProbe() const noexcept { return noReplyProbe_; }
     bool Fatal() const noexcept { return fatal_; }
     std::int32_t FatalGuid() const noexcept { return fatalGuid_; }
     int FatalConfig() const noexcept { return fatalConfig_; }
@@ -627,7 +664,15 @@ private:
 
         if (state_ == State::Waiting) {
             const auto reply = inbox_.Poll(r);
-            if (!reply) { if (now >= deadline_) BeginObserve(r, now, timeout, kNoReply); return; }
+            if (!reply) {
+                if (now >= deadline_) {
+                    // Read the battle probes at the moment the reply window lapses, not when the
+                    // observation window later ends, so the diagnostic reflects the refusal itself.
+                    noReplyProbe_ = ProbeBattle(r);
+                    BeginObserve(r, now, timeout, kNoReply);
+                }
+                return;
+            }
             inbox_.Reset(r);
             if (reply->code == 0) { state_ = State::Leveling; deadline_ = now + timeout; }
             else if (reply->code == kTooFrequent && busy_ < 3) {
@@ -684,6 +729,12 @@ private:
                 // This item stops here; move to the next one.
                 ++cursor_; ++skipped_; busy_ = 0; continue;
             }
+            // While the player is in combat the game does not enhance: the request gets no reply
+            // and nothing is spent. Checked only once a request is really about to go
+            // out, so a run with nothing left to send still ends as a plain success. A skip, not a
+            // failure: the next interval re-judges once combat ends. cursor_ stays on this item and
+            // it is not counted as skipped.
+            if (InBattle(r)) { Finish(r, kInBattle); return; }
             fromLevel_ = level;
             row_ = row;
             before_ = Snapshot(r, bag);
@@ -755,6 +806,7 @@ private:
     }
 
     ReplyInbox inbox_;
+    BattleProbe noReplyProbe_{};
     const equiphelper::Costs* costs_{};
     equiphelper::EnhanceSettings settings_;
     equiphelper::Bottles allowed_{};
@@ -929,6 +981,11 @@ private:
             }
             // Precheck 1c: materials and the essence to enhance this piece still satisfy the plan.
             if (!AffordOne(r, bag, *recipe, step)) { ++cursor_; ++skipped_; continue; }
+            // Do not place a quick-production order while the player is in combat either (same gate
+            // as enhance). Checked only once an order is really about to go out, so a run whose remaining
+            // recipes are all locked or unaffordable still ends with PickDoneCode(). A skip, not a
+            // failure: any pieces already made count as done; cursor_ stays and is not skipped.
+            if (InBattle(r)) { Finish(kInBattle); return; }
             matBefore_.clear();
             for (const auto& ci : recipe->material) matBefore_[ci[1]] = ItemCount(r, bag, ci[1]);
             guidsBefore_.clear();
