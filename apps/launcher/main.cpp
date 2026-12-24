@@ -3,6 +3,11 @@
 #include "cabbird/process_identity.hpp"
 #include "cabbird/launcher/manual_map.hpp"
 #include "cabbird/launcher/configuration.hpp"
+#include "cabbird/launcher/mod_manager.hpp"
+#include "cabbird/launcher/gamebanana.hpp"
+#include "cabbird/launcher/mod_download.hpp"
+#include "cabbird/launcher/mod_usage_display.hpp"
+#include "cabbird/launcher/mod_status_display.hpp"
 #include "cabbird/i18n.hpp"
 #include "cabbird/cabbird_ui_theme.hpp"
 #include "cabbird/liquid_glass.hpp"
@@ -48,6 +53,7 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -91,7 +97,7 @@ ImVec4 ThemeColorWithAlpha(
     return {color.red, color.green, color.blue, alpha};
 }
 
-enum class LauncherMode : std::uint8_t { Launch, Settings };
+enum class LauncherMode : std::uint8_t { Launch, Mods, Settings };
 
 enum class MessageKind : std::uint8_t { Neutral, Success, Error };
 enum class ProcessAnnounce : std::uint8_t { Always, Never, OnChange };
@@ -182,6 +188,7 @@ struct LauncherSnapshot final {
     bool skip_official_launcher{true};
     bool close_after_attach{true};
     bool compatibility_mode{false};
+    bool enable_mods{false};
     bool close_pending{};
     std::filesystem::path game_directory;
     std::filesystem::path launcher_executable;
@@ -202,6 +209,24 @@ struct LauncherSnapshot final {
     std::shared_ptr<const cabbird::Translator> translator;
     std::shared_ptr<const LauncherTheme> theme_layout;
     std::string settings_error;
+    std::vector<cabbird::launcher::ModEntry> mods;
+    std::filesystem::path mod_repository;
+    bool mods_loaded{};
+    std::string mods_error;
+    std::string mods_launch_error;
+    std::string mods_reload_message;
+    bool mods_restart_required{};
+    std::vector<cabbird::launcher::ModEngine> mod_engines;
+    std::string selected_mod_engine;
+    bool show_engine_warnings{true};
+    cabbird::launcher::OnlineCatalog online_catalog;
+    cabbird::launcher::OnlineDetail online_detail;
+    bool online_loaded{};
+    bool online_detail_loaded{};
+    bool online_downloading{};
+    bool online_imported{};
+    std::string online_error;
+    std::string online_notice;
     bool busy{};
     LauncherMessage message;
     MessageKind message_kind{MessageKind::Neutral};
@@ -437,11 +462,7 @@ std::shared_ptr<const LauncherTheme> LoadLauncherTheme(
     return result;
 }
 
-struct LauncherDownloadProgress final {
-    std::atomic<long long> bytes{};
-    std::atomic<long long> total{};
-    std::atomic<bool> cancel{};
-};
+using LauncherDownloadProgress = cabbird::launcher::ModDownloadProgress;
 
 std::string LauncherHttpGetUrl(const std::string& url, bool use_system_proxy = false,
     int* status_code = nullptr, DWORD timeout_ms = 8000);
@@ -480,6 +501,8 @@ std::string LauncherEndpointOfUrl(const std::string& url) {
 // Mod installs and launcher updates run on different workers and may overlap.
 
 LauncherDownloadProgress g_update_download;
+LauncherDownloadProgress g_mod_download;
+std::atomic<long long> g_mod_download_started_ms{};
 
 
 void LauncherUpdateLog(const std::string& line) {
@@ -558,7 +581,7 @@ std::string LauncherHttpGetRequest(const std::wstring& host, const std::wstring&
                 DWORD size = sizeof(status);
                 WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
-                LauncherUpdateLog("get " + std::string(path.begin(), path.end()) +
+                LauncherUpdateLog("get " + WideUtf8(path) +
                     " empty; status=" + std::to_string(status) +
                     " error=" + std::to_string(GetLastError()));
             }
@@ -657,7 +680,7 @@ bool LauncherDownloadUrl(const std::string& url, const std::filesystem::path& de
     HINTERNET connection = WinHttpConnect(session, host.c_str(), port, 0);
     if (connection == nullptr) {
         LauncherUpdateLog("url dl: connect failed " + std::to_string(GetLastError()) +
-            " host=" + std::string(host.begin(), host.end()));
+            " host=" + WideUtf8(host));
     }
     if (connection != nullptr) {
         HINTERNET request = WinHttpOpenRequest(connection, L"GET", path.c_str(), nullptr,
@@ -688,6 +711,25 @@ bool LauncherDownloadUrl(const std::string& url, const std::filesystem::path& de
                 std::filesystem::create_directories(destination.parent_path());
                 std::ofstream out(destination, std::ios::binary | std::ios::trunc);
                 if (out) {
+                    DWORD status{};
+                    DWORD status_size = sizeof(status);
+                    if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size, WINHTTP_NO_HEADER_INDEX) == FALSE ||
+                        status != 200) {
+                        out.close();
+                        WinHttpCloseHandle(request);
+                        WinHttpCloseHandle(connection);
+                        WinHttpCloseHandle(session);
+                        std::error_code error;
+                        std::filesystem::remove(destination, error);
+                        LauncherUpdateLog("url dl: HTTP " + std::to_string(status));
+                        return false;
+                    }
+                    wchar_t expected_text[32]{};
+                    DWORD expected_size = sizeof(expected_text);
+                    const long long expected = WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH,
+                        WINHTTP_HEADER_NAME_BY_INDEX, expected_text, &expected_size, WINHTTP_NO_HEADER_INDEX)
+                        ? _wtoi64(expected_text) : 0;
                     ok = true;
                     // Read until zero bytes come back (true EOF); QueryDataAvailable returning 0
                     // only means "nothing right now" and used to truncate the payload.
@@ -724,6 +766,10 @@ bool LauncherDownloadUrl(const std::string& url, const std::filesystem::path& de
                         LauncherUpdateLog("url dl: empty body " + url);
                         ok = false;
                     }
+                    if (ok && expected > 0 && received != expected) {
+                        LauncherUpdateLog("url dl: incomplete response body " + url);
+                        ok = false;
+                    }
                 }
             } else {
                 LauncherUpdateLog("url dl: request failed " + std::to_string(GetLastError()) +
@@ -752,6 +798,7 @@ public:
           state_{.skip_official_launcher = initial_configuration.skip_official_launcher,
               .close_after_attach = initial_configuration.close_after_attach,
               .compatibility_mode = initial_configuration.compatibility_mode,
+              .enable_mods = initial_configuration.enable_mods,
               .theme = initial_configuration.theme, .language = initial_configuration.language,
               .artwork = initial_configuration.artwork, .custom_colors = initial_configuration.custom_colors,
               .frame_rate_limit = initial_configuration.frame_rate_limit,
@@ -764,11 +811,12 @@ public:
 
     ~LauncherController() {
         g_update_download.cancel.store(true);
+        g_mod_download.cancel.store(true);
+        worker_.request_stop();
         update_check_worker_.request_stop();
         if (update_check_worker_.joinable()) update_check_worker_.join();
         telemetry_worker_.request_stop();
         if (telemetry_worker_.joinable()) telemetry_worker_.join();
-        worker_.request_stop();
         queue_changed_.notify_all();
         worker_.join();
         if (state_.theme_layout != nullptr) static_cast<void>(PersistConfigurationImpl());
@@ -900,6 +948,10 @@ public:
     }
 
     void LaunchAndAttach() {
+        if (Snapshot().enable_mods) {
+            LaunchMods(true);
+            return;
+        }
         Queue(cabbird::MessageId::LauncherStatusLaunchingAttach, [this] {
             const auto snapshot = Snapshot();
             const auto launcher = snapshot.skip_official_launcher
@@ -966,6 +1018,273 @@ public:
         });
     }
 
+    void OpenModManager() {
+        Queue(cabbird::MessageId::LauncherModsOpening, [this] {
+            const auto result = cabbird::launcher::OpenModManager(payload_root_,
+                Snapshot().game_directory, worker_.get_stop_token());
+            if (!result.Ok()) PublishMessage(cabbird::MessageId::LauncherModsFailed,
+                MessageKind::Error, result.error);
+        });
+    }
+
+    void EnsureModCatalog() {
+        const auto snapshot = Snapshot();
+        if (!snapshot.mods_loaded && !snapshot.busy) RefreshModCatalog();
+    }
+
+    void RefreshModCatalog() {
+        Queue(cabbird::MessageId::LauncherModsUpdating, [this] {
+            PublishModCatalog(cabbird::launcher::ReadModCatalog(payload_root_,
+                Snapshot().game_directory, worker_.get_stop_token()));
+        });
+    }
+
+    void SetModEnabled(std::filesystem::path path, const bool enabled) {
+        Queue(cabbird::MessageId::LauncherModsUpdating, [this, path = std::move(path), enabled] {
+            const auto snapshot = Snapshot();
+            PublishModCatalog(cabbird::launcher::ToggleMod(payload_root_,
+                snapshot.game_directory, path, enabled, worker_.get_stop_token(), !snapshot.processes.empty()));
+        });
+    }
+
+    void ImportModPaths(std::vector<std::filesystem::path> paths) {
+        if (paths.empty()) return;
+        Queue(cabbird::MessageId::LauncherModsUpdating, [this, paths = std::move(paths)] {
+            const auto snapshot = Snapshot();
+            PublishModCatalog(cabbird::launcher::ImportMods(payload_root_,
+                snapshot.game_directory, paths, worker_.get_stop_token(), !snapshot.processes.empty()));
+        });
+    }
+
+    void DeployModCatalog() {
+        Queue(cabbird::MessageId::LauncherModsUpdating, [this] {
+            const auto snapshot = Snapshot();
+            PublishModCatalog(cabbird::launcher::DeployMods(payload_root_,
+                snapshot.game_directory, worker_.get_stop_token(), !snapshot.processes.empty()));
+        });
+    }
+
+    void ReloadModCatalog() {
+        Queue(cabbird::MessageId::LauncherModsUpdating, [this] {
+            PublishModCatalog(cabbird::launcher::ReloadMods(payload_root_,
+                Snapshot().game_directory, worker_.get_stop_token()));
+        });
+    }
+
+    void SelectModEngine(std::string engine) {
+        if (!Snapshot().processes.empty()) return;
+        Queue(cabbird::MessageId::LauncherModsUpdating, [this, engine = std::move(engine)] {
+            const auto snapshot = Snapshot();
+            if (!snapshot.processes.empty()) return;
+            PublishModCatalog(cabbird::launcher::SelectModEngine(payload_root_,
+                snapshot.game_directory, engine, worker_.get_stop_token()));
+        });
+    }
+
+    void SetModEngineWarnings(const bool show_warnings) {
+        if (!Snapshot().processes.empty()) return;
+        Queue(cabbird::MessageId::LauncherModsUpdating, [this, show_warnings] {
+            const auto snapshot = Snapshot();
+            if (!snapshot.processes.empty()) return;
+            PublishModCatalog(cabbird::launcher::SetModEngineWarnings(payload_root_,
+                snapshot.game_directory, show_warnings, worker_.get_stop_token()));
+        });
+    }
+
+    void EnsureOnlineCatalog() {
+        const auto snapshot = Snapshot();
+        if (!snapshot.online_loaded && !snapshot.busy) RefreshOnlineCatalog();
+    }
+
+    void RefreshOnlineCatalog() {
+        Queue(cabbird::MessageId::LauncherModsOnlineLoading, [this] {
+            {
+                std::scoped_lock lock(state_mutex_);
+                state_.online_loaded = true;
+            }
+            auto catalog = cabbird::launcher::FetchGameBananaCatalog(OnlineTextFetch(), worker_.get_stop_token(),
+                cabbird::launcher::ModManagerDirectory(payload_root_) / L"mod-usage-data.json");
+            std::scoped_lock lock(state_mutex_);
+            state_.online_loaded = true;
+            state_.online_error = catalog.error;
+            state_.online_notice.clear();
+            state_.online_imported = false;
+            if (catalog.Ok()) state_.online_catalog = std::move(catalog);
+        });
+    }
+
+    void SelectOnlineMod(const std::uint64_t id) {
+        Queue(cabbird::MessageId::LauncherModsOnlineLoading, [this, id] {
+            auto detail = cabbird::launcher::FetchGameBananaDetail(id, OnlineTextFetch(), worker_.get_stop_token(),
+                cabbird::launcher::ModManagerDirectory(payload_root_) / L"mod-usage-data.json");
+            std::scoped_lock lock(state_mutex_);
+            state_.online_detail_loaded = true;
+            state_.online_error = detail.error;
+            state_.online_notice.clear();
+            state_.online_imported = false;
+            state_.online_detail = std::move(detail);
+        });
+    }
+
+    void ClearOnlineMod() {
+        std::scoped_lock lock(state_mutex_);
+        if (state_.busy) return;
+        state_.online_detail = {};
+        state_.online_detail_loaded = false;
+        state_.online_error.clear();
+        state_.online_notice.clear();
+        state_.online_imported = false;
+    }
+
+    void OpenModPage(std::string url) {
+        Queue(cabbird::MessageId::LauncherModsOpening, [this, url = std::move(url)] {
+            if (!url.starts_with("https://gamebanana.com/")) return;
+            const auto wide = Utf8Wide(url);
+            const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open",
+                wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+            if (result <= 32) PublishMessage(cabbird::MessageId::LauncherModsFailed,
+                MessageKind::Error, "Cannot open the original MOD page");
+        });
+    }
+
+    void DownloadOnlineMod(cabbird::launcher::OnlineFile file) {
+        Queue(cabbird::MessageId::LauncherModsDownloading, [this, file = std::move(file)] {
+            {
+                std::scoped_lock lock(state_mutex_);
+                state_.online_downloading = true;
+                state_.online_error.clear();
+                state_.online_notice.clear();
+                state_.online_imported = false;
+            }
+            const auto finish = [this](std::string error, std::string notice = {}) {
+                std::scoped_lock lock(state_mutex_);
+                state_.online_downloading = false;
+                state_.online_imported = error.empty();
+                state_.online_error = std::move(error);
+                state_.online_notice = std::move(notice);
+            };
+            try {
+                g_mod_download.bytes.store(0);
+                g_mod_download.total.store(static_cast<long long>(file.size));
+                g_mod_download.cancel.store(false);
+                g_mod_download_started_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                const auto stop = worker_.get_stop_token();
+                const auto downloaded = cabbird::launcher::DownloadGameBananaFile(payload_root_, file,
+                    [size = file.size](const std::string& url, const std::filesystem::path& destination, std::stop_token token) {
+                        std::stop_callback cancel(token, [] { g_mod_download.cancel.store(true); });
+                        return !token.stop_requested() && cabbird::launcher::DownloadModArchive(
+                            url, destination, &g_mod_download, LauncherSystemProxy(), token, size);
+                    }, stop);
+                if (!downloaded.Ok()) { finish(downloaded.error); return; }
+                if (stop.stop_requested() || g_mod_download.cancel.load()) {
+                    finish("MOD download cancelled");
+                    return;
+                }
+                {
+                    std::scoped_lock lock(state_mutex_);
+                    state_.online_downloading = false;
+                    state_.message = MakeLauncherMessage(cabbird::MessageId::LauncherModsUpdating);
+                }
+                RefreshProcessesImpl(ProcessAnnounce::Never);
+                const auto snapshot = Snapshot();
+                std::vector<std::string> prerequisites;
+                for (const auto& requirement : snapshot.online_detail.requirements) {
+                    if (requirement == "APMITTL" || requirement == "APMIStableTextures") {
+                        prerequisites.push_back(requirement);
+                    }
+                }
+                const cabbird::launcher::ModImportSource source{
+                    snapshot.online_detail.mod.id, file.id, snapshot.online_detail.mod.page_url, file.usage,
+                    snapshot.online_detail.mod.name, file.name};
+                auto catalog = cabbird::launcher::ImportMods(payload_root_, snapshot.game_directory,
+                    {downloaded.path}, stop, !snapshot.processes.empty(), prerequisites, &source);
+                const auto error = catalog.error;
+                const auto notice = catalog.reload_message;
+                PublishModCatalog(std::move(catalog));
+                finish(error, notice);
+            } catch (const std::exception& error) {
+                finish(error.what());
+            }
+        });
+    }
+
+    void OpenModRepository() {
+        Queue(cabbird::MessageId::LauncherModsOpening, [this] {
+            const auto repository = cabbird::launcher::ModManagerDirectory(payload_root_) / L"mods";
+            std::filesystem::create_directories(repository);
+            const auto opened = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open",
+                repository.c_str(), nullptr, repository.c_str(), SW_SHOWNORMAL));
+            if (opened <= 32) PublishMessage(cabbird::MessageId::LauncherModsFailed,
+                MessageKind::Error, "Cannot open the MOD directory (Windows error " + std::to_string(opened) + ")");
+        });
+    }
+
+    void LaunchMods(const bool with_cabbird) {
+        Queue(cabbird::MessageId::LauncherModsLaunching, [this, with_cabbird] {
+            {
+                std::scoped_lock lock(state_mutex_);
+                state_.mods_launch_error.clear();
+            }
+            const auto fail = [this](std::string detail) {
+                {
+                    std::scoped_lock lock(state_mutex_);
+                    state_.mods_launch_error = detail;
+                }
+                PublishMessage(cabbird::MessageId::LauncherModsFailed, MessageKind::Error, std::move(detail));
+            };
+            const auto snapshot = Snapshot();
+            DWORD process_id{};
+            if (with_cabbird) {
+                const auto runtime = ResolveLaunchRuntime();
+                if (!runtime.Ok()) {
+                    PublishRuntimeFailure(runtime);
+                    fail(runtime.message.empty() ? "Cabbird runtime is unavailable" : runtime.message);
+                    return;
+                }
+                cabbird::launcher::ManualMapOptions options;
+                options.core_path = runtime.core_path;
+                options.runtime_root = runtime.runtime_root;
+                options.log_directory = runtime.runtime_root / L"logs";
+                options.compatibility_mode = snapshot.compatibility_mode;
+                const auto result = cabbird::launcher::LaunchModGameAndAttach(payload_root_,
+                    snapshot.game_directory, options, worker_.get_stop_token());
+                if (!result.Ok()) {
+                    auto detail = result.mapping.message;
+                    if (result.mapping.win32_error != ERROR_SUCCESS) {
+                        detail += " (Windows error " + std::to_string(result.mapping.win32_error) + ")";
+                    }
+                    fail(std::move(detail));
+                    return;
+                }
+                process_id = result.process_id;
+            } else {
+                const auto result = cabbird::launcher::LaunchModGame(payload_root_,
+                    snapshot.game_directory, worker_.get_stop_token());
+                if (!result.Ok()) {
+                    fail(result.error);
+                    return;
+                }
+                process_id = result.process_id;
+            }
+            if (worker_.get_stop_token().stop_requested()) return;
+            RefreshProcessesImpl(ProcessAnnounce::Never);
+            // The MOD bridge can select a required engine automatically before
+            // starting the game, so refresh the engine label from its persisted state.
+            PublishModCatalog(cabbird::launcher::ReadModCatalog(payload_root_,
+                snapshot.game_directory, worker_.get_stop_token()));
+            std::scoped_lock lock(state_mutex_);
+            if (with_cabbird) {
+                state_.attached_process = process_id;
+                if (configuration_.close_after_attach) state_.close_pending = true;
+            }
+            state_.message = MakeLauncherMessage(with_cabbird
+                ? cabbird::MessageId::LauncherModsCombinedStarted : cabbird::MessageId::LauncherModsStarted,
+                {std::to_string(process_id)});
+            state_.message_kind = MessageKind::Success;
+        });
+    }
+
     // The Yostar launcher downloads and starts the game, so a client that is not
     // installed yet is opened there instead of waiting for a process that cannot appear.
     void OpenOfficialLauncher() {
@@ -999,6 +1318,10 @@ public:
 
     void SetCompatibilityMode(const bool enabled) {
         ChangeSettings([enabled](auto& configuration) { configuration.compatibility_mode = enabled; });
+    }
+
+    void SetEnableMods(const bool enabled) {
+        ChangeSettings([enabled](auto& configuration) { configuration.enable_mods = enabled; });
     }
 
     void SetAutoCheckUpdates(const bool enabled) {
@@ -1445,7 +1768,10 @@ private:
             if (reload_language) {
                 const auto locale = cabbird::ResolveUserLocale(
                     cabbird::ParseLanguagePreference(updated.language).preference);
-                translator = cabbird::LoadHostCatalog(locale.locale, runtime_directory_ / L"locales" / L"host").translator;
+                const auto launcher_catalog = runtime_directory_ / L"locales" / L"launcher";
+                translator = cabbird::LoadHostCatalog(locale.locale,
+                    std::filesystem::is_directory(launcher_catalog) ? launcher_catalog :
+                        runtime_directory_ / L"locales" / L"host").translator;
                 if (translator == nullptr) {
                     PublishSettingsFailure("launcher language catalog could not be loaded");
                     return;
@@ -1482,6 +1808,7 @@ private:
             state_.skip_official_launcher = configuration_.skip_official_launcher;
             state_.close_after_attach = configuration_.close_after_attach;
             state_.compatibility_mode = configuration_.compatibility_mode;
+            state_.enable_mods = configuration_.enable_mods;
             state_.theme = configuration_.theme;
             state_.language = configuration_.language;
             state_.artwork = configuration_.artwork;
@@ -1500,6 +1827,20 @@ private:
         return cabbird::ResolveRuntimeLaunch({runtime_directory_});
     }
 
+    [[nodiscard]] cabbird::launcher::GameBananaTextFetch OnlineTextFetch() const {
+        return [](const std::string& url, std::stop_token stop) {
+            if (stop.stop_requested()) throw std::runtime_error("MOD request cancelled");
+            int status{};
+            auto response = LauncherHttpGetUrl(url, false, &status, 15000);
+            if (response.empty() && !stop.stop_requested()) response = LauncherHttpGetUrl(url, true, &status, 15000);
+            if (stop.stop_requested()) throw std::runtime_error("MOD request cancelled");
+            if (status != 200 || response.empty()) {
+                throw std::runtime_error("GameBanana request failed (HTTP " + std::to_string(status) + ")");
+            }
+            return response;
+        };
+    }
+
     void PublishRuntimeFailure(const cabbird::RuntimeLaunchResult& selected) {
         std::scoped_lock lock(state_mutex_);
         state_.runtime_version.clear();
@@ -1514,6 +1855,31 @@ private:
         std::scoped_lock lock(state_mutex_);
         state_.message = MakeLauncherMessage(id, {}, std::move(detail));
         state_.message_kind = kind;
+    }
+
+    void PublishModCatalog(cabbird::launcher::ModCatalog catalog) {
+        std::scoped_lock lock(state_mutex_);
+        state_.mods_loaded = true;
+        state_.mods_error = std::move(catalog.error);
+        if (state_.processes.empty()) {
+            state_.mods_reload_message.clear();
+            state_.mods_restart_required = false;
+        }
+        if (!catalog.reload_message.empty()) {
+            if (!state_.mods_restart_required || catalog.restart_required) {
+                state_.mods_reload_message = std::move(catalog.reload_message);
+            }
+            state_.mods_restart_required = state_.mods_restart_required || catalog.restart_required;
+        }
+        if (catalog.has_snapshot) {
+            state_.mods = std::move(catalog.mods);
+            state_.mod_repository = std::move(catalog.repository);
+            state_.mod_engines = std::move(catalog.engines);
+            state_.selected_mod_engine = std::move(catalog.selected_engine);
+            state_.show_engine_warnings = catalog.show_engine_warnings;
+            state_.message = {};
+            state_.message_kind = MessageKind::Neutral;
+        }
     }
 
     void PublishSettingsFailure(std::string detail) {
@@ -1654,6 +2020,7 @@ private:
             state_.skip_official_launcher = configuration_.skip_official_launcher;
             state_.close_after_attach = configuration_.close_after_attach;
             state_.compatibility_mode = configuration_.compatibility_mode;
+            state_.enable_mods = configuration_.enable_mods;
             state_.theme = configuration_.theme;
             state_.language = configuration_.language;
             state_.artwork = configuration_.artwork;
@@ -1752,6 +2119,10 @@ private:
         if (state_.selected_client != client || (polled_client && state_.busy)) return;
         const bool had_processes = !state_.processes.empty();
         state_.processes = std::move(processes);
+        if (state_.processes.empty()) {
+            state_.mods_reload_message.clear();
+            state_.mods_restart_required = false;
+        }
         state_.core_available = core_available;
         state_.runtime_version = runtime.version;
         state_.runtime_message = runtime.message;
@@ -1763,7 +2134,8 @@ private:
             state_.attached_process = 0;
         }
         if (announce == ProcessAnnounce::Never) return;
-        if (announce == ProcessAnnounce::OnChange && had_processes == !state_.processes.empty()) return;
+        if (announce == ProcessAnnounce::OnChange &&
+            (had_processes == !state_.processes.empty() || state_.message_kind == MessageKind::Error)) return;
         if (!core_available) {
             state_.message = runtime.message.empty()
                 ? MakeLauncherMessage(cabbird::MessageId::LauncherStatusCoreUnavailable)
@@ -2367,6 +2739,43 @@ std::optional<std::filesystem::path> ChooseLauncherExecutable(
     return result;
 }
 
+std::vector<std::filesystem::path> ChooseModImports(HWND owner, const bool folders,
+    const cabbird::Translator& translator) {
+    ComPtr<IFileOpenDialog> dialog;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&dialog)))) return {};
+    DWORD options{};
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+        options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_ALLOWMULTISELECT;
+        options |= folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST;
+        dialog->SetOptions(options);
+    }
+    const auto title = Utf8Wide(translator.Text(folders
+        ? cabbird::MessageId::LauncherModsImportFolder : cabbird::MessageId::LauncherModsImportArchive));
+    dialog->SetTitle(title.c_str());
+    const auto archive_filter = Utf8Wide(translator.Text(cabbird::MessageId::LauncherModsArchiveFilter));
+    if (!folders) {
+        const COMDLG_FILTERSPEC filters[]{{archive_filter.c_str(), L"*.zip;*.7z;*.rar"}};
+        dialog->SetFileTypes(static_cast<UINT>(std::size(filters)), filters);
+    }
+    if (FAILED(dialog->Show(owner))) return {};
+    ComPtr<IShellItemArray> selections;
+    if (FAILED(dialog->GetResults(&selections))) return {};
+    DWORD count{};
+    if (FAILED(selections->GetCount(&count))) return {};
+    std::vector<std::filesystem::path> result;
+    for (DWORD index = 0; index < count; ++index) {
+        ComPtr<IShellItem> item;
+        PWSTR raw{};
+        if (SUCCEEDED(selections->GetItemAt(index, &item)) &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &raw)) && raw != nullptr) {
+            result.emplace_back(raw);
+            CoTaskMemFree(raw);
+        }
+    }
+    return result;
+}
+
 bool LauncherSurfaceIsLight() noexcept {
     const auto& surface = unitymem::CabbirdUiTheme().window_background;
     return 0.2126f * surface.red + 0.7152f * surface.green + 0.0722f * surface.blue >= 0.5f;
@@ -2388,7 +2797,9 @@ std::string RenderMessage(const cabbird::Translator& translator, const LauncherM
     for (const auto& argument : message.arguments) arguments.push_back(argument);
     std::string result = arguments.empty() ? std::string(translator.Text(message.id))
         : translator.Format(message.id, arguments);
-    if (!message.detail.empty()) result += " — " + message.detail;
+    if (!message.detail.empty()) result += " — " +
+        (cabbird::MessageKey(message.id).starts_with("launcher.mods.")
+            ? cabbird::launcher::LocalizeModStatus(message.detail, translator) : message.detail);
     return result;
 }
 
@@ -2501,6 +2912,23 @@ struct LauncherActions final {
     std::function<void(const std::string&, int)> set_background;
     std::function<void(std::filesystem::path)> import_background;
     std::function<void(float)> set_surface_opacity;
+    std::function<void()> open_mod_manager;
+    std::function<void(bool)> launch_mods;
+    std::function<void()> refresh_mods;
+    std::function<void(std::filesystem::path, bool)> set_mod_enabled;
+    std::function<void(std::vector<std::filesystem::path>)> import_mods;
+    std::function<void()> deploy_mods;
+    std::function<void()> open_mod_repository;
+    std::function<void()> reload_mods;
+    std::function<void()> ensure_online_catalog;
+    std::function<void()> refresh_online_catalog;
+    std::function<void(std::uint64_t)> select_online_mod;
+    std::function<void()> clear_online_mod;
+    std::function<void(std::string)> open_mod_page;
+    std::function<void(cabbird::launcher::OnlineFile)> download_online_mod;
+    std::function<void(std::string)> select_mod_engine;
+    std::function<void(bool)> set_mod_engine_warnings;
+    std::function<void(bool)> set_enable_mods;
 };
 
 LauncherActions ActionsFor(LauncherController& controller) {
@@ -2525,7 +2953,24 @@ LauncherActions ActionsFor(LauncherController& controller) {
         [&controller](int limit) { controller.SetFrameRateLimit(limit); },
         [&controller](const std::string& path, int mode) { controller.SetBackground(path, mode); },
         [&controller](std::filesystem::path path) { controller.ImportBackground(std::move(path)); },
-        [&controller](float opacity) { controller.SetSurfaceOpacity(opacity); }};
+        [&controller](float opacity) { controller.SetSurfaceOpacity(opacity); },
+        [&controller] { controller.OpenModManager(); },
+        [&controller](bool combined) { controller.LaunchMods(combined); },
+        [&controller] { controller.RefreshModCatalog(); },
+        [&controller](std::filesystem::path path, bool enabled) { controller.SetModEnabled(std::move(path), enabled); },
+        [&controller](std::vector<std::filesystem::path> paths) { controller.ImportModPaths(std::move(paths)); },
+        [&controller] { controller.DeployModCatalog(); },
+        [&controller] { controller.OpenModRepository(); },
+        [&controller] { controller.ReloadModCatalog(); },
+        [&controller] { controller.EnsureOnlineCatalog(); },
+        [&controller] { controller.RefreshOnlineCatalog(); },
+        [&controller](std::uint64_t id) { controller.SelectOnlineMod(id); },
+        [&controller] { controller.ClearOnlineMod(); },
+        [&controller](std::string url) { controller.OpenModPage(std::move(url)); },
+        [&controller](cabbird::launcher::OnlineFile file) { controller.DownloadOnlineMod(std::move(file)); },
+        [&controller](std::string engine) { controller.SelectModEngine(std::move(engine)); },
+        [&controller](bool show_warnings) { controller.SetModEngineWarnings(show_warnings); },
+        [&controller](bool enabled) { controller.SetEnableMods(enabled); }};
 }
 
 void DrawLauncherTitleBar(HWND window, Graphics& graphics) {
@@ -2605,9 +3050,10 @@ void DrawLauncherModes(LauncherMode& mode, const LauncherActions& actions,
     ImGui::BeginChild("LauncherModes", {0.0f, Scale(kModeHeight)},
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
     const std::array labels{Text(translator, cabbird::MessageId::LauncherModeLaunch),
+        Text(translator, cabbird::MessageId::LauncherModeMods),
         Text(translator, cabbird::MessageId::LauncherModeSettings)};
     cabbird::glass::SegmentedOptions options;
-    options.height = 54.0f; options.padding_x = 32.0f; options.scale = g_launcher_dpi_scale;
+    options.height = 54.0f; options.padding_x = 18.0f; options.scale = g_launcher_dpi_scale;
     int selected = static_cast<int>(mode);
     if (cabbird::glass::SegmentedControl("launcher-modes", labels, selected, options)) {
         mode = static_cast<LauncherMode>(selected);
@@ -2740,6 +3186,17 @@ void DrawProcessOverview(const LauncherActions& actions, const LauncherSnapshot&
     previous_extent = extent;
 }
 
+void DrawEnableModsSwitch(const LauncherActions& actions, const LauncherSnapshot& snapshot,
+    const cabbird::Translator& translator) {
+    bool enabled = snapshot.enable_mods;
+    ImGui::BeginDisabled(snapshot.busy || !snapshot.processes.empty());
+    if (cabbird::glass::Switch("##enable-mod-loading", &enabled)) actions.set_enable_mods(enabled);
+    ImGui::EndDisabled();
+    ImGui::SameLine(0.0f, Scale(12.0f));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherModsEnableLoading));
+}
+
 void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherSnapshot& snapshot,
     const cabbird::Translator& translator) {
     // The action row belongs to the pane, while paths, process status and long
@@ -2751,6 +3208,8 @@ void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherS
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
     ImGui::PopStyleVar();
     DrawLauncherPaths(window, actions, snapshot, translator);
+    ImGui::Spacing();
+    DrawEnableModsSwitch(actions, snapshot, translator);
     ImGui::Spacing();
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherSettingSkipOfficialLauncher));
@@ -2785,13 +3244,14 @@ void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherS
     // the button starts the Yostar launcher and lets it download the client first.
     const bool japanese_client = snapshot.selected_client == cabbird::launcher::AzurPromiliaClient::Japan;
     const bool open_launcher_only = japanese_client && snapshot.game_directory.empty();
-    const bool direct_launch = snapshot.skip_official_launcher && !open_launcher_only;
+    const bool direct_launch = (snapshot.enable_mods || snapshot.skip_official_launcher) && !open_launcher_only;
     const bool launch_path_available = direct_launch
         ? !snapshot.game_directory.empty() : !snapshot.launcher_executable.empty();
     const bool can_launch = !snapshot.busy && launch_path_available &&
         (open_launcher_only || (snapshot.core_available && snapshot.processes.empty()));
     const char* launch_label = Text(translator, open_launcher_only
         ? cabbird::MessageId::LauncherOpenJapaneseLauncher
+        : snapshot.enable_mods ? cabbird::MessageId::LauncherModsLaunchCombined
         : cabbird::MessageId::LauncherLaunchAttach);
     const float launch_width = std::max(240.0f, CommandButtonWidth(0xe768, launch_label));
     ImGui::SetCursorPosY(action_y);
@@ -2803,6 +3263,466 @@ void DrawLaunchMode(HWND window, const LauncherActions& actions, const LauncherS
                     snapshot.selected_client, translator)) actions.select_launcher_executable(*selected);
         } else if (open_launcher_only) actions.open_official_launcher();
         else actions.launch_and_attach();
+    }
+}
+
+std::string ModUsageEngineNames(const cabbird::launcher::ModUsage& usage,
+    const LauncherSnapshot& snapshot) {
+    std::string names;
+    for (const auto& id : usage.engines) {
+        const auto installed = std::ranges::find_if(snapshot.mod_engines,
+            [&id](const auto& engine) { return engine.id == id; });
+        const std::string name = installed != snapshot.mod_engines.end() ? installed->name :
+            id == "bundled" ? "AzurModManager" : id == "ssmt-apmi" ? "SSMT APMI" :
+            id == "apmiv1" ? "APMI v1" : id == "reshade-apmi" ? "ReShade APMI" : id;
+        if (!names.empty()) names += " / ";
+        names += name;
+    }
+    return names;
+}
+
+void DrawModUsageEngine(const cabbird::launcher::ModUsage& usage,
+    const LauncherSnapshot& snapshot, const cabbird::Translator& translator) {
+    const auto names = ModUsageEngineNames(usage, snapshot);
+    ImGui::TextWrapped("%s", names.empty()
+        ? Text(translator, cabbird::MessageId::LauncherModsUsageUnknown) : names.c_str());
+    const auto evidence = cabbird::launcher::ModEngineEvidenceDisplay(usage.engine_evidence, translator);
+    if (!evidence.empty()) Tooltip(evidence.c_str());
+    if (names.empty() && !usage.engine_evidence.empty()) {
+        ImGui::TextWrapped("%s", evidence.c_str());
+    }
+    if (!usage.engines.empty()) {
+        ImGui::TextColored(LauncherMutedInk(), "%s", Text(translator,
+            usage.engine_status == "author" ? cabbird::MessageId::LauncherModsUsageAuthor :
+                cabbird::MessageId::LauncherModsUsageConfig));
+        if (!snapshot.selected_mod_engine.empty() && snapshot.selected_mod_engine != "combined" &&
+                std::ranges::find(usage.engines,
+                snapshot.selected_mod_engine) == usage.engines.end()) {
+            ImGui::PushTextWrapPos();
+            ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().accent), "%s",
+                Text(translator, cabbird::MessageId::LauncherModsUsageMismatch));
+            ImGui::PopTextWrapPos();
+        }
+    }
+}
+
+void DrawModUsageKeys(const cabbird::launcher::ModUsage& usage,
+    const cabbird::Translator& translator, bool compact) {
+    if (usage.hotkeys.empty()) {
+        ImGui::TextWrapped("%s", Text(translator, usage.hotkey_status == "none"
+            ? cabbird::MessageId::LauncherModsUsageNoKeys : cabbird::MessageId::LauncherModsUsageUnknown));
+        if (usage.hotkey_status == "partial") ImGui::TextWrapped("%s",
+            Text(translator, cabbird::MessageId::LauncherModsUsagePartial));
+        return;
+    }
+    const auto draw_key = [&translator](const cabbird::launcher::ModHotkey& binding) {
+        const auto key = cabbird::launcher::ModKeyDisplay(binding.key, translator);
+        const auto description = cabbird::launcher::ModDescriptionDisplay(binding.description, translator);
+        const auto line = key + (description.empty() ? "" : " - " + description);
+        ImGui::TextWrapped("%s", line.c_str());
+        if (!binding.source.empty()) Tooltip(binding.source.c_str());
+    };
+    const std::size_t shown = compact ? std::min<std::size_t>(2, usage.hotkeys.size()) : usage.hotkeys.size();
+    for (std::size_t index = 0; index < shown; ++index) draw_key(usage.hotkeys[index]);
+    if (shown < usage.hotkeys.size()) {
+        const auto label = Format(translator, cabbird::MessageId::LauncherModsUsageMoreKeys,
+            {std::to_string(usage.hotkeys.size() - shown)}) + "###more-keys";
+        if (ImGui::TreeNodeEx(label.c_str(), ImGuiTreeNodeFlags_SpanAvailWidth)) {
+            for (std::size_t index = shown; index < usage.hotkeys.size(); ++index) draw_key(usage.hotkeys[index]);
+            ImGui::TreePop();
+        }
+    }
+    if (usage.hotkey_status == "author" || usage.hotkey_status == "partial") {
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(LauncherMutedInk(), "%s", Text(translator,
+            usage.hotkey_status == "author" ? cabbird::MessageId::LauncherModsUsageAuthor :
+                cabbird::MessageId::LauncherModsUsagePartial));
+        ImGui::PopTextWrapPos();
+    }
+}
+
+void DrawInstalledModsMode(HWND window, const LauncherActions& actions, const LauncherSnapshot& snapshot,
+    const cabbird::Translator& translator) {
+    const bool game_running = !snapshot.processes.empty();
+    const bool can_edit = !snapshot.busy;
+    const float action_y = ImGui::GetContentRegionMax().y - Scale(kLaunchActionRowBottom);
+    const float content_height = std::max(Scale(80.0f), action_y - ImGui::GetCursorPosY() - Scale(14.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+    ImGui::BeginChild("LauncherModContent", {0.0f, content_height},
+        ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleVar();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherModsEngine));
+    ImGui::SameLine(0.0f, Scale(12.0f));
+    const auto selected_engine = std::ranges::find_if(snapshot.mod_engines, [&snapshot](const auto& engine) {
+        return engine.id == snapshot.selected_mod_engine;
+    });
+    const std::string engine_preview = selected_engine == snapshot.mod_engines.end()
+        ? snapshot.selected_mod_engine : selected_engine->name;
+    ImGui::SetNextItemWidth(std::min(Scale(360.0f), ImGui::GetContentRegionAvail().x));
+    ImGui::BeginDisabled(snapshot.busy || game_running);
+    if (ImGui::BeginCombo("##mod-engine", engine_preview.c_str())) {
+        for (const auto& engine : snapshot.mod_engines) {
+            const auto label = engine.available ? engine.name : Format(translator,
+                cabbird::MessageId::LauncherModsEngineUnavailable, {engine.name});
+            ImGui::BeginDisabled(!engine.available);
+            if (ImGui::Selectable(label.c_str(), engine.id == snapshot.selected_mod_engine)) {
+                actions.select_mod_engine(engine.id);
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::EndCombo();
+    }
+    bool show_warnings = snapshot.show_engine_warnings;
+    const auto warnings_label = StableLabel(translator,
+        cabbird::MessageId::LauncherModsShowEngineWarnings, "mod-engine-warnings");
+    if (ImGui::Checkbox(warnings_label.c_str(), &show_warnings)) {
+        actions.set_mod_engine_warnings(show_warnings);
+    }
+    Tooltip(Text(translator, cabbird::MessageId::LauncherModsShowEngineWarningsHint));
+    ImGui::EndDisabled();
+    if (snapshot.selected_mod_engine == "combined") {
+        ImGui::TextColored(LauncherMutedInk(), "%s", Text(translator,
+            cabbird::MessageId::LauncherModsEngineCombinedNote));
+    }
+    if (game_running) ImGui::TextColored(LauncherMutedInk(), "%s",
+        Text(translator, cabbird::MessageId::LauncherModsEngineRestart));
+    ImGui::Dummy(Scale(0.0f, 8.0f));
+    DrawReadOnlyPath("##ModRepository", snapshot.mod_repository, 0.0f, translator);
+    ImGui::Dummy(Scale(0.0f, 8.0f));
+    bool has_toolbar_item = false;
+    const auto toolbar_chip = [&](cabbird::MessageId id, const char* stable_id, const bool enabled) {
+        const auto label = StableLabel(translator, id, stable_id);
+        const float width = ImGui::CalcTextSize(label.c_str(), nullptr, true).x + Scale(32.0f);
+        if (has_toolbar_item && ImGui::GetItemRectMax().x + Scale(8.0f) + width <=
+                ImGui::GetWindowPos().x + ImGui::GetContentRegionMax().x) {
+            ImGui::SameLine(0.0f, Scale(8.0f));
+        }
+        has_toolbar_item = true;
+        return LauncherChip(label.c_str(), {}, enabled);
+    };
+    if (toolbar_chip(cabbird::MessageId::LauncherModsRefresh, "refresh-mods", !snapshot.busy)) actions.refresh_mods();
+    if (toolbar_chip(cabbird::MessageId::LauncherModsOpenRepository,
+            "open-mod-repository", !snapshot.busy)) actions.open_mod_repository();
+    if (toolbar_chip(cabbird::MessageId::LauncherModsImportArchive, "import-mod-archive", can_edit)) {
+        actions.import_mods(ChooseModImports(window, false, translator));
+    }
+    if (toolbar_chip(cabbird::MessageId::LauncherModsImportFolder, "import-mod-folder", can_edit)) {
+        actions.import_mods(ChooseModImports(window, true, translator));
+    }
+    if (toolbar_chip(cabbird::MessageId::LauncherModsDeploy, "deploy-mods", can_edit)) actions.deploy_mods();
+    if (toolbar_chip(cabbird::MessageId::LauncherModsApply, "reload-mods", can_edit && game_running)) actions.reload_mods();
+    if (toolbar_chip(cabbird::MessageId::LauncherModsOpen, "open-mod-manager", !snapshot.busy)) {
+        actions.open_mod_manager();
+    }
+
+    ImGui::Dummy(Scale(0.0f, 10.0f));
+    static ImGuiTextFilter search;
+    static int filter = 0;
+    const float search_width = std::max(Scale(180.0f), ImGui::GetContentRegionAvail().x - Scale(390.0f));
+    ImGui::SetNextItemWidth(search_width);
+    if (ImGui::InputTextWithHint("##mod-search", Text(translator, cabbird::MessageId::LauncherModsSearch),
+            search.InputBuf, IM_ARRAYSIZE(search.InputBuf))) search.Build();
+    ImGui::SameLine(0.0f, Scale(12.0f));
+    const std::array filters{Text(translator, cabbird::MessageId::PluginsFilterAll),
+        Text(translator, cabbird::MessageId::CommonEnabled), Text(translator, cabbird::MessageId::CommonDisabled)};
+    cabbird::glass::SegmentedOptions filter_options;
+    filter_options.height = 38.0f;
+    filter_options.padding_x = 18.0f;
+    filter_options.scale = g_launcher_dpi_scale;
+    cabbird::glass::SegmentedControl("mod-status-filter", filters, filter, filter_options);
+
+    if (!snapshot.mods_launch_error.empty()) {
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().danger), "%s: %s",
+            Text(translator, cabbird::MessageId::LauncherModsFailed),
+            cabbird::launcher::LocalizeModStatus(snapshot.mods_launch_error, translator).c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (!snapshot.mods_error.empty()) {
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().danger), "%s",
+            cabbird::launcher::LocalizeModStatus(snapshot.mods_error, translator).c_str());
+        ImGui::PopTextWrapPos();
+    } else if (snapshot.mods_launch_error.empty() && LauncherMessageVisible(snapshot)) {
+        const auto message = RenderMessage(translator, snapshot.message);
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(snapshot.message_kind == MessageKind::Error
+                ? ThemeColor(unitymem::CabbirdUiTheme().danger) : LauncherMutedInk(), "%s", message.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (!snapshot.mods_reload_message.empty()) {
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(snapshot.mods_restart_required ? ThemeColor(unitymem::CabbirdUiTheme().accent)
+            : LauncherMutedInk(), "%s",
+            cabbird::launcher::LocalizeModStatus(snapshot.mods_reload_message, translator).c_str());
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::Dummy(Scale(0.0f, 8.0f));
+    bool any_visible = false;
+    if (ImGui::BeginTable("ModList", 4,
+            ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
+            {0.0f, std::max(Scale(60.0f), ImGui::GetContentRegionAvail().y)})) {
+        ImGui::TableSetupColumn(Text(translator, cabbird::MessageId::CommonEnabled),
+            ImGuiTableColumnFlags_WidthFixed, Scale(92.0f));
+        ImGui::TableSetupColumn(Text(translator, cabbird::MessageId::CommonName), ImGuiTableColumnFlags_WidthStretch, 0.8f);
+        ImGui::TableSetupColumn(Text(translator, cabbird::MessageId::LauncherModsUsageEngine), ImGuiTableColumnFlags_WidthStretch, 0.9f);
+        ImGui::TableSetupColumn(Text(translator, cabbird::MessageId::LauncherModsUsageKeys), ImGuiTableColumnFlags_WidthStretch, 1.3f);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+        for (const auto& mod : snapshot.mods) {
+            std::string searchable = mod.name + " " + ModUsageEngineNames(mod.usage, snapshot);
+            for (const auto& key : mod.usage.hotkeys) searchable += " " + key.key + " " + key.description +
+                " " + cabbird::launcher::ModKeyDisplay(key.key, translator) + " " +
+                cabbird::launcher::ModDescriptionDisplay(key.description, translator);
+            if (!search.PassFilter(searchable.c_str()) || (filter == 1 && !mod.enabled) ||
+                (filter == 2 && mod.enabled)) continue;
+            any_visible = true;
+            ImGui::PushID(PathUtf8(mod.path).c_str());
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, Scale(44.0f));
+            ImGui::TableSetColumnIndex(0);
+            bool enabled = mod.enabled;
+            ImGui::BeginDisabled(!can_edit);
+            if (cabbird::glass::Switch("##mod-enabled", &enabled)) actions.set_mod_enabled(mod.path, enabled);
+            ImGui::EndDisabled();
+            ImGui::TableSetColumnIndex(1);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextWrapped("%s", mod.name.c_str());
+            Tooltip(PathUtf8(mod.path).c_str());
+            ImGui::TableSetColumnIndex(2);
+            DrawModUsageEngine(mod.usage, snapshot, translator);
+            ImGui::TableSetColumnIndex(3);
+            DrawModUsageKeys(mod.usage, translator, true);
+            ImGui::PopID();
+        }
+        if (!any_visible && snapshot.mods_loaded && snapshot.mods_error.empty()) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextWrapped("%s", Text(translator, snapshot.mods.empty()
+                ? cabbird::MessageId::LauncherModsEmpty : cabbird::MessageId::PluginsNoSearchMatch));
+        }
+        ImGui::EndTable();
+    }
+    ImGui::EndChild();
+    ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), action_y));
+    const bool can_launch = can_edit && !game_running && !snapshot.game_directory.empty();
+    if (CommandButton("launch-mods-only", 0xe768,
+            Text(translator, cabbird::MessageId::LauncherModsLaunchOnly), false, can_launch,
+            {0.0f, kLaunchActionRowHeight})) {
+        actions.launch_mods(false);
+    }
+    ImGui::SameLine(0.0f, Scale(12.0f));
+    if (CommandButton("launch-mods-with-cabbird", 0xe768,
+            Text(translator, cabbird::MessageId::LauncherModsLaunchCombined), true,
+            can_launch && snapshot.core_available, {0.0f, kLaunchActionRowHeight})) {
+        actions.launch_mods(true);
+    }
+}
+
+std::string Num(double value, int precision);
+
+void DrawOnlineDownloadProgress(const cabbird::Translator& translator) {
+    const auto done = g_mod_download.bytes.load();
+    const auto total = g_mod_download.total.load();
+    std::string label = total > 0
+        ? Num(static_cast<double>(done) / (1024 * 1024), 1) + " / " +
+            Num(static_cast<double>(total) / (1024 * 1024), 1) + " MB"
+        : Num(static_cast<double>(done) / (1024 * 1024), 1) + " MB";
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto elapsed_ms = std::max<long long>(1, now_ms - g_mod_download_started_ms.load());
+    const double bytes_per_second = static_cast<double>(done) * 1000.0 / static_cast<double>(elapsed_ms);
+    label += "  |  " + (bytes_per_second >= 1024.0 * 1024.0
+        ? Num(bytes_per_second / (1024.0 * 1024.0), 1) + " MB/s"
+        : Num(bytes_per_second / 1024.0, 1) + " KB/s");
+    ImGui::ProgressBar(total > 0 ? static_cast<float>(done) / static_cast<float>(total) : 0.0f,
+        {std::max(Scale(100.0f), ImGui::GetContentRegionAvail().x - Scale(120.0f)), 0.0f}, label.c_str());
+    ImGui::SameLine(0.0f, Scale(10.0f));
+    if (LauncherChip(StableLabel(translator, cabbird::MessageId::LauncherModsCancel,
+            "cancel-mod-download").c_str(), {}, true)) g_mod_download.cancel.store(true);
+}
+
+void DrawOnlineModsMode(const LauncherActions& actions, const LauncherSnapshot& snapshot,
+    const cabbird::Translator& translator) {
+    const float action_y = ImGui::GetContentRegionMax().y - Scale(kLaunchActionRowBottom);
+    const float content_height = std::max(Scale(80.0f), action_y - ImGui::GetCursorPosY() - Scale(14.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+    ImGui::BeginChild("OnlineModContent", {0.0f, content_height},
+        ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
+    ImGui::PopStyleVar();
+    if (!snapshot.mods_launch_error.empty()) {
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().danger), "%s: %s",
+            Text(translator, cabbird::MessageId::LauncherModsFailed),
+            cabbird::launcher::LocalizeModStatus(snapshot.mods_launch_error, translator).c_str());
+        ImGui::PopTextWrapPos();
+    } else if (snapshot.message_kind == MessageKind::Error && LauncherMessageVisible(snapshot)) {
+        const auto message = RenderMessage(translator, snapshot.message);
+        ImGui::PushTextWrapPos();
+        ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().danger), "%s", message.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (snapshot.online_detail_loaded) {
+        const auto& detail = snapshot.online_detail;
+        if (LauncherChip(StableLabel(translator, cabbird::MessageId::LauncherModsBack,
+                "back-online-mods").c_str(), {}, !snapshot.busy)) actions.clear_online_mod();
+        ImGui::SameLine(0.0f, Scale(10.0f));
+        if (LauncherChip(StableLabel(translator, cabbird::MessageId::LauncherModsOriginalPage,
+                "online-mod-original").c_str(), {}, !snapshot.busy && !detail.mod.page_url.empty())) {
+            actions.open_mod_page(detail.mod.page_url);
+        }
+        ImGui::Dummy(Scale(0.0f, 10.0f));
+        ImGui::TextWrapped("%s", detail.mod.name.c_str());
+        const std::string metadata = detail.mod.author + (detail.mod.version.empty() ? "" : "  " + detail.mod.version);
+        ImGui::TextColored(LauncherMutedInk(), "%s", metadata.c_str());
+        if (detail.mod.obsolete) ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().accent), "%s",
+            Text(translator, cabbird::MessageId::LauncherModsObsolete));
+        ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherModsUsageEngine));
+        DrawModUsageEngine(detail.mod.usage, snapshot, translator);
+        if (!detail.requirements.empty()) {
+            ImGui::Separator();
+            ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherModsRequirements));
+            for (const auto& requirement : detail.requirements) ImGui::BulletText("%s", requirement.c_str());
+        }
+        if (snapshot.online_downloading) DrawOnlineDownloadProgress(translator);
+        else if (snapshot.busy) {
+            const auto message = RenderMessage(translator, snapshot.message);
+            ImGui::TextColored(LauncherMutedInk(), "%s", message.c_str());
+        }
+        if (!snapshot.online_error.empty()) {
+            ImGui::PushTextWrapPos();
+            ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().danger), "%s",
+                cabbird::launcher::LocalizeModStatus(snapshot.online_error, translator).c_str());
+            ImGui::PopTextWrapPos();
+        } else if (snapshot.online_imported) {
+            ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().success), "%s",
+                Text(translator, cabbird::MessageId::LauncherModsImportComplete));
+            if (!snapshot.online_notice.empty()) ImGui::TextWrapped("%s",
+                cabbird::launcher::LocalizeModStatus(snapshot.online_notice, translator).c_str());
+        }
+        ImGui::Dummy(Scale(0.0f, 6.0f));
+        bool supported_file = false;
+        for (const auto& file : detail.files) {
+            ImGui::PushID(static_cast<int>(file.id));
+            ImGui::Separator();
+            ImGui::TextWrapped("%s", file.name.c_str());
+            const auto megabytes = Num(static_cast<double>(file.size) / (1024 * 1024), 1);
+            ImGui::TextColored(LauncherMutedInk(), "%s", Format(translator,
+                cabbird::MessageId::LauncherModsFileSize, {megabytes}).c_str());
+            if (!file.description.empty()) ImGui::TextWrapped("%s", file.description.c_str());
+            ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherModsUsageEngine));
+            DrawModUsageEngine(file.usage, snapshot, translator);
+            ImGui::TextUnformatted(Text(translator, cabbird::MessageId::LauncherModsUsageKeys));
+            DrawModUsageKeys(file.usage, translator, false);
+            if (file.downloadable) {
+                supported_file = true;
+                if (LauncherChip(StableLabel(translator, cabbird::MessageId::LauncherModsDownloadImport,
+                        "download-import").c_str(), {}, !snapshot.busy)) actions.download_online_mod(file);
+            }
+            ImGui::PopID();
+        }
+        if (!supported_file) ImGui::TextWrapped("%s", Text(translator, cabbird::MessageId::LauncherModsNoFiles));
+        if (!detail.description.empty()) {
+            ImGui::Dummy(Scale(0.0f, 8.0f));
+            ImGui::Separator();
+            ImGui::TextWrapped("%s", detail.description.c_str());
+        }
+    } else {
+        if (LauncherChip(StableLabel(translator, cabbird::MessageId::LauncherModsOnlineRefresh,
+                "refresh-online-mods").c_str(), {}, !snapshot.busy)) actions.refresh_online_catalog();
+        ImGui::SameLine(0.0f, Scale(12.0f));
+        const auto count = std::to_string(snapshot.online_catalog.mods.size());
+        ImGui::TextColored(LauncherMutedInk(), "%s", Format(translator,
+            cabbird::MessageId::LauncherModsOnlineCount, {count}).c_str());
+        static ImGuiTextFilter search;
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::InputTextWithHint("##online-mod-search",
+                Text(translator, cabbird::MessageId::LauncherModsOnlineSearch),
+                search.InputBuf, IM_ARRAYSIZE(search.InputBuf))) search.Build();
+        if (!snapshot.online_error.empty()) {
+            ImGui::PushTextWrapPos();
+            ImGui::TextColored(ThemeColor(unitymem::CabbirdUiTheme().danger), "%s",
+                cabbird::launcher::LocalizeModStatus(snapshot.online_error, translator).c_str());
+            ImGui::PopTextWrapPos();
+        } else if (snapshot.busy) {
+            const auto message = RenderMessage(translator, snapshot.message);
+            ImGui::TextColored(LauncherMutedInk(), "%s", message.c_str());
+        }
+        ImGui::Dummy(Scale(0.0f, 8.0f));
+        if (ImGui::BeginTable("OnlineModList", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH,
+                {0.0f, 0.0f})) {
+            ImGui::TableSetupColumn(Text(translator, cabbird::MessageId::CommonName), ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn(Text(translator, cabbird::MessageId::LauncherModsUsageEngine), ImGuiTableColumnFlags_WidthStretch, 0.9f);
+            ImGui::TableSetupColumn(Text(translator, cabbird::MessageId::LauncherModsUsageKeys), ImGuiTableColumnFlags_WidthStretch, 1.3f);
+            ImGui::TableSetupColumn("##online-mod-action", ImGuiTableColumnFlags_WidthFixed, Scale(100.0f));
+            ImGui::TableHeadersRow();
+            for (const auto& mod : snapshot.online_catalog.mods) {
+                std::string searchable = mod.name + " " + mod.author + " " + mod.category + " " +
+                    ModUsageEngineNames(mod.usage, snapshot);
+                for (const auto& key : mod.usage.hotkeys) searchable += " " + key.key + " " + key.description +
+                    " " + cabbird::launcher::ModKeyDisplay(key.key, translator) + " " +
+                    cabbird::launcher::ModDescriptionDisplay(key.description, translator);
+                if (!search.PassFilter(searchable.c_str())) continue;
+                ImGui::PushID(static_cast<int>(mod.id));
+                ImGui::TableNextRow(ImGuiTableRowFlags_None, Scale(64.0f));
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextWrapped("%s", mod.name.c_str());
+                const std::string metadata = mod.author + (mod.category.empty() ? "" : "  |  " + mod.category);
+                ImGui::TextColored(LauncherMutedInk(), "%s", metadata.c_str());
+                ImGui::TableSetColumnIndex(1);
+                DrawModUsageEngine(mod.usage, snapshot, translator);
+                ImGui::TableSetColumnIndex(2);
+                DrawModUsageKeys(mod.usage, translator, true);
+                ImGui::TableSetColumnIndex(3);
+                if (LauncherChip(StableLabel(translator, cabbird::MessageId::LauncherModsDetails,
+                        "online-mod-details").c_str(), {}, !snapshot.busy)) actions.select_online_mod(mod.id);
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), action_y));
+    const bool can_launch = !snapshot.busy && snapshot.processes.empty() && !snapshot.game_directory.empty();
+    if (CommandButton("online-launch-mods-only", 0xe768,
+            Text(translator, cabbird::MessageId::LauncherModsLaunchOnly), false, can_launch,
+            {0.0f, kLaunchActionRowHeight})) actions.launch_mods(false);
+    ImGui::SameLine(0.0f, Scale(12.0f));
+    if (CommandButton("online-launch-mods-with-cabbird", 0xe768,
+            Text(translator, cabbird::MessageId::LauncherModsLaunchCombined), true,
+            can_launch && snapshot.core_available, {0.0f, kLaunchActionRowHeight})) actions.launch_mods(true);
+}
+
+void DrawModsMode(HWND window, const LauncherActions& actions, const LauncherSnapshot& snapshot,
+    const cabbird::Translator& translator) {
+    static int page = 0;
+    const std::array pages{Text(translator, cabbird::MessageId::LauncherModsManage),
+        Text(translator, cabbird::MessageId::LauncherModsDownload)};
+    cabbird::glass::SegmentedOptions options;
+    options.height = 42.0f;
+    options.padding_x = 26.0f;
+    options.scale = g_launcher_dpi_scale;
+    cabbird::glass::SegmentedControl("mod-management-page", pages, page, options);
+    ImGui::SameLine(0.0f, Scale(26.0f));
+    DrawEnableModsSwitch(actions, snapshot, translator);
+    ImGui::SameLine(0.0f, Scale(26.0f));
+    const std::array language_labels{
+        Text(translator, cabbird::MessageId::LauncherModsLanguageChinese),
+        Text(translator, cabbird::MessageId::LauncherModsLanguageEnglish)};
+    int selected_language = translator.locale() == cabbird::Locale::EnUs ? 1 : 0;
+    auto language_options = options;
+    language_options.padding_x = 18.0f;
+    if (snapshot.busy) language_options.disabled_mask = 0x3;
+    if (cabbird::glass::SegmentedControl("mod-management-language", language_labels,
+            selected_language, language_options)) {
+        actions.set_language(selected_language == 0 ? cabbird::LanguagePreference::ZhCn :
+            cabbird::LanguagePreference::EnUs);
+    }
+    ImGui::Dummy(Scale(0.0f, 8.0f));
+    if (page == 0) DrawInstalledModsMode(window, actions, snapshot, translator);
+    else {
+        actions.ensure_online_catalog();
+        DrawOnlineModsMode(actions, snapshot, translator);
     }
 }
 
@@ -3593,6 +4513,8 @@ void DrawLauncher(HWND window, Graphics& graphics, const LauncherSnapshot& snaps
         ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
     if (mode == LauncherMode::Launch) {
         DrawLaunchMode(window, actions, snapshot, translator);
+    } else if (mode == LauncherMode::Mods) {
+        DrawModsMode(window, actions, snapshot, translator);
     } else DrawSettingsMode(window, actions, snapshot, translator);
     ImGui::EndChild(); ImGui::PopStyleVar();
     DrawLauncherThemeImages(graphics, snapshot.theme_layout, origin, size, true);
@@ -3604,6 +4526,7 @@ int DrawLauncher(HWND window, Graphics& graphics, LauncherController& controller
     LauncherMode& mode, const cabbird::Translator& translator) {
     controller.PollProcesses();
     controller.AutoCheckUpdates();
+    if (mode == LauncherMode::Mods) controller.EnsureModCatalog();
     const auto snapshot = controller.Snapshot();
     DrawLauncher(window, graphics, snapshot, ActionsFor(controller), mode,
         snapshot.translator != nullptr ? *snapshot.translator : translator);
@@ -3685,8 +4608,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command_line, int) {
     const auto language = launcher_configuration.configuration.language.empty() ? config.platform_language :
         cabbird::ParseLanguagePreference(launcher_configuration.configuration.language).preference;
     const auto locale = cabbird::ResolveUserLocale(language);
-    const auto translator_result = cabbird::LoadHostCatalog(
-        locale.locale, runtime_root / L"locales" / L"host");
+    const auto launcher_catalog = runtime_root / L"locales" / L"launcher";
+    const auto translator_result = cabbird::LoadHostCatalog(locale.locale,
+        std::filesystem::is_directory(launcher_catalog) ? launcher_catalog :
+            runtime_root / L"locales" / L"host");
     if (translator_result.translator == nullptr) return ERROR_RESOURCE_DATA_NOT_FOUND;
     const std::shared_ptr<const cabbird::Translator> translator =
         translator_result.translator;
