@@ -76,7 +76,10 @@ set(CABBIRD_THIRD_PARTY_LICENSE_FILES
     third_party/licenses/nlohmann-json-LICENSE.txt
     third_party/licenses/json-schema-validator-LICENSE.txt
     third_party/licenses/miniz-LICENSE.txt
-    third_party/licenses/noto-sans-cjk-LICENSE.txt)
+    third_party/licenses/noto-sans-cjk-LICENSE.txt
+    third_party/licenses/mod-engine-GPL-3.0.txt
+    third_party/licenses/xxmi-COPYING.txt
+    third_party/licenses/azurlua-LICENSE.txt)
 foreach(cabbird_release_component IN ITEMS GameRuntime SDK Tools Symbols)
     install(FILES LICENSE NOTICE
         DESTINATION . COMPONENT ${cabbird_release_component})

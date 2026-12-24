@@ -131,6 +131,9 @@ install(FILES integrations/AzurModManager/cabbird-bridge.cjs
 install(FILES locales/host/en-US.json locales/host/zh-CN.json locales/host/zh-TW.json
     DESTINATION Cabbird/locales/launcher COMPONENT GameRuntime)
 
+include("${CMAKE_CURRENT_LIST_DIR}/CabbirdModEngine.cmake")
+cabbird_add_combined_mod_engine(cabbird_launcher)
+
 # Preserve the original CLI product-name usage check.
 add_test(NAME cabbird_cli_usage COMMAND cabbird_cli)
 set_tests_properties(cabbird_cli_usage PROPERTIES

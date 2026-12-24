@@ -9,6 +9,19 @@ const COMBINED_ENGINE_ID = 'combined';
 
 function ensureCombinedEngine(managerRoot, showWarnings = true) {
   const directory = path.join(managerRoot, 'engines', COMBINED_ENGINE_ID);
+  if (fs.existsSync(path.join(directory, 'cabbird-engine.json'))) {
+    const required = [
+      'd3d11.dll', 'd3dx.ini',
+      'Core/APMI/main.ini',
+      'Core/APMIv1/main.ini', 'Core/APMIv1/Helpers.ini',
+      'Core/APMIv1/API.ini', 'Core/APMIv1/MergedSkinning.ini',
+      'Core/APMIv1/Shaders/MeshSkinner.hlsl', 'Core/APMIv1/Shaders/GatherSkinBones.hlsl',
+      'Core/SSMT/Core.ini',
+      'AzurLua/AzurLuaBootstrap.dll', 'AzurLua/AzurLuaHost.dll',
+      'AzurLua/LICENSE', 'AzurLua/runtime/bootstrap.lua',
+    ];
+    return { directory, available: required.every(file => fs.existsSync(path.join(directory, file))) };
+  }
   const canonical = path.join(managerRoot, 'engines', 'apmiv1');
   const loader = path.join(directory, 'd3d11.dll');
   const settings = path.join(directory, 'd3dx.ini');

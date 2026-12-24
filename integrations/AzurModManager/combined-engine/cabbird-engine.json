@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "combined",
+  "packageVersion": 1,
+  "runtime": {
+    "repository": "https://github.com/ziHeng27-3/AzurPromiliaModManager",
+    "version": "0.1.3",
+    "commit": "1ca34747702d79bfb2cf27137c68c30fe05b4c30",
+    "archiveUrl": "https://codeload.github.com/ziHeng27-3/AzurPromiliaModManager/zip/1ca34747702d79bfb2cf27137c68c30fe05b4c30",
+    "archiveSha256": "a7aaa5b640f9785c3f468b1e19b2141c89eabbf8aa6cf8d2570da6b2225fc72e"
+  },
+  "loader": {
+    "version": "1.4.5",
+    "sha256": "7d8b4bcba846a1883758a085c5e1190dcc1f6235bdb9d557b03adfcd703f9764",
+    "source": "https://github.com/SpectrumQT/XXMI-Libs-Package/tree/7ef914c739daf39f18fa1f747068e280ce004eba"
+  },
+  "framework": {
+    "name": "APMIv1",
+    "version": "0.32",
+    "sourceArchive": "APMIv1框架.zip",
+    "sourceArchiveSha256": "b8403cde806bb77d1abd6c9e39c44c21d5b83de33dc204ab61ea530a04683b0a",
+    "modified": true,
+    "license": "Not supplied with the user-provided source archive; original rights retained"
+  }
+}
