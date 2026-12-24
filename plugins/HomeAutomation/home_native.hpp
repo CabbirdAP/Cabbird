@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -103,6 +104,7 @@ inline std::uint32_t SeedConfig(Runtime& r, std::int32_t item) {
     if (item <= 0) return 0;
     auto* config = r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeSeedsTable", "GetConfigByItemId",
         "Azur.Gameplay.Table.TDHomeSeeds", {"System.Int32"}, true), nullptr, {&item});
+    if (!config) return 0;
     const auto id = r.Value<std::int32_t>(Call(r, config, "get_id", "System.Int32"));
     return id > 0 ? static_cast<std::uint32_t>(id) : 0;
 }
@@ -186,9 +188,11 @@ struct WarehouseSlot {
 // ProtoBuf CommonItem keeps itemId / itemNum / guid as nullable ints, so read them through
 // reflection (a boxed Nullable cannot be read as a plain scalar field).
 inline std::string ReflectiveFieldText(Runtime& r, Object* object, const char* field) {
+    if (!object) return {};
     try {
         auto* cls = r.Api().v1.il2cpp_object_get_class(object);
-        auto* type = r.Api().v1.il2cpp_type_get_object(r.Api().v1.il2cpp_class_get_type(cls));
+        if (!cls) return {};
+        auto* type = r.SystemType(cls);
         auto flags = r.Enum("System.Reflection.BindingFlags", "Instance") |
             r.Enum("System.Reflection.BindingFlags", "Public") |
             r.Enum("System.Reflection.BindingFlags", "NonPublic");
@@ -253,22 +257,29 @@ inline SeedInfo DescribeSeed(Runtime& r, int item) {
     } catch (...) {}
     return info;
 }
-inline std::vector<WarehouseSlot> SeedWarehouse(Runtime& r) {
-    std::vector<WarehouseSlot> result;
-    auto* autoData = SeedWarehouseAutoData(r);
-    if (!autoData) return result;
-    auto* seeds = r.Read<Object*>(autoData, "seeds", "@ref");
-    for (auto* cell : r.Items(seeds, kSeedWarehouseSlots)) {
-        if (!cell) continue;
-        const auto item = ReflectiveFieldInt(r, cell, "itemId");
-        const auto count = ReflectiveFieldInt(r, cell, "itemNum");
-        if (item <= 0) continue;
-        auto info = DescribeSeed(r, item);
-        // Fall back to the item name table when the crop name lookup fails (shows #id otherwise).
-        if (info.name.empty() || info.name[0] == '#') info.name = SeedItemName(r, static_cast<std::int32_t>(item));
-        result.push_back({item, info.config, info.crop, info.star, count, std::move(info.name)});
+// Reads the game's 12-cell seed warehouse. Returns nullopt when the game data could not be
+// read, so callers never mistake a failed read for an empty warehouse.
+inline std::optional<std::vector<WarehouseSlot>> SeedWarehouse(Runtime& r) noexcept {
+    try {
+        auto* autoData = SeedWarehouseAutoData(r);
+        if (!autoData) return std::nullopt;
+        auto* seeds = r.Read<Object*>(autoData, "seeds", "@ref");
+        if (!seeds) return std::nullopt;
+        std::vector<WarehouseSlot> result;
+        for (auto* cell : r.Items(seeds, kSeedWarehouseSlots)) {
+            if (!cell) continue;
+            const auto item = ReflectiveFieldInt(r, cell, "itemId");
+            const auto count = ReflectiveFieldInt(r, cell, "itemNum");
+            if (item <= 0) continue;
+            auto info = DescribeSeed(r, item);
+            // Fall back to the item name table when the crop name lookup fails (shows #id otherwise).
+            if (info.name.empty() || info.name[0] == '#') info.name = SeedItemName(r, static_cast<std::int32_t>(item));
+            result.push_back({item, info.config, info.crop, info.star, count, std::move(info.name)});
+        }
+        return result;
+    } catch (...) {
+        return std::nullopt;
     }
-    return result;
 }
 struct CabinLogEntry {
     SeedInfo seed;

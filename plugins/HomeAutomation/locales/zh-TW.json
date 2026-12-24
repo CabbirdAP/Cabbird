@@ -329,7 +329,7 @@
     "cabin.log": "種子倉庫日誌",
     "cabin.log_added": "新增成功：",
     "cabin.log_failed": "新增失敗：",
-    "cabin.log_capped": "（配置 {0}，按持有封頂）",
+    "cabin.log_capped": "（設定 {0}，按持有封頂）",
     "cabin.log_missing": "（背包沒有）",
     "cabin.log_none": "無",
     "cabin.star": "{0}星"
