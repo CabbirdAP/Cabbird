@@ -107,3 +107,19 @@ FetchContent_MakeAvailable(miniz)
 add_library(cabbird_miniz STATIC "${miniz_SOURCE_DIR}/miniz.c")
 target_include_directories(cabbird_miniz PUBLIC "${miniz_SOURCE_DIR}")
 target_compile_options(cabbird_miniz PRIVATE /w)
+
+# Pin the exact upstream engine runtime; do not vendor its binaries or Manager code.
+set(CABBIRD_MOD_ENGINE_ASSEMBLY_SOURCE_DIR
+    "${CMAKE_SOURCE_DIR}/integrations/AzurModManager/combined-engine")
+set(CABBIRD_MOD_ENGINE_MANIFEST
+    "${CABBIRD_MOD_ENGINE_ASSEMBLY_SOURCE_DIR}/cabbird-engine.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CABBIRD_MOD_ENGINE_MANIFEST}")
+file(READ "${CABBIRD_MOD_ENGINE_MANIFEST}" cabbird_mod_engine_manifest)
+string(JSON cabbird_mod_engine_url GET "${cabbird_mod_engine_manifest}" runtime archiveUrl)
+string(JSON cabbird_mod_engine_sha256 GET "${cabbird_mod_engine_manifest}" runtime archiveSha256)
+FetchContent_Declare(cabbird_mod_engine_runtime
+    URL "${cabbird_mod_engine_url}"
+    URL_HASH "SHA256=${cabbird_mod_engine_sha256}"
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(cabbird_mod_engine_runtime)

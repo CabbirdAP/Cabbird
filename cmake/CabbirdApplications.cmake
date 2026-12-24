@@ -65,6 +65,9 @@ endif()
 
 add_executable(cabbird_launcher WIN32
     apps/launcher/main.cpp
+    src/launcher/mod_manager.cpp
+    src/launcher/gamebanana.cpp
+    src/launcher/mod_download.cpp
     apps/launcher/CabbirdLauncher.manifest
     src/launcher/release_update.cpp
     apps/launcher/desktop_surface.hpp
@@ -99,6 +102,37 @@ target_link_options(cabbird_launcher PRIVATE
     /MANIFESTUAC:NO)
 cabbird_add_runtime_resources(cabbird_runtime_resources "$<TARGET_FILE_DIR:cabbird_launcher>")
 add_dependencies(cabbird_launcher cabbird_runtime_resources)
+
+add_custom_command(TARGET cabbird_launcher POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:cabbird_launcher>/Cabbird/locales/launcher"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/locales/host/en-US.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/locales/host/zh-CN.json"
+        "${CMAKE_CURRENT_SOURCE_DIR}/locales/host/zh-TW.json"
+        "$<TARGET_FILE_DIR:cabbird_launcher>/Cabbird/locales/launcher/"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:cabbird_launcher>/tools/AzurModManager"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/integrations/AzurModManager/cabbird-bridge.cjs"
+        "$<TARGET_FILE_DIR:cabbird_launcher>/tools/AzurModManager/cabbird-bridge.cjs"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/integrations/AzurModManager/archive-compat.cjs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/integrations/AzurModManager/engine-profiles.cjs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/integrations/AzurModManager/shader-compat.cjs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/integrations/AzurModManager/mod-usage.cjs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/integrations/AzurModManager/mod-usage-data.json"
+        "$<TARGET_FILE_DIR:cabbird_launcher>/tools/AzurModManager/")
+install(FILES integrations/AzurModManager/cabbird-bridge.cjs
+    integrations/AzurModManager/archive-compat.cjs
+    integrations/AzurModManager/engine-profiles.cjs
+    integrations/AzurModManager/shader-compat.cjs
+    integrations/AzurModManager/mod-usage.cjs
+    integrations/AzurModManager/mod-usage-data.json
+    DESTINATION tools/AzurModManager COMPONENT GameRuntime)
+install(FILES locales/host/en-US.json locales/host/zh-CN.json locales/host/zh-TW.json
+    DESTINATION Cabbird/locales/launcher COMPONENT GameRuntime)
+
+include("${CMAKE_CURRENT_LIST_DIR}/CabbirdModEngine.cmake")
+cabbird_add_combined_mod_engine(cabbird_launcher)
 
 # Preserve the original CLI product-name usage check.
 add_test(NAME cabbird_cli_usage COMMAND cabbird_cli)

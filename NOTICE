@@ -121,3 +121,29 @@ https://wiki.biligame.com/ap/源千代
 Game data and artwork remain the property of their respective rights holders.
 The source code license does not confer rights to this artwork. Source tables:
 https://github.com/X-Zero-L/AzurPromiliaData/tree/33c71b4ba89bba5be3de0723489f2b0fc0ae3e29
+
+The optional combined MOD engine assembly fetches the official AzurModManager
+0.1.3 source commit 1ca34747702d79bfb2cf27137c68c30fe05b4c30 by archive SHA-256.
+Only its engine resources and notices are staged; the external Manager
+application remains separately installed.
+https://github.com/ziHeng27-3/AzurPromiliaModManager/tree/1ca34747702d79bfb2cf27137c68c30fe05b4c30
+
+The assembly uses the unmodified XXMI / 3Dmigoto 1.4.5 loader under GPL-3.0,
+built by SpectrumQT at 7ef914c739daf39f18fa1f747068e280ce004eba. Its complete
+license and COPYING notice are installed inside the engine's licenses/ tree.
+Copies are also provided as third_party/licenses/mod-engine-GPL-3.0.txt,
+third_party/licenses/xxmi-COPYING.txt and third_party/licenses/azurlua-LICENSE.txt.
+Corresponding source, including its recorded submodules, is available at:
+https://github.com/SpectrumQT/XXMI-Libs-Package/tree/7ef914c739daf39f18fa1f747068e280ce004eba
+Clone that repository, check out this commit, and initialize submodules with
+git submodule update --init --recursive before building the corresponding source.
+The common APMI rule is from AzurModManager under GPL-3.0. AzurLua is Copyright
+(c) 2026 horizon8964, under MIT, with its full LICENSE installed beside the DLLs.
+
+The user-supplied APMIv1 0.32 framework sources have local compatibility edits.
+Their original archive supplied no license or public source URL; original rights
+are retained, and that archive alone does not establish redistribution rights.
+This notice does not relicense them. The exact archive identity and component
+limitations are recorded in
+integrations/AzurModManager/combined-engine/THIRD-PARTY-NOTICES.md and in the
+installed engine's THIRD-PARTY-NOTICES.md and cabbird-engine.json.

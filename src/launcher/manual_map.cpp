@@ -885,6 +885,7 @@ struct FastTargetCaptureResult final {
     std::filesystem::path path;
     DWORD process_id{};
     DWORD error{ERROR_NOT_READY};
+    std::string abort_message;
 };
 
 bool QueryMatchingProcessIds(
@@ -979,7 +980,8 @@ FastTargetCaptureResult CaptureTargetByFastPolling(
     std::wstring_view requested_target,
     const std::set<DWORD>& existing_targets,
     std::chrono::steady_clock::time_point deadline,
-    std::stop_token stop) {
+    std::stop_token stop, const std::filesystem::path& target_directory,
+    const std::function<std::string()>& abort) {
     FastTargetCaptureResult result;
     result.error = ERROR_TIMEOUT;
     ScopedCaptureThreadPriority priority;
@@ -990,6 +992,13 @@ FastTargetCaptureResult CaptureTargetByFastPolling(
 
     while (!stop.stop_requested() &&
         std::chrono::steady_clock::now() < deadline) {
+        if (abort) {
+            result.abort_message = abort();
+            if (!result.abort_message.empty()) {
+                result.error = ERROR_PROCESS_ABORTED;
+                return result;
+            }
+        }
         DWORD query_error{};
         if (!QueryMatchingProcessIds(
                 requested_target, buffer, process_ids, query_error)) {
@@ -1024,7 +1033,8 @@ FastTargetCaptureResult CaptureTargetByFastPolling(
             DWORD inspection_error{};
             const auto path = ProcessPath(candidate.Get(), inspection_error);
             if (inspection_error != ERROR_SUCCESS ||
-                Fold(path.filename().wstring()) != requested_target) {
+                Fold(path.filename().wstring()) != requested_target ||
+                (!target_directory.empty() && !PathsEqual(path.parent_path(), target_directory))) {
                 rejected.insert(process_id);
                 continue;
             }
@@ -1598,22 +1608,199 @@ bool EnsureRemoteModule(
     return false;
 }
 
+// A target may already use a graphics proxy with the same basename as a
+// System32 DLL. Its exports have different RVAs, and 3DMigoto can redirect even
+// absolute LoadLibrary requests back to that proxy. Read its actual exports;
+// never combine the proxy base with an RVA from the launcher's system DLL.
+std::optional<std::uintptr_t> ResolveRemoteExportDirect(
+    HANDLE process, RemoteModule module, const char* symbol_name,
+    std::optional<WORD> symbol_ordinal, RemoteModuleMap& modules,
+    std::string& failure, DWORD& win32_error, bool compatibility_mode,
+    std::size_t depth = 0) {
+    if (depth >= 16) {
+        win32_error = ERROR_PROC_NOT_FOUND;
+        return std::nullopt;
+    }
+    const auto read_memory = [&](std::uintptr_t address, void* output, std::size_t size) {
+        SIZE_T read{};
+        if (!ReadProcessMemory(process, reinterpret_cast<const void*>(address), output, size, &read) ||
+            read != size) {
+            win32_error = GetLastError();
+            if (win32_error == ERROR_SUCCESS) win32_error = ERROR_PARTIAL_COPY;
+            return false;
+        }
+        return true;
+    };
+    IMAGE_DOS_HEADER dos{};
+    IMAGE_NT_HEADERS64 headers{};
+    if (!read_memory(module.base, &dos, sizeof(dos))) return std::nullopt;
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < sizeof(dos) ||
+        dos.e_lfanew > 0x100000) {
+        win32_error = ERROR_BAD_EXE_FORMAT;
+        return std::nullopt;
+    }
+    if (!read_memory(module.base + dos.e_lfanew, &headers, sizeof(headers))) return std::nullopt;
+    if (headers.Signature != IMAGE_NT_SIGNATURE ||
+        headers.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        win32_error = ERROR_BAD_EXE_FORMAT;
+        return std::nullopt;
+    }
+    const std::size_t image_size = headers.OptionalHeader.SizeOfImage;
+    const auto read_rva = [&](DWORD rva, void* output, std::size_t size) {
+        if (rva == 0 || rva > image_size || size > image_size - rva) {
+            win32_error = ERROR_BAD_EXE_FORMAT;
+            return false;
+        }
+        return read_memory(module.base + rva, output, size);
+    };
+    const auto& directory = headers.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    IMAGE_EXPORT_DIRECTORY exports{};
+    if (directory.VirtualAddress == 0 || directory.Size < sizeof(exports) ||
+        directory.VirtualAddress > image_size || directory.Size > image_size - directory.VirtualAddress) {
+        win32_error = ERROR_BAD_EXE_FORMAT;
+        return std::nullopt;
+    }
+    if (!read_rva(directory.VirtualAddress, &exports, sizeof(exports))) return std::nullopt;
+    if (exports.NumberOfFunctions > image_size / sizeof(DWORD) ||
+        exports.NumberOfNames > image_size / sizeof(DWORD)) {
+        win32_error = ERROR_BAD_EXE_FORMAT;
+        return std::nullopt;
+    }
+    DWORD function_index{};
+    if (symbol_ordinal) {
+        if (*symbol_ordinal < exports.Base || *symbol_ordinal - exports.Base >= exports.NumberOfFunctions) {
+            win32_error = ERROR_PROC_NOT_FOUND;
+            return std::nullopt;
+        }
+        function_index = *symbol_ordinal - exports.Base;
+    } else {
+        if (symbol_name == nullptr || *symbol_name == '\0' || exports.NumberOfNames == 0) {
+            win32_error = ERROR_PROC_NOT_FOUND;
+            return std::nullopt;
+        }
+        std::vector<DWORD> names(exports.NumberOfNames);
+        std::vector<WORD> ordinals(exports.NumberOfNames);
+        if (!read_rva(exports.AddressOfNames, names.data(), names.size() * sizeof(DWORD)) ||
+            !read_rva(exports.AddressOfNameOrdinals, ordinals.data(), ordinals.size() * sizeof(WORD))) {
+            return std::nullopt;
+        }
+        const std::size_t name_size = std::strlen(symbol_name) + 1;
+        bool found{};
+        for (std::size_t index = 0; index < names.size(); ++index) {
+            if (names[index] == 0 || names[index] >= image_size) {
+                win32_error = ERROR_BAD_EXE_FORMAT;
+                return std::nullopt;
+            }
+            bool equal = name_size <= image_size - names[index];
+            for (std::size_t character = 0; equal && character < name_size; ++character) {
+                char candidate{};
+                if (!read_rva(names[index] + static_cast<DWORD>(character), &candidate, 1)) {
+                    return std::nullopt;
+                }
+                equal = candidate == symbol_name[character];
+            }
+            if (equal) {
+                function_index = ordinals[index];
+                found = true;
+                break;
+            }
+        }
+        if (!found || function_index >= exports.NumberOfFunctions) {
+            win32_error = ERROR_PROC_NOT_FOUND;
+            return std::nullopt;
+        }
+    }
+    DWORD rva{};
+    const std::size_t function_offset = static_cast<std::size_t>(exports.AddressOfFunctions) +
+        static_cast<std::size_t>(function_index) * sizeof(DWORD);
+    if (function_offset > MAXDWORD ||
+        !read_rva(static_cast<DWORD>(function_offset), &rva, sizeof(rva))) return std::nullopt;
+    if (rva == 0 || rva >= image_size) {
+        win32_error = ERROR_PROC_NOT_FOUND;
+        return std::nullopt;
+    }
+    const std::size_t export_end = static_cast<std::size_t>(directory.VirtualAddress) + directory.Size;
+    if (rva < directory.VirtualAddress || rva >= export_end) return module.base + rva;
+
+    std::vector<char> forwarded(export_end - rva);
+    if (!read_rva(rva, forwarded.data(), forwarded.size())) return std::nullopt;
+    const auto* end = static_cast<const char*>(std::memchr(forwarded.data(), '\0', forwarded.size()));
+    if (end == nullptr) {
+        win32_error = ERROR_BAD_EXE_FORMAT;
+        return std::nullopt;
+    }
+    const std::string_view forwarder(forwarded.data(), end - forwarded.data());
+    const auto dot = forwarder.rfind('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 == forwarder.size()) {
+        win32_error = ERROR_BAD_EXE_FORMAT;
+        return std::nullopt;
+    }
+    std::string dll(forwarder.substr(0, dot));
+    if (dll.find('.') == std::string::npos) dll += ".dll";
+    const std::wstring wide_dll(dll.begin(), dll.end());
+    const std::string target_name(forwarder.substr(dot + 1));
+    std::optional<WORD> target_ordinal;
+    if (target_name.front() == '#') {
+        std::uint32_t value{};
+        if (target_name.size() == 1) {
+            win32_error = ERROR_BAD_EXE_FORMAT;
+            return std::nullopt;
+        }
+        for (std::size_t i = 1; i < target_name.size(); ++i) {
+            if (target_name[i] < '0' || target_name[i] > '9') {
+                win32_error = ERROR_BAD_EXE_FORMAT;
+                return std::nullopt;
+            }
+            value = value * 10U + static_cast<unsigned>(target_name[i] - '0');
+            if (value > 0xffffU) {
+                win32_error = ERROR_BAD_EXE_FORMAT;
+                return std::nullopt;
+            }
+        }
+        target_ordinal = static_cast<WORD>(value);
+    }
+    if (IsApiSetModuleName(wide_dll)) {
+        LocalModule local = LoadLocalDependency({}, wide_dll);
+        std::vector<LocalModule> retained;
+        const auto procedure = ResolveLocalExportDirect(
+            local.Get(), target_ordinal ? nullptr : target_name.c_str(), target_ordinal, {}, retained);
+        const auto owner = OwningModule(procedure);
+        if (!owner) {
+            win32_error = ERROR_PROC_NOT_FOUND;
+            return std::nullopt;
+        }
+        if (!EnsureRemoteModule(
+                process, owner->second, modules, failure, win32_error, compatibility_mode)) return std::nullopt;
+        const auto address = RemoteAddressForLocalProcedure(procedure, modules);
+        if (!address) win32_error = ERROR_PROC_NOT_FOUND;
+        return address;
+    }
+    if (!EnsureRemoteModule(process, wide_dll, modules, failure, win32_error, compatibility_mode)) {
+        return std::nullopt;
+    }
+    const auto target = FindRemoteModule(modules, wide_dll);
+    if (target == modules.end()) return std::nullopt;
+    return ResolveRemoteExportDirect(
+        process, target->second, target_ordinal ? nullptr : target_name.c_str(), target_ordinal,
+        modules, failure, win32_error, compatibility_mode, depth + 1);
+}
+
 bool ResolveOneImport(
     HANDLE process, HMODULE local_module, std::string_view module_name,
     const std::filesystem::path& image_directory,
     const IMAGE_THUNK_DATA64& source, IMAGE_THUNK_DATA64& destination,
     RemoteModuleMap& modules, std::string& failure, DWORD& win32_error,
     const std::vector<std::byte>& image, ImportOverride* import_override,
-    bool compatibility_mode) {
+    bool compatibility_mode, const RemoteModule* target_proxy) {
     std::vector<LocalModule> retained_forwarders;
     std::string symbol_label;
+    std::optional<WORD> symbol_ordinal;
+    const char* symbol_name{};
     FARPROC procedure{};
     if (IMAGE_SNAP_BY_ORDINAL64(source.u1.Ordinal)) {
         const auto ordinal = static_cast<WORD>(IMAGE_ORDINAL64(source.u1.Ordinal));
+        symbol_ordinal = ordinal;
         symbol_label = "#" + std::to_string(ordinal);
-        procedure = ResolveLocalExportDirect(
-            local_module, nullptr, ordinal,
-            image_directory, retained_forwarders);
     } else {
         const auto* import = Rva<IMAGE_IMPORT_BY_NAME>(
             image, static_cast<std::uint32_t>(source.u1.AddressOfData));
@@ -1636,10 +1823,23 @@ bool ResolveOneImport(
             return true;
         }
         symbol_label = reinterpret_cast<const char*>(import->Name);
-        procedure = ResolveLocalExportDirect(
-            local_module, reinterpret_cast<const char*>(import->Name), std::nullopt,
-            image_directory, retained_forwarders);
+        symbol_name = reinterpret_cast<const char*>(import->Name);
     }
+    if (target_proxy != nullptr) {
+        const auto remote = ResolveRemoteExportDirect(
+            process, *target_proxy, symbol_name, symbol_ordinal, modules, failure, win32_error,
+            compatibility_mode);
+        if (!remote) {
+            if (win32_error == ERROR_SUCCESS) win32_error = ERROR_PROC_NOT_FOUND;
+            if (failure.empty()) failure = "target proxy export could not be resolved: " +
+                std::string(module_name) + "!" + symbol_label;
+            return false;
+        }
+        destination.u1.Function = *remote;
+        return true;
+    }
+    procedure = ResolveLocalExportDirect(
+        local_module, symbol_name, symbol_ordinal, image_directory, retained_forwarders);
     const auto owner = OwningModule(procedure);
     if (!owner) {
         win32_error = ERROR_PROC_NOT_FOUND;
@@ -1667,7 +1867,7 @@ bool ResolveThunkTable(
     std::string_view module_name, const std::filesystem::path& image_directory,
     DWORD source_rva, DWORD destination_rva,
     RemoteModuleMap& modules, std::string& failure, DWORD& win32_error,
-    ImportOverride* import_override, bool compatibility_mode) {
+    ImportOverride* import_override, bool compatibility_mode, const RemoteModule* target_proxy) {
     const std::size_t maximum = image.size() / sizeof(IMAGE_THUNK_DATA64);
     for (std::size_t index = 0; index < maximum; ++index) {
         auto* source = Rva<IMAGE_THUNK_DATA64>(
@@ -1683,7 +1883,7 @@ bool ResolveThunkTable(
         const IMAGE_THUNK_DATA64 source_value = *source;
         if (!ResolveOneImport(
                 process, local_module, module_name, image_directory, source_value, *destination,
-                modules, failure, win32_error, image, import_override, compatibility_mode)) {
+                modules, failure, win32_error, image, import_override, compatibility_mode, target_proxy)) {
             return false;
         }
     }
@@ -1717,6 +1917,42 @@ void PreloadTargetAdjacentModule(
     static_cast<void>(RemoteLoadLibrary(
         process, std::filesystem::absolute(target_adjacent), modules,
         failure, loader_result, win32_error, compatibility_mode));
+}
+
+std::optional<RemoteModule> FindTargetImportProxy(
+    const RemoteModuleMap& modules, const std::filesystem::path& requested,
+    const std::filesystem::path& image_adjacent) {
+    // Core-adjacent dependencies are explicitly pinned to their own file. For
+    // ordinary imports, honor the target's already loaded bare-name module just
+    // as the Windows loader does (including graphics proxies).
+    std::error_code error;
+    if (std::filesystem::is_regular_file(image_adjacent, error) && !error) return std::nullopt;
+    const auto loaded = FindRemoteModule(modules, requested.filename());
+    if (loaded == modules.end() || PathKey(loaded->second.path) == PathKey(requested)) {
+        return std::nullopt;
+    }
+    return loaded->second;
+}
+
+bool EnsureImportModule(
+    HANDLE process, const std::filesystem::path& requested,
+    const std::filesystem::path& adjacent, RemoteModuleMap& modules,
+    std::optional<RemoteModule>& proxy, std::string& failure,
+    DWORD& win32_error, bool compatibility_mode) {
+    proxy = FindTargetImportProxy(modules, requested, adjacent);
+    if (proxy || EnsureRemoteModule(
+            process, requested, modules, failure, win32_error, compatibility_mode)) return true;
+    // LoadLibrary may itself load/redirect to the target's graphics proxy. The
+    // refreshed module snapshot is authoritative even when the full path differs.
+    if (win32_error == ERROR_MOD_NOT_FOUND) {
+        proxy = FindTargetImportProxy(modules, requested, adjacent);
+        if (proxy) {
+            win32_error = ERROR_SUCCESS;
+            failure.clear();
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ResolveImports(
@@ -1778,8 +2014,10 @@ bool ResolveImports(
             }
             PreloadTargetAdjacentModule(
                 process, target_directory, image_directory, wide_name, modules, compatibility_mode);
-            if (!EnsureRemoteModule(
-                    process, remote_request, modules, failure, win32_error, compatibility_mode)) {
+            std::optional<RemoteModule> target_proxy;
+            if (!EnsureImportModule(
+                    process, remote_request, adjacent, modules, target_proxy,
+                    failure, win32_error, compatibility_mode)) {
                 return false;
             }
             const DWORD source = descriptor->OriginalFirstThunk != 0
@@ -1787,7 +2025,7 @@ bool ResolveImports(
             if (!ResolveThunkTable(
                     process, parsed.mapped, local.Get(), name, image_directory,
                     source, descriptor->FirstThunk, modules, failure, win32_error,
-                    import_override, compatibility_mode)) {
+                    import_override, compatibility_mode, target_proxy ? &*target_proxy : nullptr)) {
                 return false;
             }
         }
@@ -1850,12 +2088,15 @@ bool ResolveImports(
         }
         PreloadTargetAdjacentModule(
             process, target_directory, image_directory, wide_name, modules, compatibility_mode);
-        if (!EnsureRemoteModule(
-                process, remote_request, modules, failure, win32_error, compatibility_mode) ||
+        std::optional<RemoteModule> target_proxy;
+        if (!EnsureImportModule(
+                process, remote_request, adjacent, modules, target_proxy,
+                failure, win32_error, compatibility_mode) ||
             !ResolveThunkTable(
                 process, parsed.mapped, local.Get(), name, image_directory,
                 descriptor->import_name_table, descriptor->import_address_table,
-                modules, failure, win32_error, import_override, compatibility_mode)) {
+                modules, failure, win32_error, import_override, compatibility_mode,
+                target_proxy ? &*target_proxy : nullptr)) {
             if (win32_error == ERROR_SUCCESS) win32_error = ERROR_MOD_NOT_FOUND;
             if (failure.empty()) failure = "delay import dependency could not be resolved";
             return false;
@@ -2476,6 +2717,122 @@ bool LaunchProcessForCapture(
 }
 
 }  // namespace
+
+ManualMapResult ResolveRuntimeCoreDependencies(
+    const std::filesystem::path& core_path,
+    std::vector<std::filesystem::path>& dependencies) noexcept {
+    dependencies.clear();
+    try {
+        std::string failure;
+        auto parsed = ParseImage(core_path, failure);
+        if (!parsed) {
+            return Failure(ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT, std::move(failure));
+        }
+        const auto* headers = Headers(parsed->mapped);
+        if (headers == nullptr) {
+            return Failure(ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                "core dependency image headers are invalid");
+        }
+        const auto image_directory = std::filesystem::absolute(core_path).parent_path();
+        std::vector<std::filesystem::path> resolved;
+        std::set<std::wstring> paths;
+        const auto add_dependency = [&](DWORD name_rva) -> ManualMapResult {
+            const char* name = Rva<char>(parsed->mapped, name_rva);
+            if (name_rva == 0 || name == nullptr ||
+                std::memchr(name, '\0', parsed->mapped.size() - name_rva) == nullptr || *name == '\0') {
+                return Failure(ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                    "core dependency module name is invalid");
+            }
+            const std::wstring wide_name(name, name + std::strlen(name));
+            const auto folded = Fold(wide_name);
+            const auto adjacent = image_directory / wide_name;
+            std::error_code error;
+            const bool pinned = !IsApiSetModuleName(wide_name) &&
+                std::filesystem::is_regular_file(adjacent, error) && !error;
+            // These loader modules are already initialized when the suspended
+            // target accepts DLL loads. The selected engine owns D3D11 loading.
+            if (!pinned && (folded == L"ntdll.dll" || folded == L"kernel32.dll" ||
+                    folded == L"kernelbase.dll" || folded == L"d3d11.dll")) return {};
+            LocalModule local = LoadLocalDependency(image_directory, wide_name);
+            if (local.Get() == nullptr) {
+                const DWORD load_error = GetLastError();
+                return Failure(ManualMapError::DependencyFailure,
+                    load_error != ERROR_SUCCESS ? load_error : ERROR_MOD_NOT_FOUND,
+                    "core dependency could not be resolved locally: " + std::string(name));
+            }
+            // ApiSet handles identify their actual host module (e.g. ucrtbase),
+            // not a nonexistent api-ms-* file to pass to the remote loader.
+            auto file = LocalModulePath(local.Get());
+            if (file.empty()) {
+                return Failure(ManualMapError::DependencyFailure, ERROR_MOD_NOT_FOUND,
+                    "core dependency path could not be resolved: " + std::string(name));
+            }
+            if (pinned && PathKey(file) != PathKey(adjacent)) {
+                return Failure(ManualMapError::DependencyFailure, ERROR_MOD_NOT_FOUND,
+                    "core-adjacent dependency resolved to a different file: " + std::string(name));
+            }
+            const auto filename = Fold(file.filename().wstring());
+            if (!pinned && (filename == L"ntdll.dll" || filename == L"kernel32.dll" ||
+                    filename == L"kernelbase.dll" || filename == L"d3d11.dll")) return {};
+            if (paths.insert(PathKey(file)).second) resolved.push_back(std::move(file));
+            return {};
+        };
+        for (const bool delayed : {false, true}) {
+            const auto& directory = headers->OptionalHeader.DataDirectory[
+                delayed ? IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT : IMAGE_DIRECTORY_ENTRY_IMPORT];
+            if (directory.VirtualAddress == 0) continue;
+            const std::size_t descriptor_size = delayed
+                ? sizeof(DelayImportDescriptor) : sizeof(IMAGE_IMPORT_DESCRIPTOR);
+            if (directory.VirtualAddress > parsed->mapped.size() ||
+                directory.Size > parsed->mapped.size() - directory.VirtualAddress) {
+                return Failure(ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                    "core dependency import directory is outside the image");
+            }
+            bool terminated{};
+            const std::size_t count = directory.Size / descriptor_size;
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto descriptor_rva = directory.VirtualAddress +
+                    static_cast<DWORD>(index * descriptor_size);
+                DWORD name_rva{};
+                if (delayed) {
+                    const auto* descriptor = Rva<DelayImportDescriptor>(parsed->mapped, descriptor_rva);
+                    if (descriptor == nullptr) {
+                        return Failure(ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                            "core dependency delay-import descriptor is outside the image");
+                    }
+                    name_rva = descriptor->name;
+                    if (name_rva != 0 && (descriptor->attributes & 1U) == 0) {
+                        return Failure(ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                            "VA-based core delay-import dependencies are unsupported");
+                    }
+                } else {
+                    const auto* descriptor = Rva<IMAGE_IMPORT_DESCRIPTOR>(parsed->mapped, descriptor_rva);
+                    if (descriptor == nullptr) {
+                        return Failure(ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                            "core dependency import descriptor is outside the image");
+                    }
+                    name_rva = descriptor->Name;
+                }
+                if (name_rva == 0) {
+                    terminated = true;
+                    break;
+                }
+                auto result = add_dependency(name_rva);
+                if (!result.Ok()) return result;
+            }
+            if (!terminated) {
+                return Failure(ManualMapError::ImageInvalid, ERROR_BAD_EXE_FORMAT,
+                    delayed ? "core dependency delay-import directory is not terminated"
+                            : "core dependency import directory is not terminated");
+            }
+        }
+        dependencies = std::move(resolved);
+        return {};
+    } catch (...) {
+        return Failure(ManualMapError::DependencyFailure, ERROR_UNHANDLED_EXCEPTION,
+            "core dependency resolution raised an unexpected exception");
+    }
+}
 
 std::filesystem::path ResolveOverlayIniPath(const std::filesystem::path& explicit_path,
                                             const std::filesystem::path& log_directory) {
@@ -3435,7 +3792,7 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
         const std::wstring requested_target = Fold(options.target_executable_name);
         const bool direct_launch = Fold(launcher.filename().wstring()) == requested_target;
         DWORD launcher_cleanup_error{};
-        if (!direct_launch &&
+        if (!options.start_process && !direct_launch &&
             !TerminateExistingLauncherProcesses(
                 launcher.parent_path(), launcher_cleanup_error)) {
             result.mapping = Failure(
@@ -3478,12 +3835,17 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
         constexpr DWORD incompatible_flags =
             DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS | CREATE_SUSPENDED;
         if (stop.stop_requested()) return cancelled();
-        const bool launched = LaunchProcessForCapture(
-            launcher.c_str(), options.launcher_arguments, command_line,
-            options.creation_flags & ~incompatible_flags,
-            working_directory.c_str(), created, task_session,
-            !options.manual_map.compatibility_mode,
-            launch_environment.empty() ? nullptr : launch_environment.data());
+        bool launched{};
+        if (options.start_process) {
+            launched = options.start_process(created);
+        } else {
+            launched = LaunchProcessForCapture(
+                launcher.c_str(), options.launcher_arguments, command_line,
+                options.creation_flags & ~incompatible_flags,
+                working_directory.c_str(), created, task_session,
+                !options.manual_map.compatibility_mode,
+                launch_environment.empty() ? nullptr : launch_environment.data());
+        }
         if (!launched) {
             const DWORD launch_error = GetLastError();
             result.mapping = Failure(
@@ -3500,7 +3862,8 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
         const auto discovery_deadline = std::chrono::steady_clock::now() +
             std::chrono::milliseconds(discovery_timeout);
         auto captured = CaptureTargetByFastPolling(
-            requested_target, existing_targets, discovery_deadline, stop);
+            requested_target, existing_targets, discovery_deadline, stop,
+            options.target_directory, options.capture_abort);
         if (stop.stop_requested()) return cancelled();
         Handle target_process = std::move(captured.process);
         Handle target_cleanup;
@@ -3508,14 +3871,18 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
         result.process_id = captured.process_id;
 
         if (!target_process) {
+            const bool worker_failed = captured.error == ERROR_PROCESS_ABORTED &&
+                !captured.abort_message.empty();
             result.mapping = Failure(
-                captured.error == ERROR_ACCESS_DENIED
+                worker_failed ? ManualMapError::ProcessLaunchFailure
+                    : captured.error == ERROR_ACCESS_DENIED
                     ? ManualMapError::AccessDenied
                     : captured.error == ERROR_TIMEOUT
                         ? ManualMapError::ProcessLaunchFailure
                         : ManualMapError::ProcessControlFailure,
-                captured.error,
-                captured.error == ERROR_ACCESS_DENIED
+                worker_failed ? ERROR_SUCCESS : captured.error,
+                worker_failed ? std::move(captured.abort_message)
+                    : captured.error == ERROR_ACCESS_DENIED
                     ? "new target process was detected after mapping access was filtered"
                     : captured.error == ERROR_TIMEOUT
                         ? "new target process did not become available before the timeout"
@@ -3579,11 +3946,15 @@ ManualMapLaunchResult LaunchAndManualMapRuntimeCore(
                     "target process loader did not initialize before the timeout; the target "
                     "was left running because mapping had not started");
             } else {
-                ManualMapOptions mapping_options = options.manual_map;
-                mapping_options.process_id = target.process_id;
-                mapping_started = true;
-                result.mapping = ManualMapRuntimeCoreWithHandle(
-                    mapping_options, target, target_process);
+                if (options.before_mapping) result.mapping = options.before_mapping(target.process_id, stop);
+                if (stop.stop_requested()) return cancelled();
+                if (result.mapping.Ok()) {
+                    ManualMapOptions mapping_options = options.manual_map;
+                    mapping_options.process_id = target.process_id;
+                    mapping_started = true;
+                    result.mapping = ManualMapRuntimeCoreWithHandle(
+                        mapping_options, target, target_process);
+                }
             }
         }
 

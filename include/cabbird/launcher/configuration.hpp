@@ -57,6 +57,7 @@ struct LauncherConfiguration final {
     bool skip_official_launcher{true};
     bool close_after_attach{true};
     bool compatibility_mode{false};
+    bool enable_mods{false};
     // Launcher appearance is independent of the in-game platform settings.
     std::string theme{"naiwa"};
     // Empty preserves the runtime ini language when upgrading an older launcher.

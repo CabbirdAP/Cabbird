@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <stop_token>
@@ -119,6 +120,13 @@ struct ManualMapLaunchOptions final {
     std::chrono::milliseconds target_timeout{std::chrono::minutes(2)};
     std::chrono::milliseconds loader_timeout{std::chrono::minutes(2)};
     ManualMapOptions manual_map;
+    // Internal launcher integration: retain the normal early target handle while
+    // an external MOD worker completes. The worker never owns Core attachment.
+    std::filesystem::path target_directory;
+    std::function<bool(PROCESS_INFORMATION&)> start_process;
+    // A nonempty message aborts target discovery and is surfaced to the caller.
+    std::function<std::string()> capture_abort;
+    std::function<ManualMapResult(DWORD, std::stop_token)> before_mapping;
 };
 
 struct ManualMapLaunchResult final {
@@ -134,6 +142,12 @@ struct ManualMapLaunchResult final {
 [[nodiscard]] std::vector<AttachableProcess> EnumerateAttachableProcesses(
     std::wstring_view executable_name = L"AzurPromilia.exe") noexcept;
 [[nodiscard]] ManualMapResult ManualMapRuntimeCore(const ManualMapOptions& options) noexcept;
+// Resolve the Core's direct and delay-import dependency files locally so a MOD
+// worker can load them before it resumes the game. Graphics proxies stay owned
+// by the selected engine; Core-adjacent files remain explicitly pinned.
+[[nodiscard]] ManualMapResult ResolveRuntimeCoreDependencies(
+    const std::filesystem::path& core_path,
+    std::vector<std::filesystem::path>& dependencies) noexcept;
 // Closing the caller cancels discovery and loader waits before mapping starts.
 // Once remote mapping begins, its result must finish before resources are freed.
 [[nodiscard]] ManualMapLaunchResult LaunchAndManualMapRuntimeCore(

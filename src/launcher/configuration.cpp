@@ -611,6 +611,7 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
         result.configuration.skip_official_launcher = document.value("skipOfficialLauncher", true);
         result.configuration.close_after_attach = document.value("closeAfterAttach", true);
         result.configuration.compatibility_mode = document.value("compatibilityMode", false);
+        result.configuration.enable_mods = document.value("enableMods", false);
         if (const auto language = document.find("language");
             language != document.end() && language->is_string()) {
             const auto& value = language->get_ref<const std::string&>();
@@ -696,6 +697,7 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
             {"skipOfficialLauncher", configuration.skip_official_launcher},
             {"closeAfterAttach", configuration.close_after_attach},
             {"compatibilityMode", configuration.compatibility_mode},
+            {"enableMods", configuration.enable_mods},
             {"theme", ValidLauncherTheme(configuration.theme)},
             {"language", configuration.language.empty() ? std::string{} : std::string(
                 LanguagePreferenceName(ParseLanguagePreference(configuration.language).preference))},

@@ -1,0 +1,2689 @@
+{
+  "schemaVersion": 1,
+  "gameId": 26516,
+  "mods": {
+    "746169": {
+      "name": "STARBORN",
+      "pageUrl": "https://gamebanana.com/mods/746169",
+      "dateModified": 1795797184,
+      "version": "",
+      "usage": {
+        "engines": [
+          "reshade-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies ReShade-Launcher built-in Azur Promilia loader",
+        "hotkeys": [
+          {
+            "key": "Right",
+            "description": "Cycle MOD appearance",
+            "source": "https://gamebanana.com/mods/746169"
+          }
+        ],
+        "hotkeyStatus": "author",
+        "filesInspected": false
+      },
+      "files": {
+        "1905979": {
+          "name": "starborn.7z",
+          "size": 12450261,
+          "usage": {
+            "engines": [
+              "reshade-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies ReShade-Launcher built-in Azur Promilia loader",
+            "hotkeys": [
+              {
+                "key": "space",
+                "description": "ToggleAutoPlay_skx_b9e267be | activate | if $help == 1 && $ui_active == 1",
+                "source": "STARBORN/STARBORN.ini:983"
+              },
+              {
+                "key": "right",
+                "description": "面板-panel | cycle | if $ui_active == 1 | $help=0,1",
+                "source": "STARBORN/STARBORN.ini:1017"
+              },
+              {
+                "key": "Ctrl + right",
+                "description": "重置位置-ResetPosition | cycle | if $help == 1 && $ui_active == 1 | $img0_x=0, $img0_y=0, $zoom0=1.00, $rel_x1=0, $rel_x2=0",
+                "source": "STARBORN/STARBORN.ini:1023"
+              },
+              {
+                "key": "up",
+                "description": "放大-ZoomIn | activate | if $help == 1 && $ui_active == 1",
+                "source": "STARBORN/STARBORN.ini:1033"
+              },
+              {
+                "key": "down",
+                "description": "缩小-ZoomOut | activate | if $help == 1 && $ui_active == 1",
+                "source": "STARBORN/STARBORN.ini:1039"
+              },
+              {
+                "key": "Mouse1",
+                "description": "鼠标拖动-MouseDrag | hold | if $help == 1 && $ui_active == 1 | $mouse_clicked=1",
+                "source": "STARBORN/STARBORN.ini:1045"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "746172": {
+      "name": "SYMPHORIA",
+      "pageUrl": "https://gamebanana.com/mods/746172",
+      "dateModified": 1795797306,
+      "version": "",
+      "usage": {
+        "engines": [
+          "reshade-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies ReShade-Launcher built-in Azur Promilia loader",
+        "hotkeys": [
+          {
+            "key": "Right",
+            "description": "Cycle MOD appearance",
+            "source": "https://gamebanana.com/mods/746172"
+          }
+        ],
+        "hotkeyStatus": "author",
+        "filesInspected": false
+      },
+      "files": {
+        "1905993": {
+          "name": "symphoria.7z",
+          "size": 21052281,
+          "usage": {
+            "engines": [
+              "reshade-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies ReShade-Launcher built-in Azur Promilia loader",
+            "hotkeys": [
+              {
+                "key": "space",
+                "description": "ToggleAutoPlay_skx_e9f8bbbd | activate | if $help == 1 && $ui_active == 1",
+                "source": "SYMPHORIA/SYMPHORIA.ini:792"
+              },
+              {
+                "key": "right",
+                "description": "面板-panel | cycle | if $ui_active == 1 | $help=0,1",
+                "source": "SYMPHORIA/SYMPHORIA.ini:819"
+              },
+              {
+                "key": "Ctrl + right",
+                "description": "重置位置-ResetPosition | cycle | if $help == 1 && $ui_active == 1 | $img0_x=0, $img0_y=0, $zoom0=1.00, $rel_x1=0",
+                "source": "SYMPHORIA/SYMPHORIA.ini:825"
+              },
+              {
+                "key": "up",
+                "description": "放大-ZoomIn | activate | if $help == 1 && $ui_active == 1",
+                "source": "SYMPHORIA/SYMPHORIA.ini:834"
+              },
+              {
+                "key": "down",
+                "description": "缩小-ZoomOut | activate | if $help == 1 && $ui_active == 1",
+                "source": "SYMPHORIA/SYMPHORIA.ini:840"
+              },
+              {
+                "key": "Mouse1",
+                "description": "鼠标拖动-MouseDrag | hold | if $help == 1 && $ui_active == 1 | $mouse_clicked=1",
+                "source": "SYMPHORIA/SYMPHORIA.ini:846"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "746179": {
+      "name": "AGNES",
+      "pageUrl": "https://gamebanana.com/mods/746179",
+      "dateModified": 1795797256,
+      "version": "",
+      "usage": {
+        "engines": [
+          "reshade-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies ReShade-Launcher built-in Azur Promilia loader",
+        "hotkeys": [
+          {
+            "key": "Right",
+            "description": "Cycle MOD appearance",
+            "source": "https://gamebanana.com/mods/746179"
+          }
+        ],
+        "hotkeyStatus": "author",
+        "filesInspected": false
+      },
+      "files": {
+        "1906010": {
+          "name": "agnes.7z",
+          "size": 12055612,
+          "usage": {
+            "engines": [
+              "reshade-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies ReShade-Launcher built-in Azur Promilia loader",
+            "hotkeys": [
+              {
+                "key": "space",
+                "description": "ToggleAutoPlay_skx_65d61256 | activate | if $help == 1 && $ui_active == 1",
+                "source": "AGNES/AGNES.ini:971"
+              },
+              {
+                "key": "right",
+                "description": "面板-panel | cycle | if $ui_active == 1 | $help=0,1",
+                "source": "AGNES/AGNES.ini:1005"
+              },
+              {
+                "key": "Ctrl + right",
+                "description": "重置位置-ResetPosition | cycle | if $help == 1 && $ui_active == 1 | $img0_x=0, $img0_y=0, $zoom0=1.00, $rel_x1=0, $rel_x2=0",
+                "source": "AGNES/AGNES.ini:1011"
+              },
+              {
+                "key": "up",
+                "description": "放大-ZoomIn | activate | if $help == 1 && $ui_active == 1",
+                "source": "AGNES/AGNES.ini:1021"
+              },
+              {
+                "key": "down",
+                "description": "缩小-ZoomOut | activate | if $help == 1 && $ui_active == 1",
+                "source": "AGNES/AGNES.ini:1027"
+              },
+              {
+                "key": "Mouse1",
+                "description": "鼠标拖动-MouseDrag | hold | if $help == 1 && $ui_active == 1 | $mouse_clicked=1",
+                "source": "AGNES/AGNES.ini:1033"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "746199": {
+      "name": "TERARA",
+      "pageUrl": "https://gamebanana.com/mods/746199",
+      "dateModified": 1795797228,
+      "version": "",
+      "usage": {
+        "engines": [
+          "reshade-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies ReShade-Launcher built-in Azur Promilia loader",
+        "hotkeys": [
+          {
+            "key": "Right",
+            "description": "Cycle MOD appearance",
+            "source": "https://gamebanana.com/mods/746199"
+          }
+        ],
+        "hotkeyStatus": "author",
+        "filesInspected": false
+      },
+      "files": {
+        "1906070": {
+          "name": "terara.7z",
+          "size": 16127560,
+          "usage": {
+            "engines": [
+              "reshade-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies ReShade-Launcher built-in Azur Promilia loader",
+            "hotkeys": [
+              {
+                "key": "space",
+                "description": "ToggleAutoPlay_skx_6fa6305c | activate | if $help == 1 && $ui_active == 1",
+                "source": "TERARA/TERARA.ini:1332"
+              },
+              {
+                "key": "right",
+                "description": "面板-panel | cycle | if $ui_active == 1 | $help=0,1",
+                "source": "TERARA/TERARA.ini:1376"
+              },
+              {
+                "key": "Ctrl + right",
+                "description": "重置位置-ResetPosition | cycle | if $help == 1 && $ui_active == 1 | $img0_x=0, $img0_y=0, $zoom0=1.00, $rel_x1=0, $rel_x2=0",
+                "source": "TERARA/TERARA.ini:1383"
+              },
+              {
+                "key": "up",
+                "description": "放大-ZoomIn | activate | if $help == 1 && $ui_active == 1",
+                "source": "TERARA/TERARA.ini:1394"
+              },
+              {
+                "key": "down",
+                "description": "缩小-ZoomOut | activate | if $help == 1 && $ui_active == 1",
+                "source": "TERARA/TERARA.ini:1401"
+              },
+              {
+                "key": "Mouse1",
+                "description": "鼠标拖动-MouseDrag | hold | if $help == 1 && $ui_active == 1 | $mouse_clicked=1",
+                "source": "TERARA/TERARA.ini:1408"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "746778": {
+      "name": "Tushan Xiaoyu - Bunny Festa",
+      "pageUrl": "https://gamebanana.com/mods/746778",
+      "dateModified": 1795975873,
+      "version": "0.8.3",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author requires AzurLua; each listed engine includes AzurLua",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1910415": {
+          "name": "azurlua-partshide-084-source.zip",
+          "size": 17313,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author requires AzurLua; each listed engine includes AzurLua",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "746915": {
+      "name": "Starborn",
+      "pageUrl": "https://gamebanana.com/mods/746915",
+      "dateModified": 1796231633,
+      "version": "1.1",
+      "usage": {
+        "engines": [],
+        "engineStatus": "unknown",
+        "engineEvidence": "starborn.rar: Engine requirement not confirmed from available package text; starborn_11.rar: Engine requirement not confirmed from available package text",
+        "hotkeys": [],
+        "hotkeyStatus": "unknown",
+        "filesInspected": false
+      },
+      "files": {
+        "1908241": {
+          "name": "starborn.rar",
+          "size": 44657414,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1915480": {
+          "name": "starborn_11.rar",
+          "size": 45135070,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "746962": {
+      "name": "Starborn--Gothic Lolita",
+      "pageUrl": "https://gamebanana.com/mods/746962",
+      "dateModified": 1795891349,
+      "version": "",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+        "hotkeys": [
+          {
+            "key": "F6 (no modifiers)",
+            "description": "apmi-standalone-loader-12226.zip: ToggleMods | cycle | $costume_mods=0, 1",
+            "source": "APMI-Standalone-Loader/Core/Core.ini:3"
+          }
+        ],
+        "hotkeyStatus": "partial",
+        "filesInspected": false
+      },
+      "files": {
+        "1908354": {
+          "name": "apmistabletextures.7z",
+          "size": 8435,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1908359": {
+          "name": "starborn__gothic_lolita.7z",
+          "size": 41329031,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1908364": {
+          "name": "apmi-standalone-loader-12226.zip",
+          "size": 3929016,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [
+              {
+                "key": "F6 (no modifiers)",
+                "description": "ToggleMods | cycle | $costume_mods=0, 1",
+                "source": "APMI-Standalone-Loader/Core/Core.ini:3"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "747529": {
+      "name": "Azur Promilia Transparent Fix",
+      "pageUrl": "https://gamebanana.com/mods/747529",
+      "dateModified": 1796129669,
+      "version": "",
+      "usage": {
+        "engines": [],
+        "engineStatus": "unknown",
+        "engineEvidence": "Standalone CameraFadeFix executable; no Cabbird loader-engine profile applies",
+        "hotkeys": [],
+        "hotkeyStatus": "unknown",
+        "filesInspected": true
+      },
+      "files": {
+        "1909770": {
+          "name": "azupro_camerafadefix.zip",
+          "size": 29249,
+          "usage": {
+            "engines": [],
+            "engineStatus": "unknown",
+            "engineEvidence": "Standalone CameraFadeFix executable; no Cabbird loader-engine profile applies",
+            "hotkeys": [],
+            "hotkeyStatus": "unknown",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "747868": {
+      "name": "Hide UI",
+      "pageUrl": "https://gamebanana.com/mods/747868",
+      "dateModified": 1795970786,
+      "version": "0.1.4",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author requires AzurLua; each listed engine includes AzurLua",
+        "hotkeys": [
+          {
+            "key": "]",
+            "description": "Toggle all UI; default configurable in MOD settings",
+            "source": "AzurLua-UIHide-0.1.4/config.ui.json:11; main.lua:116-140"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1910490": {
+          "name": "azurlua-uihide-014-source.zip",
+          "size": 4905,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author requires AzurLua; each listed engine includes AzurLua",
+            "hotkeys": [
+              {
+                "key": "]",
+                "description": "Toggle all UI; default configurable in MOD settings",
+                "source": "AzurLua-UIHide-0.1.4/config.ui.json:11; main.lua:116-140"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "749093": {
+      "name": "Tushan Xiaoyu – Pink Swimwear | 涂山小玉·粉色泳装",
+      "pageUrl": "https://gamebanana.com/mods/749093",
+      "dateModified": 1796315831,
+      "version": "v1.2",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+        "hotkeys": [
+          {
+            "key": "Ctrl + not Alt + not Shift + F7",
+            "description": "disabled-_-_.zip: XYSWToggle | cycle | $xysw_enabled=0, 1",
+            "source": "disabled-默认巫女服-粉色泳装/TushanXiaoyu_WitchPinkSwim.ini:8"
+          },
+          {
+            "key": "Ctrl + not Alt + not Shift + F7",
+            "description": "-____d10c3.zip: XYSWToggle | cycle | $xysw_enabled=0, 1",
+            "source": "默认服装-粉色泳装/TushanXiaoyu_DefaultPinkSwim.ini:12"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1913813": {
+          "name": "disabled-_-_.zip",
+          "size": 7452410,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [
+              {
+                "key": "Ctrl + not Alt + not Shift + F7",
+                "description": "XYSWToggle | cycle | $xysw_enabled=0, 1",
+                "source": "disabled-默认巫女服-粉色泳装/TushanXiaoyu_WitchPinkSwim.ini:8"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        },
+        "1915744": {
+          "name": "-____d10c3.zip",
+          "size": 7953357,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [
+              {
+                "key": "Ctrl + not Alt + not Shift + F7",
+                "description": "XYSWToggle | cycle | $xysw_enabled=0, 1",
+                "source": "默认服装-粉色泳装/TushanXiaoyu_DefaultPinkSwim.ini:12"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        },
+        "1917037": {
+          "name": "-____bbb1a.zip",
+          "size": 7953273,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [
+              {
+                "key": "Ctrl + not Alt + not Shift + F7",
+                "description": "XYSWToggle | cycle | $xysw_enabled=0, 1",
+                "source": "默认服装-粉色泳装/TushanXiaoyu_DefaultPinkSwim.ini:12"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "749204": {
+      "name": "桃兔绮乐 · 乳贴版",
+      "pageUrl": "https://gamebanana.com/mods/749204",
+      "dateModified": 1796315864,
+      "version": "v1.2",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1914088": {
+          "name": "___e4fda.zip",
+          "size": 11838706,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1915727": {
+          "name": "___e0d63.zip",
+          "size": 13104889,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1917047": {
+          "name": "___7767e.zip",
+          "size": 13104932,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "750098": {
+      "name": "Tushan Xiaoyu – Gold Chain Swimwear | 涂山小玉·金链泳装",
+      "pageUrl": "https://gamebanana.com/mods/750098",
+      "dateModified": 1796454583,
+      "version": "1.4",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+        "hotkeys": [
+          {
+            "key": "Ctrl + not Alt + not Shift + F10",
+            "description": "-__v4.zip: XYB3UIOpen | cycle | $xyb3_ui_open=0, 1",
+            "source": "涂山小玉原皮-白纱金链/Outfit.ini:32"
+          },
+          {
+            "key": "Mouse1",
+            "description": "-__v4.zip: XYB3UIClick | hold | $xyb3_lmb=1",
+            "source": "涂山小玉原皮-白纱金链/Outfit.ini:37"
+          },
+          {
+            "key": "Ctrl + not Alt + not Shift + F10",
+            "description": "-__v5.zip: XYB3UIOpen | cycle | $xyb3_ui_open=0, 1, $xyb3_click=0",
+            "source": "涂山小玉原皮-白纱金链/Outfit.ini:32"
+          },
+          {
+            "key": "Mouse1",
+            "description": "-__v5.zip: XYB3UIClick | activate | $xyb3_click=1",
+            "source": "涂山小玉原皮-白纱金链/Outfit.ini:38"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1917991": {
+          "name": "-__v4.zip",
+          "size": 12779986,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [
+              {
+                "key": "Ctrl + not Alt + not Shift + F10",
+                "description": "XYB3UIOpen | cycle | $xyb3_ui_open=0, 1",
+                "source": "涂山小玉原皮-白纱金链/Outfit.ini:32"
+              },
+              {
+                "key": "Mouse1",
+                "description": "XYB3UIClick | hold | $xyb3_lmb=1",
+                "source": "涂山小玉原皮-白纱金链/Outfit.ini:37"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        },
+        "1919851": {
+          "name": "-__v5.zip",
+          "size": 12780354,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [
+              {
+                "key": "Ctrl + not Alt + not Shift + F10",
+                "description": "XYB3UIOpen | cycle | $xyb3_ui_open=0, 1, $xyb3_click=0",
+                "source": "涂山小玉原皮-白纱金链/Outfit.ini:32"
+              },
+              {
+                "key": "Mouse1",
+                "description": "XYB3UIClick | activate | $xyb3_click=1",
+                "source": "涂山小玉原皮-白纱金链/Outfit.ini:38"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "750146": {
+      "name": "Symphoria-nfsw",
+      "pageUrl": "https://gamebanana.com/mods/750146",
+      "dateModified": 1796396960,
+      "version": "1",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [
+          {
+            "key": "Down (no modifiers)",
+            "description": "symphoria-nfsw-v37.zip: Stockings | cycle | if $shown || $prevshown | $showstockings=0,1",
+            "source": "mod.ini:4598"
+          },
+          {
+            "key": "Up (no modifiers)",
+            "description": "symphoria-nfsw-v37.zip: Gem | cycle | if $shown || $prevshown | $showgem=0,1",
+            "source": "mod.ini:4605"
+          },
+          {
+            "key": "Left (no modifiers)",
+            "description": "symphoria-nfsw-v37.zip: LeftGlove | cycle | if $shown || $prevshown | $showleftglove=0,1",
+            "source": "mod.ini:6201"
+          },
+          {
+            "key": "Right (no modifiers)",
+            "description": "symphoria-nfsw-v37.zip: RightGlove | cycle | if $shown || $prevshown | $showrightglove=0,1",
+            "source": "mod.ini:6208"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1916808": {
+          "name": "symphoria-nfsw.zip",
+          "size": 11893544,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1918548": {
+          "name": "symphoria-nfsw-v37.zip",
+          "size": 19857117,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [
+              {
+                "key": "Down (no modifiers)",
+                "description": "Stockings | cycle | if $shown || $prevshown | $showstockings=0,1",
+                "source": "mod.ini:4598"
+              },
+              {
+                "key": "Up (no modifiers)",
+                "description": "Gem | cycle | if $shown || $prevshown | $showgem=0,1",
+                "source": "mod.ini:4605"
+              },
+              {
+                "key": "Left (no modifiers)",
+                "description": "LeftGlove | cycle | if $shown || $prevshown | $showleftglove=0,1",
+                "source": "mod.ini:6201"
+              },
+              {
+                "key": "Right (no modifiers)",
+                "description": "RightGlove | cycle | if $shown || $prevshown | $showrightglove=0,1",
+                "source": "mod.ini:6208"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "750217": {
+      "name": "HideUID(CN)",
+      "pageUrl": "https://gamebanana.com/mods/750217",
+      "dateModified": 1796311839,
+      "version": "1.0",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1916979": {
+          "name": "azurpromilia_hideuid_cn.zip",
+          "size": 883,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "750249": {
+      "name": "Tushan Xiaoyu",
+      "pageUrl": "https://gamebanana.com/mods/750249",
+      "dateModified": 1796326109,
+      "version": "",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+        "hotkeys": [
+          {
+            "key": "F6 (no modifiers)",
+            "description": "apmi.rar: ToggleMods | cycle | $costume_mods=0, 1",
+            "source": "Core/Core.ini:3"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1917072": {
+          "name": "fbffefd9849648438c1c19dadfa745a6.rar",
+          "size": 28077297,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1917078": {
+          "name": "apmi.rar",
+          "size": 6181626,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [
+              {
+                "key": "F6 (no modifiers)",
+                "description": "ToggleMods | cycle | $costume_mods=0, 1",
+                "source": "Core/Core.ini:3"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "750635": {
+      "name": "Heibai Wu'an→Wujiu & Bi'an (Aether Gazer)",
+      "pageUrl": "https://gamebanana.com/mods/750635",
+      "dateModified": 1796372198,
+      "version": "",
+      "usage": {
+        "engines": [
+          "apmiv1"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "APMIv1 namespace referenced by MOD configuration",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1918210": {
+          "name": "apmi_qibochibimod_v10.zip",
+          "size": 4138115,
+          "usage": {
+            "engines": [
+              "apmiv1"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "APMIv1 namespace referenced by MOD configuration",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "751485": {
+      "name": "TushanXiaoyu-nfsw",
+      "pageUrl": "https://gamebanana.com/mods/751485",
+      "dateModified": 1797254725,
+      "version": "1",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1920569": {
+          "name": "tushanxiaoyu-nfsw-v10.zip",
+          "size": 5145192,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "751545": {
+      "name": "Abby – CG-Accurate Leotard",
+      "pageUrl": "https://gamebanana.com/mods/751545",
+      "dateModified": 1796532922,
+      "version": "",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1921263": {
+          "name": "abby_story_cgtype_right_coverage.zip",
+          "size": 16621851,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "751766": {
+      "name": "freecamera",
+      "pageUrl": "https://gamebanana.com/mods/751766",
+      "dateModified": 1796535109,
+      "version": "1.0.0",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author requires AzurLua; each listed engine includes AzurLua",
+        "hotkeys": [
+          {
+            "key": "F8",
+            "description": "Toggle free camera",
+            "source": "freecamera-100/main.lua:160"
+          },
+          {
+            "key": "W / S / A / D",
+            "description": "Move forward / back / left / right",
+            "source": "freecamera-100/main.lua:83-86"
+          },
+          {
+            "key": "Space",
+            "description": "Move up",
+            "source": "freecamera-100/main.lua:87"
+          },
+          {
+            "key": "LeftShift",
+            "description": "Move down",
+            "source": "freecamera-100/main.lua:88"
+          },
+          {
+            "key": "Mouse",
+            "description": "Look around",
+            "source": "freecamera-100/main.lua:64-65"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1921292": {
+          "name": "freecamera-100.zip",
+          "size": 3503,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author requires AzurLua; each listed engine includes AzurLua",
+            "hotkeys": [
+              {
+                "key": "F8",
+                "description": "Toggle free camera",
+                "source": "freecamera-100/main.lua:160"
+              },
+              {
+                "key": "W / S / A / D",
+                "description": "Move forward / back / left / right",
+                "source": "freecamera-100/main.lua:83-86"
+              },
+              {
+                "key": "Space",
+                "description": "Move up",
+                "source": "freecamera-100/main.lua:87"
+              },
+              {
+                "key": "LeftShift",
+                "description": "Move down",
+                "source": "freecamera-100/main.lua:88"
+              },
+              {
+                "key": "Mouse",
+                "description": "Look around",
+                "source": "freecamera-100/main.lua:64-65"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "752292": {
+      "name": "Maple",
+      "pageUrl": "https://gamebanana.com/mods/752292",
+      "dateModified": 1796735442,
+      "version": "1.2",
+      "usage": {
+        "engines": [],
+        "engineStatus": "unknown",
+        "engineEvidence": "15f98446c51d437d1ab05cc8cfacacf2.7z: Engine requirement not confirmed from available package text",
+        "hotkeys": [],
+        "hotkeyStatus": "unknown",
+        "filesInspected": false
+      },
+      "files": {
+        "1923146": {
+          "name": "apmittl_11.zip",
+          "size": 11290,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1925035": {
+          "name": "15f98446c51d437d1ab05cc8cfacacf2.7z",
+          "size": 33621680,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "752597": {
+      "name": "Luruka-nsfw",
+      "pageUrl": "https://gamebanana.com/mods/752597",
+      "dateModified": 1797943140,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [
+          {
+            "key": "Up (no modifiers)",
+            "description": "Tail | cycle | if $costume_mods && ($shown || $previous) | $showtail=0,1",
+            "source": "Luruka-BaseBody-Free-V1.0/mod.ini:1215"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1948101": {
+          "name": "luruka-basebody-free-v10.zip",
+          "size": 5636601,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [
+              {
+                "key": "Up (no modifiers)",
+                "description": "Tail | cycle | if $costume_mods && ($shown || $previous) | $showtail=0,1",
+                "source": "Luruka-BaseBody-Free-V1.0/mod.ini:1215"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "752904": {
+      "name": "JPswimsuit_Luruka-V2.0面板修复更新",
+      "pageUrl": "https://gamebanana.com/mods/752904",
+      "dateModified": 1797206797,
+      "version": "V2.0",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "APMI framework namespace referenced by MOD configuration",
+        "hotkeys": [
+          {
+            "key": "/",
+            "description": "lurukajpswimsuit-sfw.zip: SSMTUIToggle | cycle | if $\\APMIStableTexturesV1\\active == 1 | $ssmtui_menu=0,1",
+            "source": "LurukaJPswimsuit-sfw/LurukaUI/Luruka_UI.ini:64"
+          },
+          {
+            "key": "Mouse1",
+            "description": "lurukajpswimsuit-sfw.zip: SSMTUIMouse | hold | if $ssmtui_menu == 1 | $ssmtui_mouse_clicked=1, $ssmtui_mouse_hold=1",
+            "source": "LurukaJPswimsuit-sfw/LurukaUI/Luruka_UI.ini:70"
+          },
+          {
+            "key": "/",
+            "description": "lurukajpswimsuit-sfw_ff648.zip: LurukaJPswimsuitSSMTUIToggle | cycle | if time - $\\APMIStableTexturesV1\\Sagoma_mod_a10f5c_last_seen < 0.2 | $ssmtui_menu=0,1",
+            "source": "LurukaJPswimsuit-sfw/LurukaUI/Luruka_UI.ini:65"
+          },
+          {
+            "key": "Mouse1",
+            "description": "lurukajpswimsuit-sfw_ff648.zip: LurukaJPswimsuitSSMTUIMouse | hold | if $ssmtui_menu == 1 && time - $\\APMIStableTexturesV1\\Sagoma_mod_a10f5c_last_seen < 0.2 | $ssmtui_mouse_clicked=1, $ssmtui_mouse_hold=1",
+            "source": "LurukaJPswimsuit-sfw/LurukaUI/Luruka_UI.ini:71"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1924643": {
+          "name": "lurukajpswimsuit-sfw.zip",
+          "size": 62222480,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "APMI framework namespace referenced by MOD configuration",
+            "hotkeys": [
+              {
+                "key": "/",
+                "description": "SSMTUIToggle | cycle | if $\\APMIStableTexturesV1\\active == 1 | $ssmtui_menu=0,1",
+                "source": "LurukaJPswimsuit-sfw/LurukaUI/Luruka_UI.ini:64"
+              },
+              {
+                "key": "Mouse1",
+                "description": "SSMTUIMouse | hold | if $ssmtui_menu == 1 | $ssmtui_mouse_clicked=1, $ssmtui_mouse_hold=1",
+                "source": "LurukaJPswimsuit-sfw/LurukaUI/Luruka_UI.ini:70"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        },
+        "1927966": {
+          "name": "lurukajpswimsuit-sfw_ff648.zip",
+          "size": 62222404,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "APMI framework namespace referenced by MOD configuration",
+            "hotkeys": [
+              {
+                "key": "/",
+                "description": "LurukaJPswimsuitSSMTUIToggle | cycle | if time - $\\APMIStableTexturesV1\\Sagoma_mod_a10f5c_last_seen < 0.2 | $ssmtui_menu=0,1",
+                "source": "LurukaJPswimsuit-sfw/LurukaUI/Luruka_UI.ini:65"
+              },
+              {
+                "key": "Mouse1",
+                "description": "LurukaJPswimsuitSSMTUIMouse | hold | if $ssmtui_menu == 1 && time - $\\APMIStableTexturesV1\\Sagoma_mod_a10f5c_last_seen < 0.2 | $ssmtui_mouse_clicked=1, $ssmtui_mouse_hold=1",
+                "source": "LurukaJPswimsuit-sfw/LurukaUI/Luruka_UI.ini:71"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "753615": {
+      "name": "米砂",
+      "pageUrl": "https://gamebanana.com/mods/753615",
+      "dateModified": 1796864052,
+      "version": "",
+      "usage": {
+        "engines": [
+          "apmiv1"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "APMIv1 namespace referenced by MOD configuration",
+        "hotkeys": [
+          {
+            "key": "F10 (no modifiers)",
+            "description": "HideMajorNotification",
+            "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:7"
+          },
+          {
+            "key": "F11 (no modifiers)",
+            "description": "ToggleMods",
+            "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:12"
+          },
+          {
+            "key": "F12 (no modifiers)",
+            "description": "ToggleUserGuide",
+            "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:17"
+          },
+          {
+            "key": "Ctrl + not Shift + not Alt + F12",
+            "description": "ToggleHuntingModeGuide",
+            "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:22"
+          },
+          {
+            "key": "X",
+            "description": "HideNotification",
+            "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:27"
+          },
+          {
+            "key": "XB_X",
+            "description": "HideNotification",
+            "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:28"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1926739": {
+          "name": "misha_longskirt.zip",
+          "size": 141676,
+          "usage": {
+            "engines": [
+              "apmiv1"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "APMIv1 namespace referenced by MOD configuration",
+            "hotkeys": [
+              {
+                "key": "F10 (no modifiers)",
+                "description": "HideMajorNotification",
+                "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:7"
+              },
+              {
+                "key": "F11 (no modifiers)",
+                "description": "ToggleMods",
+                "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:12"
+              },
+              {
+                "key": "F12 (no modifiers)",
+                "description": "ToggleUserGuide",
+                "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:17"
+              },
+              {
+                "key": "Ctrl + not Shift + not Alt + F12",
+                "description": "ToggleHuntingModeGuide",
+                "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:22"
+              },
+              {
+                "key": "X",
+                "description": "HideNotification",
+                "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:27"
+              },
+              {
+                "key": "XB_X",
+                "description": "HideNotification",
+                "source": "Misha_LongSkirt_AllInOne/Misha_LongSkirt/APMI_Core031/KeyBindings.ini:28"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "754059": {
+      "name": "LurukaBunny璐璐卡兔女郎面板切换",
+      "pageUrl": "https://gamebanana.com/mods/754059",
+      "dateModified": 1797206315,
+      "version": "",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "APMI framework namespace referenced by MOD configuration",
+        "hotkeys": [
+          {
+            "key": "/",
+            "description": "LurukaBunnySSMTUIToggle | cycle | if $\\APMIStableTexturesV1\\bunnyvisible == 1 | $ssmtui_menu=0,1",
+            "source": "SFW_LurukaBunny/Luruka_UI/Luruka_UI.ini:77"
+          },
+          {
+            "key": "Mouse1",
+            "description": "LurukaBunnySSMTUIMouse | hold | if $ssmtui_menu == 1 | $ssmtui_mouse_clicked=1, $ssmtui_mouse_hold=1",
+            "source": "SFW_LurukaBunny/Luruka_UI/Luruka_UI.ini:83"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1927988": {
+          "name": "sfw_lurukabunny.zip",
+          "size": 129811784,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "APMI framework namespace referenced by MOD configuration",
+            "hotkeys": [
+              {
+                "key": "/",
+                "description": "LurukaBunnySSMTUIToggle | cycle | if $\\APMIStableTexturesV1\\bunnyvisible == 1 | $ssmtui_menu=0,1",
+                "source": "SFW_LurukaBunny/Luruka_UI/Luruka_UI.ini:77"
+              },
+              {
+                "key": "Mouse1",
+                "description": "LurukaBunnySSMTUIMouse | hold | if $ssmtui_menu == 1 | $ssmtui_mouse_clicked=1, $ssmtui_mouse_hold=1",
+                "source": "SFW_LurukaBunny/Luruka_UI/Luruka_UI.ini:83"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "754110": {
+      "name": "蓝色原神国服反虚化",
+      "pageUrl": "https://gamebanana.com/mods/754110",
+      "dateModified": 1796913787,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "AzurLua package; AzurLua bootstrap is included in each listed engine",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1928114": {
+          "name": "cameranofade-013-cn.zip",
+          "size": 4812,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "AzurLua package; AzurLua bootstrap is included in each listed engine",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "754473": {
+      "name": "枫糖(Maple)-nfsw",
+      "pageUrl": "https://gamebanana.com/mods/754473",
+      "dateModified": 1797009643,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [
+          {
+            "key": "8",
+            "description": "tail | cycle | if $shown || $previous | $tail=1, 0",
+            "source": "Maple-BaseBody-Tail-V1.1/mod.ini:948"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1929778": {
+          "name": "maple-basebody-tail-v11.zip",
+          "size": 11169260,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [
+              {
+                "key": "8",
+                "description": "tail | cycle | if $shown || $previous | $tail=1, 0",
+                "source": "Maple-BaseBody-Tail-V1.1/mod.ini:948"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "756371": {
+      "name": "夏儿(Shalle)-nfsw",
+      "pageUrl": "https://gamebanana.com/mods/756371",
+      "dateModified": 1797254775,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1933849": {
+          "name": "shalle-basebody-free-v13.zip",
+          "size": 9661683,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "757445": {
+      "name": "（整活）Terara x Nanally忒娜联动（SFW旧版保留帖子）",
+      "pageUrl": "https://gamebanana.com/mods/757445",
+      "dateModified": 1797676898,
+      "version": "1.0",
+      "usage": {
+        "engines": [
+          "ssmt-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+        "hotkeys": [
+          {
+            "key": "/",
+            "description": "Open toggle panel",
+            "source": "https://gamebanana.com/mods/757445"
+          }
+        ],
+        "hotkeyStatus": "author",
+        "filesInspected": false
+      },
+      "files": {
+        "1936769": {
+          "name": "sfw_terara_nanali.7z",
+          "size": 39903549,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author specifies SSMT / APMI standalone framework; see original page",
+            "hotkeys": [
+              {
+                "key": "0 (no modifiers)",
+                "description": "TN_outfit | cycle | if $TN_visible == 1 && $costume_mods == 1 | $tn_outfit=0, 1",
+                "source": "Terara_Nighty_Nanali.ini:29"
+              },
+              {
+                "key": "/",
+                "description": "TeraraPanelOpen | cycle | if $\\APMIStableTexturesV1\\TN_visible == 1 && $costume_mods == 1 | $menu=0, 1",
+                "source": "Wardrobe/Terara_UI.ini:29"
+              },
+              {
+                "key": "Mouse1",
+                "description": "TeraraPanelMouse | hold | if $menu == 1 && $\\APMIStableTexturesV1\\TN_visible == 1 && $costume_mods == 1 | $click=1, $hold=1",
+                "source": "Wardrobe/Terara_UI.ini:36"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "757930": {
+      "name": "国际服反虚化文件（台服）",
+      "pageUrl": "https://gamebanana.com/mods/757930",
+      "dateModified": 1797403718,
+      "version": "",
+      "usage": {
+        "engines": [],
+        "engineStatus": "unknown",
+        "engineEvidence": "Client resource replacement package; not a loader-engine MOD (see original page)",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1938161": {
+          "name": "-3421778-v2.zip",
+          "size": 24174878,
+          "usage": {
+            "engines": [],
+            "engineStatus": "unknown",
+            "engineEvidence": "Client resource replacement package; not a loader-engine MOD (see original page)",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "758648": {
+      "name": "RacingSoul_Chiyo源千代-赛车之魂（旧版轻量版）",
+      "pageUrl": "https://gamebanana.com/mods/758648",
+      "dateModified": 1797777912,
+      "version": "1.0",
+      "usage": {
+        "engines": [],
+        "engineStatus": "unknown",
+        "engineEvidence": "",
+        "hotkeys": [],
+        "hotkeyStatus": "unknown",
+        "filesInspected": false
+      },
+      "files": {
+        "1940352": {
+          "name": "minamotochiyo_racing719.7z",
+          "size": 39124206,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "759058": {
+      "name": "Cathbelle",
+      "pageUrl": "https://gamebanana.com/mods/759058",
+      "dateModified": 1797604824,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1941625": {
+          "name": "apmittl_11_47164.zip",
+          "size": 11290,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        },
+        "1941631": {
+          "name": "52e27a0d2f18c5c519836999be13fba4.rar",
+          "size": 75924573,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "759106": {
+      "name": "源千代(Chiyo)-nfsw",
+      "pageUrl": "https://gamebanana.com/mods/759106",
+      "dateModified": 1798045266,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1950372": {
+          "name": "chiyo-basebody-free-v111.zip",
+          "size": 7440609,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "759426": {
+      "name": "米砂NSFW",
+      "pageUrl": "https://gamebanana.com/mods/759426",
+      "dateModified": 1797658295,
+      "version": "",
+      "usage": {
+        "engines": [
+          "apmiv1"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "APMIv1 namespace referenced by MOD configuration",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1942595": {
+          "name": "v11__.zip",
+          "size": 8283515,
+          "usage": {
+            "engines": [
+              "apmiv1"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "APMIv1 namespace referenced by MOD configuration",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "759437": {
+      "name": "（NSFW）Terara X Nanally忒娜联动完整版发布",
+      "pageUrl": "https://gamebanana.com/mods/759437",
+      "dateModified": 1797661316,
+      "version": "1.0",
+      "usage": {
+        "engines": [],
+        "engineStatus": "unknown",
+        "engineEvidence": "",
+        "hotkeys": [
+          {
+            "key": "/",
+            "description": "Open toggle panel",
+            "source": "https://gamebanana.com/mods/759437"
+          }
+        ],
+        "hotkeyStatus": "author",
+        "filesInspected": false
+      },
+      "files": {
+        "1942633": {
+          "name": "nsfw_terara_nanali.7z",
+          "size": 42130722,
+          "usage": {
+            "engines": [
+              "ssmt-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "APMI framework namespace referenced by MOD configuration",
+            "hotkeys": [
+              {
+                "key": "0 (no modifiers)",
+                "description": "TWOutfit | cycle | if $TW_visible == 1 && $costume_mods == 1 | $tw_outfit=0,1",
+                "source": "Terara_Wardrobe.ini:35"
+              },
+              {
+                "key": "/",
+                "description": "TeraraPanelOpen | cycle | if $\\APMIStableTexturesV1\\TW_visible == 1 && $costume_mods == 1 | $menu=0, 1",
+                "source": "Wardrobe/Terara_UI.ini:29"
+              },
+              {
+                "key": "Mouse1",
+                "description": "TeraraPanelMouse | hold | if $menu == 1 && $\\APMIStableTexturesV1\\TW_visible == 1 && $costume_mods == 1 | $click=1, $hold=1",
+                "source": "Wardrobe/Terara_UI.ini:36"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "759481": {
+      "name": "Minamoto Chiyo - Midriff Outfit Modification",
+      "pageUrl": "https://gamebanana.com/mods/759481",
+      "dateModified": 1797746225,
+      "version": "6.0",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1944195": {
+          "name": "chiyo_marine_v60_lod0.zip",
+          "size": 34405359,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "760004": {
+      "name": "星临者（Starborn）-nsfw",
+      "pageUrl": "https://gamebanana.com/mods/760004",
+      "dateModified": 1797742239,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [
+          {
+            "key": "Down",
+            "description": "Boots | cycle | if $costume_mods && ($shown || $previous) | $wearboots=0,1",
+            "source": "Starborn-Wardrobe-V1.1/mod.ini:1706"
+          },
+          {
+            "key": "Right",
+            "description": "Liner | cycle | if $costume_mods && ($shown || $previous) | $wearliner=0,1",
+            "source": "Starborn-Wardrobe-V1.1/mod.ini:1712"
+          },
+          {
+            "key": "Left",
+            "description": "Gloves | cycle | if $costume_mods && ($shown || $previous) | $weargloves=0,1",
+            "source": "Starborn-Wardrobe-V1.1/mod.ini:1718"
+          },
+          {
+            "key": "Up",
+            "description": "Top | cycle | if $costume_mods && ($shown || $previous) | $weartop=0,1",
+            "source": "Starborn-Wardrobe-V1.1/mod.ini:1740"
+          },
+          {
+            "key": "8 (no modifiers)",
+            "description": "Neck | cycle | if $costume_mods && ($shown || $previous) | $wearneck=0,1",
+            "source": "Starborn-Wardrobe-V1.1/mod.ini:1746"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1944143": {
+          "name": "starborn-wardrobe-v11.zip",
+          "size": 6685603,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [
+              {
+                "key": "Down",
+                "description": "Boots | cycle | if $costume_mods && ($shown || $previous) | $wearboots=0,1",
+                "source": "Starborn-Wardrobe-V1.1/mod.ini:1706"
+              },
+              {
+                "key": "Right",
+                "description": "Liner | cycle | if $costume_mods && ($shown || $previous) | $wearliner=0,1",
+                "source": "Starborn-Wardrobe-V1.1/mod.ini:1712"
+              },
+              {
+                "key": "Left",
+                "description": "Gloves | cycle | if $costume_mods && ($shown || $previous) | $weargloves=0,1",
+                "source": "Starborn-Wardrobe-V1.1/mod.ini:1718"
+              },
+              {
+                "key": "Up",
+                "description": "Top | cycle | if $costume_mods && ($shown || $previous) | $weartop=0,1",
+                "source": "Starborn-Wardrobe-V1.1/mod.ini:1740"
+              },
+              {
+                "key": "8 (no modifiers)",
+                "description": "Neck | cycle | if $costume_mods && ($shown || $previous) | $wearneck=0,1",
+                "source": "Starborn-Wardrobe-V1.1/mod.ini:1746"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "760083": {
+      "name": "Minamoto Chiyo – Moonlit Kitty | 源千代·月夜猫",
+      "pageUrl": "https://gamebanana.com/mods/760083",
+      "dateModified": 1797756154,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1944372": {
+          "name": "minamoto_chiyo_cat_sweet.zip",
+          "size": 25256290,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "760160": {
+      "name": "Minamoto Chiyo cos1 customization",
+      "pageUrl": "https://gamebanana.com/mods/760160",
+      "dateModified": 1797810613,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [
+          {
+            "key": "not Numpad. + Numpad0 (no modifiers)",
+            "description": "MapleMaster | cycle | $maple_enabled=0, 1",
+            "source": "MapleCoat/mod.ini:20"
+          },
+          {
+            "key": "Numpad3 (no modifiers)",
+            "description": "MapleCoat | cycle | if $maple_enabled == 1 | $maple_outfit=0, 1, 2",
+            "source": "MapleCoat/mod.ini:25"
+          },
+          {
+            "key": "Numpad1 (no modifiers)",
+            "description": "MaplePumps | cycle | if $maple_enabled == 1 | $maple_pumps=0, 1",
+            "source": "MapleCoat/mod.ini:139"
+          },
+          {
+            "key": "Numpad2 (no modifiers)",
+            "description": "MapleFit | cycle | if $maple_enabled == 1 | $maple_fit=0, 1, 2",
+            "source": "MapleCoat/mod.ini:145"
+          },
+          {
+            "key": "Numpad5 (no modifiers)",
+            "description": "MaplePonytail | cycle | if $maple_enabled == 1 | $maple_short=0, 1",
+            "source": "MapleCoat/mod.ini:691"
+          },
+          {
+            "key": "Numpad6 (no modifiers)",
+            "description": "MapleSilk | cycle | if $maple_enabled == 1 | $maple_gloss=0, 1",
+            "source": "MapleCoat/mod.ini:752"
+          },
+          {
+            "key": "Numpad4 (no modifiers)",
+            "description": "MapleHips | cycle | if $maple_enabled == 1 | $maple_hips=0, 1, 2",
+            "source": "MapleCoat/mod.ini:838"
+          },
+          {
+            "key": "Numpad8 (no modifiers)",
+            "description": "MapleRuns | cycle | $maple_runs=1, 0",
+            "source": "MapleCoat/mod.ini:980"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1944602": {
+          "name": "chiyo-cos1.zip",
+          "size": 9238479,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [
+              {
+                "key": "not Numpad. + Numpad0 (no modifiers)",
+                "description": "MapleMaster | cycle | $maple_enabled=0, 1",
+                "source": "MapleCoat/mod.ini:20"
+              },
+              {
+                "key": "Numpad3 (no modifiers)",
+                "description": "MapleCoat | cycle | if $maple_enabled == 1 | $maple_outfit=0, 1, 2",
+                "source": "MapleCoat/mod.ini:25"
+              },
+              {
+                "key": "Numpad1 (no modifiers)",
+                "description": "MaplePumps | cycle | if $maple_enabled == 1 | $maple_pumps=0, 1",
+                "source": "MapleCoat/mod.ini:139"
+              },
+              {
+                "key": "Numpad2 (no modifiers)",
+                "description": "MapleFit | cycle | if $maple_enabled == 1 | $maple_fit=0, 1, 2",
+                "source": "MapleCoat/mod.ini:145"
+              },
+              {
+                "key": "Numpad5 (no modifiers)",
+                "description": "MaplePonytail | cycle | if $maple_enabled == 1 | $maple_short=0, 1",
+                "source": "MapleCoat/mod.ini:691"
+              },
+              {
+                "key": "Numpad6 (no modifiers)",
+                "description": "MapleSilk | cycle | if $maple_enabled == 1 | $maple_gloss=0, 1",
+                "source": "MapleCoat/mod.ini:752"
+              },
+              {
+                "key": "Numpad4 (no modifiers)",
+                "description": "MapleHips | cycle | if $maple_enabled == 1 | $maple_hips=0, 1, 2",
+                "source": "MapleCoat/mod.ini:838"
+              },
+              {
+                "key": "Numpad8 (no modifiers)",
+                "description": "MapleRuns | cycle | $maple_runs=1, 0",
+                "source": "MapleCoat/mod.ini:980"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "760177": {
+      "name": "（Full Verson）Chiyo-RedBlue Racing 源千代-红蓝竞速",
+      "pageUrl": "https://gamebanana.com/mods/760177",
+      "dateModified": 1797777972,
+      "version": "1.0",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [
+          {
+            "key": "4 (no modifiers)",
+            "description": "CPL719_mode | cycle | if $CPL719_visible == 1 && $costume_mods == 1 | $cpl719_mode=0,1",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:129"
+          },
+          {
+            "key": "1 (no modifiers)",
+            "description": "CPL719_top | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 0 | $cpl719_top=0,1,2",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:136"
+          },
+          {
+            "key": "2 (no modifiers)",
+            "description": "CPL719_pants | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 0 | $cpl719_pants=0,1,2",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:143"
+          },
+          {
+            "key": "3 (no modifiers)",
+            "description": "CPL719_gloves | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 0 | $cpl719_gloves=0,1,2,3",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:150"
+          },
+          {
+            "key": "0 (no modifiers)",
+            "description": "CPL719_boots | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 0 | $cpl719_boots=0,1,2,3",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:157"
+          },
+          {
+            "key": "1 (no modifiers)",
+            "description": "CPL719_jacket | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_jacket=0,1",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:164"
+          },
+          {
+            "key": "2 (no modifiers)",
+            "description": "CPL719_skirt | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_skirt=0,1,3",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:171"
+          },
+          {
+            "key": "3 (no modifiers)",
+            "description": "CPL719_arms | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_arms=0,1,3",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:178"
+          },
+          {
+            "key": "0 (no modifiers)",
+            "description": "CPL719_heels | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_heels=0,1,2,3",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:185"
+          },
+          {
+            "key": "5 (no modifiers)",
+            "description": "CPL719_liner | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_liner=0,1",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:192"
+          },
+          {
+            "key": "6 (no modifiers)",
+            "description": "CPL719_left | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_left=0,1,3",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:199"
+          },
+          {
+            "key": "7 (no modifiers)",
+            "description": "CPL719_right | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_right=0,1,3",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:206"
+          },
+          {
+            "key": "8 (no modifiers)",
+            "description": "CPL719_sync | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_sync=1",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:213"
+          },
+          {
+            "key": "9 (no modifiers)",
+            "description": "CPL719_palette | if $CPL719_visible == 1 && $costume_mods == 1 | $cpl719_palette=1",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:218"
+          },
+          {
+            "key": "/",
+            "description": "CPL719_Menu | cycle | if $CPL719_visible == 1 && $costume_mods == 1 | $cpl719_menu=0,1",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:905"
+          },
+          {
+            "key": "Mouse1",
+            "description": "CPL719_Mouse | hold | if $CPL719_menu == 1 && $CPL719_visible == 1 && $costume_mods == 1 | $cpl719_click=1, $cpl719_hold=1",
+            "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:912"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1944638": {
+          "name": "minamotochiyo_racing719_portable.zip",
+          "size": 26962320,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [
+              {
+                "key": "4 (no modifiers)",
+                "description": "CPL719_mode | cycle | if $CPL719_visible == 1 && $costume_mods == 1 | $cpl719_mode=0,1",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:129"
+              },
+              {
+                "key": "1 (no modifiers)",
+                "description": "CPL719_top | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 0 | $cpl719_top=0,1,2",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:136"
+              },
+              {
+                "key": "2 (no modifiers)",
+                "description": "CPL719_pants | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 0 | $cpl719_pants=0,1,2",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:143"
+              },
+              {
+                "key": "3 (no modifiers)",
+                "description": "CPL719_gloves | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 0 | $cpl719_gloves=0,1,2,3",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:150"
+              },
+              {
+                "key": "0 (no modifiers)",
+                "description": "CPL719_boots | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 0 | $cpl719_boots=0,1,2,3",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:157"
+              },
+              {
+                "key": "1 (no modifiers)",
+                "description": "CPL719_jacket | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_jacket=0,1",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:164"
+              },
+              {
+                "key": "2 (no modifiers)",
+                "description": "CPL719_skirt | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_skirt=0,1,3",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:171"
+              },
+              {
+                "key": "3 (no modifiers)",
+                "description": "CPL719_arms | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_arms=0,1,3",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:178"
+              },
+              {
+                "key": "0 (no modifiers)",
+                "description": "CPL719_heels | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_heels=0,1,2,3",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:185"
+              },
+              {
+                "key": "5 (no modifiers)",
+                "description": "CPL719_liner | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_liner=0,1",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:192"
+              },
+              {
+                "key": "6 (no modifiers)",
+                "description": "CPL719_left | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_left=0,1,3",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:199"
+              },
+              {
+                "key": "7 (no modifiers)",
+                "description": "CPL719_right | cycle | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_right=0,1,3",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:206"
+              },
+              {
+                "key": "8 (no modifiers)",
+                "description": "CPL719_sync | if $CPL719_visible == 1 && $costume_mods == 1 && $CPL719_mode == 1 | $cpl719_sync=1",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:213"
+              },
+              {
+                "key": "9 (no modifiers)",
+                "description": "CPL719_palette | if $CPL719_visible == 1 && $costume_mods == 1 | $cpl719_palette=1",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:218"
+              },
+              {
+                "key": "/",
+                "description": "CPL719_Menu | cycle | if $CPL719_visible == 1 && $costume_mods == 1 | $cpl719_menu=0,1",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:905"
+              },
+              {
+                "key": "Mouse1",
+                "description": "CPL719_Mouse | hold | if $CPL719_menu == 1 && $CPL719_visible == 1 && $costume_mods == 1 | $cpl719_click=1, $cpl719_hold=1",
+                "source": "MinamotoChiyo_Racing719_Portable/ChiyoPortable.ini:912"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "760213": {
+      "name": "Tushan Xiaoyu NSFW 涂山小玉千变万化",
+      "pageUrl": "https://gamebanana.com/mods/760213",
+      "dateModified": 1797879072,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1944744": {
+          "name": "tushanxiaoyu_defaultoutfit_free.zip",
+          "size": 15106449,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "760694": {
+      "name": "Morwyn nsfw",
+      "pageUrl": "https://gamebanana.com/mods/760694",
+      "dateModified": 1797845108,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1946217": {
+          "name": "2c71217fc535975c4eabd40afad29f06.rar",
+          "size": 5163713,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "760708": {
+      "name": "Katalu – Milky Belle | 卡塔露·奶牛",
+      "pageUrl": "https://gamebanana.com/mods/760708",
+      "dateModified": 1797847337,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [
+          {
+            "key": "Alt + Numpad9",
+            "description": "DairyTail | if $costume_mods && $last",
+            "source": "Katalu_Dairy_Fixed/mod.ini:919"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1946248": {
+          "name": "katalu_dairy_fixed.zip",
+          "size": 86011145,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [
+              {
+                "key": "Alt + Numpad9",
+                "description": "DairyTail | if $costume_mods && $last",
+                "source": "Katalu_Dairy_Fixed/mod.ini:919"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "760829": {
+      "name": "角色裙子胸部臀部物理拖动效果",
+      "pageUrl": "https://gamebanana.com/mods/760829",
+      "dateModified": 1797868506,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "author",
+        "engineEvidence": "Author requires AzurLua; each listed engine includes AzurLua",
+        "hotkeys": [
+          {
+            "key": "Mouse2 drag",
+            "description": "Pull skirt lightly / drag chest in character outfit preview",
+            "source": "cloth.tug-0.1.0/runtime.lua:428-450"
+          },
+          {
+            "key": "Shift + Mouse2 drag",
+            "description": "Pull skirt strongly",
+            "source": "cloth.tug-0.1.0/runtime.lua:448"
+          },
+          {
+            "key": "Ctrl + Mouse2 drag",
+            "description": "Pull hips lightly",
+            "source": "cloth.tug-0.1.0/runtime.lua:449"
+          }
+        ],
+        "hotkeyStatus": "verified",
+        "filesInspected": true
+      },
+      "files": {
+        "1946641": {
+          "name": "clothtug-010.zip",
+          "size": 12869,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "author",
+            "engineEvidence": "Author requires AzurLua; each listed engine includes AzurLua",
+            "hotkeys": [
+              {
+                "key": "Mouse2 drag",
+                "description": "Pull skirt lightly / drag chest in character outfit preview",
+                "source": "cloth.tug-0.1.0/runtime.lua:428-450"
+              },
+              {
+                "key": "Shift + Mouse2 drag",
+                "description": "Pull skirt strongly",
+                "source": "cloth.tug-0.1.0/runtime.lua:448"
+              },
+              {
+                "key": "Ctrl + Mouse2 drag",
+                "description": "Pull hips lightly",
+                "source": "cloth.tug-0.1.0/runtime.lua:449"
+              }
+            ],
+            "hotkeyStatus": "verified",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "761340": {
+      "name": "巨乳夏尔（Busty Shalle）",
+      "pageUrl": "https://gamebanana.com/mods/761340",
+      "dateModified": 1798047420,
+      "version": "",
+      "usage": {
+        "engines": [],
+        "engineStatus": "unknown",
+        "engineEvidence": "",
+        "hotkeys": [],
+        "hotkeyStatus": "unknown",
+        "filesInspected": false
+      },
+      "files": {
+        "1950119": {
+          "name": "busty_shalle_v12.7z",
+          "size": 21550151,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "762084": {
+      "name": "未音（Morwyn）nfsw",
+      "pageUrl": "https://gamebanana.com/mods/762084",
+      "dateModified": 1798045116,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1950358": {
+          "name": "morwyn-basebody-free-v12.zip",
+          "size": 5495467,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    },
+    "762133": {
+      "name": "巨乳红宝石（Busty Ruby）",
+      "pageUrl": "https://gamebanana.com/mods/762133",
+      "dateModified": 1798050944,
+      "version": "",
+      "usage": {
+        "engines": [
+          "bundled",
+          "ssmt-apmi",
+          "apmiv1",
+          "reshade-apmi"
+        ],
+        "engineStatus": "config",
+        "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+        "hotkeys": [],
+        "hotkeyStatus": "none",
+        "filesInspected": true
+      },
+      "files": {
+        "1950482": {
+          "name": "busty_ruby__17abc.7z",
+          "size": 5202644,
+          "usage": {
+            "engines": [
+              "bundled",
+              "ssmt-apmi",
+              "apmiv1",
+              "reshade-apmi"
+            ],
+            "engineStatus": "config",
+            "engineEvidence": "3DMigoto INI package; no engine-specific namespace requirement found",
+            "hotkeys": [],
+            "hotkeyStatus": "none",
+            "filesInspected": true
+          }
+        }
+      }
+    }
+  }
+}
