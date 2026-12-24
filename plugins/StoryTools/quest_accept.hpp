@@ -88,6 +88,7 @@ public:
 private:
     static constexpr auto kWorld = "Lens.Gameplay.Modules.Azur.AzurWorld";
     static constexpr auto kTable = "Azur.Gameplay.Table.TDTaskTable";
+    static constexpr int kFirstHomeExpansion = 400001;
     std::atomic<State> state_{State::Idle};
     std::atomic<int> accepted_{};
     n::ReplyInbox reply_;
@@ -139,6 +140,8 @@ private:
     static bool Eligible(game::Values& v, game::Object* manager, int id) {
         auto* row = v.Static(kTable, "GetData", {v.Box(id), v.Box(false)});
         n::Require(row && v.Int(v.Get(row, "id")) == id, "Task row mismatch");
+        // Leave this quest to the home level trigger. Completing it early can consume the only permit.
+        if (id == kFirstHomeExpansion) return false;
         // Event quests can share the side quest type. Only accept named,
         // visible, manual, non-repeatable tasks in the side quest tab.
         if (v.Int(v.Get(row, "type")) != 2 || v.Int(v.Get(row, "tabType")) != 2 ||
