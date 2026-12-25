@@ -225,6 +225,8 @@ public:
     // shell preference only changes memory; the Worker publishes it to disk.
     void SetPluginFavorite(std::string_view plugin_id, bool favorite) noexcept;
     [[nodiscard]] std::unordered_set<std::string> FavoritePlugins() const;
+    void SetAuthorFavorite(std::string_view author_key, bool favorite) noexcept;
+    [[nodiscard]] std::unordered_set<std::string> FavoriteAuthors() const;
     // Must be called only from the validated game-thread anchor.
     void GameUpdate(double delta_seconds);
     void Draw(void* imgui_context, bool persistent_overlays_only = false);
@@ -376,6 +378,7 @@ private:
     std::unordered_map<std::string, bool> plugin_window_visibility_;
     mutable std::mutex favorite_plugins_mutex_;
     std::unordered_set<std::string> favorite_plugins_;
+    std::unordered_set<std::string> favorite_authors_;
     std::shared_ptr<cabbird::UiResourceRegistry> ui_resources_ =
         std::make_shared<cabbird::UiResourceRegistry>();
     cabbird::InputService input_service_;

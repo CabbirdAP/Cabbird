@@ -405,12 +405,173 @@ PlatformUiPluginMutation ResolvePlatformUiMutation(
     return intent.mutation;
 }
 
+bool IsAsciiWhitespace(const unsigned char character) noexcept {
+    return character == ' ' || character == '\t' || character == '\r' || character == '\n';
+}
+
+std::string_view TrimAsciiWhitespace(std::string_view value) noexcept {
+    while (!value.empty() && IsAsciiWhitespace(static_cast<unsigned char>(value.front()))) {
+        value.remove_prefix(1);
+    }
+    while (!value.empty() && IsAsciiWhitespace(static_cast<unsigned char>(value.back()))) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+std::size_t AuthorDelimiterLength(std::string_view value, const std::size_t index) noexcept {
+    const unsigned char current = static_cast<unsigned char>(value[index]);
+    if (current == ',' || current == ';') return 1;
+    // Split on a single '/' (e.g. "Cabbird / CarolBicsi" or "A/B"), but keep
+    // double slashes such as "W//Z" or URL schemes intact.
+    if (current == '/') {
+        const bool prev_slash = index > 0 && value[index - 1] == '/';
+        const bool next_slash = index + 1 < value.size() && value[index + 1] == '/';
+        if (!prev_slash && !next_slash) return 1;
+        return 0;
+    }
+    // Split on " & " when surrounded by whitespace.
+    if (current == '&' && index > 0 && index + 1 < value.size() &&
+        IsAsciiWhitespace(static_cast<unsigned char>(value[index - 1])) &&
+        IsAsciiWhitespace(static_cast<unsigned char>(value[index + 1]))) {
+        return 1;
+    }
+    // UTF-8 CJK separators: '、' (E3 80 81), '，' (EF BC 8C), '；' (EF BC 9B).
+    if (index + 2 < value.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(value[index]);
+        const unsigned char b1 = static_cast<unsigned char>(value[index + 1]);
+        const unsigned char b2 = static_cast<unsigned char>(value[index + 2]);
+        if ((b0 == 0xE3 && b1 == 0x80 && b2 == 0x81) ||
+            (b0 == 0xEF && b1 == 0xBC && (b2 == 0x8C || b2 == 0x9B))) {
+            return 3;
+        }
+    }
+    return 0;
+}
+
+bool EqualsAsciiInsensitive(std::string_view left, std::string_view right) noexcept {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (std::tolower(static_cast<unsigned char>(left[index])) !=
+            std::tolower(static_cast<unsigned char>(right[index]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool IsMutationIntent(PlatformUiIntentKind kind) noexcept {
     return kind == PlatformUiIntentKind::PlanPluginMutation ||
         kind == PlatformUiIntentKind::SetPluginEnabled ||
         kind == PlatformUiIntentKind::ReloadPlugin ||
         kind == PlatformUiIntentKind::ReloadAllInstalled ||
         kind == PlatformUiIntentKind::SetPluginVisible;
+}
+
+std::string NormalizePluginAuthorKey(std::string_view author) {
+    if (author == kPlatformUiUnknownAuthorKey) {
+        return std::string(kPlatformUiUnknownAuthorKey);
+    }
+    return Lower(TrimAsciiWhitespace(author));
+}
+
+std::vector<std::string> SplitPluginAuthors(std::string_view raw_author) {
+    std::vector<std::string> authors;
+    const auto append_token = [&](std::string_view segment) {
+        const std::string_view trimmed = TrimAsciiWhitespace(segment);
+        if (trimmed.empty()) return;
+        const bool duplicate = std::any_of(authors.begin(), authors.end(),
+            [&](const std::string& existing) {
+                return EqualsAsciiInsensitive(existing, trimmed);
+            });
+        if (!duplicate) authors.emplace_back(trimmed);
+    };
+
+    std::size_t start = 0;
+    for (std::size_t index = 0; index < raw_author.size();) {
+        const std::size_t delim_len = AuthorDelimiterLength(raw_author, index);
+        if (delim_len > 0) {
+            append_token(raw_author.substr(start, index - start));
+            index += delim_len;
+            start = index;
+        } else {
+            ++index;
+        }
+    }
+    append_token(raw_author.substr(start));
+    return authors;
+}
+
+bool PluginAuthorKeysEqual(std::string_view left, std::string_view right) noexcept {
+    if (left == kPlatformUiUnknownAuthorKey || right == kPlatformUiUnknownAuthorKey) {
+        return left == right;
+    }
+    return EqualsAsciiInsensitive(left, right);
+}
+
+bool MatchesPluginAuthor(
+    std::string_view raw_author, std::string_view selected_author) noexcept {
+    if (selected_author.empty()) return true;
+    const auto authors = SplitPluginAuthors(raw_author);
+    if (selected_author == kPlatformUiUnknownAuthorKey) {
+        return authors.empty();
+    }
+    return std::any_of(authors.begin(), authors.end(), [&](const std::string& author) {
+        return EqualsAsciiInsensitive(author, selected_author);
+    });
+}
+
+std::vector<PluginAuthorCount> CollectPluginAuthorCounts(
+    std::span<const std::string_view> raw_authors,
+    const std::unordered_set<std::string>& favorite_authors) {
+    struct AuthorBucket final {
+        std::size_t count{};
+        std::string canonical_label;
+        std::map<std::string, std::size_t, std::less<>> spelling_counts;
+    };
+
+    std::map<std::string, AuthorBucket, std::less<>> buckets;
+    std::size_t unknown_count = 0;
+    for (const std::string_view raw : raw_authors) {
+        const auto authors = SplitPluginAuthors(raw);
+        if (authors.empty()) {
+            ++unknown_count;
+            continue;
+        }
+        for (const std::string& author : authors) {
+            auto& bucket = buckets[Lower(author)];
+            ++bucket.count;
+            const std::size_t seen = ++bucket.spelling_counts[author];
+            if (bucket.canonical_label.empty() ||
+                seen > bucket.spelling_counts[bucket.canonical_label]) {
+                bucket.canonical_label = author;
+            }
+        }
+    }
+
+    std::vector<PluginAuthorCount> result;
+    result.reserve(buckets.size() + (unknown_count > 0 ? 1U : 0U));
+    for (auto& [normalized, bucket] : buckets) {
+        (void)normalized;
+        result.push_back({bucket.canonical_label, bucket.canonical_label, bucket.count});
+    }
+    const auto is_favorite = [&](const PluginAuthorCount& entry) {
+        if (favorite_authors.empty()) return false;
+        const std::string normalized = NormalizePluginAuthorKey(entry.key);
+        return favorite_authors.contains(normalized) || favorite_authors.contains(entry.key);
+    };
+    std::stable_sort(result.begin(), result.end(),
+        [&](const PluginAuthorCount& left, const PluginAuthorCount& right) {
+            const bool left_fav = is_favorite(left);
+            const bool right_fav = is_favorite(right);
+            if (left_fav != right_fav) return left_fav;
+            if (left.count != right.count) return left.count > right.count;
+            return Lower(left.label) < Lower(right.label);
+        });
+    if (unknown_count > 0) {
+        result.push_back({std::string(kPlatformUiUnknownAuthorKey), {}, unknown_count});
+    }
+    return result;
 }
 
 bool MatchesPluginSearch(const InstalledPluginView& plugin, std::string_view search) noexcept {
@@ -441,7 +602,8 @@ std::vector<InstalledPluginView> FilterAndSortPlugins(
     PlatformUiPluginFilter filter,
     PlatformUiPluginSort sort,
     bool include_developer,
-    const std::unordered_set<std::string>& favorites) {
+    const std::unordered_set<std::string>& favorites,
+    std::string_view author) {
     struct SortEntry final {
         const InstalledPluginView* plugin;
         std::string key;
@@ -451,7 +613,9 @@ std::vector<InstalledPluginView> FilterAndSortPlugins(
     sorted.reserve(plugins.size());
     for (const auto& plugin : plugins) {
         if (!include_developer && plugin.audience == PluginAudience::Developer) continue;
-        if (MatchesPluginSearch(plugin, search) && MatchesPluginFilter(plugin, filter, favorites)) {
+        if (MatchesPluginSearch(plugin, search) &&
+            MatchesPluginFilter(plugin, filter, favorites) &&
+            MatchesPluginAuthor(plugin.author, author)) {
             sorted.push_back({&plugin, SortKey(plugin, sort), Lower(plugin.id)});
         }
     }
@@ -471,9 +635,10 @@ std::vector<std::string> FilteredPluginIds(
     PlatformUiPluginFilter filter,
     PlatformUiPluginSort sort,
     bool include_developer,
-    const std::unordered_set<std::string>& favorites) {
+    const std::unordered_set<std::string>& favorites,
+    std::string_view author) {
     const auto filtered = FilterAndSortPlugins(
-        plugins, search, filter, sort, include_developer, favorites);
+        plugins, search, filter, sort, include_developer, favorites, author);
     std::vector<std::string> result;
     result.reserve(filtered.size());
     for (const auto& plugin : filtered) result.push_back(plugin.id);
@@ -493,11 +658,13 @@ std::size_t PlatformUiPluginFilterCounts::For(PlatformUiPluginFilter filter) con
 
 PlatformUiPluginFilterCounts CountFilteredPlugins(
     const std::vector<InstalledPluginView>& plugins, std::string_view search,
-    bool include_developer, const std::unordered_set<std::string>& favorites) {
+    bool include_developer, const std::unordered_set<std::string>& favorites,
+    std::string_view author) {
     PlatformUiPluginFilterCounts result;
     for (const auto& plugin : plugins) {
         if (!include_developer && plugin.audience == PluginAudience::Developer) continue;
         if (!MatchesPluginSearch(plugin, search)) continue;
+        if (!MatchesPluginAuthor(plugin.author, author)) continue;
         ++result.all;
         if (plugin.IsRunning()) ++result.running;
         if (plugin.IsDisabled()) ++result.disabled;
@@ -505,6 +672,27 @@ PlatformUiPluginFilterCounts CountFilteredPlugins(
         if (favorites.contains(plugin.id)) ++result.favorites;
     }
     return result;
+}
+
+PlatformUiAuthorFacets CountPluginAuthors(
+    const std::vector<InstalledPluginView>& plugins,
+    std::string_view search,
+    PlatformUiPluginFilter filter,
+    bool include_developer,
+    const std::unordered_set<std::string>& favorites,
+    const std::unordered_set<std::string>& favorite_authors) {
+    std::vector<std::string_view> raw_authors;
+    raw_authors.reserve(plugins.size());
+    for (const auto& plugin : plugins) {
+        if (!include_developer && plugin.audience == PluginAudience::Developer) continue;
+        if (!MatchesPluginSearch(plugin, search)) continue;
+        if (!MatchesPluginFilter(plugin, filter, favorites)) continue;
+        raw_authors.push_back(plugin.author);
+    }
+    PlatformUiAuthorFacets facets;
+    facets.total = raw_authors.size();
+    facets.authors = CollectPluginAuthorCounts(raw_authors, favorite_authors);
+    return facets;
 }
 
 std::string ReconcilePluginSelection(
@@ -523,7 +711,7 @@ void ReconcileUiStateSelection(
     bool include_developer) {
     const auto sorted = FilterAndSortPlugins(
         snapshot.installed_plugins, state.search, state.plugin_filter, state.plugin_sort,
-        include_developer, state.favorite_plugin_ids);
+        include_developer, state.favorite_plugin_ids, state.plugin_author);
     state.selected_plugin_id = ReconcilePluginSelection(sorted, state.selected_plugin_id);
 }
 
@@ -693,13 +881,22 @@ void PlatformUiModel::Publish(PlatformUiSnapshot snapshot) {
 std::vector<InstalledPluginView> PlatformUiModel::VisiblePlugins(
     bool include_developer) const {
     return FilterAndSortPlugins(snapshot_.installed_plugins, state_.search,
-        state_.plugin_filter, state_.plugin_sort, include_developer, state_.favorite_plugin_ids);
+        state_.plugin_filter, state_.plugin_sort, include_developer, state_.favorite_plugin_ids,
+        state_.plugin_author);
 }
 
 PlatformUiPluginFilterCounts PlatformUiModel::FilterCounts(
     bool include_developer) const {
     return CountFilteredPlugins(
-        snapshot_.installed_plugins, state_.search, include_developer, state_.favorite_plugin_ids);
+        snapshot_.installed_plugins, state_.search, include_developer, state_.favorite_plugin_ids,
+        state_.plugin_author);
+}
+
+PlatformUiAuthorFacets PlatformUiModel::AuthorCounts(
+    bool include_developer) const {
+    return CountPluginAuthors(snapshot_.installed_plugins, state_.search,
+        state_.plugin_filter, include_developer, state_.favorite_plugin_ids,
+        state_.favorite_authors);
 }
 
 PlatformUiIntent PlatformUiModel::NewIntent(
