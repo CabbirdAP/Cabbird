@@ -136,6 +136,12 @@ cabbird_add_plugin(AutoShop
     PACKAGE_NAME AutoShop)
 target_link_libraries(AutoShop PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(AutoGift
+    SOURCES plugins/AutoGift/plugin.cpp
+    MANIFEST plugins/AutoGift/manifest.json
+    PACKAGE_NAME AutoGift)
+target_link_libraries(AutoGift PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(EasyRotation
     SOURCES plugins/EasyRotation/plugin.cpp
     MANIFEST plugins/EasyRotation/manifest.json

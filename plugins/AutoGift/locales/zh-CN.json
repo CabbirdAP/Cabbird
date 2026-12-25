@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "一键送礼",
+    "plugin.description": "为勾选角色批量赠送好感礼物，支持偏好优先、满级防溢出与每日上限保护",
+    "action.start": "开始送礼",
+    "action.stop": "停止",
+    "action.scan": "刷新",
+    "action.select_unfinished": "全选未满级",
+    "action.clear_selection": "清空",
+    "strategy.label": "送礼策略",
+    "strategy.preferred_only": "仅送偏好",
+    "strategy.preferred_first": "偏好优先",
+    "strategy.highest_value": "最高好感",
+    "settings.anti_overflow": "满级防溢出（不浪费多余好感）",
+    "settings.allow_last_overflow": "允许最后 1 个轻微溢出以直接满级",
+    "settings.reserve": "每种礼物至少保留",
+    "settings.daily_limit": "单角色每日上限",
+    "run.counters": "已送出 {0} 份  已处理 {1} 次  跳过 {2}",
+    "summary.bag": "背包可用礼物：{0} 种 / 共 {1} 个",
+    "summary.daily_auto": "每日上限：{0}（游戏表）",
+    "summary.daily_manual": "每日上限：{0}（手动）",
+    "summary.daily_unlimited": "每日上限：不限（手动）",
+    "hero.max": "已满级",
+    "hero.row": "{0}  Lv.{1}/{2}  今日 {3}/{4}",
+    "hero.row_unlimited": "{0}  Lv.{1}/{2}  今日 {3}",
+    "hero.need_exp": "距满级 {0}",
+    "hero.empty": "尚未读取到角色列表，请进游戏后点击刷新"
+  }
+}
