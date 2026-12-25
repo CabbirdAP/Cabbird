@@ -7,8 +7,8 @@
 //   hard_protect    it is already kept: in use or invested in, or locked
 //                   while its own evaluation recommends keeping it
 //   value_protect   a rule recommends keeping it
-//   fodder_optional it meets a keeping recommendation, has an aptitude of S
-//                   or better, and is a fodder candidate
+//   fodder_optional no rule recommends keeping it, but it has an aptitude of
+//                   S or better and is a fodder candidate
 //   safe_release    it may be given away
 //
 // The game says of every pet whether it may be given away at all, and that
@@ -193,6 +193,12 @@ struct Verdict final {
     std::vector<Reason> reasons;
 };
 
+// Whether a pet is still worth keeping when its lock is gone. FodderOptional
+// is not a recommendation to keep, so it is not counted here.
+inline bool WorthKeepingWithoutLock(const Verdict& verdict) {
+    return verdict.evaluation == Tier::HardProtect || verdict.evaluation == Tier::ValueProtect;
+}
+
 // The tables of the game the rules need.
 struct Tables final {
     // The rarity of every word of a gene: five and more is gold.
@@ -230,5 +236,14 @@ extern const std::size_t kStarterCount;
 // is kept.
 std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                               const std::vector<Pet>& pets);
+
+// The pets of `chosen` that may be given away when one pet of every species
+// is to stay: the best one of a species that would be gone from the
+// warehouse is taken out.  `warehouse` is every pet there is right now, as
+// (the pet, the species), and `pets` is the scan the best one is told by.
+std::vector<std::uint64_t> LeaveOnePerSpecies(
+    const std::vector<Pet>& pets,
+    const std::vector<std::pair<std::uint64_t, int>>& warehouse,
+    const std::vector<std::uint64_t>& chosen);
 
 }  // namespace cabbird::plugins::kibo_release

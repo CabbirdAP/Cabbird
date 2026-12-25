@@ -533,8 +533,8 @@ struct Context final {
     std::uint64_t releaseRulesWindowVersion{};
     // The pets the player chose, by their identity.
     std::unordered_set<std::uint64_t> releaseChosen;
-    // The tier the list is filtered by, or -1 for all of them, 4 for the
-    // starlit pets, or 5 for pets with a work score at the threshold.
+    // The tier the list is filtered by: -1 for all of them, 0..3 for the four
+    // release tiers, or 4 for the starlit pets.
     int releaseTierFilter{-1};
     // The text the list is searched by.
     char releaseSearch[64]{};
@@ -925,8 +925,13 @@ bool LiveRulesAllow(Context& c, NativeRuntime& runtime, cabbird::plugins::native
         }
         Require(!current.boxName.empty(), "Pet box name is unavailable");
     }
+    // One pet alone is the last of its species to the rules, and every pet
+    // would be refused.  That rule is for the whole warehouse: ReleaseDoStep
+    // has seen to it already.
+    auto rules = c.releaseConfig;
+    rules.keepOnePerSpecies = false;
     const auto verdict = cabbird::plugins::kibo_release::JudgeAll(
-        c.releaseConfig, c.releaseTables, {current})[0];
+        rules, c.releaseTables, {current})[0];
     return !verdict.locked && verdict.tier != cabbird::plugins::kibo_release::Tier::HardProtect;
 }
 
@@ -934,6 +939,28 @@ CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV2* api) noexcep
     auto& c = *static_cast<Context*>(user);
     try {
         NativeRuntime runtime(*api, &c.runtimeMetadata);
+        if (c.releaseConfig.keepOnePerSpecies) {
+            // By the warehouse as it is now, which may not be the one that
+            // was scanned.
+            std::vector<std::pair<std::uint64_t, int>> warehouse;
+            for (auto* pet : runtime.Items(inventory::OwnPets(runtime, inventory::Store(runtime)))) {
+                if (pet) warehouse.emplace_back(runtime.Read<std::uint64_t>(pet, "guid", "System.UInt64"),
+                                                runtime.Read<std::int32_t>(pet, "configId", "System.Int32"));
+            }
+            auto allowed = ::cabbird::plugins::kibo_release::LeaveOnePerSpecies(
+                c.releasePets, warehouse, c.releasePending);
+            if (allowed.size() != c.releasePending.size()) {
+                c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView("KiboRelease: " +
+                    std::to_string(c.releasePending.size() - allowed.size()) +
+                    " pets stay, for one of every species is kept"));
+            }
+            c.releasePending = std::move(allowed);
+            if (c.releasePending.empty()) {
+                SayRelease(c, "ready", c.text.Text("release.status.kept_one",
+                    "nothing was given away: one pet of every species is kept"));
+                return Success();
+            }
+        }
         c.nativeRelease.Begin(runtime, c.releaseOwner, c.releasePending, GetTickCount64(),
             [&c](auto& r, auto* pet) { return LiveRulesAllow(c, r, pet); });
         const auto count = std::to_string(c.releasePending.size());
@@ -1311,8 +1338,7 @@ void BuildReleaseRows(Context& c) {
         row.locked = verdict.locked;
         if (row.locked) row.lockText = lockedMark;
         row.keepIfUnlocked = row.locked &&
-            (verdict.evaluation == Tier::HardProtect || verdict.evaluation == Tier::ValueProtect ||
-             verdict.evaluation == Tier::FodderOptional);
+            ::cabbird::plugins::kibo_release::WorthKeepingWithoutLock(verdict);
         // The marks of the works, the best first.
         auto labors = pet.laborInfo;
         std::stable_sort(labors.begin(), labors.end(),
@@ -1443,7 +1469,7 @@ CabbirdStatusV1 CABBIRD_CALL LocateStep(void* raw, const CabbirdIl2CppApiV2* api
         c.locatePhase = LocatePhase::none;
     };
     try {
-        NativeRuntime runtime(*api);
+        NativeRuntime runtime(*api, &c.runtimeMetadata);
         xlua::Values values(runtime);
         auto* gameUi = values.GetGlobal("L_UI");
         if (!gameUi) throw std::runtime_error("game UI unavailable");
@@ -1506,6 +1532,8 @@ CabbirdStatusV1 CABBIRD_CALL LocateStep(void* raw, const CabbirdIl2CppApiV2* api
                 auto currentResult = values.CallMethod(page, "getCurrentPetBox", {});
                 auto* current = currentResult.empty() ? nullptr : currentResult[0];
                 auto* selected = current ? values.Get(current, "_lastSelectGuid") : nullptr;
+                // Integer() reads the guid as an unsigned 64-bit value, the
+                // same type as the identity the rows carry.
                 if (selected && values.Integer(selected) == c.locateGuid) {
                     LogLocate(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
                         "KiboRelease: located pet " + std::to_string(c.locateGuid) +
@@ -1817,9 +1845,10 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                         if (row.hardProtected) continue;
                         c.releaseChosenGuids.push_back(row.guid);
                         c.releaseChosenNames.push_back(row.name);
-                        // Fodder candidates now meet a keeping recommendation
-                        // too, so the valuable-pet warning includes both tiers.
-                        if (row.tier == 1 || row.tier == 2) ++valuable;
+                        // Fodder candidates do not meet a keeping
+                        // recommendation, so only the recommended-to-keep
+                        // tier counts for the valuable-pet warning.
+                        if (row.tier == 1) ++valuable;
                     }
                     c.releaseArmed = true;
                     c.unlockArmed = false;
@@ -2170,7 +2199,12 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                     ui->same_line(ui->user, 0.0f, 4.0f);
                 ui->text(ui->user, StringView(row.reasons));
                 ui->table_next_column(ui->user);
-                if (ui->button(ui->user, StringView(row.locateLabel), 0.0f, 0.0f))
+                const bool locateEnabled = stage != "sending" && stage != "locking";
+                const bool locateClicked = ui->button_enabled
+                    ? ui->button_enabled(ui->user, StringView(row.locateLabel), 0.0f, 0.0f, locateEnabled) != 0
+                    : locateEnabled && ui->button &&
+                        ui->button(ui->user, StringView(row.locateLabel), 0.0f, 0.0f) != 0;
+                if (locateClicked)
                     c.releaseLocateRequest.store(row.guid, std::memory_order_release);
             }
             ui->end_table(ui->user);
@@ -2454,7 +2488,7 @@ CabbirdStatusV1 Start(void* raw) noexcept {
                 {"release.help.filter_value_protect",
                     "Show unlocked pets that the current rules recommend keeping"},
                 {"release.help.filter_fodder_optional",
-                    "Show pets that meet a keeping recommendation and have an aptitude of S or better as fodder candidates"},
+                    "Show pets that no keeping rule recommends and that have an aptitude of S or better as fodder candidates"},
                 {"release.help.filter_safe_release",
                     "Show pets that trigger no protection rule; locked pets also appear here with a lock mark and must be unlocked before actual release"},
                 {"release.help.filter_starlit",
@@ -2712,7 +2746,11 @@ void UpdateRelease(void* raw) noexcept {
             }
         }
         if (!c.il2cpp || !c.il2cpp->with_runtime_v2) return;
-        if (const auto guid = c.releaseLocateRequest.exchange(0, std::memory_order_acq_rel)) {
+        if (c.releaseStage == "sending" || c.releaseStage == "locking") {
+            // Locating opens the pet house and would hold up the answer of the
+            // release or of the lock that is on its way.
+            c.releaseLocateRequest.store(0, std::memory_order_release);
+        } else if (const auto guid = c.releaseLocateRequest.exchange(0, std::memory_order_acq_rel)) {
             c.locateGuid = guid;
             c.locateBox = 0;
             c.locateDeadline = GetTickCount64() + 5000;
@@ -2891,7 +2929,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor))
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {nullptr, 0}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-                   StringView(kId), StringView(kName), StringView("Cabbird"), StringView("1.1.0"),
+                   StringView(kId), StringView(kName), StringView("Cabbird"), StringView("1.2.0"),
                    Load, Start, Stop, Unload, Update, Draw};
     return Success();
 }

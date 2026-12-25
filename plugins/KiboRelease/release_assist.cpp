@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace cabbird::plugins::kibo_release {
@@ -253,7 +254,7 @@ void Config::from_json(const std::string& text) {
     const auto readBool = [&document](const char* key, bool& out) {
         const auto found = document.find(key);
         if (found == document.end() || !found->is_boolean()) return;
-            out = found->get<bool>();
+        out = found->get<bool>();
     };
     readList("exemptBoxes", exemptBoxes);
     readBool("exemptByKeyword", exemptByKeyword);
@@ -308,7 +309,7 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
 
     // The first level: the pet is already kept by the game state, or a
     // configurable rule recommends keeping it.
-    if (ExemptHouse(pet.boxName, config)) reasons.push_back({"release.reason.exempt_box", {}});
+    if (ExemptHouse(pet.boxName, config)) alreadyKept({"release.reason.exempt_box", {}});
     if (pet.ranchBlockId > 0) alreadyKept({"release.reason.ranch", {}});
     if (pet.inHomeHub || pet.workBuildId > 0) alreadyKept({"release.reason.home", {}});
     if (pet.showBuildGuid > 0) alreadyKept({"release.reason.show", {}});
@@ -411,21 +412,26 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
     }
 
     if (!reasons.empty()) {
-        // The third level: a fodder candidate must both meet a keeping
-        // recommendation and have an aptitude of S or better.  Its keeping
-        // reasons stay visible so the player can see what made it valuable.
-        if (good > 0) {
-            if (!config.protectSOrAbove) reasons.push_back({"release.reason.one_s", {}});
-            for (const auto& text : optional) reasons.emplace_back(text);
-            verdict.evaluation = Tier::FodderOptional;
-        } else {
-            verdict.evaluation = Tier::ValueProtect;
-        }
+        // The third level: any keeping recommendation, however small, keeps
+        // the pet out of the fodder tier.  The aptitude rule is one of the
+        // keeping rules, so it never lowers a pet to fodder either.
+        verdict.evaluation = Tier::ValueProtect;
         verdict.reasons = std::move(reasons);
         return verdict;
     }
 
-    // The fourth level: the pet is of no use and may be given away.
+    // The fourth level: a pet that no rule recommends keeping is a fodder
+    // candidate when it has an aptitude of S or better.  The aptitude is the
+    // only reason shown, so the player can see why it is a fodder candidate.
+    if (good > 0) {
+        reasons.push_back({"release.reason.one_s", {}});
+        for (const auto& text : optional) reasons.emplace_back(text);
+        verdict.evaluation = Tier::FodderOptional;
+        verdict.reasons = std::move(reasons);
+        return verdict;
+    }
+
+    // The last level: the pet is of no use and may be given away.
     //
     // A pet with a single gold word is of no use, for the words that are
     // worth keeping come in more than one, and one is not worth keeping.
@@ -466,8 +472,7 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
             bool locked = false;
             for (const auto index : group.second) {
                 if (verdicts[index].evaluation == Tier::HardProtect ||
-                    verdicts[index].evaluation == Tier::ValueProtect ||
-                    verdicts[index].evaluation == Tier::FodderOptional) kept = true;
+                    verdicts[index].evaluation == Tier::ValueProtect) kept = true;
                 if (verdicts[index].locked) locked = true;
             }
             if (kept) continue;
@@ -486,6 +491,44 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
         }
     }
     return verdicts;
+}
+
+std::vector<std::uint64_t> LeaveOnePerSpecies(
+    const std::vector<Pet>& pets,
+    const std::vector<std::pair<std::uint64_t, int>>& warehouse,
+    const std::vector<std::uint64_t>& chosen) {
+    const std::unordered_set<std::uint64_t> leaving(chosen.begin(), chosen.end());
+    std::unordered_map<std::uint64_t, const Pet*> scanned;
+    for (const auto& pet : pets) scanned.emplace(pet.guid, &pet);
+    std::unordered_set<int> stays;
+    std::unordered_map<std::uint64_t, int> species;
+    for (const auto& [guid, id] : warehouse) {
+        if (leaving.count(guid)) species.emplace(guid, id);
+        else stays.insert(id);
+    }
+    // The best one of every species that nothing stays of.
+    const Pet unknown;
+    const auto look = [&](std::uint64_t guid) -> const Pet& {
+        const auto found = scanned.find(guid);
+        return found == scanned.end() ? unknown : *found->second;
+    };
+    std::unordered_map<int, std::uint64_t> keep;
+    for (const auto guid : chosen) {
+        const auto found = species.find(guid);
+        if (found == species.end() || stays.count(found->second)) continue;
+        const auto [kept, fresh] = keep.emplace(found->second, guid);
+        if (!fresh && Better(look(guid), look(kept->second))) kept->second = guid;
+    }
+    std::vector<std::uint64_t> result;
+    for (const auto guid : chosen) {
+        const auto found = species.find(guid);
+        if (found != species.end()) {
+            const auto kept = keep.find(found->second);
+            if (kept != keep.end() && kept->second == guid) continue;
+        }
+        result.push_back(guid);
+    }
+    return result;
 }
 
 }  // namespace cabbird::plugins::kibo_release
