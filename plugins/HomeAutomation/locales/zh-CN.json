@@ -332,6 +332,8 @@
     "cabin.log_capped": "（配置 {0}，按持有封顶）",
     "cabin.log_missing": "（背包没有）",
     "cabin.log_none": "无",
-    "cabin.star": "{0}星"
+    "cabin.star": "{0}星",
+    "settings.replant_seeds_expand": "展开种子设置",
+    "settings.replant_seeds_collapse": "收起种子设置"
   }
 }
