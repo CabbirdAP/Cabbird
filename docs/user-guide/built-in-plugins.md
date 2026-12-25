@@ -47,6 +47,7 @@
 | 奇波日报（Kibo Daily） | `cabbird.special-kibo-daily` | Stars426 | 记录每天新获得的特殊奇波、普通奇波与孵蛋奇波，按本地时间 04:00 重置并查看详情 |
 
 | 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
+| 一键送礼（Auto Gift） | `cabbird.auto-gift` | Cabbird / mowuwuwu | 为勾选角色批量赠送好感礼物，支持偏好优先、满级防溢出与每日上限保护 |
 | 简化输出循环（Easy Rotation） | `cabbird.easy-rotation` | Cabbird / Compeador | 法兰塔的普通攻击必定接上追击；源千代快速闪A三段；快速蓄力攻击；敌人攻击时自动格挡或闪避 |
 | 家园奇波排班（Home Kibo Planner） | `cabbird.home-kibo-planner` | 帕鲁 | 扫描家园岗位、推荐并执行派驻、一键撤回在岗奇波 |
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
@@ -147,6 +148,7 @@
 | 抽卡记录 | `config-gacha-tracker-settings.json` |
 | 奇波技能图鉴自动机 | `config-kibo-skill-auto-settings.json` |
 | 全图灭绝计划（Global Extermination） | `config-global-extermination-settings.json` |
+| 一键送礼（Auto Gift） | `config-auto-gift-settings.json` |
 
 下列各节列出的设置在加载插件时恢复，编辑后由后台 Worker 保存，停止时补存尚未落盘的改动。
 旧格式不自动迁移；与当前配置格式不符时使用默认值，修改后按新格式保存。
@@ -846,6 +848,22 @@ BOSS 按 `EEntityType.KiBoBoss` 判定，变体读取 `MonsterData.SpecialTypePa
 玩家或商店数据尚未就绪时，每 5 秒重试。手动开始、停止或购买完成后，本次登录不再自动启动。
 
 保存项：当前页、勾选的商品、两种货币的保留额与上线后自动购买开关。
+
+## 一键送礼（Auto Gift）
+
+为已勾选的拥有角色批量赠送背包中的好感礼物。角色列表与当前好感状态读取自 `HeroManager`，礼物库存读取自 `BagManager`，礼物好感值、偏好列表与等级经验读取自 `TDHeroFavorabilityGiftTable`、`TDHeroFavorabilityExpTable` 与 `TDCommonItemTable`，通过 `GiftManager.reqSendgift` 发送原生请求。
+
+送礼策略支持三种模式：
+
+- **仅送偏好**：只赠送该角色偏好的礼物。
+- **偏好优先**：优先赠送偏好礼物，不足时再使用普通礼物。
+- **最高好感**：按单份好感值从高到低赠送。
+
+默认开启「满级防溢出」，按距满级剩余经验自动截断单次赠送数量；可额外勾选「允许最后 1 个轻微溢出以直接满级」，也可设置「每种礼物至少保留」数量。关闭「满级防溢出」时会按最高优先级礼物向上取整赠送至满级所需数量。
+
+「单角色每日上限」会尝试从游戏表自动探测，未命中时使用手动上限（`0` 表示不限）。发送时保持单并发在途请求，等待背包数量、好感等级/经验或今日已送次数变化后间隔 250ms 继续下一条，6 秒未确认则跳过当前角色，可随时点击「停止」中断。
+
+保存项：送礼策略、满级防溢出开关、允许最后 1 个轻微溢出开关、每种礼物保留数量、手动每日上限与勾选的角色列表。
 
 ## 多队伍智能合轴（Adaptive Team Rotation）
 
