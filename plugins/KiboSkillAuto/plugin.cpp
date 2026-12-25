@@ -10,14 +10,20 @@
 
 #include "embedded_lua.generated.hpp"
 #include "lua_bridge.hpp"
+#include "cabbird/plugin_support/native_runtime.hpp"
+#include "cabbird/plugin_support/native_capture.hpp"
+#include "azur/teleport.hpp"
+#include "capture_points.generated.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -27,6 +33,7 @@ namespace {
 
 using namespace cabbird::sdk;
 using namespace ksa;
+namespace native = cabbird::plugins::native;
 
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
@@ -258,6 +265,7 @@ struct CatalogRow {
     std::string remaining;
     std::string idle;
     std::string working;
+    std::string acq;
 };
 
 struct DisplaySnapshot {
@@ -290,11 +298,24 @@ struct DisplaySnapshot {
     int doneCount{0};
     int todoCount{0};
     int missingCount{0};
+    int noHouseCount{0};
+    int eggCanFillCount{0};
+    int eggReadyCount{0};
+    int evoCanFillCount{0};
+    int noPathCount{0};
+    int eggOnlyCount{0};
     int totalBatches{0};
     int totalRuns{0};
     int totalPets{0};
     int idlePets{0};
     int workingPets{0};
+    bool autoCaptureWanted{false};
+    int hatchHintCount{0};
+    std::string completionHints;
+    int giftOnlyCount{0};
+    int specialBossCount{0};
+    int periodicBossCount{0};
+    std::string hatchHints;
 
     std::vector<WorkflowRow> workflow;
     std::vector<CatalogRow> catalog;
@@ -352,8 +373,10 @@ void ParseCatalogTsv(std::string_view tsv, std::vector<CatalogRow>& out) {
     for (const auto& line : SplitLines(tsv)) {
         auto cols = SplitTabs(line);
         if (cols.size() < 6) continue;
+        std::string acq;
+        if (cols.size() > 6) acq = std::move(cols[6]);
         out.push_back({std::move(cols[0]), std::move(cols[1]), std::move(cols[2]),
-                       std::move(cols[3]), std::move(cols[4]), std::move(cols[5])});
+                       std::move(cols[3]), std::move(cols[4]), std::move(cols[5]), std::move(acq)});
     }
 }
 
@@ -371,6 +394,10 @@ enum class Action : std::uint32_t {
     RefreshTables = 10,
     StepActivate = 11,
     StepRetry = 12,
+    EvolveMissing = 13,
+    HatchMissing = 14,
+    ProbeNearby = 15,
+    CaptureAuto = 16,
 };
 
 struct Context {
@@ -415,6 +442,14 @@ struct Context {
     DisplaySnapshot display;
 
     // Game-domain state (accessed only inside with_runtime_v2)
+    std::unique_ptr<native::NativeCapture> capture;
+    std::uint64_t capture_token{};
+    std::uint64_t next_capture_token{1};
+    bool captureAuto{false};
+    bool captureAutoByAutoFill{false};
+    int captureAutoMisses{0};
+    std::chrono::steady_clock::time_point captureAutoAt{};
+    std::set<int> captureTriedPointIndices;
     LuaBridge lua;
     bool lua_installed{false};
     bool lua_using_override{false};
@@ -553,6 +588,13 @@ void ParseSnapshotJson(Context& c, std::string_view doc, DisplaySnapshot& d) {
     if (ReadJsonNumber(c.json, root.Raw(), "farmMode", dv)) d.farmMode = static_cast<int>(dv);
     if (ReadJsonBool(c.json, root.Raw(), "loadingDone", bv)) d.loadingDone = bv;
     if (ReadJsonBool(c.json, root.Raw(), "ctrlValid", bv)) d.ctrlValid = bv;
+    if (ReadJsonBool(c.json, root.Raw(), "autoCaptureWanted", bv)) d.autoCaptureWanted = bv;
+    if (ReadJsonNumber(c.json, root.Raw(), "hatchHintCount", dv)) d.hatchHintCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "giftOnlyCount", dv)) d.giftOnlyCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "specialBossCount", dv)) d.specialBossCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "periodicBossCount", dv)) d.periodicBossCount = static_cast<int>(dv);
+    if (ReadJsonString(c.json, root.Raw(), "hatchHints", sv)) d.hatchHints = std::move(sv);
+    if (ReadJsonString(c.json, root.Raw(), "completionHints", sv)) d.completionHints = std::move(sv);
 
     if (ReadJsonString(c.json, root.Raw(), "phase", sv)) d.phase = std::move(sv);
     if (ReadJsonString(c.json, root.Raw(), "phaseDetail", sv)) d.phaseDetail = std::move(sv);
@@ -571,6 +613,12 @@ void ParseSnapshotJson(Context& c, std::string_view doc, DisplaySnapshot& d) {
     if (ReadJsonNumber(c.json, root.Raw(), "doneCount", dv)) d.doneCount = static_cast<int>(dv);
     if (ReadJsonNumber(c.json, root.Raw(), "todoCount", dv)) d.todoCount = static_cast<int>(dv);
     if (ReadJsonNumber(c.json, root.Raw(), "missingCount", dv)) d.missingCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "noHouseCount", dv)) d.noHouseCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "eggCanFillCount", dv)) d.eggCanFillCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "eggReadyCount", dv)) d.eggReadyCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "evoCanFillCount", dv)) d.evoCanFillCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "noPathCount", dv)) d.noPathCount = static_cast<int>(dv);
+    if (ReadJsonNumber(c.json, root.Raw(), "eggOnlyCount", dv)) d.eggOnlyCount = static_cast<int>(dv);
     if (ReadJsonNumber(c.json, root.Raw(), "totalBatches", dv)) d.totalBatches = static_cast<int>(dv);
     if (ReadJsonNumber(c.json, root.Raw(), "totalRuns", dv)) d.totalRuns = static_cast<int>(dv);
     if (ReadJsonNumber(c.json, root.Raw(), "totalPets", dv)) d.totalPets = static_cast<int>(dv);
@@ -606,6 +654,207 @@ void RefreshDisplayFromLua(Context& c, const CabbirdIl2CppApiV2& api, bool refre
     }
 }
 
+int TeleportToMissingPoint(Context& c, const CabbirdIl2CppApiV2& api) {
+    const auto tsv = c.lua.DoString(api,
+        "local m=rawget(_G,'KiboSkillAuto'); return m and m.get_catalog_tsv(4,'') or ''", "ksa_tp_missing_tsv");
+    if (!tsv.ok) return -1;
+    std::set<std::int32_t> missing;
+    for (const auto& line : SplitLines(tsv.value)) {
+        const auto cols = SplitTabs(line);
+        if (cols.size() < 8 || cols[7] != "1") continue;
+        const auto pid = std::atoi(cols[1].c_str());
+        if (pid > 0) missing.insert(pid);
+    }
+    if (missing.empty()) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: no missing no-path targets"); return 0; }
+    try {
+        const azur::Runtime rt(api.v1);
+        const azur::Managed m(rt);
+        azur::Mover mover;
+        mover.Bind(m);
+        if (!mover.Bound()) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-tp: mover not bound"); return -1; }
+        const auto player = mover.Controlled(m);
+        const auto pos = mover.Position(m, player);
+        const int world = mover.CurrentWorld(m);
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: world=" + std::to_string(world)
+            + " pos=" + std::to_string(pos.x) + "," + std::to_string(pos.y) + "," + std::to_string(pos.z));
+        const ksa::CapturePoint* best = nullptr;
+        double bestd = 1e30;
+        int bestIndex = -1;
+        for (int i = 0; i < ksa::kCapturePointCount; ++i) {
+            const auto& p = ksa::kCapturePoints[i];
+            if (p.scene != world || !missing.contains(p.petId)) continue;
+            const bool special_catchable = (p.petId == 500304 || p.petId == 500211);
+            if (special_catchable) {
+                if (p.kind != 'w' && p.kind != 'f') continue;
+            } else if (p.kind != 'f' || p.hasAppear) continue;
+            if (c.captureTriedPointIndices.contains(i)) continue;
+            const double dx = p.x - pos.x, dz = p.z - pos.z;
+            const double d = dx * dx + dz * dz;
+            const double score = d + (p.hasAppear ? 1.0e18 : 0.0);
+            if (score < bestd) { bestd = score; best = &p; bestIndex = i; }
+        }
+        if (!best) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-tp: no remaining untried missing point on current world"); return 0; }
+        c.captureTriedPointIndices.insert(bestIndex);
+        azur::Vec3 target{best->x, best->y, best->z};
+        mover.Place(m, player, target);
+        const auto after = mover.Position(m, player);
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: placed to pet=" + std::to_string(best->petId)
+            + " at " + std::to_string(target.x) + "," + std::to_string(target.y) + "," + std::to_string(target.z)
+            + " readback=" + std::to_string(after.x) + "," + std::to_string(after.y) + "," + std::to_string(after.z));
+        return 1;
+    } catch (const std::exception& e) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-tp error: ") + e.what());
+        return -1;
+    }
+}
+
+int ProbeNearbyMissing(Context& c, const CabbirdIl2CppApiV2& api) {
+    const auto tsv = c.lua.DoString(api,
+        "local m=rawget(_G,'KiboSkillAuto'); return m and m.get_catalog_tsv(4,'') or ''", "ksa_nearby_missing");
+    if (!tsv.ok) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "nearby-missing: no missing tsv: " + tsv.error); return -1; }
+    std::set<std::int32_t> missing;
+    for (const auto& line : SplitLines(tsv.value)) {
+        const auto cols = SplitTabs(line);
+        if (cols.size() < 8 || cols[7] != "1") continue;
+        const auto pid = std::atoi(cols[1].c_str());
+        if (pid > 0) missing.insert(pid);
+    }
+    if (missing.empty()) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "nearby-missing: no capture candidates in tsv"); return 0; }
+    try {
+        native::Runtime r(api);
+        auto* list = r.Invoke(r.Method(native::kCaptureEntities, "GetAllMonsters",
+            "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>", {}, true), nullptr, {});
+        if (!list) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "nearby-missing: GetAllMonsters returned null"); return -1; }
+        auto* cls = r.Api().v1.il2cpp_object_get_class(list);
+        const int count = r.Value<int>(r.Invoke(r.Method(cls, "get_Count", "System.Int32", {}), list, {}));
+        int found = 0, readable = 0;
+        for (int i = 0; i < count && i < 100000; ++i) {
+            auto* handle = r.Invoke(r.Method(cls, "get_Item", native::kCaptureHandle, {"System.Int32"}), list, {&i});
+            auto creature = native::ReadCaptureCreature(r, handle);
+            if (!creature) continue;
+            ++readable;
+            if (missing.contains(creature->petId)) {
+                ++found;
+                if (found <= 12) {
+                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "nearby-missing: pet=" + std::to_string(creature->petId)
+                        + " " + creature->name + " entity=" + std::to_string(creature->entityId)
+                        + " catchable=" + (creature->catchable ? "1" : "0")
+                        + " hp=" + std::to_string(creature->hp) + "/" + std::to_string(creature->totalHp));
+                }
+            }
+        }
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "nearby-missing: total=" + std::to_string(count)
+            + " readable=" + std::to_string(readable) + " found=" + std::to_string(found) + " gaps=" + std::to_string(missing.size()));
+        return found;
+    } catch (const std::exception& e) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("nearby-missing native error: ") + e.what());
+        return -1;
+    }
+}
+
+bool AttemptCaptureNearby(Context& c, const CabbirdIl2CppApiV2& api) {
+    if (c.capture && c.capture->Owned()) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap: a capture transaction is already active");
+        return false;
+    }
+    const auto tsv = c.lua.DoString(api,
+        "local m=rawget(_G,'KiboSkillAuto'); return m and m.get_catalog_tsv(4,'') or ''", "ksa_cap_missing_tsv");
+    if (!tsv.ok) return false;
+    std::set<std::int32_t> missing;
+    for (const auto& line : SplitLines(tsv.value)) {
+        const auto cols = SplitTabs(line);
+        if (cols.size() < 8 || cols[7] != "1") continue;
+        const auto pid = std::atoi(cols[1].c_str());
+        if (pid > 0) missing.insert(pid);
+    }
+    if (missing.empty()) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: no capture candidates"); return false; }
+    try {
+        native::Runtime r(api);
+        auto* list = r.Invoke(r.Method(native::kCaptureEntities, "GetAllMonsters",
+            "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>", {}, true), nullptr, {});
+        if (!list) return false;
+        auto* cls = r.Api().v1.il2cpp_object_get_class(list);
+        const int count = r.Value<int>(r.Invoke(r.Method(cls, "get_Count", "System.Int32", {}), list, {}));
+        std::optional<native::CaptureCreature> chosen;
+        for (int i = 0; i < count && i < 100000; ++i) {
+            auto* handle = r.Invoke(r.Method(cls, "get_Item", native::kCaptureHandle, {"System.Int32"}), list, {&i});
+            auto creature = native::ReadCaptureCreature(r, handle);
+            if (!creature || !creature->catchable || creature->hp <= 0) continue;
+            if (!missing.contains(creature->petId)) continue;
+            chosen = creature;
+            break;
+        }
+        if (!chosen) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: no nearby catchable missing target"); return false; }
+        auto capture = std::make_unique<native::NativeCapture>();
+        const auto token = c.next_capture_token++;
+        native::NativeCapture::Request req{};
+        req.token = token;
+        req.petId = chosen->petId;
+        req.specialType = chosen->specialType;
+        req.worldId = native::CaptureWorldId(r);
+        req.entityId = chosen->entityId;
+        req.uuid = chosen->uuid;
+        req.position = {chosen->position.x, chosen->position.y, chosen->position.z};
+        req.radius = 25;
+        req.ball = 0;
+        req.waitSeconds = 12;
+        req.requireCatchable = true;
+        capture->Begin(r, req);
+        c.capture = std::move(capture);
+        c.capture_token = token;
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: begin token=" + std::to_string(token)
+            + " pet=" + std::to_string(req.petId) + " entity=" + std::to_string(req.entityId)
+            + " world=" + std::to_string(req.worldId) + " ball=" + std::to_string(req.ball));
+        return true;
+    } catch (const std::exception& e) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-cap start error: ") + e.what());
+        return false;
+    }
+}
+
+void TryCaptureFollowup(Context& c, const CabbirdIl2CppApiV2& api) {
+    const auto res = c.lua.DoString(api,
+        "local m=rawget(_G,'KiboSkillAuto'); if not m then return 'missing' end; "
+        "if not m.capture_followup then return 'no-hook' end; "
+        "local ok,ret=pcall(m.capture_followup); return tostring(ok)..' '..tostring(ret)", "ksa_cap_followup");
+    if (!res.ok) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-cap-followup error: ") + res.error); return; }
+    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-followup: " + res.value);
+}
+void NotifyAutoCaptureDone(Context& c, const CabbirdIl2CppApiV2& api, const char* why) {
+    c.captureAutoByAutoFill = false;
+    const std::string src =
+        std::string("local m=rawget(_G,'KiboSkillAuto'); if m and m.on_auto_capture_done then return tostring(m.on_auto_capture_done('") +
+        why + "')) else return 'missing' end";
+    const auto r = c.lua.DoString(api, src, "ksa_cap_autofill_done");
+    if (!r.ok) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap-autofill callback error: " + r.error);
+}
+
+void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
+    if (!c.captureAuto || c.capture) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < c.captureAutoAt) return;
+    c.captureAutoAt = now + std::chrono::milliseconds(700);
+    const auto scan = c.lua.DoString(api, "local m=rawget(_G,'KiboSkillAuto'); if not m then return 'missing' end; local ok,ret=pcall(m.scan,true); return tostring(ok)..' '..tostring(ret)", "ksa_cap_auto_scan");
+    if (!scan.ok) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-cap-auto scan error: ") + scan.error); c.captureAuto = false; NotifyAutoCaptureDone(c, api, "scan-error"); return; }
+    if (AttemptCaptureNearby(c, api)) { c.captureAutoMisses = 0; return; }
+    ++c.captureAutoMisses;
+    if (c.captureAutoMisses > 20) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap-auto: no target after 20 attempts, stopped");
+        c.captureAuto = false;
+        NotifyAutoCaptureDone(c, api, "no-target");
+        TryCaptureFollowup(c, api);
+        return;
+    }
+    const int tp = TeleportToMissingPoint(c, api);
+    if (tp > 0) { c.captureAutoAt = now + std::chrono::seconds(3); }
+    else if (tp == 0) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: no remaining missing spawn point in this world, stopped");
+        c.captureAuto = false;
+        NotifyAutoCaptureDone(c, api, "no-point");
+        TryCaptureFollowup(c, api);
+    }
+}
+
 struct UpdateArgs {
     Context* ctx;
     double dt;
@@ -620,6 +869,32 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
         }
         if (!c.running.load()) return Ok();
 
+        if (c.capture) {
+            try {
+                native::Runtime cr(*api);
+                c.capture->Tick(cr);
+                const auto result = c.capture->Poll(cr, c.capture_token);
+                if (result.Terminal()) {
+                    Log(c, result.success ? CABBIRD_CORE_LOG_LEVEL_V1_INFO : CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                        "ksa-cap: terminal success=" + std::to_string(result.success ? 1 : 0)
+                        + " stage=" + std::to_string(static_cast<int>(result.stage))
+                        + " pet=" + std::to_string(result.target.petId)
+                        + " guid=" + std::to_string(result.guid)
+                        + " ball=" + std::to_string(result.ball)
+                        + " error=" + result.error);
+                    static_cast<void>(c.capture->Forget(cr, c.capture_token));
+                    c.capture.reset();
+                    c.capture_token = 0;
+                    c.captureAutoAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+                    if (result.success) c.captureAutoMisses = 0;
+                }
+            } catch (const std::exception& e) {
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-cap tick error: ") + e.what());
+                c.capture.reset();
+                c.capture_token = 0;
+            }
+        }
+        TickCaptureAuto(c, *api);
         const double dt = std::clamp(args.dt, 0.0, 0.5);
         c.install_retry_timer -= dt;
         if (!c.lua_installed && c.install_retry_timer > 0.0) {
@@ -663,6 +938,47 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                     force_refresh = true;
                     force_tables = true;
                     break;
+                case Action::EvolveMissing: {
+                    const auto evo = c.lua.DoString(*api,
+                        "local m=rawget(_G,'KiboSkillAuto'); return m and m.evolve_missing_start() or 'missing'", "ksa_evo_missing");
+                    if (!evo.ok) {
+                        c.game_disp.lastError = "Evolve missing failed: " + evo.error;
+                        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, c.game_disp.lastError);
+                    }
+                    force_refresh = true;
+                    force_tables = true;
+                    break;
+                }
+                case Action::HatchMissing: {
+                    const auto hatch = c.lua.DoString(*api,
+                        "local m=rawget(_G,'KiboSkillAuto'); return m and m.hatch_missing_start() or 'missing'", "ksa_hatch_missing");
+                    if (!hatch.ok) {
+                        c.game_disp.lastError = "Hatch missing failed: " + hatch.error;
+                        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, c.game_disp.lastError);
+                    }
+                    force_refresh = true;
+                    force_tables = true;
+                    break;
+                }
+                case Action::ProbeNearby: {
+                    static_cast<void>(c.lua.DoString(*api,
+                        "local m=rawget(_G,'KiboSkillAuto'); if m and m.scan then m.scan(true) end", "ksa_probe_nearby_scan"));
+                    try { static_cast<void>(ProbeNearbyMissing(c, *api)); }
+                    catch (const std::exception& e) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("Nearby probe failed: ") + e.what()); }
+                    force_refresh = true;
+                    break;
+                }
+                case Action::CaptureAuto: {
+                    c.captureAuto = !c.captureAuto;
+                    c.captureAutoByAutoFill = false;
+                    c.captureAutoMisses = 0;
+                    if (c.captureAuto) c.captureTriedPointIndices.clear();
+                    c.captureAutoAt = std::chrono::steady_clock::now();
+                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, c.captureAuto ? "ksa-cap-auto: started" : "ksa-cap-auto: stopped by user");
+                    if (!c.captureAuto) NotifyAutoCaptureDone(c, *api, "manual");
+                    force_refresh = true;
+                    break;
+                }
                 case Action::SearchDungeon: {
                     std::string kw;
                     {
@@ -782,6 +1098,19 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
             RefreshDisplayFromLua(c, *api, do_tables);
             std::scoped_lock lock(c.display_mutex);
             c.display = c.game_disp;
+            const bool want_auto_capture = c.game_disp.autoCaptureWanted;
+            if (want_auto_capture && !c.captureAuto) {
+                c.captureAuto = true;
+                c.captureAutoByAutoFill = true;
+                c.captureAutoMisses = 0;
+                c.captureTriedPointIndices.clear();
+                c.captureAutoAt = std::chrono::steady_clock::now();
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: started by auto-fill");
+            } else if (!want_auto_capture && c.captureAuto && c.captureAutoByAutoFill) {
+                c.captureAuto = false;
+                c.captureAutoByAutoFill = false;
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: stopped (auto-fill request cleared)");
+            }
         }
         return Ok();
     } catch (...) {
@@ -795,6 +1124,17 @@ CabbirdStatusV1 CABBIRD_CALL CleanupWork(void* raw, const CabbirdIl2CppApiV2* ap
         if (api && api->struct_size >= sizeof(*api) && api->api_version == 2 && c.lua_installed) {
             static_cast<void>(c.lua.DoString(*api,
                 "local m=rawget(_G,'KiboSkillAuto'); if m then m.stop('Stopped on plugin unload') end; return 'ok'", "ksa_clean"));
+        }
+        if (c.captureAuto || c.capture) {
+            try {
+                if (c.capture && api && api->struct_size >= sizeof(*api) && api->api_version == 2) {
+                    native::Runtime cr(*api);
+                    if (c.capture->Owned()) static_cast<void>(c.capture->Stop(cr));
+                }
+            } catch (...) {}
+            c.capture.reset();
+            c.capture_token = 0;
+            c.captureAuto = false;
         }
         c.lua.Reset();
         c.lua_installed = false;
@@ -836,6 +1176,7 @@ std::string ViewModeLabel(const Localizer& text, int mode) {
         case 0: return text.Label("view.todo", "Todo", "vm0");
         case 1: return text.Label("view.missing", "Missing Idle", "vm1");
         case 2: return text.Label("view.done", "Done (50)", "vm2");
+        case 4: return text.Label("view.no_house", "Not in Kibo House", "vm4");
         default: return text.Label("view.all", "All", "vm3");
     }
 }
@@ -934,7 +1275,6 @@ void DrawControlTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnaps
             EnqueueAction(c, Action::Stop);
         }
     }
-
     ui->separator(ui->user);
 
     bool changed = false;
@@ -1020,10 +1360,6 @@ void DrawControlTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnaps
                      &cfg.excludeWorking)) {
         changed = true;
     }
-    if (ui->checkbox(ui->user, StringView(c.text.Text("cfg.allow_dup", "Allow duplicate species in team (up to 3)")),
-                     &cfg.allowDuplicateSpecies)) {
-        changed = true;
-    }
     if (ui->slider_float) {
         if (cfg.farmMode == 0) {
             if (ui->slider_float(ui->user, StringView(c.text.Text("cfg.swap_delay", "Swap Delay (s)")),
@@ -1084,11 +1420,12 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
     const std::string done_s = std::to_string(d.doneCount);
     const std::string todo_s = std::to_string(d.todoCount);
     const std::string miss_s = std::to_string(d.missingCount);
+    const std::string no_house_s = std::to_string(d.noHouseCount);
     const std::string batch_s = std::to_string(d.totalBatches);
     const std::string runs_s = std::to_string(d.totalRuns);
-    const std::array<std::string_view, 6> cat_args{total_s, done_s, todo_s, miss_s, batch_s, runs_s};
+    const std::array<std::string_view, 7> cat_args{total_s, done_s, todo_s, miss_s, batch_s, runs_s, no_house_s};
     ui->text_wrapped(ui->user, StringView(c.text.Format(
-        "wf.summary1", "Catalog: {0} | Done(50): {1} | Todo: {2} | Missing Idle: {3} | Plan: {4} batches / {5} runs",
+        "wf.summary1", "Catalog: {0} | Done(50): {1} | Todo: {2} | Missing Idle: {3} | No House: {6} | Plan: {4} batches / {5} runs",
         cat_args)));
 
     const std::string pets_s = std::to_string(d.totalPets);
@@ -1097,6 +1434,34 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
     const std::array<std::string_view, 3> pet_args{pets_s, idle_s, work_s};
     ui->text_wrapped(ui->user, StringView(c.text.Format(
         "wf.summary2", "Cottage Storage: Total {0} | Idle {1} | Working {2}", pet_args)));
+    {
+        const std::string eggFill = std::to_string(d.eggCanFillCount),
+            eggReady = std::to_string(d.eggReadyCount),
+            evoFill = std::to_string(d.evoCanFillCount), noPath = std::to_string(d.noPathCount),
+            eggOnly = std::to_string(d.eggOnlyCount);
+        const std::array<std::string_view, 5> acqArgs{eggFill, evoFill, noPath, eggReady, eggOnly};
+        ui->text_wrapped(ui->user, StringView(c.text.Format("wf.acq_summary",
+            "Missing species: egg {0} (ready {3}) | evolvable {1} | hatch-only listed {4} | capturable {2}", acqArgs)));
+    }
+    if (d.giftOnlyCount > 0) {
+        const std::string giftCount = std::to_string(d.giftOnlyCount);
+        const std::string_view giftArgs[]{giftCount};
+        ui->text_wrapped(ui->user, StringView(c.text.Format("wf.gift_only_summary",
+            "Affinity/story gift Kibos (codex A/B suffix; missing {0})", giftArgs)));
+    }
+    if (d.specialBossCount > 0) {
+        const std::string bossCount = std::to_string(d.specialBossCount);
+        const std::string_view bossArgs[]{bossCount};
+        ui->text_wrapped(ui->user, StringView(c.text.Format("wf.special_boss_summary",
+            "Special boss Kibos (weekly star-bond once; missing {0})", bossArgs)));
+    }
+    if (d.periodicBossCount > 0) {
+        const std::string periodicCount = std::to_string(d.periodicBossCount);
+        const std::string_view periodicArgs[]{periodicCount};
+        ui->text_wrapped(ui->user, StringView(c.text.Format("wf.periodic_boss_summary",
+            "Periodic boss Kibos (refresh every Monday/Thursday; missing {0})", periodicArgs)));
+    }
+
 
     if (ui->button_enabled(ui->user, StringView(c.text.Label("wf.refresh", "Refresh Plan & Lists", "wf_ref")),
                            0, 0, d.luaInstalled ? 1 : 0)) {
@@ -1134,7 +1499,7 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
         view = c.viewMode;
     }
     bool view_changed = false;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (i > 0 && ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
         const std::string lbl = ViewModeLabel(c.text, i);
         bool clicked = false;
@@ -1162,7 +1527,7 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
     }
 
     if (ui->begin_table && ui->table_next_row && ui->table_next_column && ui->end_table) {
-        if (ui->begin_table(ui->user, StringView("##ksa_cat_tbl"), 6, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0.0f, 220.0f)) {
+        if (ui->begin_table(ui->user, StringView("##ksa_cat_tbl"), 7, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0.0f, 220.0f)) {
             auto end_table_guard = MakeScopeExit([ui]() noexcept { ui->end_table(ui->user); });
             ui->table_next_row(ui->user);
             if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.kibo", "Kibo")));
@@ -1171,6 +1536,7 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
             if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.remaining", "Left")));
             if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.idle", "Idle")));
             if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.working", "Working")));
+            if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(c.text.Text("col.acq", "Acquisition")));
 
             for (const auto& r : d.catalog) {
                 ui->table_next_row(ui->user);
@@ -1180,6 +1546,30 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
                 if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(r.remaining));
                 if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(r.idle));
                 if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(r.working));
+                if (ui->table_next_column(ui->user)) ui->text(ui->user, StringView(r.acq));
+            }
+        }
+    }
+}
+
+void DrawLogTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnapshot& d) {
+    ui->text(ui->user, StringView(c.text.Text("log.completion_title", "Auto-run completion to-do:")));
+    if (d.completionHints.empty()) {
+        ui->text_wrapped(ui->user, StringView(c.text.Text("log.completion_empty",
+            "Nothing yet. After Start Auto ends, this page lists unfinished Kibos and their affinity/story or egg paths.")));
+    } else {
+        ui->text_wrapped(ui->user, StringView(d.completionHints));
+    }
+
+    ui->separator(ui->user);
+    ui->text(ui->user, StringView(c.text.Text("log.title", "Recent Logs:")));
+    if (ui->begin_child && ui->end_child) {
+        const int child_open = ui->begin_child(ui->user, StringView("##ksa_logs_page"), 0.0f, 260.0f, 0);
+        auto end_child_guard = MakeScopeExit([ui]() noexcept { ui->end_child(ui->user); });
+        if (child_open != 0) {
+            const std::size_t start = d.logs.size() > 200 ? d.logs.size() - 200 : 0;
+            for (std::size_t i = start; i < d.logs.size(); ++i) {
+                ui->text_wrapped(ui->user, StringView(d.logs[i]));
             }
         }
     }
@@ -1293,6 +1683,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     if (ui->begin_tab_item(ui->user, StringView(c.text.Text("tab.workflow", "Catalog & Workflow")), nullptr, 0, 1)) {
                         auto end_item_guard = MakeScopeExit([ui]() noexcept { ui->end_tab_item(ui->user); });
                         DrawWorkflowTab(c, ui, d);
+                    }
+                    if (ui->begin_tab_item(ui->user, StringView(c.text.Text("tab.log", "Logs & To-do")), nullptr, 0, 1)) {
+                        auto end_item_guard = MakeScopeExit([ui]() noexcept { ui->end_tab_item(ui->user); });
+                        DrawLogTab(c, ui, d);
                     }
                     if (show_debug != 0 &&
                         ui->begin_tab_item(ui->user, StringView(c.text.Text("tab.debug", "Step Test & Script")), nullptr, 0, 1)) {

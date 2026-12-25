@@ -479,6 +479,11 @@ target_include_directories(KiboSkillAuto PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/KiboSkillAuto"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/KiboSkillAuto")
 target_sources(KiboSkillAuto PRIVATE "${kibo_skill_auto_header}")
+target_sources(KiboSkillAuto PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/src/managed.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/src/teleport.cpp")
+target_include_directories(KiboSkillAuto PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include")
 target_compile_options(KiboSkillAuto PRIVATE /utf-8)
 
 cabbird_add_plugin(ObjectInspector
