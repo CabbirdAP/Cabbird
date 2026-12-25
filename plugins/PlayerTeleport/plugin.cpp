@@ -104,6 +104,8 @@ struct PointFileRequest {
     std::shared_ptr<const player_teleport::SavedPoints::List> points;
 };
 struct Context {
+    const CabbirdInputServiceV1* clickInput{};
+    bool leftWasDown{true};
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
     cabbird::sdk::Localizer text;
     ConfigStore config;
@@ -596,7 +598,7 @@ void StartExtraMove(Context& c, EntityMove move, const CabbirdUnityPlayerSnapsho
     }
 }
 
-void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double delta) {
+void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double delta, bool ctrlClick) {
     const bool live = PlayerValid(player);
     if (const auto name = c.savePointName.exchange({})) {
         if (live) {
@@ -665,7 +667,7 @@ void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double
             }
         }
     }
-    if (c.mapTeleport.exchange(false) && live && !c.busy.load() && c.teleport) {
+    if ((c.mapTeleport.exchange(false) || ctrlClick) && live && !c.busy.load() && c.teleport) {
         MapCall cursor{c, MapOperation::Cursor};
         if (CallMap(cursor)) {
             c.busy.store(true);
@@ -677,7 +679,7 @@ void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double
             move.position = cursor.position;
             move.position[1] = player.position[1];
             StartExtraMove(c, move, player, true, cursor.searchHeight);
-        } else ExtraFailure(c, cursor.error);
+        } else if (!ctrlClick || cursor.error != c.text.Text("error.open-map", "Open the world map first")) ExtraFailure(c, cursor.error);
     }
 }
 
@@ -1737,6 +1739,15 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             PublishEffectiveLocked(c);
         }
         c.hotkeys.Update();
+        bool ctrlClick = false;
+        CabbirdInputSnapshotV1 mouse{sizeof(mouse)};
+        if (c.clickInput && c.clickInput->snapshot && Succeeded(c.clickInput->snapshot(c.clickInput->user, &mouse))) {
+            const bool down = (mouse.mouse_buttons & 1u) != 0;
+            if (down && !c.leftWasDown && mouse.modifiers == CABBIRD_INPUT_MODIFIER_V1_CONTROL &&
+                !mouse.capture_flags && live && !c.busy.load() && c.mapIl2cpp)
+                ctrlClick = true;
+            c.leftWasDown = down;
+        } else c.leftWasDown = true;
         if (c.readPositionRequested.exchange(false)) {
             if (live) {
                 std::scoped_lock lock(c.settingsMutex);
@@ -1757,7 +1768,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             c.rescan.store(true);
         c.worldActive = live;
         PollControlled(c, player);
-        UpdateExtras(c, player, delta);
+        UpdateExtras(c, player, delta, ctrlClick);
         const bool hotkeyRead = c.hotkeyTeleport.exchange(false);
         const bool buttonRead = c.readTracked.exchange(false);
         const bool can_read =
@@ -2512,6 +2523,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         }
         c->effective = c->settings;
         PublishEffectiveLocked(*c);
+        const auto clickService = cabbird::sdk::Host(host).Query<CabbirdInputServiceV1>(CABBIRD_INPUT_SERVICE_V1_ID);
+        if (clickService && clickService->struct_size >= sizeof(CabbirdInputServiceV1)) c->clickInput = clickService.get();
         const auto hotkeyStatus = BindFeatureHotkeys(*c,host);
         if (!Succeeded(hotkeyStatus)) return hotkeyStatus;
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host,CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
