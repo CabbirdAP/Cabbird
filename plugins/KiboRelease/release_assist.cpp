@@ -404,18 +404,23 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
                 reasons.push_back({"release.reason.fastest", {}});
         }
     }
-    if (hard || !reasons.empty()) {
-        verdict.evaluation = hard ? Tier::HardProtect : Tier::ValueProtect;
+    if (hard) {
+        verdict.evaluation = Tier::HardProtect;
         verdict.reasons = std::move(reasons);
         return verdict;
     }
 
-    // The third level: fodder must have an aptitude of S or better.  Other
-    // optional notes do not put a pet into this tier.
-    if (good > 0) {
-        reasons.push_back({"release.reason.one_s", {}});
-        for (const auto& text : optional) reasons.emplace_back(text);
-        verdict.evaluation = Tier::FodderOptional;
+    if (!reasons.empty()) {
+        // The third level: a fodder candidate must both meet a keeping
+        // recommendation and have an aptitude of S or better.  Its keeping
+        // reasons stay visible so the player can see what made it valuable.
+        if (good > 0) {
+            if (!config.protectSOrAbove) reasons.push_back({"release.reason.one_s", {}});
+            for (const auto& text : optional) reasons.emplace_back(text);
+            verdict.evaluation = Tier::FodderOptional;
+        } else {
+            verdict.evaluation = Tier::ValueProtect;
+        }
         verdict.reasons = std::move(reasons);
         return verdict;
     }
@@ -461,7 +466,8 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
             bool locked = false;
             for (const auto index : group.second) {
                 if (verdicts[index].evaluation == Tier::HardProtect ||
-                    verdicts[index].evaluation == Tier::ValueProtect) kept = true;
+                    verdicts[index].evaluation == Tier::ValueProtect ||
+                    verdicts[index].evaluation == Tier::FodderOptional) kept = true;
                 if (verdicts[index].locked) locked = true;
             }
             if (kept) continue;

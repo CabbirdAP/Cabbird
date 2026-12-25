@@ -1311,7 +1311,8 @@ void BuildReleaseRows(Context& c) {
         row.locked = verdict.locked;
         if (row.locked) row.lockText = lockedMark;
         row.keepIfUnlocked = row.locked &&
-            (verdict.evaluation == Tier::HardProtect || verdict.evaluation == Tier::ValueProtect);
+            (verdict.evaluation == Tier::HardProtect || verdict.evaluation == Tier::ValueProtect ||
+             verdict.evaluation == Tier::FodderOptional);
         // The marks of the works, the best first.
         auto labors = pet.laborInfo;
         std::stable_sort(labors.begin(), labors.end(),
@@ -1816,7 +1817,9 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                         if (row.hardProtected) continue;
                         c.releaseChosenGuids.push_back(row.guid);
                         c.releaseChosenNames.push_back(row.name);
-                        if (row.tier == 1) ++valuable;
+                        // Fodder candidates now meet a keeping recommendation
+                        // too, so the valuable-pet warning includes both tiers.
+                        if (row.tier == 1 || row.tier == 2) ++valuable;
                     }
                     c.releaseArmed = true;
                     c.unlockArmed = false;
@@ -2451,7 +2454,7 @@ CabbirdStatusV1 Start(void* raw) noexcept {
                 {"release.help.filter_value_protect",
                     "Show unlocked pets that the current rules recommend keeping"},
                 {"release.help.filter_fodder_optional",
-                    "Show pets that are not recommended for keeping but have an aptitude of S or better"},
+                    "Show pets that meet a keeping recommendation and have an aptitude of S or better as fodder candidates"},
                 {"release.help.filter_safe_release",
                     "Show pets that trigger no protection rule; locked pets also appear here with a lock mark and must be unlocked before actual release"},
                 {"release.help.filter_starlit",

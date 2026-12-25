@@ -85,7 +85,7 @@
     "release.filter.unlocked": "未锁 {0}",
     "release.filter.value_protect": "建议保留 {0}",
     "release.help.filter_all": "显示仓库里的全部奇波，不按价值分类筛选",
-    "release.help.filter_fodder_optional": "显示不满足建议保留条件、但拥有S及以上资质、可作为狗粮的奇波",
+    "release.help.filter_fodder_optional": "显示满足建议保留条件、但拥有S及以上资质、可作为狗粮的奇波",
     "release.help.filter_hard_protect": "显示被硬保护、不会放生的奇波；已锁但不属于放心放生的奇波也归在这里",
     "release.help.filter_safe_release": "显示未触发保护规则、可以放心放生的奇波；已锁奇波也会显示并带锁定标记，实际放生前需要先解锁",
     "release.help.filter_starlit": "显示星彩和闪光星彩奇波；它们同时仍按自身价值归入上面的分类",
