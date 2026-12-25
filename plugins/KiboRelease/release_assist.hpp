@@ -4,9 +4,11 @@
 // away.  A pet is put into one of four tiers, and the tier says whether it
 // may be given away.
 //
-//   hard_protect    it is in use, or the player has put something into it
-//   value_protect   it is worth keeping
-//   fodder_optional it may be given away, but it is of some use
+//   hard_protect    it is already kept: in use or invested in, or locked
+//                   while its own evaluation recommends keeping it
+//   value_protect   a rule recommends keeping it
+//   fodder_optional no rule recommends keeping it, but it has an aptitude of
+//                   S or better and is a fodder candidate
 //   safe_release    it may be given away
 //
 // The game says of every pet whether it may be given away at all, and that
@@ -39,9 +41,14 @@ std::string_view TierName(Tier tier);
 // The key of the text of a tier.
 std::string_view TierKey(Tier tier);
 
+// The work-score mark used until the player chooses another one.
+inline constexpr int kDefaultLaborScoreKeepThreshold = 80;
+// The mount-speed mark used until the player chooses another one.
+inline constexpr int kDefaultMountSpeedKeepThreshold = 800;
+
 // The knobs of the rules, and the defaults of them.
 struct Config final {
-    // The names of the houses whose pets are never given away.  When the list
+    // The names of the houses whose pets are recommended to be kept.  When the list
     // is empty the names are matched by the keywords below.
     std::vector<std::string> exemptBoxes;
     // Whether the names of the houses are matched by the keywords.  It is the
@@ -54,34 +61,39 @@ struct Config final {
                                            "\u7267\u573a", "\u7279\u6b8a"};
     // The first pets of the game and the whole line of their evolution.
     bool protectStarters{true};
+    // Whether the pets that come exclusively from Kibo eggs are kept.
+    bool protectEggExclusive{true};
     // The tier of the grade that is kept.
     int minGradeRank{6};
-    // A pet with a comprehension of SS or SSS is kept.
-    bool protectSSDim{true};
-    // A pet with two comprehensions of S or better is kept.
-    bool protectDoubleS{true};
-    // How many gold words a pet must have.
+    // A pet with an aptitude of S or better is kept.
+    bool protectSOrAbove{true};
+    // Whether gold words protect a pet, and how many it must have.
+    bool protectGoldGenes{true};
     int minNonInnateGoldGenes{2};
+    // Whether the best pets of the warehouse are kept for their work.
+    bool protectLaborTop{true};
     // How many of the best of the warehouse are kept for their work.
     int laborTopN{5};
+    // Whether a pet whose work score reaches the chosen mark is kept, and the
+    // mark itself.  A score equal to the mark is kept.
+    bool protectLaborScore{true};
+    int minLaborScore{kDefaultLaborScoreKeepThreshold};
     // A pet with a talent of the third level that suits its work is kept.
     bool protectMatchedLv3Talent{true};
-    // How many of the best of the warehouse are kept for that talent.
-    int matchedTalentLaborTopN{15};
-    // The smallest speed of a mount that is kept, in hundredths of a percent.
-    int minMountSpeedCoeff{10300};
+    // Whether a mount at or above the smallest kept speed is kept.
+    bool protectMountSpeed{true};
+    // The smallest displayed speed of a mount that is kept.  A speed equal to
+    // the mark is kept.
+    int minMountSpeed{kDefaultMountSpeedKeepThreshold};
     // The fastest mount of every species is kept.
     bool protectFastestPerMount{true};
     // One pet of every species is kept.
     bool keepOnePerSpecies{true};
-    // The species that are never given away.
+    // The species that are recommended to be kept.
     std::vector<int> whitelistSpeciesIds;
-    // The names of the pets that are never given away, for the player has
-    // said so.  They are the names of the game and not a text of the
-    // plugin, so they are written as the numbers of their characters.
-    // The forms of the pets that are never given away, for the player has
-    // said so.  The whole line of the evolution of a pet is in the list,
-    // for the forms of it are pets of their own.
+    // The forms of the pets that come exclusively from Kibo eggs.  The whole
+    // line of the evolution of a pet is in the list, for the forms of it are
+    // pets of their own.
     //
     // A form is held by its number and not by its name, for the name of a
     // pet of the game is written with the mark of its quality before it,
@@ -150,6 +162,13 @@ struct Pet final {
     int petTalentId{};
 };
 
+// Whether any of the works of a pet reaches the mark.
+inline bool HasLaborScore(const Pet& pet, int minimum) {
+    for (const auto& [laborId, score] : pet.laborInfo)
+        if (score >= minimum) return true;
+    return false;
+}
+
 // One reason of a tier.
 //
 // The text of a reason is a text of the game and not a text of the plugin, so
@@ -161,17 +180,24 @@ struct Reason final {
 
 // What the rules say of one pet.
 struct Verdict final {
-    // The tier the release goes by: a locked pet is of the hard tier, for
-    // the game does not give a locked pet away.
+    // The tier the list shows. A locked pet that evaluates as SafeRelease
+    // stays in that list with its lock mark, while every other locked pet
+    // is listed as HardProtect. Actual release always refuses a locked pet.
     Tier tier{Tier::SafeRelease};
     // The tier of the pet as if it were not locked, for the player is to
     // see what a locked pet is worth.
     Tier evaluation{Tier::SafeRelease};
     bool locked{};
-    // The reasons of the evaluation.  A pet of the hard tier has the reasons
-    // of its worth after the ones that make it hard.
+    // The reasons of the evaluation.  An already kept pet also lists the
+    // reasons for its worth after the reasons that already keep it.
     std::vector<Reason> reasons;
 };
+
+// Whether a pet is still worth keeping when its lock is gone. FodderOptional
+// is not a recommendation to keep, so it is not counted here.
+inline bool WorthKeepingWithoutLock(const Verdict& verdict) {
+    return verdict.evaluation == Tier::HardProtect || verdict.evaluation == Tier::ValueProtect;
+}
 
 // The tables of the game the rules need.
 struct Tables final {
@@ -199,15 +225,15 @@ std::string GradeLetter(const Tables& tables, int rank);
 // for they hold a mistake and a letter that is twice.
 int LaborOfTalent(int talentId);
 
-// The first pets of the game.  The lines of their evolution are protected as
-// well, and the lines are found in the table of the game.
+// The first pets of the game.  The lines of their evolution are found in the
+// table of the game.
 extern const int kStarterIds[];
 extern const std::size_t kStarterCount;
 
 // Puts every pet into its tier.  The verdict of every pet is returned in
-// the order of the pets: the pets of the lines of the first pets of the game
-// are protected, and the last one of every species is kept when no other of
-// the species is.
+// the order of the pets.  Configurable rules only recommend keeping a pet;
+// the last one of every species is recommended when no other of the species
+// is kept.
 std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                               const std::vector<Pet>& pets);
 

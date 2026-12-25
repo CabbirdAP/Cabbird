@@ -4,7 +4,7 @@
   "name": "Kibo Release",
   "author": "Cabbird / Sakuya",
   "license": "AGPL-3.0-only",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "entry": "plugin.dll",
   "description": "Releases, locks and unlocks warehouse pets using safety rules and exports inventory and home data as JSON.",
   "api": {
