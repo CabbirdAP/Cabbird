@@ -53,7 +53,6 @@
     "cfg.dungeon_kw": "目標副本關鍵字",
     "cfg.dungeon_id": "手動覆蓋 dungeonId (0=自動)",
     "cfg.exclude_working": "排除家園打工/派遣中的奇波",
-    "cfg.allow_dup": "允許同隊編入同種奇波（最多3隻提速）",
     "cfg.swap_delay": "換寵間隔 (秒)",
     "cfg.enter_wait": "進本就緒等待 (秒)",
     "cfg.cast_delay": "放技能進CD後停頓 (秒)",
@@ -61,7 +60,7 @@
     "cfg.stall_limit": "連續無增長熔斷輪數",
     "cfg.show_debug_tab": "顯示單步測試與腳本（進階）",
     "log.title": "最近日誌:",
-    "wf.summary1": "圖鑑總數: {0} | 已滿50: {1} | 可自動刷: {2} | 缺閒置: {3} | 預計: {4}批 / {5}輪",
+    "wf.summary1": "圖鑑總數: {0} | 已滿50: {1} | 可自動刷: {2} | 缺閒置: {3} | 小屋沒有: {6} | 預計: {4}批 / {5}輪",
     "wf.summary2": "小屋庫存: 總計 {0} 隻 | 閒置 {1} 隻 | 打工/派遣 {2} 隻",
     "wf.refresh": "重新整理排班與列表",
     "wf.preview_title": "工作流排班預覽（前 60 批）:",
@@ -86,6 +85,15 @@
     "script.source": "目前腳本來源: {0}",
     "script.override_hint": "外置覆蓋腳本路徑（插件狀態目錄）: override.lua",
     "script.dungeon_diag": "副本檢索診斷: {0}",
-    "script.export_hint": "匯出檔案（插件狀態目錄）: dungeon_scan.txt"
+    "script.export_hint": "匯出檔案（插件狀態目錄）: dungeon_scan.txt",
+    "view.no_house": "小屋沒有",
+    "col.acq": "獲取途徑",
+    "wf.acq_summary": "缺失可補：蛋可補 {0} 隻（可立即孵 {3} 隻）· 可進化 {1} 隻 · 只能孵蛋 {4} 隻 · 可嘗試捕捉 {2} 隻",
+    "wf.periodic_boss_summary": "週期Boss奇波（每週一/週四刷新，也可孵蛋，尚缺 {0} 隻）",
+    "wf.special_boss_summary": "特殊Boss奇波（每週星結1次，也可孵蛋，尚缺 {0} 隻）",
+    "wf.gift_only_summary": "好感度/劇情贈送奇波（圖鑑 A/B 後綴，尚缺 {0} 隻）",
+    "tab.log": "日誌",
+    "log.completion_title": "自動掛機完成提示：",
+    "log.completion_empty": "還沒有完成提示，點「開始自動掛機」並在結束後，這裡會列出未完成奇波需要做的好感度/劇情任務或可孵的蛋"
   }
 }
