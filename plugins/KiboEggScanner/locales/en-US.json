@@ -6,12 +6,12 @@
     "refresh": "Rescan",
     "expired": "Target changed or unavailable. Select again.",
     "refused": "Teleport request declined",
-    "queued": "Teleport requested. Check the egg before picking it up.",
+    "queued": "Teleport requested. Stay nearby for 5 seconds to check the egg.",
     "verify": "Checking egg location...",
     "error": "Map unavailable. Retrying.",
     "waiting": "Return to the open world to scan",
     "unknown": "Unknown",
-    "summary": "Map {0}   Eggs {1}   Live {2}   Cached {3}",
+    "summary": "Map {0}   Entries {1}   Live {2}   Cached {3}",
     "partial": "Some sources are unavailable. Results may be incomplete.",
     "empty": "No matching eggs in the available data",
     "name": "Egg / ID",
@@ -23,6 +23,12 @@
     "onsite": "Live",
     "map": "Map record",
     "cache": "Cached",
-    "window.title": "Kibo Egg Scanner"
+    "window.title": "Kibo Egg Scanner",
+    "candidate": "Possible egg",
+    "confirmed": "Egg seen at destination",
+    "missing": "No egg seen on arrival. Hidden for 60 seconds. Rescan to retry.",
+    "uncertain": "Arrival not verified. No entry hidden.",
+    "native.summary": "Native IDs {0}   Added {1}",
+    "native.extra": "[Native only]"
   }
 }
