@@ -33,6 +33,7 @@ constexpr auto kReplyTimeout = std::chrono::seconds(6);
 constexpr auto kSnapshotRefresh = std::chrono::seconds(2);
 constexpr auto kDrawnRecently = std::chrono::seconds(2);
 constexpr std::size_t kMaxSelectedHeroes = 512;
+constexpr std::size_t kMaxHeroes = 2048;
 constexpr std::size_t kMaxTableRows = 100000;
 constexpr std::uint32_t kDefaultManualDailyLimit = 10;
 constexpr std::uint32_t kMaxDailyLimit = 9999;
@@ -136,6 +137,8 @@ struct Context final {
     Counters counters;
     // Game thread only.
     RunState run;
+    std::vector<GiftInfo> gift_catalog_cache;
+    std::int32_t cached_max_level{};
     Clock::time_point next_tick{}, next_refresh{}, settle_until{};
     bool daily_key_probed{};
     std::string last_diagnostic;
@@ -304,10 +307,11 @@ std::int32_t ReadBagNum(native::Runtime& r, Object* bag_mgr, std::int32_t item_i
     return std::max(0, r.Value<std::int32_t>(r.Invoke(fn, bag_mgr, {&item_id})));
 }
 
-std::vector<GiftInfo> LoadGifts(native::Runtime& r, Object* bag_mgr) {
+void EnsureGiftCatalog(native::Runtime& r, Context& c) {
+    if (!c.gift_catalog_cache.empty()) return;
     auto* key_list = r.Invoke(r.Method(
         "Azur.Gameplay.Table.TDHeroFavorabilityGiftTable", "getAllDataKeys", "@ref", {}, true));
-    if (!key_list) return {};
+    if (!key_list) return;
     const auto gift_ids = r.Ints(key_list);
     const auto* get_gift = r.Method("Azur.Gameplay.Table.TDHeroFavorabilityGiftTable", "GetData",
         "@value", {"System.Int32", "System.Boolean"}, true);
@@ -334,11 +338,17 @@ std::vector<GiftInfo> LoadGifts(native::Runtime& r, Object* bag_mgr) {
             auto* item_cls = r.Api().v1.il2cpp_object_get_class(item_row);
             g.item_type = r.Value<std::int32_t>(r.Invoke(r.Method(item_cls, "get_type", "System.Int32"), item_row));
         }
-        g.stock = ReadBagNum(r, bag_mgr, id);
         if (g.name.empty()) g.name = "Gift #" + std::to_string(id);
         out.push_back(std::move(g));
     }
-    return out;
+    c.gift_catalog_cache = std::move(out);
+}
+
+void RefreshGiftStocks(native::Runtime& r, Object* bag_mgr, Context& c) {
+    EnsureGiftCatalog(r, c);
+    for (auto& g : c.gift_catalog_cache) {
+        g.stock = ReadBagNum(r, bag_mgr, g.id);
+    }
 }
 
 std::vector<HeroSnapshot> LoadHeroes(native::Runtime& r, Object* hero_mgr, std::int32_t max_level) {
@@ -357,7 +367,7 @@ std::vector<HeroSnapshot> LoadHeroes(native::Runtime& r, Object* hero_mgr, std::
 
     std::vector<HeroSnapshot> heroes;
     std::size_t guard_count{};
-    while (guard_count < 2048 && r.Value<bool>(r.Invoke(move_next, enumerator))) {
+    while (guard_count < kMaxHeroes && r.Value<bool>(r.Invoke(move_next, enumerator))) {
         ++guard_count;
         auto* pair = r.Invoke(get_current, enumerator);
         if (!pair) continue;
@@ -418,13 +428,15 @@ void RefreshSnapshot(native::Runtime& r, Context& c) {
     const auto m = GetManagers(r);
     if (!m.hero || !m.bag || !m.gift) return;
     ProbeDailyLimitFromGameTable(r, c);
-    const std::int32_t max_level = r.Value<std::int32_t>(r.Invoke(r.Method(
-        "Azur.Gameplay.Table.TDHeroFavorabilityExpTable", "getMaxFavorabilityLevel", "System.Int32", {}, true)));
-    auto gifts = LoadGifts(r, m.bag);
-    auto heroes = LoadHeroes(r, m.hero, max_level);
+    if (c.cached_max_level <= 0) {
+        c.cached_max_level = r.Value<std::int32_t>(r.Invoke(r.Method(
+            "Azur.Gameplay.Table.TDHeroFavorabilityExpTable", "getMaxFavorabilityLevel", "System.Int32", {}, true)));
+    }
+    RefreshGiftStocks(r, m.bag, c);
+    auto heroes = LoadHeroes(r, m.hero, c.cached_max_level);
     std::scoped_lock lock(c.mutex);
-    c.max_level = max_level;
-    c.gifts = std::move(gifts);
+    c.max_level = c.cached_max_level;
+    c.gifts = c.gift_catalog_cache;
     c.heroes = std::move(heroes);
 }
 
@@ -580,14 +592,17 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
         c.active_run.store(sending);
 
         native::Runtime r(*api, &c.metadata);
+        bool refreshed_this_tick = false;
         if (c.scan.exchange(false) || (!sending && Visible(c, now) && now >= c.next_refresh)) {
             c.next_refresh = now + kSnapshotRefresh;
             RefreshSnapshot(r, c);
+            refreshed_this_tick = true;
         }
 
         if (c.start.load() && now >= c.settle_until) {
             c.start.store(false);
             RefreshSnapshot(r, c);
+            refreshed_this_tick = true;
             BeginRun(c);
             std::scoped_lock lock(c.mutex);
             sending = c.sending;
@@ -651,7 +666,9 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
         if (now < c.run.next_send) return Ok();
 
         // 2. Pick next hero and plan next gift send.
-        const auto gifts_now = LoadGifts(r, m.bag);
+        if (!refreshed_this_tick) {
+            RefreshGiftStocks(r, m.bag, c);
+        }
         while (!c.run.hero_queue.empty()) {
             const std::int32_t hero_id = c.run.hero_queue.front();
             const auto hero_now = ReadSingleHero(r, m.hero, hero_id, max_level);
@@ -661,7 +678,7 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
                 ++c.counters.skipped;
                 continue;
             }
-            const auto planned = PickNextGift(*hero_now, gifts_now, settings, daily_limit);
+            const auto planned = PickNextGift(*hero_now, c.gift_catalog_cache, settings, daily_limit);
             if (!planned) {
                 c.run.hero_queue.pop_front();
                 continue;
@@ -722,42 +739,66 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         if (!visible) return;
         c.drawn_at.store(Clock::now().time_since_epoch().count());
 
-        std::scoped_lock lock(c.mutex);
-        const bool busy = c.sending;
+        struct RenderSnapshot final {
+            bool busy{};
+            Counters counters;
+            std::uint32_t gift_types{};
+            std::uint64_t gift_total{};
+            std::int32_t max_level{};
+            std::optional<std::uint32_t> detected_daily_limit;
+            Settings settings;
+            std::vector<HeroSnapshot> heroes;
+        };
+        RenderSnapshot snap;
+        {
+            std::scoped_lock lock(c.mutex);
+            snap.busy = c.sending;
+            snap.counters = c.counters;
+            for (const auto& g : c.gifts) {
+                if (g.stock > 0) {
+                    ++snap.gift_types;
+                    snap.gift_total += static_cast<std::uint64_t>(g.stock);
+                }
+            }
+            snap.max_level = c.max_level;
+            snap.detected_daily_limit = c.detected_daily_limit;
+            snap.settings = c.settings;
+            snap.heroes = c.heroes;
+        }
+
+        bool settings_changed = false;
+        const auto persist_settings = [&]() {
+            if (!settings_changed) return;
+            std::scoped_lock lock(c.mutex);
+            c.settings = std::move(snap.settings);
+            SaveSettings(c);
+        };
 
         // Top action bar
         if (ui->button_enabled(ui->user, StringView(c.text.Text("action.start", "Start")), 0, 0,
-                !busy && !c.start.load() && !c.settings.heroes.empty() && !c.heroes.empty())) {
+                !snap.busy && !c.start.load() && !snap.settings.heroes.empty() && !snap.heroes.empty())) {
             c.start.store(true);
         }
         ui->same_line(ui->user, 0, -1);
-        if (ui->button_enabled(ui->user, StringView(c.text.Text("action.stop", "Stop")), 0, 0, busy)) {
+        if (ui->button_enabled(ui->user, StringView(c.text.Text("action.stop", "Stop")), 0, 0, snap.busy)) {
             c.stop.store(true);
         }
         ui->same_line(ui->user, 0, -1);
-        if (ui->button_enabled(ui->user, StringView(c.text.Text("action.scan", "Refresh")), 0, 0, !busy)) {
+        if (ui->button_enabled(ui->user, StringView(c.text.Text("action.scan", "Refresh")), 0, 0, !snap.busy)) {
             c.scan.store(true);
         }
 
         // Counters & bag summary
         {
-            const std::string s0 = std::to_string(c.counters.items_sent);
-            const std::string s1 = std::to_string(c.counters.requests_confirmed);
-            const std::string s2 = std::to_string(c.counters.skipped);
+            const std::string s0 = std::to_string(snap.counters.items_sent);
+            const std::string s1 = std::to_string(snap.counters.requests_confirmed);
+            const std::string s2 = std::to_string(snap.counters.skipped);
             const std::array<std::string_view, 3> args{s0, s1, s2};
             ui->text(ui->user, StringView(c.text.Format("run.counters", "Sent {0}  Confirmed {1}  Skipped {2}", args)));
         }
         {
-            std::uint32_t gift_types{};
-            std::uint64_t gift_total{};
-            for (const auto& g : c.gifts) {
-                if (g.stock > 0) {
-                    ++gift_types;
-                    gift_total += static_cast<std::uint64_t>(g.stock);
-                }
-            }
-            const std::string a0 = std::to_string(gift_types);
-            const std::string a1 = std::to_string(gift_total);
+            const std::string a0 = std::to_string(snap.gift_types);
+            const std::string a1 = std::to_string(snap.gift_total);
             const std::array<std::string_view, 2> args{a0, a1};
             ui->text(ui->user, StringView(c.text.Format("summary.bag", "Bag gifts: {0} types / {1} total", args)));
         }
@@ -767,10 +808,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         ui->text(ui->user, StringView(c.text.Text("strategy.label", "Strategy")));
         auto strat_btn = [&](Strategy value, const char* key, const char* english) {
             const auto label = c.text.Text(key, english);
-            if (ui->button_selected(ui->user, StringView(label), 0, 0, c.settings.strategy == value, 1) &&
-                c.settings.strategy != value) {
-                c.settings.strategy = value;
-                SaveSettings(c);
+            if (ui->button_selected(ui->user, StringView(label), 0, 0, snap.settings.strategy == value, 1) &&
+                snap.settings.strategy != value) {
+                snap.settings.strategy = value;
+                settings_changed = true;
             }
         };
         strat_btn(PreferredOnly, "strategy.preferred_only", "Preferred only");
@@ -780,44 +821,44 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         strat_btn(HighestValue, "strategy.highest_value", "Highest value");
 
         // Anti-overflow & reserve & daily limit settings
-        int anti_overflow = c.settings.anti_overflow ? 1 : 0;
+        int anti_overflow = snap.settings.anti_overflow ? 1 : 0;
         if (ui->checkbox(ui->user, StringView(c.text.Text("settings.anti_overflow", "Anti-overflow at max level")), &anti_overflow)) {
-            c.settings.anti_overflow = anti_overflow != 0;
-            SaveSettings(c);
+            snap.settings.anti_overflow = anti_overflow != 0;
+            settings_changed = true;
         }
-        if (c.settings.anti_overflow) {
-            int allow_last = c.settings.allow_last_overflow ? 1 : 0;
+        if (snap.settings.anti_overflow) {
+            int allow_last = snap.settings.allow_last_overflow ? 1 : 0;
             if (ui->checkbox(ui->user, StringView(c.text.Text("settings.allow_last_overflow", "Allow final 1 gift to finish max level")), &allow_last)) {
-                c.settings.allow_last_overflow = allow_last != 0;
-                SaveSettings(c);
+                snap.settings.allow_last_overflow = allow_last != 0;
+                settings_changed = true;
             }
         }
 
         ui->text(ui->user, StringView(c.text.Text("settings.reserve", "Reserve per gift")));
         ui->same_line(ui->user, 0, -1);
         ui->set_next_item_width(ui->user, 110);
-        if (ui->input_uint32(ui->user, StringView("##reserve"), &c.settings.reserve_per_gift, 1, 10)) {
-            c.settings.reserve_per_gift = std::min(c.settings.reserve_per_gift, kMaxReserve);
-            SaveSettings(c);
+        if (ui->input_uint32(ui->user, StringView("##reserve"), &snap.settings.reserve_per_gift, 1, 10)) {
+            snap.settings.reserve_per_gift = std::min(snap.settings.reserve_per_gift, kMaxReserve);
+            settings_changed = true;
         }
 
-        if (c.detected_daily_limit) {
-            const std::string lim = std::to_string(*c.detected_daily_limit);
+        if (snap.detected_daily_limit) {
+            const std::string lim = std::to_string(*snap.detected_daily_limit);
             const std::array<std::string_view, 1> args{lim};
             ui->text(ui->user, StringView(c.text.Format("summary.daily_auto", "Daily limit: {0} (table)", args)));
         } else {
             ui->text(ui->user, StringView(c.text.Text("settings.daily_limit", "Daily limit per hero")));
             ui->same_line(ui->user, 0, -1);
             ui->set_next_item_width(ui->user, 110);
-            if (ui->input_uint32(ui->user, StringView("##daily-limit"), &c.settings.manual_daily_limit, 1, 5)) {
-                c.settings.manual_daily_limit = std::min(c.settings.manual_daily_limit, kMaxDailyLimit);
-                SaveSettings(c);
+            if (ui->input_uint32(ui->user, StringView("##daily-limit"), &snap.settings.manual_daily_limit, 1, 5)) {
+                snap.settings.manual_daily_limit = std::min(snap.settings.manual_daily_limit, kMaxDailyLimit);
+                settings_changed = true;
             }
             ui->same_line(ui->user, 0, -1);
-            if (c.settings.manual_daily_limit == 0) {
+            if (snap.settings.manual_daily_limit == 0) {
                 ui->text(ui->user, StringView(c.text.Text("summary.daily_unlimited", "Daily limit: unlimited (manual)")));
             } else {
-                const std::string lim = std::to_string(c.settings.manual_daily_limit);
+                const std::string lim = std::to_string(snap.settings.manual_daily_limit);
                 const std::array<std::string_view, 1> args{lim};
                 ui->text(ui->user, StringView(c.text.Format("summary.daily_manual", "Daily limit: {0} (manual)", args)));
             }
@@ -827,34 +868,36 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
         // Quick selection buttons
         if (ui->button(ui->user, StringView(c.text.Text("action.select_unfinished", "Select unfinished")), 0, 0)) {
-            c.settings.heroes.clear();
-            for (const auto& h : c.heroes) {
-                if (!h.is_max && c.settings.heroes.size() < kMaxSelectedHeroes)
-                    c.settings.heroes.push_back(h.config_id);
+            snap.settings.heroes.clear();
+            for (const auto& h : snap.heroes) {
+                if (!h.is_max && snap.settings.heroes.size() < kMaxSelectedHeroes)
+                    snap.settings.heroes.push_back(h.config_id);
             }
-            SaveSettings(c);
+            settings_changed = true;
         }
         ui->same_line(ui->user, 0, -1);
         if (ui->button(ui->user, StringView(c.text.Text("action.clear_selection", "Clear")), 0, 0)) {
-            c.settings.heroes.clear();
-            SaveSettings(c);
+            snap.settings.heroes.clear();
+            settings_changed = true;
         }
 
         // Hero list
         if (!ui->begin_child(ui->user, StringView("auto-gift.heroes"), 0, 0, 0)) {
             ui->end_child(ui->user);
+            persist_settings();
             return;
         }
-        if (c.heroes.empty()) {
+        if (snap.heroes.empty()) {
             ui->text(ui->user, StringView(c.text.Text("hero.empty", "No heroes loaded yet; click Refresh in game")));
         } else if (ui->begin_table(ui->user, StringView("##auto-gift-heroes"), 2,
                        CABBIRD_UI_TABLE_V1_SIZING_FIXED_FIT, 0, 0)) {
-            const std::uint32_t lim = ActiveDailyLimit(c, c.settings);
-            for (const auto& h : c.heroes) {
+            const std::uint32_t lim = snap.detected_daily_limit
+                ? *snap.detected_daily_limit : snap.settings.manual_daily_limit;
+            for (const auto& h : snap.heroes) {
                 ui->table_next_row(ui->user);
                 ui->table_next_column(ui->user);
                 const std::string lv = std::to_string(h.level);
-                const std::string max_lv = std::to_string(c.max_level);
+                const std::string max_lv = std::to_string(snap.max_level);
                 const std::string daily = std::to_string(h.daily_sent);
                 std::string label;
                 if (lim > 0) {
@@ -875,7 +918,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 ui->text(ui->user, StringView(label));
 
                 ui->table_next_column(ui->user);
-                auto& selected = c.settings.heroes;
+                auto& selected = snap.settings.heroes;
                 const auto found = std::find(selected.begin(), selected.end(), h.config_id);
                 int checked = found != selected.end() ? 1 : 0;
                 if (ui->checkbox(ui->user, StringView("##hero-" + std::to_string(h.config_id)), &checked)) {
@@ -883,12 +926,13 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         selected.push_back(h.config_id);
                     else if (!checked && found != selected.end())
                         selected.erase(found);
-                    SaveSettings(c);
+                    settings_changed = true;
                 }
             }
             ui->end_table(ui->user);
         }
         ui->end_child(ui->user);
+        persist_settings();
     } catch (...) {}
 }
 
@@ -970,7 +1014,6 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         {
             std::scoped_lock lock(c.mutex);
             c.sending = false;
-            c.counters = {};
         }
         const bool saved = c.config.Stop();
         auto result = saved ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
@@ -997,7 +1040,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *d = {sizeof(*d), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.auto-gift"), StringView("Auto Gift"),
-        StringView("Cabbird"), StringView("1.0.0"),
+        StringView("Cabbird / mowuwuwu"), StringView("1.0.0"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
