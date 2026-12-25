@@ -80,6 +80,7 @@ struct Context {
     Reading reading;
     std::vector<cabbird::plugins::home::SeedOption> seedOptions;
     std::set<std::string> seedGroupsOpen;
+    bool replantSeedsExpanded{};  // master fold for the seed quantity list (default collapsed)
     std::map<int, std::string> replantInputs, replantSeen;  // UI-only quantity box buffers per seed
     std::vector<cabbird::plugins::home::SellEntry> sellItems;
     std::string sellNotice, lastSellNotice;
@@ -1100,6 +1101,12 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     }
                     ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_hint",
                         "Fixed replant: enter how many to replant for each seed (0 or empty = not used; used in the order entered; all 0 = original automatic choice)")));
+                    const std::string foldLabel = c.replantSeedsExpanded
+                        ? c.text.Text("settings.replant_seeds_collapse", "Collapse seed settings")
+                        : c.text.Text("settings.replant_seeds_expand", "Expand seed settings");
+                    if (ui->button(ui->user, StringView(foldLabel), 0, 0))
+                        c.replantSeedsExpanded = !c.replantSeedsExpanded;
+                    if (c.replantSeedsExpanded) {
                     std::vector<std::pair<std::string, std::vector<cabbird::plugins::home::SeedOption>>> groups;
                     for (const auto& option : options) {
                         const auto group = SeedGroupName(option.name);
@@ -1168,6 +1175,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                                     SetReplantQuantity(c, option.itemId, static_cast<int>(std::min<std::uint32_t>(value, 999999999u)));
                             }
                         }
+                    }
                     }
                     if (options.empty())
                         ui->text(ui->user, StringView(c.text.Text("settings.replant_seeds_empty", "No seeds in the bag")));
@@ -1371,7 +1379,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         descriptor->api_major != CABBIRD_PLUGIN_API_V1_MAJOR) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.home-automation"), StringView("Home Automation"),
-        StringView("Cabbird / Sakuya / YuFermion (Kibo Care)"), StringView("1.4.3"),
+        StringView("Cabbird / Sakuya / YuFermion (Kibo Care)"), StringView("1.4.4"),
         Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
