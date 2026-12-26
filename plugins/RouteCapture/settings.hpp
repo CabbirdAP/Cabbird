@@ -115,6 +115,9 @@ struct Settings {
     std::vector<int> workPicks; // ticked work kibo, WorkPick(job, species)
     int workMinScore{65};       // a capture below this work score misses the mark
     int workRelease{0};         // release the captures that miss it (off: they are only listed)
+    int workKeepRank{7};        // below-mark work captures: aptitude floor to keep (7 = S, 8 = SS, 9 = SSS)
+    int workKeepSpecial{1};     // keep special individuals among them
+    int workKeepRare{1};        // keep rare species among them
     int mapTimeout{90};         // a change of map not finished after this many seconds stops capturing
     // The BossKibo plugin only.
     int bossRounds{5};          // passes over every planned boss before stopping
@@ -258,6 +261,9 @@ void VisitSettings(Self& settings, Visitor&& field) {
         field("workWorld", settings.workWorld);
         field("workMinScore", settings.workMinScore);
         field("workRelease", settings.workRelease);
+        field("workKeepRank", settings.workKeepRank);
+        field("workKeepSpecial", settings.workKeepSpecial);
+        field("workKeepRare", settings.workKeepRare);
     }
     if constexpr (kBossKibo) {
         field("bossRounds", settings.bossRounds);

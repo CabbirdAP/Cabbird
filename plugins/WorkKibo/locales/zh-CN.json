@@ -452,6 +452,11 @@
     "work.on_map": "这张图抓得到（{0} 种）",
     "work.on_both": "这两张图抓得到（{0} 种）",
     "work.off_map": "要去别的图（{0} 种）",
-    "set.work_land": "落地后开始捕捉的等待（秒）"
+    "set.work_land": "落地后开始捕捉的等待（秒）",
+    "set.work_keep_rank": "未达标时按资质保留的最低等级",
+    "set.work_keep_special": "保留特殊个体",
+    "set.work_keep_rare": "保留稀有种",
+    "work.release_custom": "本次运行里没达标的，只按上面的「资质保底」和勾选的保护条件保留，其余放生；游戏锁定、在岗工作、资质未读到的仍保留",
+    "release.reason.rank_floor": "{0} 资质及以上"
   }
 }

@@ -45,6 +45,9 @@ public:
         bool release{};  // release the judged ones below the mark
         int minimum{};
         const std::vector<int>* picks{};
+        int keepRank{7};         // below-mark work captures: aptitude floor to keep (7 = S, 8 = SS, 9 = SSS)
+        bool keepSpecial{true};  // keep special individuals among them
+        bool keepRare{true};     // keep rare species among them
     };
     void Bind(const cabbird::sdk::Localizer& text) noexcept { text_ = &text; }
     // A new run: the kibo already in storage are never released.
@@ -136,7 +139,8 @@ public:
             const bool free = rules.all || (below && rules.work && rules.release);
             if (!free && !below) { kept_.insert(guid); continue; }
             if (free && group.size() >= group_) { pending_ = true; continue; }
-            const auto reason = KeepReason(r, store, pet, rare);
+            const bool workJudge = below && rules.work && rules.release;
+            const auto reason = KeepReason(r, store, pet, rare, rules, workJudge);
             if (!reason && !free) { kept_.insert(guid); continue; }
             if (!reason) { group.push_back(guid); names_[guid] = Name(r, pet); continue; }
             if (reason->empty()) { if (now - first < kUnread) { pending_ = true; continue; }
@@ -247,7 +251,9 @@ private:
         return name ? r.View().ReadString(name).value_or(std::string{}) : std::string{};
     }
     // nullopt: release; empty: aptitude not read yet; otherwise the reason to keep.
-    std::optional<std::string> KeepReason(Runtime& r, Object* store, Object* pet, const std::function<bool(int)>& rare) const {
+    std::optional<std::string> KeepReason(Runtime& r, Object* store, Object* pet,
+                                          const std::function<bool(int)>& rare, const Rules& rules,
+                                          bool workJudge) const {
         if (r.Read<bool>(pet, "canNotRelease", "System.Boolean") || r.Read<bool>(pet, "isLock", "System.Boolean") ||
             r.Read<std::uint64_t>(pet, "heroId", "System.UInt64") != 0 ||
             r.Read<std::uint32_t>(pet, "roulettePos", "System.UInt32") != 0 ||
@@ -257,23 +263,37 @@ private:
             return T("release.reason.protected", "protected by the game");
         auto guid = Guid(r, pet);
         const auto flag = [&](const char* method) { return r.Value<bool>(Call(r, store, method, "System.Boolean", {"System.UInt64"}, {&guid})); };
-        if (r.Read<std::int32_t>(pet, "special", "Protocal.Cs.PetSpecialType") > 0 || r.Read<std::uint32_t>(pet, "color", "System.UInt32") > 0 ||
-            flag("GetIsFlash") || flag("GetIsColor") || flag("GetIsSpecial"))
+        // 工作奇波未达标时按界面上的「资质保底 / 保留特殊 / 保留稀有」开关判断；
+        // 其它放生模式仍是旧规则：S 以上、特殊、稀有、喂果都保。
+        const bool keepSpecial = !workJudge || rules.keepSpecial;
+        const bool keepRare = !workJudge || rules.keepRare;
+        const bool keepFruit = !workJudge;  // 本次新抓的工作奇波不会带喂果标记
+        const int rankFloor = workJudge ? rules.keepRank : static_cast<int>(kRankS);
+        if (keepSpecial && (r.Read<std::int32_t>(pet, "special", "Protocal.Cs.PetSpecialType") > 0 ||
+                            r.Read<std::uint32_t>(pet, "color", "System.UInt32") > 0 ||
+                            flag("GetIsFlash") || flag("GetIsColor") || flag("GetIsSpecial")))
             return T("release.reason.special", "special individual");
         const auto species = r.Read<std::int32_t>(pet, "configId", "System.Int32");
         if (species <= 0) return std::string{};
-        if (rare(species)) return T("release.reason.rare", "rare species");
+        if (keepRare && rare(species)) return T("release.reason.rare", "rare species");
         std::size_t count{};
         std::uint32_t best{};
+        bool fruit{};
         for (auto* item : r.Items(r.Ref(pet, "comprehension", "System.Collections.Generic.List<Protocal.Cs.Comprehension>"))) {
             if (!item) continue;
             ++count;
-            if (r.Value<bool>(Call(r, item, "get_feedFruit", "System.Boolean"))) return T("release.reason.fruit", "fed fruit");
+            if (r.Value<bool>(Call(r, item, "get_feedFruit", "System.Boolean"))) fruit = true;
             best = std::max({best, r.Value<std::uint32_t>(Call(r, item, "get_level", "System.UInt32")),
                              r.Value<std::uint32_t>(Call(r, item, "get_initLevel", "System.UInt32"))});
         }
         if (!count) return std::string{};
-        if (best >= kRankS) return T("release.reason.rank", "S aptitude or better");
+        if (keepFruit && fruit) return T("release.reason.fruit", "fed fruit");
+        if (best >= static_cast<std::uint32_t>(rankFloor)) {
+            static const char* const names[] = {"F", "E", "D", "C", "B", "A", "S", "SS", "SSS"};
+            const char* nm = names[rankFloor - 1];
+            if (rankFloor == static_cast<int>(kRankS)) return T("release.reason.rank", "S aptitude or better");
+            return F("release.reason.rank_floor", "{0} aptitude or better", {nm});
+        }
         return std::nullopt;
     }
     void Settle(Runtime& r, std::int32_t code, Clock::time_point now, const Note& note, const Note& problem) {
