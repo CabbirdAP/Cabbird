@@ -1,8 +1,8 @@
 # 特殊外觀&不透明度（SpecialAppearanceandOpacity）
 
-作者與維護者：Lazarites；目前版本：1.2.1
+作者與維護者：Lazarites；目前版本：1.2.2
 
-本插件提供專屬宿舍外觀外穿、部分造型的分項不透明度，以及源千代商城直購外觀的和服顯示開關。原始碼目錄及構建 target 沿用 SpecialDormOutfit；發布資料夾與壓縮檔使用 SpecialAppearanceandOpacity，入口維持 plugin.dll
+本插件提供專屬宿舍外觀外穿、部分造型的分項不透明度，以及源千代商城直購外觀的和服衣身與蝴蝶結分層顯示開關。原始碼目錄及構建 target 沿用 SpecialDormOutfit；發布資料夾與壓縮檔使用 SpecialAppearanceandOpacity，入口維持 plugin.dll
 
 ## 造型與操作
 
