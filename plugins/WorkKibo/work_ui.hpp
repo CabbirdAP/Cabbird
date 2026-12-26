@@ -50,8 +50,20 @@ void DrawWork(Context& c, const Json& snap) {
                          : c.w.Text("work.world_unknown", "Not detected yet, counted as world 1: enter the open world, or pick it yourself"));
     SliderInt(c, c.w.Text("set.work_min", "Work score to reach"), s.workMinScore, 0, 100);
     Check(c, c.w.Text("set.work_release", "Release those below it (cannot be undone)"), s.workRelease);
-    if (s.workRelease)
-        Wrapped(c, c.w.Text("work.release_on", "Only this run's captures below the score are released. Specials, rare species, S aptitude, locked and working kibo are always kept"));
+    if (s.workRelease) {
+        Text(c, c.w.Text("set.work_keep_rank", "Aptitude kept below the score"));
+        struct RankChoice { int rank; const char* label; };
+        static const RankChoice kRankChoices[] = {{7, "S"}, {8, "SS"}, {9, "SSS"}};
+        for (const auto& choice : kRankChoices) {
+            SameLine(c);
+            const std::string label = std::string(choice.label) + "##work-keep-rank" + std::to_string(choice.rank);
+            if (Selected(c, label, s.workKeepRank == choice.rank)) s.workKeepRank = choice.rank;
+        }
+        Check(c, c.w.Text("set.work_keep_special", "Keep special individuals"), s.workKeepSpecial);
+        SameLine(c);
+        Check(c, c.w.Text("set.work_keep_rare", "Keep rare species"), s.workKeepRare);
+        Wrapped(c, c.w.Text("work.release_custom", "This run's captures below the score are kept only by the aptitude floor and the ticked protections; the rest are released. Locked, working and unread ones are still kept"));
+    }
 
     const std::vector<std::int32_t> maps = s.dualMap && Transferable(c.shown.world)
         ? std::vector<std::int32_t>(kRotation.begin(), kRotation.end()) : std::vector<std::int32_t>{c.shown.world};
