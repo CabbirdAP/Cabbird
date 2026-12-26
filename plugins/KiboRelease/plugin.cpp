@@ -1095,17 +1095,80 @@ CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV2* api) noexc
 bool LiveRulesAllow(Context& c, NativeRuntime& runtime, cabbird::plugins::native::Object* pet) {
     using cabbird::plugins::native::Require;
     cabbird::plugins::kibo_release::Pet current;
+    const auto guid = runtime.Read<std::uint64_t>(pet, "guid", "System.UInt64");
+    current.guid = guid;
     current.petId = runtime.Read<std::int32_t>(pet, "configId", "System.Int32");
     current.isLock = runtime.Read<bool>(pet, "isLock", "System.Boolean");
     current.canNotRelease = runtime.Read<bool>(pet, "canNotRelease", "System.Boolean");
+    // The hard tier of the rules is made of the live state of the pet: where
+    // it is kept, whether it is in use, and whether anything was put into it.
+    // A field left at its default here would hide that protection, so every
+    // one of them is read the way the scan reads it.
+    current.lv = runtime.Read<std::int32_t>(pet, "lv", "System.Int32");
+    current.catchLv = static_cast<int>(runtime.Read<std::uint32_t>(pet, "catchLevel", "System.UInt32"));
+    current.favorLv = static_cast<int>(runtime.Read<std::uint32_t>(pet, "favorLv", "System.UInt32"));
+    current.heroId = runtime.Read<std::uint64_t>(pet, "heroId", "System.UInt64");
+    current.mountRoulettePos = static_cast<int>(runtime.Read<std::uint32_t>(pet, "roulettePos", "System.UInt32"));
+    current.showBuildGuid = runtime.Read<std::uint32_t>(pet, "showBuildGuid", "System.UInt32");
+    current.special = runtime.Read<std::int32_t>(pet, "special", "Protocal.Cs.PetSpecialType");
+    const auto workState = runtime.Read<std::int32_t>(pet, "workStatus", "Protocal.Cs.PetStationedWorkStatusType");
+    const auto workBuild = runtime.Read<std::uint32_t>(pet, "workBuild", "System.UInt32");
+    auto* store = inventory::Store(runtime);
+    const auto flag = [&](const char* method) {
+        auto id = guid;
+        return runtime.Value<bool>(inventory::Call(runtime, store, method, "System.Boolean",
+                                                   {"System.UInt64"}, {&id}));
+    };
+    current.isFlash = flag("GetIsFlash");
+    current.isColor = flag("GetIsColor") ||
+        runtime.Read<std::uint32_t>(pet, "color", "System.UInt32") != 0;
+    current.isSpecial = flag("GetIsSpecial");
+    auto* comprehension = runtime.Ref(pet, "comprehension",
+                                      "System.Collections.Generic.List<Protocal.Cs.Comprehension>");
+    Require(comprehension != nullptr, "Pet comprehension is unavailable");
+    for (auto* item : runtime.Items(comprehension)) {
+        Require(item != nullptr, "Pet comprehension entry is unavailable");
+        current.comprehensionFed.push_back(
+            runtime.Value<bool>(inventory::Call(runtime, item, "get_feedFruit", "System.Boolean")));
+    }
+    inventory::Export home;
+    home.ReadAssignments(runtime);
+    current.inHomeHub = home.hub.count(guid) != 0 || workState != 0;
+    if (const auto found = home.ranched.find(guid); found != home.ranched.end())
+        current.ranchBlockId = static_cast<int>(found->second.block);
+    current.workBuildId = home.stationed.count(guid) != 0 || home.builds.count(workBuild) != 0 ? 1 : 0;
+    inventory::Data data(runtime);
     const auto box = runtime.Read<std::uint32_t>(pet, "boxId", "System.UInt32") / 100;
     if (box) {
-        inventory::Data data(runtime);
         for (const auto* method : {"getPetBoxCustomName", "getPetBoxDisplayName", "getPetBoxName"}) {
             current.boxName = data.Text(data.Optional(data.petStore, method, {data.x.Box(box)}));
             if (!current.boxName.empty()) break;
         }
         Require(!current.boxName.empty(), "Pet box name is unavailable");
+    }
+    // The overall grade rank is the one thing the rules cannot tell without
+    // the tables of the store.  It is read as the scan reads it; a pet whose
+    // rank cannot be read is uncertain, and an uncertain pet is never given
+    // away.
+    cabbird::plugins::native::Object* raw = nullptr;
+    if (auto* list = data.Optional(data.petStore, "getPetList")) {
+        for (auto* key : data.x.Keys(list)) {
+            auto* item = data.x.Get(list, key);
+            auto* field = data.x.Get(item, "guid");
+            if (field && data.Identity(field) == guid) { raw = item; break; }
+        }
+    }
+    for (const auto* method : {"getPetProperty", "getPetProperty_New", "getPetPropertyMap",
+                               "getPetOriginalProperty_New"}) {
+        if (current.gradeRank > 0) break;
+        auto* property = raw ? data.Optional(data.petStore, method, {raw}) : nullptr;
+        if (!property) property = data.Optional(data.petStore, method, {data.x.Box(guid)});
+        if (!property || !data.x.IsTable(property)) continue;
+        current.gradeRank = static_cast<int>(data.Number(data.Get(property, "gradeRank")));
+    }
+    if (current.gradeRank <= 0) {
+        current.uncertain = true;
+        current.uncertainReasons.push_back("grade_rank");
     }
     // One pet alone is the last of its species to the rules, and every pet
     // would be refused.  That rule is for the whole warehouse: ReleaseDoStep
@@ -2553,7 +2616,6 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         // filtered by the lock is one to lock or unlock, and every pet of it
         // is offered: the release still leaves out the hard tier.
         const auto offer = [&c](const ReleaseRow& row) {
-            if (row.locked) return false;
             if (c.releaseLockFilter != 0) return true;
             return !row.hardProtected && (c.releaseTierFilter >= 0 || row.tier == 3);
         };
@@ -2649,14 +2711,12 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                 const auto& row = view->rows[index];
                 ui->table_next_row(ui->user);
                 ui->table_next_column(ui->user);
-                auto picked = !row.locked && c.releaseChosen.count(row.guid) != 0 ? 1 : 0;
-                if (row.locked) picked = 0;
+                auto picked = c.releaseChosen.count(row.guid) != 0 ? 1 : 0;
                 // The name of the box is the identity of the pet, for the
                 // window must not make a name of its own every frame.  The
                 // name is made in the picture of the warehouse.
                 if (ui->checkbox(ui->user, StringView(row.checkName), &picked)) {
-                    if (row.locked) picked = 0;
-                    else if (picked) c.releaseChosen.insert(row.guid);
+                    if (picked) c.releaseChosen.insert(row.guid);
                     else c.releaseChosen.erase(row.guid);
                     // The choice is not the one that was armed, for it is a
                     // different one now.  The second press must give away
@@ -3782,7 +3842,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     if (!descriptor || descriptor->struct_size < sizeof(*descriptor))
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {nullptr, 0}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
-                   StringView(kId), StringView(kName), StringView("Cabbird"), StringView("1.2.0"),
+                   StringView(kId), StringView(kName), StringView("Cabbird / Sakuya"), StringView("1.2.0"),
                    Load, Start, Stop, Unload, Update, Draw};
     return Success();
 }
