@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <deque>
 #include <cstring>
@@ -35,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -200,6 +203,13 @@ struct ReleaseRow final {
     // The identity of the pet.  It names the row, for the choice of the
     // player must not move when the list of the pets does.
     std::uint64_t guid{};
+    // The form of the pet and the fields the preview needs to tell which
+    // pet of a species the game will keep.
+    int petId{};
+    int petTalentId{};
+    int gradeRank{};
+    int grade{};
+    int lv{};
     // The name as it is shown, and the one the game wrote, for the search
     // finds a pet by either.
     std::string name;
@@ -246,6 +256,10 @@ struct ReleaseView final {
     std::uint64_t rulesVersion{};
     // Every pet of the warehouse, and not only the ones that are shown.
     std::vector<ReleaseRow> rows;
+    // The choices of the custom rule pickers, made with the rows so the
+    // window reads nothing the game domain can change.
+    std::vector<std::pair<int, std::string>> pickerTalents;
+    std::vector<std::pair<int, std::string>> pickerGenes;
     // How many pets of the warehouse there are in every tier.
     std::uint32_t tierCounts[4]{};
     // The words of the buttons of the filter, made once when the picture is
@@ -293,6 +307,8 @@ struct ReleaseRequest final {
     std::vector<std::uint64_t> guids;
     // The names of the pets, in the same order.
     std::vector<std::string> names;
+    // A dry run only shows what would be given away; nothing is sent.
+    bool dryRun{false};
 };
 
 // The pets that are to be locked or unlocked.  An unlock asks twice in the
@@ -325,6 +341,7 @@ struct ExportFile final {
 
 enum class HelpSlot : std::size_t {
     autoRefresh,
+    minGrade,
     laborTop,
     laborScore,
     goldGenes,
@@ -335,6 +352,8 @@ enum class HelpSlot : std::size_t {
     keepFastest,
     sOrAbove,
     matchedTalent,
+    safetyOnly,
+    customRules,
     filterAll,
     filterHardProtect,
     filterValueProtect,
@@ -346,6 +365,40 @@ enum class HelpSlot : std::size_t {
 
 struct HelpEntry final {
     std::string text;
+};
+
+// One rule of the player, as the window edits it.  The text fields are kept
+// here for the input boxes, for the window must not allocate every frame.
+struct CustomRuleDraft final {
+    char label[64]{};
+    std::vector<int> speciesIds;
+    std::vector<int> talentIds;
+    std::vector<int> geneIds;
+    std::uint32_t minAptitude{};
+    std::uint32_t minLabor{};
+    int genesAll{1};
+    int enabled{1};
+};
+
+// What a release would do, made when the player asks for the preview.
+struct ReleasePreview final {
+    bool open{false};
+    std::uint64_t viewGeneration{};
+    std::uint64_t rulesVersion{};
+    // How many pets would actually be given away, how many were chosen and
+    // how many of those that would be given away are recommended to keep.
+    int count{};
+    int chosen{};
+    int valuable{};
+    std::vector<std::uint64_t> guids;
+    std::vector<std::string> names;
+    std::string summary;
+    std::string valuableText;
+    std::string valuableNames;
+    std::string keptText;
+    std::string speciesText;
+    std::string petsText;
+    std::string staleText;
 };
 
 struct Context final {
@@ -415,6 +468,7 @@ struct Context final {
     std::string labelRefreshSeconds;
     // The words of the rules that the player may change.
     std::string labelMinGrade;
+    std::string labelProtectMinGrade;
     std::string labelLaborTop;
     std::string labelProtectLaborScore;
     std::string labelProtectGoldGenes;
@@ -479,6 +533,20 @@ struct Context final {
     std::mutex exportLock_;
     std::deque<std::shared_ptr<ExportFile>> exportPending_;
     std::shared_ptr<ExportFile> exportActive_;
+    // The local record of the pets the server confirmed as given away.
+    // Every record that is queued and not yet written is counted, for the
+    // stop warning must not miss one of them.  The serial keeps the names
+    // apart when two records are queued in the same millisecond.
+    std::mutex releaseRecordLock_;
+    std::deque<std::shared_ptr<ExportFile>> releaseRecordPending_;
+    std::size_t releaseRecordUnfinished_{};
+    std::uint64_t releaseRecordSerial_{};
+    // The rules that were in force when the release was asked for.  The
+    // guard of every batch and the record of what was released use them, so
+    // a change of the rules in the window while the pets are on their way
+    // only counts for the next release.
+    ::cabbird::plugins::kibo_release::Config releaseSentConfig;
+    std::uint64_t releaseSentRulesVersion{};
     // The pets that are to be given away.
     std::atomic<std::shared_ptr<const ReleaseRequest>> releaseRequest;
     // The pet whose box the player wants to see.  Zero when there is none.
@@ -497,6 +565,7 @@ struct Context final {
     std::string releaseStatus{};
     // The pets that are given away now, and the answer of the server.
     std::vector<std::uint64_t> releasePending;
+    bool releaseDryRun{};
     ULONGLONG releaseDeadline{};
     // Poll the managed reply inbox at a bounded rate.
     ULONGLONG releaseCheckAt{};
@@ -597,6 +666,60 @@ struct Context final {
     std::string unlockNamesText;
     std::size_t unlockKeepCount{~0ull};
     std::string unlockKeepLabel;
+    // The pure safety switch and the custom rules of the player.
+    std::string labelSafetyOnly;
+    std::string labelSafetyOnlyActive;
+    std::string labelCustomRules;
+    std::string labelCustomRulesTitle;
+    std::string labelAddRule;
+    std::string labelCopyRule;
+    std::string labelMoveUpRule;
+    std::string labelMoveDownRule;
+    std::string labelRuleEmptyHint;
+    std::string labelDeleteRule;
+    std::string labelRuleEnabled;
+    std::string labelRuleLabel;
+    std::string labelRuleSpecies;
+    std::string labelRuleAptitude;
+    std::string labelRuleTalents;
+    std::string labelRuleGenes;
+    std::string labelRuleGenesAll;
+    std::string labelRuleGenesAny;
+    std::string labelRuleMinLabor;
+    std::string labelRuleEmpty;
+    std::string labelRuleClose;
+    std::string labelRuleLimit;
+    std::string labelRuleApply;
+    std::string labelRuleAny;
+    std::string labelRuleSelected;
+    std::string labelRuleClear;
+    std::string labelRuleDone;
+    std::string labelRuleNoOptions;
+    std::string labelRulePickerSpecies;
+    std::string labelRulePickerTalents;
+    std::string labelRulePickerGenes;
+    // The list the player is choosing a condition from: 0 none, 1 species,
+    // 2 talents, 3 genes.  It belongs to the rule at rulePickerRule.
+    int rulePickerKind{0};
+    int rulePickerRule{-1};
+    std::vector<std::pair<int, std::string>> rulePickerItems;
+    std::array<std::string, 10> ruleAptitudeLabels;
+    bool customRulesOpen{false};
+    std::vector<CustomRuleDraft> customRuleDrafts;
+    // A notice kept after applying rules that had no condition set.
+    std::string customRuleNotice;
+    // The preview of a release.
+    std::string labelPreviewOpen;
+    std::string labelPreviewTitle;
+    std::string labelPreviewClose;
+    std::string labelPreviewDryRun;
+    std::string labelPreviewConfirm;
+    std::string labelPreviewStale;
+    std::string labelPreviewSpeciesHeader;
+    std::string labelPreviewPetsHeader;
+    std::string labelPreviewEmpty;
+    std::string labelPreviewDryResult;
+    ReleasePreview releasePreview;
 };
 
 // The language the names are shown in now.
@@ -857,6 +980,63 @@ bool WriteExport(Context& c, const std::string& uid, const char* name, const std
     }
     return true;
 }
+
+void CABBIRD_CALL ReleaseRecordWriteTask(void* raw, CabbirdGenerationHandleV1) noexcept {
+    auto& c = *static_cast<Context*>(raw);
+    try {
+        std::shared_ptr<ExportFile> job;
+        {
+            std::scoped_lock lock(c.releaseRecordLock_);
+            if (c.releaseRecordPending_.empty()) return;
+            job = std::move(c.releaseRecordPending_.front());
+            c.releaseRecordPending_.pop_front();
+        }
+        const bool succeeded = WriteExportFile(c, *job);
+        {
+            std::scoped_lock lock(c.releaseRecordLock_);
+            job->succeeded = succeeded;
+            job->completed = true;
+            if (c.releaseRecordUnfinished_ > 0) --c.releaseRecordUnfinished_;
+        }
+    } catch (...) {}
+}
+
+// Hands one local record of a release to the worker.  The record is never
+// changed again and every record has a name of its own.
+bool QueueReleaseRecord(Context& c, const std::string& data) {
+    if (c.stateDirectory.empty() || !c.scheduler || !c.scheduler->schedule) return false;
+    SYSTEMTIME now{};
+    ::GetLocalTime(&now);
+    char stamp[64]{};
+    std::snprintf(stamp, sizeof(stamp), "release-%04u%02u%02u-%02u%02u%02u-%03u.json",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+    auto job = std::make_shared<ExportFile>();
+    job->directory = c.stateDirectory + L"release-history";
+    job->name = stamp;
+    job->data = data;
+    {
+        std::scoped_lock lock(c.releaseRecordLock_);
+        const auto serial = ++c.releaseRecordSerial_;
+        if (serial > 1) {
+            const std::string base(stamp, std::strlen(stamp) - 5);
+            job->name = base + "-" + std::to_string(serial) + ".json";
+        }
+        job->path = job->directory + L'\\' + std::wstring(job->name.begin(), job->name.end());
+        c.releaseRecordPending_.push_back(job);
+        ++c.releaseRecordUnfinished_;
+    }
+    CabbirdGenerationHandleV1 task{};
+    const auto status = c.scheduler->schedule(c.scheduler->user, 0, ReleaseRecordWriteTask, &c, &task);
+    if (!Succeeded(status)) {
+        std::scoped_lock lock(c.releaseRecordLock_);
+        const auto found = std::find(c.releaseRecordPending_.begin(), c.releaseRecordPending_.end(), job);
+        if (found != c.releaseRecordPending_.end()) c.releaseRecordPending_.erase(found);
+        if (c.releaseRecordUnfinished_ > 0) --c.releaseRecordUnfinished_;
+        return false;
+    }
+    return true;
+}
+
 // Each Game callback copies at most sixty pets. Only native snapshots and
 // runtime-owned metadata survive between callbacks.
 CabbirdStatusV1 ReleaseScanStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
@@ -916,6 +1096,8 @@ bool LiveRulesAllow(Context& c, NativeRuntime& runtime, cabbird::plugins::native
     using cabbird::plugins::native::Require;
     cabbird::plugins::kibo_release::Pet current;
     current.petId = runtime.Read<std::int32_t>(pet, "configId", "System.Int32");
+    current.isLock = runtime.Read<bool>(pet, "isLock", "System.Boolean");
+    current.canNotRelease = runtime.Read<bool>(pet, "canNotRelease", "System.Boolean");
     const auto box = runtime.Read<std::uint32_t>(pet, "boxId", "System.UInt32") / 100;
     if (box) {
         inventory::Data data(runtime);
@@ -928,7 +1110,7 @@ bool LiveRulesAllow(Context& c, NativeRuntime& runtime, cabbird::plugins::native
     // One pet alone is the last of its species to the rules, and every pet
     // would be refused.  That rule is for the whole warehouse: ReleaseDoStep
     // has seen to it already.
-    auto rules = c.releaseConfig;
+    auto rules = c.releaseSentConfig;
     rules.keepOnePerSpecies = false;
     const auto verdict = cabbird::plugins::kibo_release::JudgeAll(
         rules, c.releaseTables, {current})[0];
@@ -938,8 +1120,37 @@ bool LiveRulesAllow(Context& c, NativeRuntime& runtime, cabbird::plugins::native
 CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
     auto& c = *static_cast<Context*>(user);
     try {
+        if (c.releaseSentConfig.safetyOnly) {
+            c.releasePending.clear();
+            c.releaseDryRun = false;
+            SayRelease(c, "ready", c.text.Text("release.status.safety_only",
+                "Safety mode is on: no pet may be given away"));
+            return Success();
+        }
         NativeRuntime runtime(*api, &c.runtimeMetadata);
-        if (c.releaseConfig.keepOnePerSpecies) {
+        // A locked pet never leaves, whether the one-per-species rule is on or
+        // off.  Read the live warehouse so a lock set after the scan holds.
+        std::unordered_set<std::uint64_t> lockedNow;
+        for (auto* pet : runtime.Items(inventory::OwnPets(runtime, inventory::Store(runtime)))) {
+            if (pet && runtime.Read<bool>(pet, "isLock", "System.Boolean"))
+                lockedNow.insert(runtime.Read<std::uint64_t>(pet, "guid", "System.UInt64"));
+        }
+        if (!lockedNow.empty()) {
+            const auto before = c.releasePending.size();
+            c.releasePending.erase(std::remove_if(c.releasePending.begin(), c.releasePending.end(),
+                [&lockedNow](std::uint64_t guid) { return lockedNow.count(guid) != 0; }),
+                c.releasePending.end());
+            const auto refused = before - c.releasePending.size();
+            if (refused) c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(
+                "KiboRelease: " + std::to_string(refused) + " locked pets stay"));
+        }
+        if (c.releasePending.empty()) {
+            c.releaseDryRun = false;
+            SayRelease(c, "ready", c.text.Text("release.status.kept_locked",
+                "Nothing was released: locked pets are never given away"));
+            return Success();
+        }
+        if (c.releaseSentConfig.keepOnePerSpecies) {
             // By the warehouse as it is now, which may not be the one that
             // was scanned.
             std::vector<std::pair<std::uint64_t, int>> warehouse;
@@ -956,10 +1167,22 @@ CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV2* api) noexcep
             }
             c.releasePending = std::move(allowed);
             if (c.releasePending.empty()) {
+                c.releaseDryRun = false;
                 SayRelease(c, "ready", c.text.Text("release.status.kept_one",
                     "nothing was given away: one pet of every species is kept"));
                 return Success();
             }
+        }
+        if (c.releaseDryRun) {
+            const auto count = std::to_string(c.releasePending.size());
+            const std::array<std::string_view, 1> values{count};
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(
+                "KiboRelease: dry run, " + count + " pets would have been given away"));
+            SayRelease(c, "ready", c.text.Format("release.status.dry_run",
+                "Dry run: {0} pets would have been given away; nothing was released", values));
+            c.releasePending.clear();
+            c.releaseDryRun = false;
+            return Success();
         }
         c.nativeRelease.Begin(runtime, c.releaseOwner, c.releasePending, GetTickCount64(),
             [&c](auto& r, auto* pet) { return LiveRulesAllow(c, r, pet); });
@@ -969,13 +1192,74 @@ CabbirdStatusV1 ReleaseDoStep(void* user, const CabbirdIl2CppApiV2* api) noexcep
         c.releaseDeadline = GetTickCount64() + 22000 + c.releasePending.size() * 12000;
         c.releaseCheckAt = 0;
     } catch (const std::exception& e) {
+        c.releaseDryRun = false;
         SayRelease(c, "failed", c.text.Text("release.status.not_taken", "the game did not take the request"));
         c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
             StringView(std::string("KiboRelease: native release refused: ") + e.what()));
     } catch (...) {
+        c.releaseDryRun = false;
         SayRelease(c, "failed", c.text.Text("release.status.unexpected", "unexpected failure"));
     }
     return Success();
+}
+
+nlohmann::json PetRecordJson(const ::cabbird::plugins::kibo_release::Pet& pet) {
+    nlohmann::json row;
+    row["guid"] = pet.guid;
+    row["pet_id"] = pet.petId;
+    row["name"] = pet.name;
+    row["lv"] = pet.lv;
+    row["grade"] = pet.grade;
+    row["grade_rank"] = pet.gradeRank;
+    row["locked"] = pet.isLock;
+    row["box_name"] = pet.boxName;
+    row["mount_speed"] = pet.mountSpeed;
+    row["pet_talent_id"] = pet.petTalentId;
+    row["comprehension_levels"] = pet.comprehensionLevels;
+    row["comprehension_fed"] = pet.comprehensionFed;
+    row["labor"] = nlohmann::json::array();
+    for (const auto& [id, score] : pet.laborInfo)
+        row["labor"].push_back({{"id", id}, {"score", score}});
+    row["genes"] = nlohmann::json::array();
+    for (const auto& [id, position] : pet.genes)
+        row["genes"].push_back({{"id", id}, {"position", position}});
+    row["talents"] = pet.talentIds;
+    row["color_mat_id"] = pet.colorMatId;
+    row["special"] = pet.special;
+    row["favor_lv"] = pet.favorLv;
+    row["catch_lv"] = pet.catchLv;
+    row["hero_id"] = pet.heroId;
+    row["can_not_release"] = pet.canNotRelease;
+    row["uncertain"] = pet.uncertain;
+    return row;
+}
+
+void RecordConfirmedRelease(Context& c, const std::vector<std::uint64_t>& gone) {
+    if (gone.empty()) return;
+    try {
+        SYSTEMTIME now{};
+        ::GetLocalTime(&now);
+        char time[48]{};
+        std::snprintf(time, sizeof(time), "%04u-%02u-%02u %02u:%02u:%02u.%03u",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        nlohmann::json document;
+        document["time"] = time;
+        document["rules_version"] = c.releaseSentRulesVersion;
+        document["rules"] = ReadDocument(c.releaseSentConfig.to_json());
+        document["pets"] = nlohmann::json::array();
+        for (const auto guid : gone) {
+            const auto found = std::find_if(c.releasePets.begin(), c.releasePets.end(),
+                [guid](const auto& pet) { return pet.guid == guid; });
+            if (found != c.releasePets.end()) document["pets"].push_back(PetRecordJson(*found));
+        }
+        if (!QueueReleaseRecord(c, document.dump())) {
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                StringView("KiboRelease: the release record could not be queued"));
+        }
+    } catch (...) {
+        c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+            StringView("KiboRelease: the release record could not be made"));
+    }
 }
 
 CabbirdStatusV1 ReleaseCheckStep(void* user, const CabbirdIl2CppApiV2* api) noexcept {
@@ -986,6 +1270,7 @@ CabbirdStatusV1 ReleaseCheckStep(void* user, const CabbirdIl2CppApiV2* api) noex
             [&c](auto& r, auto* pet) { return LiveRulesAllow(c, r, pet); });
         if (!c.nativeRelease.Done()) return Success();
         const auto& gone = c.nativeRelease.Confirmed();
+        RecordConfirmedRelease(c, gone);
         std::erase_if(c.releasePets, [&](const auto& pet) {
             return std::find(gone.begin(), gone.end(), pet.guid) != gone.end();
         });
@@ -1219,6 +1504,12 @@ std::string ReasonText(const sdk::Localizer& text, const std::string& key,
         const std::array<std::string_view, 1> values{arguments[0]};
         return text.Format("release.reason.mount_speed", "a fast mount (speed {0})", values);
     }
+    if (key == "release.reason.custom" && arguments.size() >= 1) {
+        const std::array<std::string_view, 1> values{arguments[0]};
+        return text.Format("release.reason.custom", "custom rule: {0}", values);
+    }
+    if (key == "release.reason.safety_only")
+        return text.Text("release.reason.safety_only", "safety mode");
     return key;
 }
 
@@ -1301,6 +1592,11 @@ void BuildReleaseRows(Context& c) {
         ++counts[tier];
         ReleaseRow row;
         row.guid = pet.guid;
+        row.petId = pet.petId;
+        row.petTalentId = pet.petTalentId;
+        row.gradeRank = pet.gradeRank;
+        row.grade = pet.grade;
+        row.lv = pet.lv;
         row.gameName = pet.name;
         const auto* name = c.names.PetName(language, pet.petId, pet.name);
         if (language != ::cabbird::plugins::kibo_release::NameLanguage::Game && !name) ++kept;
@@ -1371,6 +1667,52 @@ void PublishReleaseView(Context& c) {
     view->generation = ++c.releaseGeneration;
     view->rulesVersion = c.releaseRulesVersion;
     view->rows = c.releaseRows;
+    {
+        const auto byName = [](const std::pair<int, std::string>& a, const std::pair<int, std::string>& b) {
+            return a.second != b.second ? a.second < b.second : a.first < b.first;
+        };
+        for (const auto& [id, name] : c.releaseTables.talentNames) {
+            if (id <= 0) continue;
+            std::string label = name.empty() ? "#" + std::to_string(id) : name;
+            const auto laborId = ::cabbird::plugins::kibo_release::LaborOfTalent(id);
+            for (const auto& [talentId, level] : c.releaseTables.talentLevel) {
+                if (talentId == id) {
+                    if (level > 0) label += " Lv" + std::to_string(level);
+                    break;
+                }
+            }
+            if (laborId > 0) {
+                for (const auto& [labor, laborName] : c.releaseTables.laborNames) {
+                    if (labor == laborId && !laborName.empty()) {
+                        label += " · " + laborName;
+                        break;
+                    }
+                }
+            }
+            view->pickerTalents.emplace_back(id, std::move(label));
+        }
+        std::sort(view->pickerTalents.begin(), view->pickerTalents.end(), byName);
+        auto genes = c.releaseTables.geneRarity;
+        genes.erase(std::remove_if(genes.begin(), genes.end(),
+            [](const auto& gene) { return gene.first <= 0; }), genes.end());
+        std::sort(genes.begin(), genes.end(), [](const auto& a, const auto& b) {
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
+        });
+        for (const auto& [id, rarity] : genes) {
+            std::string label = "#" + std::to_string(id);
+            for (const auto& [geneId, name] : c.releaseTables.geneNames) {
+                if (geneId == id && !name.empty() && name != std::to_string(id)) {
+                    label = name;
+                    break;
+                }
+            }
+            if (rarity > 0) {
+                label += " ";
+                for (int star = 0; star < std::min(rarity, 5); ++star) label += "★";
+            }
+            view->pickerGenes.emplace_back(id, std::move(label));
+        }
+    }
     for (int index = 0; index < 4; ++index) view->tierCounts[index] = c.releaseTierCounts[index];
     view->stage = c.releaseStage;
     view->status = c.releaseStatus;
@@ -1569,6 +1911,99 @@ void DrawHelp(Context& c, const CabbirdUiServiceV1* ui, HelpSlot slot) noexcept 
         ui->text_wrapped(ui->user, StringView(help.text));
 }
 
+void FillRuleDrafts(Context& c) {
+    c.customRuleDrafts.clear();
+    for (const auto& rule : c.releaseRules.customRules) {
+        if (c.customRuleDrafts.size() >= 32) break;
+        c.customRuleDrafts.emplace_back();
+        auto& draft = c.customRuleDrafts.back();
+        draft.enabled = rule.enabled ? 1 : 0;
+        draft.genesAll = rule.genesAll ? 1 : 0;
+        draft.minAptitude = static_cast<std::uint32_t>(std::clamp(rule.minAptitudeRank, 0, 9));
+        draft.minLabor = static_cast<std::uint32_t>(std::clamp(rule.minLaborScore, 0, 999));
+        std::snprintf(draft.label, sizeof(draft.label), "%s", rule.label.c_str());
+        draft.speciesIds = rule.speciesIds;
+        draft.talentIds = rule.talentIds;
+        draft.geneIds = rule.geneIds;
+    }
+}
+
+void ApplyRuleDrafts(Context& c) {
+    std::vector<cabbird::plugins::kibo_release::CustomRule> rules;
+    c.customRuleNotice.clear();
+    int emptyKept = 0;
+    const auto keepIds = [](std::vector<int> ids, int highest) {
+        ids.erase(std::remove_if(ids.begin(), ids.end(),
+            [highest](int id) { return id < 1 || id > highest; }), ids.end());
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        return ids;
+    };
+    for (std::size_t index = 0; index < c.customRuleDrafts.size(); ++index) {
+        const auto& draft = c.customRuleDrafts[index];
+        cabbird::plugins::kibo_release::CustomRule rule;
+        rule.enabled = draft.enabled != 0;
+        rule.genesAll = draft.genesAll != 0;
+        // Species ids are the same pet ids the scan reads, six digits today.
+        rule.speciesIds = keepIds(draft.speciesIds, 0x7fffffff);
+        rule.talentIds = keepIds(draft.talentIds, 999999999);
+        rule.geneIds = keepIds(draft.geneIds, 999999999);
+        rule.minAptitudeRank = std::clamp(static_cast<int>(draft.minAptitude), 0, 9);
+        rule.minLaborScore = std::clamp(static_cast<int>(draft.minLabor), 0, 999);
+        if (rule.speciesIds.empty() && rule.talentIds.empty() && rule.geneIds.empty() &&
+            rule.minAptitudeRank == 0 && rule.minLaborScore == 0) ++emptyKept;
+        rule.label = draft.label;
+        while (!rule.label.empty() && (rule.label.back() == ' ' || rule.label.back() == '\t')) rule.label.pop_back();
+        std::size_t first = 0;
+        while (first < rule.label.size() && (rule.label[first] == ' ' || rule.label[first] == '\t')) ++first;
+        if (first) rule.label.erase(0, first);
+        if (rule.label.size() > 60) {
+            std::size_t length = 60;
+            while (length > 0 && (static_cast<unsigned char>(rule.label[length]) & 0xC0) == 0x80) --length;
+            rule.label.resize(length);
+        }
+        if (rule.label.empty()) {
+            rule.label = c.text.Text("release.custom.default_label", "Custom rule");
+            rule.label += " " + std::to_string(index + 1);
+        }
+        rules.push_back(std::move(rule));
+    }
+    c.releaseRules.customRules = std::move(rules);
+    if (emptyKept > 0) {
+        const std::string count = std::to_string(emptyKept);
+        const std::array<std::string_view, 1> values{count};
+        c.customRuleNotice = c.text.Format("release.rule.empty_kept_notice",
+            "{0} rule(s) have no condition set: they match nothing yet. Add a condition to use them", values);
+    }
+}
+
+std::string RuleChoiceText(Context& c, const std::vector<int>& ids) {
+    if (ids.empty()) return c.labelRuleAny;
+    const std::string count = std::to_string(ids.size());
+    const std::array<std::string_view, 1> values{count};
+    return c.text.Format("release.rule.selected", "Selected: {0}", values);
+}
+
+void FillRulePicker(Context& c, const ReleaseView& view) {
+    c.rulePickerItems.clear();
+    const auto byName = [](const std::pair<int, std::string>& a, const std::pair<int, std::string>& b) {
+        return a.second != b.second ? a.second < b.second : a.first < b.first;
+    };
+    if (c.rulePickerKind == 1) {
+        std::unordered_set<int> seen;
+        for (const auto& row : view.rows) {
+            if (row.petId <= 0 || !seen.insert(row.petId).second) continue;
+            std::string name = row.name.empty() ? "#" + std::to_string(row.petId) : row.name;
+            c.rulePickerItems.emplace_back(row.petId, std::move(name));
+        }
+        std::sort(c.rulePickerItems.begin(), c.rulePickerItems.end(), byName);
+    } else if (c.rulePickerKind == 2) {
+        c.rulePickerItems = view.pickerTalents;
+    } else if (c.rulePickerKind == 3) {
+        c.rulePickerItems = view.pickerGenes;
+    }
+}
+
 // The panel of the release assistant.
 //
 // The pets of the warehouse are shown with the tier the rules gave them and
@@ -1637,6 +2072,21 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         if (ui->button(ui->user, StringView(c.labelLockStop), 0.0f, 0.0f))
             c.lockStopRequested.store(true, std::memory_order_release);
     }
+    if (ui->begin_popup_modal && ui->end_popup && ui->open_popup && ui->input_text &&
+        (ui->button_selected || ui->button)) {
+        const bool openRules = ui->button_selected
+            ? ui->button_selected(ui->user, StringView(c.labelCustomRules), 240.0f, 38.0f, 1, 1) != 0
+            : ui->button(ui->user, StringView(c.labelCustomRules), 0.0f, 0.0f) != 0;
+        if (openRules) {
+            FillRuleDrafts(c);
+            c.rulePickerKind = 0;
+            c.rulePickerRule = -1;
+            c.customRulesOpen = true;
+            c.customRuleNotice.clear();
+            ui->open_popup(ui->user, StringView(c.labelCustomRulesTitle));
+        }
+        DrawHelp(c, ui, HelpSlot::customRules);
+    }
 
     // The language of the names of the pets.
     if (ui->button_selected) {
@@ -1663,12 +2113,19 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         c.releaseChosenNames.clear();
         c.releaseChosenNamesText.clear();
         c.releaseValueWarning.clear();
+        c.releasePreview.open = false;
         ++c.releaseRulesWindowVersion;
         PublishAsk(c);
     };
     if (ui->input_uint32 && ui->checkbox) {
+        auto minGrade = c.releaseRules.protectMinGrade ? 1 : 0;
+        if (ui->checkbox(ui->user, StringView(c.labelProtectMinGrade), &minGrade)) {
+            c.releaseRules.protectMinGrade = minGrade != 0;
+            rulesChanged();
+        }
+        DrawHelp(c, ui, HelpSlot::minGrade);
         // The grade is shown by its letter, as the game shows it.
-        if (ui->button_selected) {
+        if (c.releaseRules.protectMinGrade && ui->button_selected) {
             ui->text(ui->user, StringView(c.labelMinGrade));
             for (int rank = 1; rank <= static_cast<int>(c.gradeLabels.size()); ++rank) {
                 if (ui->same_line) ui->same_line(ui->user, 0.0f, 4.0f);
@@ -1686,6 +2143,15 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
             rulesChanged();
         }
         DrawHelp(c, ui, HelpSlot::laborTop);
+        if (c.releaseRules.protectLaborTop) {
+            auto labor = static_cast<std::uint32_t>(c.releaseRules.laborTopN);
+            if (ui->input_uint32(ui->user, StringView("##release-labor-top-value"), &labor, 1, 1)) {
+                if (labor >= 1 && labor <= 50) {
+                    c.releaseRules.laborTopN = static_cast<int>(labor);
+                    rulesChanged();
+                }
+            }
+        }
         auto laborScore = c.releaseRules.protectLaborScore ? 1 : 0;
         if (ui->checkbox(ui->user, StringView(c.labelProtectLaborScore), &laborScore)) {
             c.releaseRules.protectLaborScore = laborScore != 0;
@@ -1712,15 +2178,6 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
             if (ui->input_uint32(ui->user, StringView("##release-gold-genes-value"), &goldCount, 1, 1)) {
                 if (goldCount >= 1 && goldCount <= 50) {
                     c.releaseRules.minNonInnateGoldGenes = static_cast<int>(goldCount);
-                    rulesChanged();
-                }
-            }
-        }
-        if (c.releaseRules.protectLaborTop) {
-            auto labor = static_cast<std::uint32_t>(c.releaseRules.laborTopN);
-            if (ui->input_uint32(ui->user, StringView("##release-labor-top-value"), &labor, 1, 1)) {
-                if (labor >= 1 && labor <= 50) {
-                    c.releaseRules.laborTopN = static_cast<int>(labor);
                     rulesChanged();
                 }
             }
@@ -1776,9 +2233,18 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
             rulesChanged();
         }
         DrawHelp(c, ui, HelpSlot::matchedTalent);
+        auto safetyOnly = c.releaseRules.safetyOnly ? 1 : 0;
+        if (ui->checkbox(ui->user, StringView(c.labelSafetyOnly), &safetyOnly)) {
+            c.releaseRules.safetyOnly = safetyOnly != 0;
+            rulesChanged();
+        }
+        DrawHelp(c, ui, HelpSlot::safetyOnly);
+        if (c.releaseRules.safetyOnly) {
+            ui->text(ui->user, StringView(c.labelSafetyOnlyActive));
+        }
     }
 
-    {
+    if (!c.releaseRules.safetyOnly) {
         // Only the pets that may be given away are counted, for a pet of
         // the hard tier is not given away and the number of the button must
         // not be one that is bigger than what the button does.
@@ -1794,18 +2260,11 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         // choice is never given away from there.
         const auto canRelease = marked != 0 && stage == "ready" && c.releaseLockFilter == 0 &&
             view->rulesVersion == c.releaseRulesWindowVersion;
-        // The word of the button is made once and is kept, for the making
-        // of a word is an allocation and the window must not allocate.  It
-        // is made again when the button changes its meaning, for the word
-        // of the two is not the same.
-        if (c.releaseLabelCount != marked || c.releaseLabelArmed != c.releaseArmed) {
+        if (c.releaseLabelCount != marked) {
             c.releaseLabelCount = marked;
-            c.releaseLabelArmed = c.releaseArmed;
             const auto count = std::to_string(marked);
             const std::array<std::string_view, 1> arguments{count};
-            c.releaseLabel = c.releaseArmed
-                ? c.text.Format("action.release_confirm", "Confirm the release ({0})", arguments)
-                : c.text.Format("action.release_selected", "Release ({0})", arguments);
+            c.releaseLabel = c.text.Format("action.release_selected", "Release ({0})", arguments);
         }
         // The word of the note about the pets that are left out is made once
         // and is kept, for the same reason.
@@ -1824,79 +2283,100 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
             ui->text(ui->user, StringView(c.releaseBlockedLabel));
         }
         const auto& label = c.releaseLabel;
-        if (ui->button && canRelease) {
-            const auto pressed = ui->button(ui->user, StringView(label), 0.0f, 0.0f);
-            if (pressed) {
-                if (!c.releaseArmed) {
-                    // The first press: the pets that are to be given away are
-                    // named, and the button asks for the second press.
-                    //
-                    // The names are put into the buffers of the context and
-                    // are read there by the game domain, which is the one
-                    // that writes the log down.
-                    c.releaseChosenGuids.clear();
-                    c.releaseChosenNames.clear();
-                    std::size_t valuable = 0;
-                    for (const auto index : c.releaseVisible) {
-                        const auto& row = view->rows[index];
-                        if (c.releaseChosen.count(row.guid) == 0) continue;
-                        // A pet of the hard tier is never given away, and
-                        // the rules say why it is of that tier.
-                        if (row.hardProtected) continue;
-                        c.releaseChosenGuids.push_back(row.guid);
-                        c.releaseChosenNames.push_back(row.name);
-                        // Fodder candidates do not meet a keeping
-                        // recommendation, so only the recommended-to-keep
-                        // tier counts for the valuable-pet warning.
-                        if (row.tier == 1) ++valuable;
-                    }
-                    c.releaseArmed = true;
-                    c.unlockArmed = false;
-                    c.releaseValueWarning.clear();
-                    if (valuable) {
-                        const auto count = std::to_string(valuable);
-                        const std::array<std::string_view, 1> values{count};
-                        c.releaseValueWarning = c.text.Format("release.warning.valuable",
-                            "Includes {0} pets recommended for keeping", values);
-                    }
-                    c.releaseChosenNamesText.clear();
-                    for (const auto& name : c.releaseChosenNames) {
-                        if (!c.releaseChosenNamesText.empty()) c.releaseChosenNamesText += ", ";
-                        c.releaseChosenNamesText += name;
-                    }
-                } else {
-                    // The second press: the pets are given away.
-                    c.releaseArmed = false;
-                    if (!c.releaseChosenGuids.empty()) {
-                        auto request = std::make_shared<ReleaseRequest>();
-                        request->viewGeneration = view->generation;
-                        request->rulesVersion = view->rulesVersion;
-                        request->guids = c.releaseChosenGuids;
-                        request->names = c.releaseChosenNames;
-                        c.releaseRequest.store(std::move(request), std::memory_order_release);
-                    }
+        if (ui->button && canRelease && ui->button(ui->user, StringView(label), 0.0f, 0.0f)) {
+            // The press opens the preview of the release; nothing is sent
+            // until the player has read it and typed the number of pets.
+            auto& preview = c.releasePreview;
+            preview = {};
+            preview.viewGeneration = view->generation;
+            preview.rulesVersion = view->rulesVersion;
+            std::unordered_set<std::uint64_t> candidates;
+            std::vector<const ReleaseRow*> chosenRows;
+            for (const auto index : c.releaseVisible) {
+                const auto& row = view->rows[index];
+                if (c.releaseChosen.count(row.guid) == 0 || row.hardProtected) continue;
+                candidates.insert(row.guid);
+                chosenRows.push_back(&row);
+            }
+            preview.chosen = static_cast<int>(candidates.size());
+            // The same rule the game domain will apply to the whole warehouse:
+            // a species with a pet that is not chosen keeps it, and a species
+            // whose every pet is chosen keeps its most capable chosen pet.
+            std::unordered_set<std::uint64_t> keptByRule;
+            if (c.releaseRules.keepOnePerSpecies) {
+                std::unordered_set<int> hasStaying;
+                for (const auto& row : view->rows)
+                    if (candidates.count(row.guid) == 0) hasStaying.insert(row.petId);
+                std::unordered_map<int, const ReleaseRow*> best;
+                const auto better = [](const ReleaseRow& left, const ReleaseRow& right) {
+                    if (left.petTalentId != right.petTalentId) return left.petTalentId > right.petTalentId;
+                    if (left.grade != right.grade) return left.grade > right.grade;
+                    return left.lv > right.lv;
+                };
+                for (const auto* row : chosenRows) {
+                    if (hasStaying.count(row->petId)) continue;
+                    auto [found, inserted] = best.emplace(row->petId, row);
+                    if (!inserted && better(*row, *found->second)) found->second = row;
+                }
+                for (const auto& [id, row] : best) keptByRule.insert(row->guid);
+                if (!keptByRule.empty()) {
+                    const auto count = std::to_string(keptByRule.size());
+                    const std::array<std::string_view, 1> values{count};
+                    preview.keptText = c.text.Format("release.preview.kept",
+                        "{0} pets stay: one of every species is kept", values);
                 }
             }
-        }
-        if (c.releaseArmed) {
-            ui->text(ui->user, StringView(c.labelWarning));
-            if (!c.releaseValueWarning.empty()) ui->text(ui->user, StringView(c.releaseValueWarning));
-            // The names of the pets are made once, when the button is armed,
-            // and are kept, for the window must not make a string of them
-            // every frame.  They are wrapped, for there may be many of them.
-            if (ui->text_wrapped) ui->text_wrapped(ui->user, StringView(c.releaseChosenNamesText));
-            else ui->text(ui->user, StringView(c.releaseChosenNamesText));
-            // The button that takes the asking back, for the player may
-            // change their mind before the second press.
-            if (ui->button) {
-                if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
-                if (ui->button(ui->user, StringView(c.labelCancel), 0.0f, 0.0f)) {
-                    c.releaseArmed = false;
-                    c.releaseChosenGuids.clear();
-                    c.releaseChosenNames.clear();
-                    c.releaseChosenNamesText.clear();
-                }
+            std::map<int, std::pair<int, int>> speciesCounts;
+            std::map<int, std::string> speciesNames;
+            for (const auto& row : view->rows) {
+                ++speciesCounts[row.petId].second;
+                if (speciesNames.find(row.petId) == speciesNames.end()) speciesNames[row.petId] = row.name;
             }
+            int valuable = 0;
+            std::string valuableNames;
+            std::string petsText;
+            for (const auto* row : chosenRows) {
+                if (keptByRule.count(row->guid)) continue;
+                preview.guids.push_back(row->guid);
+                preview.names.push_back(row->name);
+                ++speciesCounts[row->petId].first;
+                if (row->tier == 1) {
+                    ++valuable;
+                    if (!valuableNames.empty()) valuableNames += ", ";
+                    valuableNames += row->name;
+                }
+                if (!petsText.empty()) petsText += "\n";
+                petsText += row->name + "  [" + row->tierText + "]";
+            }
+            preview.count = static_cast<int>(preview.guids.size());
+            preview.valuable = valuable;
+            {
+                const auto count = std::to_string(preview.count);
+                const std::array<std::string_view, 1> values{count};
+                preview.summary = c.text.Format("release.preview.summary",
+                    "{0} pets will be given away", values);
+            }
+            if (valuable) {
+                const auto count = std::to_string(valuable);
+                const std::array<std::string_view, 1> values{count};
+                preview.valuableText = c.text.Format("release.preview.valuable",
+                    "{0} of them are recommended to keep", values);
+                preview.valuableNames = std::move(valuableNames);
+            }
+            for (const auto& [id, counts] : speciesCounts) {
+                if (counts.first == 0) continue;
+                const auto released = std::to_string(counts.first);
+                const auto remaining = std::to_string(counts.second - counts.first);
+                const std::array<std::string_view, 3> values{speciesNames[id], released, remaining};
+                if (!preview.speciesText.empty()) preview.speciesText += "\n";
+                preview.speciesText += c.text.Format("release.preview.species_line",
+                    "{0}: give away {1}, remain {2}", values);
+            }
+            preview.petsText = std::move(petsText);
+            preview.open = true;
+            c.releaseArmed = false;
+            c.unlockArmed = false;
+            if (ui->open_popup) ui->open_popup(ui->user, StringView(c.labelPreviewTitle));
         }
     }
 
@@ -2073,6 +2553,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         // filtered by the lock is one to lock or unlock, and every pet of it
         // is offered: the release still leaves out the hard tier.
         const auto offer = [&c](const ReleaseRow& row) {
+            if (row.locked) return false;
             if (c.releaseLockFilter != 0) return true;
             return !row.hardProtected && (c.releaseTierFilter >= 0 || row.tier == 3);
         };
@@ -2146,7 +2627,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
     }
 
     // The list of the pets.
-    if (c.releaseVisible.empty()) return;
+    if (!c.releaseVisible.empty()) {
 
     // The list is in a child of its own, for it is long and it must be able
     // to be read without moving the rest of the window.  The height is a
@@ -2168,12 +2649,14 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
                 const auto& row = view->rows[index];
                 ui->table_next_row(ui->user);
                 ui->table_next_column(ui->user);
-                auto picked = c.releaseChosen.count(row.guid) != 0 ? 1 : 0;
+                auto picked = !row.locked && c.releaseChosen.count(row.guid) != 0 ? 1 : 0;
+                if (row.locked) picked = 0;
                 // The name of the box is the identity of the pet, for the
                 // window must not make a name of its own every frame.  The
                 // name is made in the picture of the warehouse.
                 if (ui->checkbox(ui->user, StringView(row.checkName), &picked)) {
-                    if (picked) c.releaseChosen.insert(row.guid);
+                    if (row.locked) picked = 0;
+                    else if (picked) c.releaseChosen.insert(row.guid);
                     else c.releaseChosen.erase(row.guid);
                     // The choice is not the one that was armed, for it is a
                     // different one now.  The second press must give away
@@ -2211,6 +2694,288 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         }
     }
     if (child) ui->end_child(ui->user);
+    }
+
+    // The preview of a release: the player reads what will be given away
+    // before the button to release may be pressed.
+    if (c.releasePreview.open && ui->begin_popup_modal && ui->end_popup) {
+        auto& preview = c.releasePreview;
+        int open = 1;
+        if (ui->begin_popup_modal(ui->user, StringView(c.labelPreviewTitle), &open, 0)) {
+            const bool stale = view->generation != preview.viewGeneration ||
+                view->rulesVersion != preview.rulesVersion ||
+                c.releaseRulesWindowVersion != preview.rulesVersion || stage != "ready";
+            if (stale) {
+                if (ui->text_wrapped) ui->text_wrapped(ui->user, StringView(c.labelPreviewStale));
+                else ui->text(ui->user, StringView(c.labelPreviewStale));
+                if (ui->button && ui->button(ui->user, StringView(c.labelPreviewClose), 0.0f, 0.0f)) {
+                    preview.open = false;
+                }
+            } else {
+                ui->text(ui->user, StringView(preview.summary));
+                if (!preview.keptText.empty()) ui->text(ui->user, StringView(preview.keptText));
+                if (preview.count == 0) ui->text(ui->user, StringView(c.labelPreviewEmpty));
+                if (!preview.valuableText.empty()) {
+                    ui->text(ui->user, StringView(preview.valuableText));
+                    if (ui->text_wrapped) ui->text_wrapped(ui->user, StringView(preview.valuableNames));
+                    else ui->text(ui->user, StringView(preview.valuableNames));
+                }
+                if (!preview.speciesText.empty()) {
+                    if (ui->separator) ui->separator(ui->user);
+                    ui->text(ui->user, StringView(c.labelPreviewSpeciesHeader));
+                    if (ui->text_wrapped) ui->text_wrapped(ui->user, StringView(preview.speciesText));
+                    else ui->text(ui->user, StringView(preview.speciesText));
+                }
+                if (!preview.petsText.empty()) {
+                    if (ui->separator) ui->separator(ui->user);
+                    ui->text(ui->user, StringView(c.labelPreviewPetsHeader));
+                    if (ui->text_wrapped) ui->text_wrapped(ui->user, StringView(preview.petsText));
+                    else ui->text(ui->user, StringView(preview.petsText));
+                }
+                const bool ready = preview.count > 0;
+                const auto send = [&](bool dryRun) {
+                    auto request = std::make_shared<ReleaseRequest>();
+                    request->viewGeneration = preview.viewGeneration;
+                    request->rulesVersion = preview.rulesVersion;
+                    request->guids = preview.guids;
+                    request->names = preview.names;
+                    request->dryRun = dryRun;
+                    c.releaseRequest.store(std::move(request), std::memory_order_release);
+                    preview.open = false;
+                };
+                if (ui->button) {
+                    const bool confirm = ui->button_enabled
+                        ? ui->button_enabled(ui->user, StringView(c.labelPreviewConfirm), 0.0f, 0.0f, ready ? 1 : 0) != 0
+                        : ready && ui->button(ui->user, StringView(c.labelPreviewConfirm), 0.0f, 0.0f) != 0;
+                    if (confirm) send(false);
+                    if (ui->button_enabled && ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    const bool dry = ui->button_enabled
+                        ? ui->button_enabled(ui->user, StringView(c.labelPreviewDryRun), 0.0f, 0.0f, preview.count > 0 ? 1 : 0) != 0
+                        : preview.count > 0 && ui->button(ui->user, StringView(c.labelPreviewDryRun), 0.0f, 0.0f) != 0;
+                    if (dry) send(true);
+                    if (ui->button_enabled && ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    if (ui->button(ui->user, StringView(c.labelPreviewClose), 0.0f, 0.0f)) {
+                        preview.open = false;
+                    }
+                }
+            }
+            ui->end_popup(ui->user);
+        }
+        if (!open) {
+            preview.open = false;
+        }
+    }
+
+    // The custom rules of the player.
+    if (c.customRulesOpen && ui->begin_popup_modal && ui->end_popup) {
+        int open = 1;
+        if (ui->begin_popup_modal(ui->user, StringView(c.labelCustomRulesTitle), &open, 0)) {
+            if (!ui->input_text || !ui->input_uint32 || !ui->checkbox || !ui->button) {
+                if (ui->button && ui->button(ui->user, StringView(c.labelPreviewClose), 0.0f, 0.0f))
+                    c.customRulesOpen = false;
+            } else if (c.rulePickerKind != 0 && c.rulePickerRule >= 0 &&
+                       static_cast<std::size_t>(c.rulePickerRule) < c.customRuleDrafts.size()) {
+                auto& draft = c.customRuleDrafts[static_cast<std::size_t>(c.rulePickerRule)];
+                std::vector<int>& selected = c.rulePickerKind == 1 ? draft.speciesIds :
+                    c.rulePickerKind == 2 ? draft.talentIds : draft.geneIds;
+                const auto& title = c.rulePickerKind == 1 ? c.labelRulePickerSpecies :
+                    c.rulePickerKind == 2 ? c.labelRulePickerTalents : c.labelRulePickerGenes;
+                ui->text(ui->user, StringView(title));
+                if (c.rulePickerItems.empty()) {
+                    ui->text(ui->user, StringView(c.labelRuleNoOptions));
+                } else {
+                    const bool child = ui->begin_child && ui->end_child;
+                    if (child) ui->begin_child(ui->user, StringView("##rule-picker-list"), 460.0f, 320.0f, 0);
+                    for (const auto& [itemId, name] : c.rulePickerItems) {
+                        auto picked = std::find(selected.begin(), selected.end(), itemId) != selected.end() ? 1 : 0;
+                        char itemLabel[256]{};
+                        std::snprintf(itemLabel, sizeof(itemLabel), "%s##rule-pick-%d", name.c_str(), itemId);
+                        if (ui->checkbox(ui->user, StringView(itemLabel), &picked)) {
+                            const auto found = std::find(selected.begin(), selected.end(), itemId);
+                            if (picked) {
+                                if (found == selected.end()) selected.push_back(itemId);
+                            } else if (found != selected.end()) {
+                                selected.erase(found);
+                            }
+                        }
+                    }
+                    if (child) ui->end_child(ui->user);
+                }
+                if (ui->button(ui->user, StringView(c.labelRuleClear), 0.0f, 0.0f)) selected.clear();
+                if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                if (ui->button(ui->user, StringView(c.labelRuleDone), 0.0f, 0.0f)) {
+                    c.rulePickerKind = 0;
+                    c.rulePickerRule = -1;
+                }
+            } else {
+                if (c.customRuleDrafts.empty()) ui->text(ui->user, StringView(c.labelRuleEmpty));
+                if (!c.customRuleNotice.empty()) {
+                    if (ui->text_wrapped) ui->text_wrapped(ui->user, StringView(c.customRuleNotice));
+                    else ui->text(ui->user, StringView(c.customRuleNotice));
+                }
+                int removeIndex = -1;
+                int copyIndex = -1;
+                int moveUpIndex = -1;
+                int moveDownIndex = -1;
+                for (std::size_t index = 0; index < c.customRuleDrafts.size(); ++index) {
+                    auto& draft = c.customRuleDrafts[index];
+                    char id[64]{};
+                    if (ui->separator) ui->separator(ui->user);
+                    char enabledLabel[160]{};
+                    std::snprintf(enabledLabel, sizeof(enabledLabel), "%s##rule-enabled-%zu",
+                        c.labelRuleEnabled.c_str(), index);
+                    auto enabled = draft.enabled;
+                    if (ui->checkbox(ui->user, StringView(enabledLabel), &enabled)) draft.enabled = enabled;
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    ui->text(ui->user, StringView(c.labelRuleLabel));
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    std::snprintf(id, sizeof(id), "##rule-label-%zu", index);
+                    ui->input_text(ui->user, StringView(id), draft.label, sizeof(draft.label), 0);
+                    char copyLabel[160]{};
+                    std::snprintf(copyLabel, sizeof(copyLabel), "%s##rule-copy-%zu",
+                        c.labelCopyRule.c_str(), index);
+                    if (ui->button(ui->user, StringView(copyLabel), 0.0f, 0.0f))
+                        copyIndex = static_cast<int>(index);
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    char upLabel[160]{};
+                    std::snprintf(upLabel, sizeof(upLabel), "%s##rule-up-%zu",
+                        c.labelMoveUpRule.c_str(), index);
+                    if (index == 0) {
+                        if (ui->button_enabled) ui->button_enabled(ui->user, StringView(upLabel), 0.0f, 0.0f, 0);
+                        else if (ui->button) ui->button(ui->user, StringView(upLabel), 0.0f, 0.0f);
+                    } else if (ui->button(ui->user, StringView(upLabel), 0.0f, 0.0f)) {
+                        moveUpIndex = static_cast<int>(index);
+                    }
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    char downLabel[160]{};
+                    std::snprintf(downLabel, sizeof(downLabel), "%s##rule-down-%zu",
+                        c.labelMoveDownRule.c_str(), index);
+                    if (index + 1 >= c.customRuleDrafts.size()) {
+                        if (ui->button_enabled) ui->button_enabled(ui->user, StringView(downLabel), 0.0f, 0.0f, 0);
+                        else if (ui->button) ui->button(ui->user, StringView(downLabel), 0.0f, 0.0f);
+                    } else if (ui->button(ui->user, StringView(downLabel), 0.0f, 0.0f)) {
+                        moveDownIndex = static_cast<int>(index);
+                    }
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    char deleteLabel[160]{};
+                    std::snprintf(deleteLabel, sizeof(deleteLabel), "%s##rule-delete-%zu",
+                        c.labelDeleteRule.c_str(), index);
+                    if (ui->button(ui->user, StringView(deleteLabel), 0.0f, 0.0f))
+                        removeIndex = static_cast<int>(index);
+
+                    const auto pickerButton = [&](const std::vector<int>& ids, int kind) {
+                        char pickLabel[192]{};
+                        const auto text = RuleChoiceText(c, ids);
+                        std::snprintf(pickLabel, sizeof(pickLabel), "%s##rule-pick-button-%d-%zu",
+                            text.c_str(), kind, index);
+                        if (ui->button(ui->user, StringView(pickLabel), 0.0f, 0.0f)) {
+                            c.rulePickerKind = kind;
+                            c.rulePickerRule = static_cast<int>(index);
+                            FillRulePicker(c, *view);
+                        }
+                    };
+
+                    ui->text(ui->user, StringView(c.labelRuleSpecies));
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    pickerButton(draft.speciesIds, 1);
+
+                    ui->text(ui->user, StringView(c.labelRuleAptitude));
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    std::snprintf(id, sizeof(id), "##rule-aptitude-%zu", index);
+                    if (ui->combo) {
+                        std::array<CabbirdStringViewV1, 10> choices{};
+                        for (std::size_t rank = 0; rank < choices.size(); ++rank)
+                            choices[rank] = StringView(c.ruleAptitudeLabels[rank]);
+                        std::size_t selected = std::min<std::uint32_t>(draft.minAptitude, 9);
+                        if (ui->combo(ui->user, StringView(id), choices.data(), choices.size(), &selected))
+                            draft.minAptitude = static_cast<std::uint32_t>(std::min<std::size_t>(selected, 9));
+                    } else {
+                        ui->input_uint32(ui->user, StringView(id), &draft.minAptitude, 1, 1);
+                        draft.minAptitude = std::clamp<std::uint32_t>(draft.minAptitude, 0, 9);
+                    }
+
+                    ui->text(ui->user, StringView(c.labelRuleTalents));
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    pickerButton(draft.talentIds, 2);
+
+                    ui->text(ui->user, StringView(c.labelRuleGenes));
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    pickerButton(draft.geneIds, 3);
+                    if (!draft.geneIds.empty()) {
+                        if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                        if (ui->combo) {
+                            const CabbirdStringViewV1 choices[2]{
+                                StringView(c.labelRuleGenesAll), StringView(c.labelRuleGenesAny)};
+                            std::size_t selected = draft.genesAll ? 0 : 1;
+                            char modeId[64]{};
+                            std::snprintf(modeId, sizeof(modeId), "##rule-genes-mode-%zu", index);
+                            if (ui->combo(ui->user, StringView(modeId), choices, 2, &selected))
+                                draft.genesAll = selected == 0 ? 1 : 0;
+                        } else {
+                            auto all = draft.genesAll;
+                            char modeLabel[160]{};
+                            std::snprintf(modeLabel, sizeof(modeLabel), "%s##rule-genes-mode-%zu",
+                                c.labelRuleGenesAll.c_str(), index);
+                            if (ui->checkbox(ui->user, StringView(modeLabel), &all)) draft.genesAll = all;
+                        }
+                    }
+
+                    ui->text(ui->user, StringView(c.labelRuleMinLabor));
+                    if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                    std::snprintf(id, sizeof(id), "##rule-min-labor-%zu", index);
+                    ui->input_uint32(ui->user, StringView(id), &draft.minLabor, 1, 1);
+                    if (draft.speciesIds.empty() && draft.talentIds.empty() && draft.geneIds.empty() &&
+                        draft.minAptitude == 0 && draft.minLabor == 0) {
+                        if (ui->text_wrapped) ui->text_wrapped(ui->user, StringView(c.labelRuleEmptyHint));
+                        else ui->text(ui->user, StringView(c.labelRuleEmptyHint));
+                    }
+                }
+                if (removeIndex >= 0)
+                    c.customRuleDrafts.erase(c.customRuleDrafts.begin() + removeIndex);
+                else if (copyIndex >= 0 && c.customRuleDrafts.size() < 32)
+                    c.customRuleDrafts.insert(c.customRuleDrafts.begin() + copyIndex + 1,
+                        c.customRuleDrafts[static_cast<std::size_t>(copyIndex)]);
+                else if (moveUpIndex > 0)
+                    std::swap(c.customRuleDrafts[static_cast<std::size_t>(moveUpIndex)],
+                        c.customRuleDrafts[static_cast<std::size_t>(moveUpIndex - 1)]);
+                else if (moveDownIndex >= 0 && static_cast<std::size_t>(moveDownIndex + 1) < c.customRuleDrafts.size())
+                    std::swap(c.customRuleDrafts[static_cast<std::size_t>(moveDownIndex)],
+                        c.customRuleDrafts[static_cast<std::size_t>(moveDownIndex + 1)]);
+                if (ui->separator) ui->separator(ui->user);
+                if (c.customRuleDrafts.size() < 32) {
+                    if (ui->button(ui->user, StringView(c.labelAddRule), 0.0f, 0.0f)) {
+                        c.customRuleDrafts.emplace_back();
+                        c.customRuleDrafts.back().enabled = 1;
+                        c.customRuleDrafts.back().genesAll = 1;
+                        c.customRuleNotice.clear();
+                    }
+                } else {
+                    ui->text(ui->user, StringView(c.labelRuleLimit));
+                }
+                if (ui->button(ui->user, StringView(c.labelRuleApply), 0.0f, 0.0f)) {
+                    ApplyRuleDrafts(c);
+                    c.rulePickerKind = 0;
+                    c.rulePickerRule = -1;
+                    rulesChanged();
+                    // Keep the window open when a notice was produced, so the
+                    // player can read it and fill in the rule at once.
+                    if (c.customRuleNotice.empty()) c.customRulesOpen = false;
+                }
+                if (ui->same_line) ui->same_line(ui->user, 0.0f, 6.0f);
+                if (ui->button(ui->user, StringView(c.labelPreviewClose), 0.0f, 0.0f)) {
+                    c.customRulesOpen = false;
+                    c.rulePickerKind = 0;
+                    c.rulePickerRule = -1;
+                }
+            }
+            ui->end_popup(ui->user);
+        }
+        if (!open) {
+            c.customRulesOpen = false;
+            c.rulePickerKind = 0;
+            c.rulePickerRule = -1;
+        }
+    }
 }
 
 // The native export keeps the existing JSON format and Worker write queue.
@@ -2419,6 +3184,8 @@ CabbirdStatusV1 Start(void* raw) noexcept {
         // the release, and the window tells the two apart by the name.
         c.labelUnlockCancel = c.labelCancel + "##unlock";
         c.labelLockStop = c.text.Text("lock.action.stop", "Stop");
+        c.labelProtectMinGrade = c.text.Text("release.protect_min_grade",
+            "Keep pets at or above the configured overall grade");
         c.labelMinGrade = c.text.Text("release.min_grade", "The grade that is kept");
         c.labelNameLanguage = c.text.Text("names.language", "Names of pets");
         c.nameLanguageLabels[0] = c.text.Text("names.language.auto", "As the window") + "##name-language";
@@ -2456,11 +3223,62 @@ CabbirdStatusV1 Start(void* raw) noexcept {
             "Keep pets with an aptitude of S or better");
         c.labelProtectMatchedTalent = c.text.Text("release.protect_matched_talent",
             "Keep the pets that have a talent of the third level that fits their work");
+        c.labelSafetyOnly = c.text.Text("release.safety_only",
+            "Pure safety mode: only protect, never recommend releasing");
+        c.labelSafetyOnlyActive = c.text.Text("release.safety_only.active",
+            "Safety mode is on: every pet is protected and nothing can be released");
+        c.labelCustomRules = c.text.Text("release.custom_rules", "Custom keep rules");
+        c.labelCustomRulesTitle = c.text.Text("release.custom_rules.title", "Custom keep rules");
+        c.labelAddRule = c.text.Text("release.add_rule", "Add a rule");
+        c.labelCopyRule = c.text.Text("release.copy_rule", "Copy");
+        c.labelMoveUpRule = c.text.Text("release.move_up_rule", "Up");
+        c.labelMoveDownRule = c.text.Text("release.move_down_rule", "Down");
+        c.labelRuleEmptyHint = c.text.Text("release.rule.empty_hint",
+            "No condition set yet: this rule matches nothing until you choose a species, talent, trait or minimum value");
+        c.labelDeleteRule = c.text.Text("release.delete_rule", "Remove");
+        c.labelRuleEnabled = c.text.Text("release.rule.enabled", "Enabled");
+        c.labelRuleLabel = c.text.Text("release.rule.label", "Name");
+        c.labelRuleSpecies = c.text.Text("release.rule.species", "Species");
+        c.labelRuleAptitude = c.text.Text("release.rule.aptitude", "Minimum overall grade");
+        c.labelRuleTalents = c.text.Text("release.rule.talents", "Talents");
+        c.labelRuleGenes = c.text.Text("release.rule.genes", "Traits");
+        c.labelRuleGenesAll = c.text.Text("release.rule.genes_all", "All of them");
+        c.labelRuleGenesAny = c.text.Text("release.rule.genes_any", "Any of them");
+        c.labelRuleMinLabor = c.text.Text("release.rule.min_labor", "Minimum work score (0 = any)");
+        c.labelRuleEmpty = c.text.Text("release.rule.empty", "No custom rules");
+        c.labelRuleAny = c.text.Text("release.rule.any", "Any");
+        c.labelRuleSelected = c.text.Text("release.rule.selected", "Selected: {0}");
+        c.labelRuleClear = c.text.Text("release.rule.clear", "Clear");
+        c.labelRuleDone = c.text.Text("release.rule.done", "Done");
+        c.labelRuleNoOptions = c.text.Text("release.rule.no_options",
+            "No choices available from the last scan");
+        c.labelRulePickerSpecies = c.text.Text("release.rule.picker_species", "Choose species");
+        c.labelRulePickerTalents = c.text.Text("release.rule.picker_talents", "Choose talents");
+        c.labelRulePickerGenes = c.text.Text("release.rule.picker_genes", "Choose traits");
+        c.labelRuleLimit = c.text.Text("release.rule.limit", "Up to 32 custom rules");
+        c.labelRuleApply = c.text.Text("release.rule.apply", "Apply rules");
+        c.labelPreviewTitle = c.text.Text("release.preview.title", "Before releasing");
+        c.labelPreviewClose = c.text.Text("release.preview.close", "Cancel");
+        c.labelPreviewDryRun = c.text.Text("release.preview.dry_run", "Dry run: show only");
+        c.labelPreviewConfirm = c.text.Text("release.preview.confirm", "Release");
+        c.labelPreviewStale = c.text.Text("release.preview.stale",
+            "The list or the rules changed. Close this preview and open it again");
+        c.labelPreviewSpeciesHeader = c.text.Text("release.preview.species_header", "By species");
+        c.labelPreviewPetsHeader = c.text.Text("release.preview.pets_header", "Pets to release");
+        c.labelPreviewEmpty = c.text.Text("release.preview.empty", "No pet will be released with this choice");
+        c.ruleAptitudeLabels[0] = c.labelRuleAny;
+        {
+            static constexpr std::array<const char*, 9> kLetters{"F", "E", "D", "C", "B", "A", "S", "SS", "SSS"};
+            for (std::size_t index = 0; index < kLetters.size(); ++index)
+                c.ruleAptitudeLabels[index + 1] = kLetters[index];
+        }
         {
             static constexpr std::array<std::pair<const char*, const char*>,
                 static_cast<std::size_t>(HelpSlot::count)> kHelpTexts{{
                 {"settings.help.auto_refresh",
                     "Read and export fresh data automatically at the interval below"},
+                {"release.help.min_grade",
+                    "Keep pets whose overall grade reaches the chosen letter, including the chosen grade"},
                 {"release.help.labor_top",
                     "For each work type, keep pets whose score is among the top N in the warehouse, including ties"},
                 {"release.help.protect_labor_score",
@@ -2481,16 +3299,20 @@ CabbirdStatusV1 Start(void* raw) noexcept {
                     "Keep pets with any aptitude at S or above, including SS and SSS"},
                 {"release.help.protect_matched_talent",
                     "Keep pets with a level 3 talent that matches their work type; general function talents do not count"},
+                {"release.help.safety_only",
+                    "Turn on pure safety mode: every pet is protected and none is recommended for release"},
+                {"release.help.custom_rules",
+                    "Keep specific pets by species, minimum overall grade, talents, traits (all or any) and minimum work score; conditions in the same rule must all match, different rules protect independently, a name is only for display, and locked pets are never released"},
                 {"release.help.filter_all",
                     "Show every pet in the warehouse without filtering by value tier"},
                 {"release.help.filter_hard_protect",
-                    "Show pets that are hard protected from release; locked pets not listed as safe to release are also here"},
+                    "Show pets protected from release, including every locked pet and pets protected by rules"},
                 {"release.help.filter_value_protect",
                     "Show unlocked pets that the current rules recommend keeping"},
                 {"release.help.filter_fodder_optional",
                     "Show pets that no keeping rule recommends and that have an aptitude of S or better as fodder candidates"},
                 {"release.help.filter_safe_release",
-                    "Show pets that trigger no protection rule; locked pets also appear here with a lock mark and must be unlocked before actual release"},
+                    "Show unlocked pets that trigger no protection rule and may be given away; locked pets never appear here"},
                 {"release.help.filter_starlit",
                     "Show starlit and flashing starlit pets; they still belong to their value tier as well"},
             }};
@@ -2569,6 +3391,16 @@ CabbirdStatusV1 Stop(void* raw, std::uint32_t) noexcept {
         if (unfinished && c.core && c.core->log)
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
                 StringView("KiboRelease: unfinished export cancelled during stop"));
+        bool unfinishedRecord{};
+        {
+            std::scoped_lock lock(c.releaseRecordLock_);
+            unfinishedRecord = c.releaseRecordUnfinished_ != 0;
+            c.releaseRecordPending_.clear();
+            c.releaseRecordUnfinished_ = 0;
+        }
+        if (unfinishedRecord && c.core && c.core->log)
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                StringView("KiboRelease: unfinished release record cancelled during stop"));
         // The state of the export and of the release is put back to the
         // beginning, for the plugin may be started again and the steps of
         // the export must not go on from where they were.
@@ -2577,6 +3409,14 @@ CabbirdStatusV1 Stop(void* raw, std::uint32_t) noexcept {
         c.releaseStage = "idle";
         c.releaseStatus.clear();
         c.releasePending.clear();
+        c.releaseDryRun = false;
+        c.releasePreview.open = false;
+        c.customRulesOpen = false;
+        c.rulePickerKind = 0;
+        c.rulePickerRule = -1;
+        c.rulePickerItems.clear();
+        c.customRuleDrafts.clear();
+        c.releaseArmed = false;
         c.releaseDeadline = 0;
         c.releaseCheckAt = 0;
         c.releaseScanRetry = 0;
@@ -2796,6 +3636,12 @@ void UpdateRelease(void* raw) noexcept {
                     "The warehouse or rules changed; select and confirm again"));
                 return;
             }
+            if (c.releaseConfig.safetyOnly) {
+                c.releaseDryRun = false;
+                SayRelease(c, c.releaseStage.c_str(), c.text.Text("release.status.safety_only",
+                    "Safety mode is on: no pet may be given away"));
+                return;
+            }
             std::vector<std::uint64_t> eligible;
             for (const auto guid : request->guids) {
                 for (std::size_t i = 0; i < c.releasePets.size(); ++i) {
@@ -2810,18 +3656,25 @@ void UpdateRelease(void* raw) noexcept {
             // The log is written here and not in the window, for the log of
             // the host takes a lock and the window must not take one.
             if (c.core && c.core->log) {
-                std::string detail = "KiboRelease: the pets that are to be given away: ";
+                std::string detail = request->dryRun
+                    ? "KiboRelease: dry run, the pets that would be given away: "
+                    : "KiboRelease: the pets that are to be given away: ";
                 for (const auto& name : request->names) {
                     detail += name;
                     detail += ", ";
                 }
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(detail));
-                const std::string count = "KiboRelease: " +
+                const std::string count = std::string(request->dryRun ? "KiboRelease: dry run, " : "KiboRelease: ") +
                     std::to_string(request->guids.size()) +
-                    " pets are asked to be given away";
+                    (request->dryRun ? " pets would be given away" : " pets are asked to be given away");
                 c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(count));
             }
+            c.releaseDryRun = request->dryRun;
             c.releasePending = std::move(eligible);
+            // The rules the player confirmed are the ones that guard this
+            // release and that its record names.
+            c.releaseSentConfig = c.releaseConfig;
+            c.releaseSentRulesVersion = c.releaseRulesVersion;
             c.il2cpp->with_runtime_v2(c.il2cpp->user, ReleaseDoStep, &c);
             return;
         }

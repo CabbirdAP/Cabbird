@@ -46,8 +46,34 @@ inline constexpr int kDefaultLaborScoreKeepThreshold = 80;
 // The mount-speed mark used until the player chooses another one.
 inline constexpr int kDefaultMountSpeedKeepThreshold = 800;
 
+// A rule the player writes for keeping pets.  Every field that is set must
+// hold; a rule without any field holds for nothing and is ignored.
+struct CustomRule final {
+    // The tag shown as the reason for keeping a pet.
+    std::string label;
+    bool enabled{true};
+    // The forms of the pets the rule is about.  Empty means every form.
+    std::vector<int> speciesIds;
+    // The lowest overall grade that keeps a pet: 1 to 9, F to SSS, compared
+    // with the gradeRank of the pet.  Zero means no grade is required.
+    int minAptitudeRank{};
+    // The talents, any one of which keeps a pet.
+    std::vector<int> talentIds;
+    // The genes of the pet.  Every one of them is needed when `genesAll` is
+    // set, otherwise any one of them is enough.
+    std::vector<int> geneIds;
+    bool genesAll{true};
+    // The lowest work score that keeps a pet.  Zero means no score is
+    // required.
+    int minLaborScore{};
+};
+
 // The knobs of the rules, and the defaults of them.
 struct Config final {
+    // The rules the player wrote.  A matching rule recommends keeping the pet.
+    std::vector<CustomRule> customRules;
+    // Only protect: every pet is kept and nothing may be released.
+    bool safetyOnly{};
     // The names of the houses whose pets are recommended to be kept.  When the list
     // is empty the names are matched by the keywords below.
     std::vector<std::string> exemptBoxes;
@@ -63,6 +89,8 @@ struct Config final {
     bool protectStarters{true};
     // Whether the pets that come exclusively from Kibo eggs are kept.
     bool protectEggExclusive{true};
+    // Whether the overall grade at or above the chosen rank is kept.
+    bool protectMinGrade{true};
     // The tier of the grade that is kept.
     int minGradeRank{6};
     // A pet with an aptitude of S or better is kept.
@@ -180,9 +208,10 @@ struct Reason final {
 
 // What the rules say of one pet.
 struct Verdict final {
-    // The tier the list shows. A locked pet that evaluates as SafeRelease
-    // stays in that list with its lock mark, while every other locked pet
-    // is listed as HardProtect. Actual release always refuses a locked pet.
+    // The tier the list shows. A locked pet is always listed as HardProtect
+    // so that neither a list nor a bulk choice can offer it for release. Its
+    // evaluation is still what it would be without the lock, for the unlock
+    // warning.
     Tier tier{Tier::SafeRelease};
     // The tier of the pet as if it were not locked, for the player is to
     // see what a locked pet is worth.
@@ -203,6 +232,8 @@ inline bool WorthKeepingWithoutLock(const Verdict& verdict) {
 struct Tables final {
     // The rarity of every word of a gene: five and more is gold.
     std::vector<std::pair<int, int>> geneRarity;
+    // The name of every word of a gene.
+    std::vector<std::pair<int, std::string>> geneNames;
     // The level of every talent of the home.
     std::vector<std::pair<int, int>> talentLevel;
     // The name of every talent of the home.

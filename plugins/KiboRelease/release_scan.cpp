@@ -168,6 +168,8 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
     }
     const auto rarity = document.find("gene_rarity");
     if (rarity != document.end()) ReadNumberMap(*rarity, tables.geneRarity);
+    const auto geneNames = document.find("gene_names");
+    if (geneNames != document.end()) ReadNameMap(*geneNames, tables.geneNames);
     const auto talentLevel = document.find("talent_level");
     if (talentLevel != document.end()) ReadNumberMap(*talentLevel, tables.talentLevel);
     const auto talentNames = document.find("talent_names");
