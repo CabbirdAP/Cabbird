@@ -620,8 +620,10 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
         }
     }
     if (config.safetyOnly) {
+        // Pure protection mode lists every pet as hard protected.  The
+        // evaluation is left as the worth of the pet itself, so the unlock
+        // warning counts only the pets that the rules recommend keeping.
         for (auto& verdict : verdicts) {
-            verdict.evaluation = Tier::HardProtect;
             verdict.tier = Tier::HardProtect;
             verdict.reasons.insert(verdict.reasons.begin(), {"release.reason.safety_only", {}});
         }

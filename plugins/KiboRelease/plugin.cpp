@@ -2348,7 +2348,7 @@ void DrawRelease(Context& c, const CabbirdUiServiceV1* ui) {
         const auto& label = c.releaseLabel;
         if (ui->button && canRelease && ui->button(ui->user, StringView(label), 0.0f, 0.0f)) {
             // The press opens the preview of the release; nothing is sent
-            // until the player has read it and typed the number of pets.
+            // until the player has read it and pressed the confirm button.
             auto& preview = c.releasePreview;
             preview = {};
             preview.viewGeneration = view->generation;
