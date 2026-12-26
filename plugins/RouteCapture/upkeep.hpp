@@ -45,6 +45,7 @@ public:
         bool release{};  // release the judged ones below the mark
         int minimum{};
         const std::vector<int>* picks{};
+        int releaseKeepRank{7};  // aptitude floor to keep when releasing this run's captures (7 = S, 8 = SS, 9 = SSS)
     };
     void Bind(const cabbird::sdk::Localizer& text) noexcept { text_ = &text; }
     // A new run: the kibo already in storage are never released.
@@ -136,7 +137,7 @@ public:
             const bool free = rules.all || (below && rules.work && rules.release);
             if (!free && !below) { kept_.insert(guid); continue; }
             if (free && group.size() >= group_) { pending_ = true; continue; }
-            const auto reason = KeepReason(r, store, pet, rare);
+            const auto reason = KeepReason(r, store, pet, rare, rules.releaseKeepRank);
             if (!reason && !free) { kept_.insert(guid); continue; }
             if (!reason) { group.push_back(guid); names_[guid] = Name(r, pet); continue; }
             if (reason->empty()) { if (now - first < kUnread) { pending_ = true; continue; }
@@ -247,7 +248,8 @@ private:
         return name ? r.View().ReadString(name).value_or(std::string{}) : std::string{};
     }
     // nullopt: release; empty: aptitude not read yet; otherwise the reason to keep.
-    std::optional<std::string> KeepReason(Runtime& r, Object* store, Object* pet, const std::function<bool(int)>& rare) const {
+    std::optional<std::string> KeepReason(Runtime& r, Object* store, Object* pet, const std::function<bool(int)>& rare,
+                                          int rankFloor) const {
         if (r.Read<bool>(pet, "canNotRelease", "System.Boolean") || r.Read<bool>(pet, "isLock", "System.Boolean") ||
             r.Read<std::uint64_t>(pet, "heroId", "System.UInt64") != 0 ||
             r.Read<std::uint32_t>(pet, "roulettePos", "System.UInt32") != 0 ||
@@ -273,7 +275,12 @@ private:
                              r.Value<std::uint32_t>(Call(r, item, "get_initLevel", "System.UInt32"))});
         }
         if (!count) return std::string{};
-        if (best >= kRankS) return T("release.reason.rank", "S aptitude or better");
+        if (rankFloor > 0 && best >= static_cast<std::uint32_t>(rankFloor)) {
+            static const char* const names[] = {"F", "E", "D", "C", "B", "A", "S", "SS", "SSS"};
+            const char* name = rankFloor <= 9 ? names[rankFloor - 1] : "S";
+            if (rankFloor == static_cast<int>(kRankS)) return T("release.reason.rank", "S aptitude or better");
+            return F("release.reason.rank_floor", "{0} aptitude or better", {name});
+        }
         return std::nullopt;
     }
     void Settle(Runtime& r, std::int32_t code, Clock::time_point now, const Note& note, const Note& problem) {
