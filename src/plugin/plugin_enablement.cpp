@@ -11,6 +11,17 @@
 namespace cabbird {
 namespace {
 
+bool InitiallyEnabled(const PluginEnablementState& state, const PluginCatalogEntry& entry) {
+    if (state.default_enabled) return true;
+#if defined(CABBIRD_DEFAULT_PLUGIN_ID) && defined(CABBIRD_DEFAULT_PLUGIN_PACKAGE)
+    return entry.LoadCandidate() && entry.Id() == CABBIRD_DEFAULT_PLUGIN_ID &&
+           entry.package_root.filename() == CABBIRD_DEFAULT_PLUGIN_PACKAGE;
+#else
+    (void)entry;
+    return false;
+#endif
+}
+
 bool LoadPluginStates(
     const nlohmann::json& json, PluginEnablementState& state, std::string* error) {
     if (!json.is_object() || json.size() > 10000) {
@@ -136,7 +147,7 @@ PluginEnablementStore::Resolve(const PluginCatalogSnapshot& catalog) const {
         if (!entry.manifest) continue;
         const auto configured = state_.plugins.find(entry.manifest->id);
         decisions[entry.manifest->id] = {
-            configured == state_.plugins.end() ? state_.default_enabled : configured->second,
+            configured == state_.plugins.end() ? InitiallyEnabled(state_, entry) : configured->second,
             configured != state_.plugins.end(),
             configured == state_.plugins.end() ? "enablement default" : "enablement override"};
     }

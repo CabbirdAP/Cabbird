@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "game": "ap",
+  "module": "GameAssembly.dll",
+  "section": ".text",
+  "contract": "kibo-daily-region-v1",
+  "layout": {
+    "client": 1
+  },
+  "symbols": []
+}
