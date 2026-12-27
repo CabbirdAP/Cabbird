@@ -13,6 +13,7 @@
 #include "lua_bridge.hpp"
 #include "cabbird/plugin_support/native_runtime.hpp"
 #include "cabbird/plugin_support/native_capture.hpp"
+#include "cabbird/plugin_support/native_aura.hpp"
 #include "azur/teleport.hpp"
 #include "capture_points.generated.hpp"
 
@@ -23,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <windows.h>
 #include <memory>
 #include <set>
 #include <mutex>
@@ -39,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.6";
+constexpr auto kPluginVersion = "1.0.16";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -502,6 +504,11 @@ struct Context {
     std::uint64_t capture_token{};
     std::uint64_t next_capture_token{1};
     bool captureAuto{false};
+    cabbird::plugins::native_aura::Aura weakenAura;
+    bool weakenReady{false};
+    bool weakenActive{false};
+    std::int32_t weakenEntity{};
+    std::uint64_t weakenUuid{};
     bool captureAutoByAutoFill{false};
     int captureAutoMisses{0};
     std::chrono::steady_clock::time_point captureAutoAt{};
@@ -510,6 +517,7 @@ struct Context {
     bool lua_installed{false};
     bool lua_using_override{false};
     double refresh_timer{0.0};
+    double table_refresh_timer{0.0};
     double idle_tick_timer{0.0};
     double lua_check_timer{0.0};
     double install_retry_timer{0.0};
@@ -924,6 +932,28 @@ void RefreshCaptureBallCounts(DisplaySnapshot& d, const CabbirdIl2CppApiV2& api)
     } catch (...) {}
 }
 
+bool TickWeakenBoss(Context& c, const CabbirdIl2CppApiV2& api) {
+    try {
+        native::Runtime r(api);
+        auto* handle = native::CaptureHandleOf(r, c.weakenEntity);
+        auto current = native::ReadCaptureCreature(r, handle);
+        if (!current || current->uuid != c.weakenUuid) { c.weakenActive = false; return false; }
+        if (current->catchable) { c.weakenActive = false; return false; }
+        auto* data = native::CaptureData(r, handle);
+        const auto percent = cabbird::plugins::native_aura::Aura::RemainingPercent(r, data);
+        if (percent && *percent <= 15.0f) {
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap: boss reached 15% HP but is still not catchable; stopping weaken");
+            c.weakenActive = false; return false;
+        }
+        auto res = c.weakenAura.HitTarget(api, c.weakenEntity, c.weakenUuid, true, 1, false);
+        if (!res.error.empty()) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken error: " + res.error); c.weakenActive = false; return false; }
+        return true;
+    } catch (const std::exception& e) {
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-cap weaken exception: ") + e.what());
+        c.weakenActive = false; return false;
+    } catch (...) { c.weakenActive = false; return false; }
+}
+
 bool AttemptCaptureNearby(Context& c, const CabbirdIl2CppApiV2& api) {
     if (c.capture && c.capture->Owned()) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap: a capture transaction is already active");
@@ -951,8 +981,17 @@ bool AttemptCaptureNearby(Context& c, const CabbirdIl2CppApiV2& api) {
         for (int i = 0; i < count && i < 100000; ++i) {
             auto* handle = r.Invoke(r.Method(cls, "get_Item", native::kCaptureHandle, {"System.Int32"}), list, {&i});
             auto creature = native::ReadCaptureCreature(r, handle);
-            if (!creature || !creature->catchable || creature->hp <= 0) continue;
+            if (!creature || creature->hp <= 0) continue;
             if (!missing.contains(creature->petId)) continue;
+            if (!creature->catchable) {
+                if (!creature->boss) continue;
+                if (!c.weakenReady) { c.weakenAura.Configure({705283724u, 104u, 500602u, 310670u, 8u}); c.weakenReady = true; }
+                c.weakenActive = true; c.weakenEntity = creature->entityId; c.weakenUuid = creature->uuid;
+                auto res = c.weakenAura.HitTarget(api, creature->entityId, creature->uuid, true, 1, false);
+                if (res.error.empty()) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: begin weakening boss pet=" + std::to_string(creature->petId) + " entity=" + std::to_string(creature->entityId));
+                else { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken start error: " + res.error); c.weakenActive = false; }
+                return res.error.empty();
+            }
             chosen = creature;
             break;
         }
@@ -1011,15 +1050,30 @@ void NotifyAutoCaptureDone(Context& c, const CabbirdIl2CppApiV2& api, const char
     if (!r.ok) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap-autofill callback error: " + r.error);
 }
 
+void ClickBlankToDismiss() noexcept {
+    try {
+        HWND hwnd = GetForegroundWindow();
+        if (!hwnd) return;
+        DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != GetCurrentProcessId()) return;
+        INPUT in[2]{};
+        in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(2, in, sizeof(INPUT));
+    } catch (...) {}
+}
+
 void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
     if (!c.captureAuto || c.capture) return;
     const auto now = std::chrono::steady_clock::now();
     if (now < c.captureAutoAt) return;
     c.captureAutoAt = now + std::chrono::milliseconds(700);
+    if (c.weakenActive && TickWeakenBoss(c, api)) { c.captureAutoMisses = 0; return; }
     const auto scan = c.lua.DoString(api, "local m=rawget(_G,'KiboSkillAuto'); if not m then return 'missing' end; local ok,ret=pcall(m.scan,true); return tostring(ok)..' '..tostring(ret)", "ksa_cap_auto_scan");
     if (!scan.ok) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-cap-auto scan error: ") + scan.error); c.captureAuto = false; NotifyAutoCaptureDone(c, api, "scan-error"); return; }
     if (AttemptCaptureNearby(c, api)) { c.captureAutoMisses = 0; return; }
     ++c.captureAutoMisses;
+    if (c.captureAutoMisses == 1 || c.captureAutoMisses == 4) ClickBlankToDismiss();
     if (c.captureAutoMisses > 20) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap-auto: no target after 20 attempts, stopped");
         c.captureAuto = false;
@@ -1239,10 +1293,13 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
         }
 
         c.refresh_timer += dt;
+        c.table_refresh_timer += dt;
         const bool dirty_tbl = c.table_dirty.exchange(false);
         if (force_refresh || dirty_tbl || c.refresh_timer >= (c.game_disp.running ? 0.25 : 0.60)) {
             c.refresh_timer = 0.0;
-            const bool do_tables = force_tables || dirty_tbl;
+            const bool periodic_tbl = c.table_refresh_timer >= 30.0;
+            if (periodic_tbl) c.table_refresh_timer = 0.0;
+            const bool do_tables = force_tables || dirty_tbl || periodic_tbl;
             RefreshDisplayFromLua(c, *api, do_tables);
             RefreshCaptureBallCounts(c.game_disp, *api);
             const bool want_auto_capture = c.game_disp.autoCaptureWanted;
@@ -1509,6 +1566,10 @@ void DrawControlTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnaps
 
     if (ui->checkbox(ui->user, StringView(c.text.Text("cfg.exclude_working", "Exclude working/dispatched Kibos")),
                      &cfg.excludeWorking)) {
+        changed = true;
+    }
+    if (ui->checkbox(ui->user, StringView(c.text.Text("cfg.allow_dup", "Allow duplicate species in team (up to 3)")),
+                     &cfg.allowDuplicateSpecies)) {
         changed = true;
     }
     if (ui->checkbox(ui->user, StringView(c.text.Text("cfg.auto_evolve", "Auto-evolve missing entries (default off)")),

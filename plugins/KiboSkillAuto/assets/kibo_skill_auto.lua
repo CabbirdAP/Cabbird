@@ -908,67 +908,122 @@ local PET_CODEX = {
 }
 
 local function build_workflow_from_list()
+    local allow_dup = state.cfg.allowDuplicateSpecies
+    local sim = {}
     local pool = {}
+
     for _, e in ipairs(state.catalogList) do
         if not e.isDone and e.remaining > 0 and #e.idleGuids > 0 then
+            sim[e.petId] = e.remaining
             pool[#pool + 1] = e
         end
     end
-
-    -- 按图鉴编号升序排队；固定一队三只不同图鉴（每槽一个物种）。
-    table.sort(pool, function(a, b)
-        local ca, cb = PET_CODEX[a.petId] or 999999, PET_CODEX[b.petId] or 999999
-        if ca ~= cb then return ca < cb end
-        return a.petId < b.petId
-    end)
-
-    local sim = {}
-    for _, e in ipairs(pool) do sim[e.petId] = e.remaining end
 
     local batches = {}
     local total_runs = 0
     local total_batches = 0
 
-    for _ = 1, 1000 do
+    for _ = 1, 300 do
         local active = {}
         for _, e in ipairs(pool) do
-            if (sim[e.petId] or 0) > 0 then active[#active + 1] = e end
+            if (sim[e.petId] or 0) > 0 then
+                active[#active + 1] = e
+            end
         end
         if #active == 0 then break end
 
+        table.sort(active, function(a, b)
+            local ra, rb = sim[a.petId], sim[b.petId]
+            if ra ~= rb then return ra > rb end
+            return a.petId < b.petId
+        end)
+
         local slots = {}
-        for i = 1, math.min(3, #active) do
-            local e = active[i]
-            local guid = e.idleGuids[1]
+        local copies = {}
+        local used_guid = {}
+
+        local function push_slot(entry, guid)
+            local gstr = tostring(guid)
+            if used_guid[gstr] then return false end
+            used_guid[gstr] = true
             slots[#slots + 1] = {
-                petId = e.petId,
-                name = e.name,
+                petId = entry.petId,
+                name = entry.name,
                 guid = guid,
-                guidStr = tostring(guid),
-                cur = e.count,
-                target = e.target,
-                simRem = sim[e.petId],
+                guidStr = gstr,
+                cur = entry.count,
+                target = entry.target,
+                simRem = sim[entry.petId],
             }
+            copies[entry.petId] = (copies[entry.petId] or 0) + 1
+            return true
         end
 
-        -- 跑 runs 轮后，本队里剩余最小的那个物种刚好满50；它的槽位下一批由后续编号补上，
-        -- 其余没满的物种继续留在队里（滚动窗口）。
+        if allow_dup then
+            local lead = active[1]
+            local max_take = math.min(3, #lead.idleGuids, sim[lead.petId])
+            local taken = 0
+            for i = 1, #lead.idleGuids do
+                if taken >= max_take then break end
+                if push_slot(lead, lead.idleGuids[i]) then taken = taken + 1 end
+            end
+            local lead_runs = math.max(1, math.ceil(sim[lead.petId] / math.max(1, taken)))
+
+            -- 其余空槽优先匹配剩余所需轮数最接近 lead_runs 的物种
+            local safety = 0
+            while #slots < 3 and safety < 10 do
+                safety = safety + 1
+                local best = nil
+                local best_diff = 1e9
+                for _, cand in ipairs(active) do
+                    local cused = copies[cand.petId] or 0
+                    if cused < #cand.idleGuids and sim[cand.petId] > cused then
+                        local diff = math.abs(sim[cand.petId] - lead_runs)
+                        if diff < best_diff then
+                            best_diff = diff
+                            best = cand
+                        end
+                    end
+                end
+                if not best then break end
+                local cused = copies[best.petId] or 0
+                local can_add = math.min(3 - #slots, #best.idleGuids - cused, sim[best.petId] - cused)
+                local added = 0
+                for i = 1, #best.idleGuids do
+                    if added >= can_add then break end
+                    if push_slot(best, best.idleGuids[i]) then added = added + 1 end
+                end
+                if added == 0 then break end
+            end
+        else
+            for i = 1, math.min(3, #active) do
+                push_slot(active[i], active[i].idleGuids[1])
+            end
+        end
+
+        if #slots == 0 then break end
+
+        -- 计算本批持续轮数：直到任意物种达成 0（以便尽快切换满编空槽）
         local runs = 1e9
-        for _, sl in ipairs(slots) do
-            local r = math.ceil(sim[sl.petId])
+        for pid, cp in next, copies do
+            local r = math.ceil((sim[pid] or 0) / math.max(1, cp))
             if r < 1 then r = 1 end
             if r < runs then runs = r end
         end
         if runs == 1e9 then runs = 1 end
 
-        for _, sl in ipairs(slots) do
-            sim[sl.petId] = math.max(0, sim[sl.petId] - runs)
+        for pid, cp in next, copies do
+            sim[pid] = math.max(0, (sim[pid] or 0) - runs * cp)
         end
 
         total_batches = total_batches + 1
         total_runs = total_runs + runs
         if #batches < MAX_PREVIEW_BATCHES then
-            batches[#batches + 1] = { index = total_batches, slots = slots, runs = runs }
+            batches[#batches + 1] = {
+                index = total_batches,
+                slots = slots,
+                runs = runs,
+            }
         end
     end
 
@@ -3022,6 +3077,7 @@ end
 -- 没有缺口返回 false，让调用方按原流程停止。
 function M.try_auto_fill_after_farm()
     if not state.autoFill then return false end
+    if not (state.cfg.autoEvolve or state.cfg.autoCapture) then return false end
     if type(state.catalogList) ~= "table" or #state.catalogList == 0 then
         if not M.scan(true) then return false end
     end
@@ -3333,19 +3389,6 @@ local function step_auto_fill(dt)
         state.autoFillNextAt = state.totalClock + 3.0
         return
     end
-    if #state.workflow > 0 then
-        state.running = false
-        local r = M.start()
-        if r == "started" then
-            add_log("自动挂机：已补齐奇波，继续自动刷技能")
-            return
-        end
-        state.running = true
-        set_phase("AUTO_FILL", string.format("补齐后重新启动失败：%s", tostring(r)))
-        state.autoFillNextAt = state.totalClock + 3.0
-        return
-    end
-
     local missing = auto_fill_missing_count()
     if missing <= 0 then
         state.autoFill = false
@@ -3385,6 +3428,19 @@ local function step_auto_fill(dt)
         state.autoFillCaptureTried = true
     end
 
+    if #state.workflow > 0 then
+        state.running = false
+        local r = M.start()
+        if r == "started" then
+            add_log("自动挂机：已补齐奇波，继续自动刷技能")
+            return
+        end
+        state.running = true
+        set_phase("AUTO_FILL", string.format("补齐后重新启动失败：%s", tostring(r)))
+        state.autoFillNextAt = state.totalClock + 3.0
+        return
+    end
+
     -- 自动挂机真正结束后才生成待办（只在「日志」页展示，不在扫描后常驻工作流页）
     -- Lua 只返回结构化数据，显示文案由 C++ 按当前语言本地化
     local gift_names = {}
@@ -3411,7 +3467,7 @@ local function step_auto_fill(dt)
     end
     local periodic_missing = state.summary.periodicBossCount or 0
     if periodic_missing > 0 then
-        stop_msg = stop_msg .. string.format("（其中 %d 种是每周一/周四刷新的周期Boss，也可孵蛋）", periodic_missing)
+        stop_msg = stop_msg .. string.format("（其中 %d 种是每周一/周四刷新的周期奇波，也可孵蛋）", periodic_missing)
     end
     M.stop(stop_msg)
 end

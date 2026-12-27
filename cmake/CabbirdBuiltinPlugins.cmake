@@ -499,7 +499,7 @@ target_include_directories(KiboSkillAuto PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/KiboSkillAuto"
     "${CMAKE_CURRENT_BINARY_DIR}/generated/KiboSkillAuto")
 target_sources(KiboSkillAuto PRIVATE "${kibo_skill_auto_header}")
-target_link_libraries(KiboSkillAuto PRIVATE cabbird_route_common)
+target_link_libraries(KiboSkillAuto PRIVATE cabbird_route_common user32)
 target_compile_options(KiboSkillAuto PRIVATE /utf-8)
 
 cabbird_add_plugin(ObjectInspector
