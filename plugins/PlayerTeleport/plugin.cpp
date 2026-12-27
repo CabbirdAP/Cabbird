@@ -22,7 +22,7 @@ struct Settings {
     // Whether the game is asked to take the player to another map when the
     // traced task stands in one.
     int crossMap{1};
-    int snapGround{}, closeMap{1};
+    int snapGround{}, closeMap{1}, ctrlMapClick{};
     std::uint32_t mapKey{}, pointPage{};
     std::string pointFile{"teleport-points.json"};
     std::string pointFilter;
@@ -32,7 +32,7 @@ struct Settings {
     bool operator==(const Settings&) const = default;
 };
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, relative, setRotation, trackRoles, crossMap,
-                                                snapGround, closeMap, mapKey, pointFile, pointFilter, pointPage,
+                                                snapGround, closeMap, ctrlMapClick, mapKey, pointFile, pointFilter, pointPage,
                                                 position, rotation, page, pageSize, trackedKey, tracedKey, sideKey,
                                                 width, height)
 Json Schema() {
@@ -40,7 +40,7 @@ Json Schema() {
                          {"setRotation", ToggleSchema()},
                          {"trackRoles", ToggleSchema()},
                          {"crossMap", ToggleSchema()},
-                         {"snapGround", ToggleSchema()}, {"closeMap", ToggleSchema()},
+                         {"snapGround", ToggleSchema()}, {"closeMap", ToggleSchema()}, {"ctrlMapClick", ToggleSchema()},
                          {"mapKey", {{"type", "integer"}, {"minimum", 0}, {"maximum", 255}}},
                          {"pointFile", {{"type", "string"}, {"minLength", 1}, {"maxLength", 240}}},
                          {"pointFilter", {{"type", "string"}, {"maxLength", 160}}},
@@ -56,13 +56,13 @@ Json Schema() {
                          {"height", NumberSchema(100, 8192)}});
     // Existing version-2 documents predate the new optional settings.
     auto& required = schema["required"];
-    for (const auto* key : {"snapGround", "closeMap", "mapKey", "pointFile", "pointFilter", "pointPage"})
+    for (const auto* key : {"snapGround", "closeMap", "ctrlMapClick", "mapKey", "pointFile", "pointFilter", "pointPage"})
         std::erase_if(required.get_ref<Json::array_t&>(), [&](const auto& value) { return value == key; });
     return schema;
 }
 bool Valid(const Settings& s) {
     return Toggle(s.relative) && Toggle(s.setRotation) && Toggle(s.trackRoles) &&
-           Toggle(s.crossMap) && Toggle(s.snapGround) && Toggle(s.closeMap) && s.mapKey <= 255 &&
+           Toggle(s.crossMap) && Toggle(s.snapGround) && Toggle(s.closeMap) && Toggle(s.ctrlMapClick) && s.mapKey <= 255 &&
            !s.pointFile.empty() && s.pointFile.size() <= 240 && s.pointFilter.size() <= 160 && s.pointPage <= 10000 &&
            InRange(s.position, -1e6, 1e6) && InRange(s.rotation, -1e6, 1e6) && s.page <= 1000000 &&
            s.pageSize >= 1 && s.pageSize <= 64 && Range(s.width, 100, 8192) && Range(s.height, 100, 8192) &&
@@ -130,7 +130,7 @@ struct Context {
     std::array<char, 161> pointFilter{};
     std::atomic<std::shared_ptr<const std::string>> savePointName, extraError;
     std::atomic<std::shared_ptr<const player_teleport::SavedPoint>> savedTeleport;
-    std::atomic_bool mapTeleport{}, mapClose{true}, fileBusy{};
+    std::atomic_bool mapTeleport{}, mapClose{true}, ctrlMapClick{}, fileBusy{};
     std::atomic_bool groundEnabled{}, crossMapEnabled{true};
     std::mutex fileMutex;
     std::optional<PointFileRequest> fileRequest;
@@ -252,6 +252,7 @@ void PublishEffectiveLocked(Context& c) noexcept {
     c.tracking.store(c.effective.trackRoles != 0);
     c.groundEnabled.store(c.effective.snapGround != 0);
     c.mapClose.store(c.effective.closeMap != 0);
+    c.ctrlMapClick.store(c.effective.ctrlMapClick != 0);
     c.crossMapEnabled.store(c.effective.crossMap != 0);
 }
 void SaveSettingsLocked(Context& c) {
@@ -399,7 +400,7 @@ struct MapCall {
     MapOperation operation{};
     std::array<double, 3> position{};
     std::int32_t world{};
-    bool found{};
+    bool found{}, mapClosed{};
     std::string error;
     bool knownHeight{true}, requireCollision{true}, immediate{true}, prepareHold{};
     float searchHeight{200};
@@ -418,6 +419,7 @@ CabbirdStatusV1 CABBIRD_CALL MapCallback(void* raw, const CabbirdIl2CppApiV2* ap
         if (call.operation == MapOperation::Cursor) {
             const auto p = map.Cursor(managed, call.searchHeight);
             if (!p) {
+                call.mapClosed = true;
                 call.error = call.owner.text.Text("error.open-map", "Open the world map first");
                 return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
             }
@@ -667,7 +669,8 @@ void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double
             }
         }
     }
-    if ((c.mapTeleport.exchange(false) || ctrlClick) && live && !c.busy.load() && c.teleport) {
+    const bool requested = c.mapTeleport.exchange(false);
+    if ((requested || ctrlClick) && live && !c.busy.load() && c.teleport) {
         MapCall cursor{c, MapOperation::Cursor};
         if (CallMap(cursor)) {
             c.busy.store(true);
@@ -679,7 +682,7 @@ void UpdateExtras(Context& c, const CabbirdUnityPlayerSnapshotV1& player, double
             move.position = cursor.position;
             move.position[1] = player.position[1];
             StartExtraMove(c, move, player, true, cursor.searchHeight);
-        } else if (!ctrlClick || cursor.error != c.text.Text("error.open-map", "Open the world map first")) ExtraFailure(c, cursor.error);
+        } else if (requested || !cursor.mapClosed) ExtraFailure(c, cursor.error);
     }
 }
 
@@ -1741,10 +1744,11 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         c.hotkeys.Update();
         bool ctrlClick = false;
         CabbirdInputSnapshotV1 mouse{sizeof(mouse)};
-        if (c.clickInput && c.clickInput->snapshot && Succeeded(c.clickInput->snapshot(c.clickInput->user, &mouse))) {
+        if (c.ctrlMapClick.load() && live && c.teleport && c.mapIl2cpp && !c.busy.load() &&
+            c.clickInput && c.clickInput->snapshot && Succeeded(c.clickInput->snapshot(c.clickInput->user, &mouse))) {
             const bool down = (mouse.mouse_buttons & 1u) != 0;
             if (down && !c.leftWasDown && mouse.modifiers == CABBIRD_INPUT_MODIFIER_V1_CONTROL &&
-                !mouse.capture_flags && live && !c.busy.load() && c.mapIl2cpp)
+                !mouse.capture_flags)
                 ctrlClick = true;
             c.leftWasDown = down;
         } else c.leftWasDown = true;
@@ -2378,6 +2382,7 @@ void DrawTrackedTab(Context& c, const Model* model, bool live, bool available) {
 }
 void DrawMapTab(Context& c, bool available) {
     const auto* ui = c.ui;
+    DrawToggle(c, "settings.ctrl-map-click", "Ctrl + left click to teleport on the world map", &Settings::ctrlMapClick);
     DrawToggle(c,"settings.close-map","Close map after teleport",&Settings::closeMap);
     if (ui->button_enabled(ui->user, StringView(c.text.Text("action.map-cursor", "Teleport to map cursor")),
                            0, 0, available && c.mapIl2cpp)) c.mapTeleport.store(true);
@@ -2627,7 +2632,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
           cabbird::sdk::StringView("cabbird.player-teleport"),
           cabbird::sdk::StringView("Player Teleport"),
           cabbird::sdk::StringView("Cabbird"),
-          cabbird::sdk::StringView("1.3.1"),
+          cabbird::sdk::StringView("1.3.2"),
           Load,
           Start,
           Stop,
