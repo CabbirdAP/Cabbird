@@ -341,7 +341,7 @@ if(NOT CABBIRD_KIBO_STATS_ORIGIN STREQUAL "" AND NOT
 endif()
 target_compile_definitions(SpecialKiboDaily PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
     CABBIRD_KIBO_STATS_ORIGIN="${CABBIRD_KIBO_STATS_ORIGIN}")
-target_compile_options(SpecialKiboDaily PRIVATE /utf-8)
+target_compile_options(SpecialKiboDaily PRIVATE /utf-8 /bigobj)
 
 # Only the bundled package gets an initial preference. A manifest in a
 # downloaded plugin cannot opt itself in. Derive both names from this target.
