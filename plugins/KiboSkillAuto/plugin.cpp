@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.26";
+constexpr auto kPluginVersion = "1.0.27";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -513,6 +513,8 @@ struct Context {
     std::chrono::steady_clock::time_point crossMapNext{};
     std::chrono::steady_clock::time_point crossMapDeadline{};
     int crossMapTries{};
+    bool captureAwaitLoad{};
+    std::chrono::steady_clock::time_point captureLoadDeadline{};
     bool captureAutoByAutoFill{false};
     int captureAutoMisses{0};
     std::chrono::steady_clock::time_point captureAutoAt{};
@@ -828,6 +830,9 @@ void RequestKsaMap(native::Runtime& r, std::int32_t city) {
     r.Invoke(request, proxy, {&city, &point, &loading, &no, &no, &zero, &zero, nullptr});
 }
 
+void SaveTriedPoints(Context& c);
+void LoadTriedPoints(Context& c);
+
 int TeleportToMissingPoint(Context& c, const CabbirdIl2CppApiV2& api) {
     const auto tsv = c.lua.DoString(api,
         "local m=rawget(_G,'KiboSkillAuto'); return m and m.get_catalog_tsv(4,'') or ''", "ksa_tp_missing_tsv");
@@ -893,6 +898,7 @@ int TeleportToMissingPoint(Context& c, const CabbirdIl2CppApiV2& api) {
             Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-tp: no remaining untried missing point on current world"); return 0;
         }
         c.captureTriedPointIndices.insert(bestIndex);
+        SaveTriedPoints(c);
         azur::Vec3 target{best->x, best->y, best->z};
         mover.Place(m, player, target);
         const auto after = mover.Position(m, player);
@@ -969,6 +975,48 @@ void RefreshCaptureBallCounts(DisplaySnapshot& d, const CabbirdIl2CppApiV2& api)
         native::Runtime r(api);
         for (std::size_t i = 0; i < kCaptureCardIds.size(); ++i)
             d.captureBallCounts[i] = CaptureCardCount(r, kCaptureCardIds[i]);
+    } catch (...) {}
+}
+
+bool AnyCreatureNearby(const CabbirdIl2CppApiV2& api) {
+    try {
+        native::Runtime r(api);
+        auto* list = r.Invoke(r.Method(native::kCaptureEntities, "GetAllMonsters",
+            "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>", {}, true), nullptr, {});
+        if (!list) return false;
+        auto* cls = r.Api().v1.il2cpp_object_get_class(list);
+        const int count = r.Value<int>(r.Invoke(r.Method(cls, "get_Count", "System.Int32", {}), list, {}));
+        return count > 0;
+    } catch (...) { return false; }
+}
+
+void SaveTriedPoints(Context& c) {
+    try {
+        if (!c.storage || !c.storage->write_atomic) return;
+        std::string out;
+        for (const int i : c.captureTriedPointIndices) { if (!out.empty()) out += ","; out += std::to_string(i); }
+        c.storage->write_atomic(c.storage->user, StringView("capture-tried-points.txt"),
+            {reinterpret_cast<const std::uint8_t*>(out.data()), out.size()});
+    } catch (...) {}
+}
+
+void LoadTriedPoints(Context& c) {
+    try {
+        if (!c.storage || !c.storage->read) return;
+        std::size_t size = 0;
+        auto probe = c.storage->read(c.storage->user, StringView("capture-tried-points.txt"), {}, &size);
+        if ((!Succeeded(probe) && probe.code != CABBIRD_STATUS_V1_BUFFER_TOO_SMALL) || size == 0 || size > 1000000) return;
+        std::string raw(size, '\0');
+        if (!Succeeded(c.storage->read(c.storage->user, StringView("capture-tried-points.txt"),
+                {reinterpret_cast<std::uint8_t*>(raw.data()), raw.size()}, &size))) return;
+        raw.resize(size);
+        std::size_t pos = 0;
+        while (pos < raw.size()) {
+            std::size_t end = raw.find(',', pos); if (end == std::string::npos) end = raw.size();
+            const int idx = std::atoi(raw.substr(pos, end - pos).c_str());
+            if (idx >= 0 && idx < ksa::kCapturePointCount) c.captureTriedPointIndices.insert(idx);
+            pos = end + 1;
+        }
     } catch (...) {}
 }
 
@@ -1150,6 +1198,11 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         }
         return;
     }
+    if (c.captureAwaitLoad) {
+        if (now >= c.captureLoadDeadline) c.captureAwaitLoad = false;
+        else if (!AnyCreatureNearby(api)) { c.captureAutoAt = now + std::chrono::seconds(1); return; }
+        else c.captureAwaitLoad = false;
+    }
     if (AttemptCaptureNearby(c, api)) { c.captureAutoMisses = 0; return; }
     ++c.captureAutoMisses;
     if (c.captureAutoMisses == 1 || c.captureAutoMisses == 4) ClickBlankToDismiss();
@@ -1168,7 +1221,7 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         TryCaptureFollowup(c, api);
         return;
     }
-    if (tp > 0) { c.captureAutoMisses = 0; c.captureAutoAt = now + std::chrono::seconds(8); }
+    if (tp > 0) { c.captureAutoMisses = 0; c.captureAwaitLoad = true; c.captureLoadDeadline = now + std::chrono::seconds(20); c.captureAutoAt = now + std::chrono::seconds(1); }
     else if (tp == 0) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: no remaining missing spawn point in this world, stopped");
         c.captureAuto = false;
@@ -1390,7 +1443,7 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                 c.captureAuto = true;
                 c.captureAutoByAutoFill = true;
                 c.captureAutoMisses = 0;
-                c.captureTriedPointIndices.clear(); c.crossMapTarget = 0;
+                c.crossMapTarget = 0;
                 c.captureAutoAt = std::chrono::steady_clock::now();
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: started by auto-fill");
             } else if (!want_auto_capture && c.captureAuto && c.captureAutoByAutoFill) {
@@ -2180,6 +2233,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->config = Host(host).Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
         c->json = Host(host).Query<CabbirdJsonServiceV1>(CABBIRD_JSON_SERVICE_V1_ID).get();
         c->storage = Host(host).Query<CabbirdStorageServiceV1>(CABBIRD_STORAGE_SERVICE_V1_ID).get();
+        if (c->storage) LoadTriedPoints(*c);
         c->il2cpp = Host(host).Query<CabbirdIl2CppServiceV1>(CABBIRD_IL2CPP_SERVICE_V1_ID).get();
         c->il2cppV2 = Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID,
                                                                  CABBIRD_IL2CPP_SERVICE_V2_VERSION).get();
