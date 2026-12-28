@@ -7,6 +7,7 @@
 #include "cabbird/plugin_support/native_reply.hpp"
 #include "gacha_data.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -73,11 +74,13 @@ inline std::vector<Pool> Pools(Runtime& r, Object* manager) {
     return result;
 }
 
-// Empties the manager's history slot, as the history page does when it switches tabs.
+// The UI shares this slot. Only clear a response after accepting it.
+inline Object* CurrentReply(Runtime& r, Object* manager) {
+    return inventory::Call(r, manager, "GetGachaHistory", "Protocal.Cs.SCGachaHistoryNtf");
+}
 inline void Clear(Runtime& r, Object* manager) { inventory::Call(r, manager, "ClearGachaHistory", "System.Void"); }
 
-inline void Request(Runtime& r, Object* manager, std::uint32_t type, std::uint64_t cursor) {
-    Clear(r, manager);
+inline void RequestPage(Runtime& r, Object* manager, std::uint32_t type, std::uint64_t cursor) {
     auto gachaType = static_cast<std::int32_t>(type);
     auto at = static_cast<std::int64_t>(cursor);
     auto size = kPageSize;
@@ -85,16 +88,23 @@ inline void Request(Runtime& r, Object* manager, std::uint32_t type, std::uint64
         {&gachaType, &at, &size});
 }
 
+// Preserve the standalone tracker's original reset-before-request contract.
+inline void Request(Runtime& r, Object* manager, std::uint32_t type, std::uint64_t cursor) {
+    Clear(r, manager);
+    RequestPage(r, manager, type, cursor);
+}
+
 struct Page {
     Records records;
     std::uint64_t nextCursor{};
     bool hasMore{};
+    std::uint64_t totalCount{};
+    bool operator==(const Page&) const = default;
 };
-// The reply to the last request, or nothing while it is still on its way.
-inline std::optional<Page> Reply(Runtime& r, Object* manager, std::uint32_t type) {
-    auto* reply = inventory::Call(r, manager, "GetGachaHistory", "Protocal.Cs.SCGachaHistoryNtf");
-    if (!reply) return std::nullopt;
+
+inline Page ReadPage(Runtime& r, Object* reply, std::uint32_t type) {
     Page page;
+    page.totalCount = Get<std::uint64_t>(r, reply, "get_totalCount");
     page.nextCursor = Get<std::uint64_t>(r, reply, "get_nextCursor");
     page.hasMore = Get<bool>(r, reply, "get_hasMore");
     for (auto* entry : r.Items(inventory::Call(r, reply, "get_items", "@ref"), 1000)) {
@@ -109,6 +119,11 @@ inline std::optional<Page> Reply(Runtime& r, Object* manager, std::uint32_t type
     return page;
 }
 
+inline std::optional<Page> Reply(Runtime& r, Object* manager, std::uint32_t type) {
+    if (auto* reply = CurrentReply(r, manager)) return ReadPage(r, reply, type);
+    return std::nullopt;
+}
+
 // Table rows by id. These tables are global (the gacha and reward pages read them anywhere), so
 // GetData runs without a scene check; a row whose key does not answer back is treated as missing.
 class Tables final {
@@ -120,6 +135,7 @@ public:
                 if (auto* row = Row(r, "TDGachaTypeTable", "TDGachaType", id, "get_id")) infos.types[static_cast<std::uint32_t>(id)] = Name(r, row, "get_name");
             typesRead_ = true;
         }
+        const auto before = infos.pools.size();
         for (const auto& pool : pools) {
             ResolvePool(r, infos, pool.id);
             for (const auto& pity : pool.pities) ResolveGuarantee(r, infos, pity.id);
@@ -128,16 +144,62 @@ public:
             ResolvePool(r, infos, record.poolId);
             for (const auto& item : record.items) ResolveItem(r, infos, item);
         }
+        // The login schedule can arrive after the pool table. Refresh it
+        // independently, without a new history request or a fixed event list.
+        const auto now = std::chrono::steady_clock::now();
+        if (before != infos.pools.size() || now >= nextTimeRead_) {
+            nextTimeRead_ = now + std::chrono::minutes(1);
+            RefreshTimes(r, infos);
+        }
     }
-    void Clear() { typesRead_ = false; }
+    void Clear() { typesRead_ = false; nextTimeRead_ = {}; }
 
 private:
+    static void RefreshTimes(Runtime& r, Infos& infos) {
+        try {
+            constexpr auto clock = "Azur.Gameplay.Core.Misc.TimeUtility";
+            if (!(r.Static<double>(r.Field(clock, "s_serverTimeAtSync", "System.Double", true)) > 0)) return;
+            const auto zone = r.Value<int>(r.Invoke(r.Method(clock, "get_TimeZoneId", "System.Int32", {}, true), nullptr));
+            if (zone >= -12 && zone <= 14 && infos.zone != zone) {
+                infos.zone = zone;
+                ++infos.scheduleRevision;
+            }
+            const auto* lookup = r.Method("Lens.Gameplay.UI.Util.GameUtil", "GetTimelimitById", "System.Boolean",
+                {"System.Int32", "System.Double&", "System.Double&"}, true);
+            for (auto& [id, pool] : infos.pools) {
+                if (pool.timeId <= 0) continue;
+                double first{}, last{};
+                if (!r.Value<bool>(r.Invoke(lookup, nullptr, {&pool.timeId, &first, &last}))) continue;
+                const auto timestamp = [](double value) -> std::uint64_t {
+                    if (!(value > 0 && value < 253402214400000.)) return 0;
+                    return static_cast<std::uint64_t>(Seconds(static_cast<std::uint64_t>(value)));
+                };
+                const auto start = timestamp(first), end = timestamp(last);
+                if (end && start >= end) continue;
+                if (pool.start == start && pool.end == end) continue;
+                pool.start = start;
+                pool.end = end;
+                ++infos.scheduleRevision;
+            }
+        } catch (...) {} // A client without the schedule can still read history.
+    }
+
     void ResolvePool(Runtime& r, Infos& infos, std::uint32_t id) {
         if (infos.pools.contains(id)) return;
         PoolInfo info;
         if (auto* row = Row(r, "TDGachaTable", "TDGacha", static_cast<std::int32_t>(id), "get_gachaId")) {
             info.name = Name(r, row, "get_gachaName");
-            info.gachaType = static_cast<std::uint32_t>(Get<std::int32_t>(r, row, "get_gachaType"));
+            const auto type = Get<std::int32_t>(r, row, "get_gachaType");
+            if (type > 0) {
+                info.gachaType = static_cast<std::uint32_t>(type);
+                // An active pool can introduce a type outside the historical
+                // probe range. Verify its own type row before offering sync.
+                if (!infos.types.contains(info.gachaType)) {
+                    if (auto* data = Row(r, "TDGachaTypeTable", "TDGachaType", type, "get_id"))
+                        infos.types[info.gachaType] = Name(r, data, "get_name");
+                }
+            }
+            try { info.timeId = Get<std::int32_t>(r, row, "get_timelimit"); } catch (...) {}
         }
         if (auto* row = Row(r, "TDGachaPoolTable", "TDGachaPool", static_cast<std::int32_t>(id), "get_gachaId")) {
             // Each entry is [item type, item id, count].
@@ -185,5 +247,6 @@ private:
         return value && Get<std::int32_t>(r, value, key) == id ? value : nullptr;
     }
     bool typesRead_{};
+    std::chrono::steady_clock::time_point nextTimeRead_{};
 };
 } // namespace gachatracker::game

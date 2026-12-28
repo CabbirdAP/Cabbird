@@ -116,8 +116,8 @@ void CheckInventoryEvent(rt::Runtime& r, Context& c, const ReceiptEvent& event, 
 }
 
 // JP uses the pair (msgId, seqNo) for the one-shot callback. Match both
-// and the exact result type. No bytes, player IDs, callback objects, or
-// payload fields of unrelated operations are read or retained.
+// and the exact result type. The local owner key only guards this short-lived
+// request against character changes. No network objects or bytes are kept.
 struct HatchCallback {
     HatchSession::RequestKey key;
     HatchSession::Request request;
@@ -140,12 +140,21 @@ bool CheckHatchCallback(Context& c, rt::Runtime& r, const ReceiptEvent& event, H
         if (!receipt.data) return false;
         const auto type = r.TypeName(receipt.data);
         receipt.request.pool = type == "Protocal.Cs.CSHatchOutPetEgg";
-        if (!receipt.request.pool && type != "Protocal.Cs.CSHatchOperator") return false;
+        receipt.request.batch = type == "Protocal.Cs.CSBatchHatchOut";
+        if (type == "Protocal.Cs.CSUseItem" || type == "Protocal.Cs.CSBatchUseItem") {
+            if (!ReadMemoryOpen(r, receipt.data, type == "Protocal.Cs.CSBatchUseItem", receipt.request.memory)) return false;
+        } else if (receipt.request.batch) {
+            if (!r.PropertyValue<std::uint32_t>(receipt.data, "buildGuid")) return false;
+        } else if (type == "Protocal.Cs.CSProductsOps") {
+            if (!ReadHatchProduct(r, receipt.data, receipt.request)) return false;
+        } else if (!receipt.request.pool && type != "Protocal.Cs.CSHatchOperator") return false;
     }
     receipt.key = {r.PropertyValue<std::uint16_t>(envelope, "msgId"),
                    r.Read<std::uint32_t>(envelope, "seqNo", "System.UInt32")};
     if (!receipt.key.first || !receipt.key.second) return false;
     if (!incoming) {
+        receipt.request.until = now + std::chrono::minutes(2);
+        if (receipt.request.building || receipt.request.batch || receipt.request.memory.item) return true;
         const auto id = r.PropertyValue<std::uint32_t>(receipt.data, receipt.request.pool ? "guid" : "eggGuid");
         if (!id) return false;
         receipt.request.egg = id;
@@ -154,8 +163,13 @@ bool CheckHatchCallback(Context& c, rt::Runtime& r, const ReceiptEvent& event, H
             const auto pool = c.hatching.pools.find(id);
             if (pool == c.hatching.pools.end() || !pool->second) return false;
             receipt.request.egg = pool->second;
+            if (const auto time = c.hatching.poolFinish.find(id); time != c.hatching.poolFinish.end())
+                receipt.request.times[1] = time->second;
+        } else {
+            // The explicit hatch protocol pairs the egg even when no
+            // workshop queue is available for its optional schedule.
+            try { ReadHatchProduct(r, receipt.data, receipt.request); } catch (...) {}
         }
-        receipt.request.until = now + std::chrono::minutes(2);
         return true;
     }
     {
@@ -164,9 +178,34 @@ bool CheckHatchCallback(Context& c, rt::Runtime& r, const ReceiptEvent& event, H
         if (pending.empty()) return false;
         receipt.request = pending.mapped();
     }
-    if (!receipt.request.egg || r.Read<std::uint16_t>(envelope, "errorId", "System.UInt16")) return false;
+    if ((!receipt.request.egg && !receipt.request.building && !receipt.request.batch && !receipt.request.memory.item) ||
+        r.Read<std::uint16_t>(envelope, "errorId", "System.UInt16")) return false;
     receipt.data = r.Read<rt::Object*>(envelope, "protoData", "ProtoBuf.IExtensible");
-    return receipt.data && r.TypeName(receipt.data) == (receipt.request.pool ? hatchOut : hatchFinish);
+    // BagManager exposes Action<Rewards>. A bare SCUseItem.ret contains no
+    // outcome, nor does the receipt of a crafted box, so neither can count.
+    const auto type = receipt.request.memory.item ? "Protocal.Cs.Rewards" :
+        receipt.request.batch ? "Protocal.Cs.SCBatchHatchOutRsp" :
+        receipt.request.building ? "Protocal.Cs.SCProductFinish" :
+        receipt.request.pool ? hatchOut : hatchFinish;
+    return receipt.data && r.TypeName(receipt.data) == type;
+}
+
+bool RecordMemoryDrops(Context& c, const HatchSession::Request& request, const MemoryDrops& rewards,
+                       const std::map<int, gachatracker::ItemInfo>& items) {
+    if (!request.memory.count || request.memory.count != rewards.count) return false;
+    std::scoped_lock lock(c.mutex);
+    if (!SessionReady(c) || request.owner != c.account || !c.clock.Synced() ||
+        c.community.Cleared(c.ledger.date)) return false;
+    const auto wall = c.clock.Wall();
+    if (ReportDate(wall) != c.ledger.date) return false;
+    for (const auto& [soul, amount] : rewards.souls) {
+        const auto info = items.find(soul);
+        if (info != items.end() && !info->second.name.empty()) c.soulNames[soul] = info->second.name;
+        c.memories[{request.memory.item, soul, info == items.end() ? 0 : info->second.rarity, wall.wHour}] += amount;
+    }
+    RefreshRewards(c);
+    SavePlayer(c);
+    return true;
 }
 
 CabbirdStatusV1 CABBIRD_CALL ReceiptRuntime(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
@@ -183,13 +222,23 @@ CabbirdStatusV1 CABBIRD_CALL ReceiptRuntime(void* raw, const CabbirdIl2CppApiV2*
             !CheckHatchCallback(*c, r, event, match)) return Ok();
         rt::Object* mine{};
         const auto key = CurrentPlayer(r, mine);
+        if (key.empty() || (event.kind == EventKind::Result && match.request.owner != key)) return Ok();
         const auto today = c->clock.Day();
+        bool ready{};
         {
             std::scoped_lock lock(c->mutex);
-            if (key.empty() || c->account != key || c->waiting) return Ok();
-            if (RollDailyRecords(*c, today)) SavePlayer(*c);
-            if (!SessionReady(*c) || c->community.Early(c->ledger.date)) return Ok();
+            if (!c->running.load()) return Ok();
+            if (c->account == key && !c->waiting) {
+                if (RollDailyRecords(*c, today)) SavePlayer(*c);
+                if (c->community.Cleared(c->ledger.date)) return Ok();
+                ready = SessionReady(*c);
+            }
         }
+        if (!ready && event.kind != EventKind::Request && event.kind != EventKind::Result &&
+            event.kind != EventKind::EggBatch && event.kind != EventKind::EggFinish &&
+            event.kind != EventKind::EggOut) return Ok();
+        std::set<std::uint64_t> hatched;
+        std::map<std::uint64_t, std::uint32_t> paired;
         ReceiptBatch batch;
         std::map<std::uint64_t, CaptureEntry> captures;
         auto guid = event.guid;
@@ -202,22 +251,50 @@ CabbirdStatusV1 CABBIRD_CALL ReceiptRuntime(void* raw, const CabbirdIl2CppApiV2*
                 return Ok();
             case EventKind::Request: {
                 auto& request = match.request;
-                request.sample = FindEgg(*c, r, mine, request.egg);
+                request.owner = key;
+                if (request.memory.item) {
+                    if (!ready) return Ok();
+                } else {
+                    request.sample = ready ? FindEgg(*c, r, mine, request.egg) :
+                        ReadLiveEgg(*c, r, mine, request.egg);
+                }
                 std::scoped_lock lock(c->mutex);
                 auto& pending = c->hatching.pending;
                 const auto now = HatchSession::Clock::now();
                 std::erase_if(pending, [&](const auto& item) { return item.second.until <= now; });
                 const auto [it, added] = pending.emplace(match.key, request);
-                if (!added && (it->second.egg != request.egg || it->second.pool != request.pool))
-                    it->second.egg = 0;
+                if (!added && (it->second.egg != request.egg || it->second.pool != request.pool ||
+                    it->second.building != request.building || it->second.batch != request.batch ||
+                    it->second.memory != request.memory || it->second.owner != key)) it->second = {};
                 return Ok();
             }
             case EventKind::Result: {
-                if (match.request.pool) {
+                if (match.request.memory.item) {
+                    if (!ready) return Ok();
+                    const auto drops = ReadMemoryDrops(r, match.data, match.request.memory);
+                    std::map<int, gachatracker::ItemInfo> items;
+                    for (const auto& [soul, amount] : drops.souls) items[soul] = MemorySoulInfo(r, soul);
+                    RecordMemoryDrops(*c, match.request, drops, items);
+                    return Ok();
+                }
+                if (match.request.batch) {
+                    // The client may not read every result getter during
+                    // automatic collection. The batch itself carries pairs.
+                    auto* results = r.GetProperty(match.data, "results",
+                        "System.Collections.Generic.List<Protocal.Cs.BatchHatchResult>");
+                    for (auto* row : r.Items(results, 4096)) {
+                        if (!row || r.TypeName(row) != batchResult) continue;
+                        const auto pet = r.PropertyValue<std::uint64_t>(row, "petGuid");
+                        if (!pet) continue;
+                        hatched.insert(pet);
+                        paired[pet] = r.PropertyValue<std::uint32_t>(row, "eggGuid");
+                    }
+                } else if (match.request.building) {
+                    hatched = HatchProductPets(r, match.data, match.request.building);
+                } else if (match.request.pool) {
                     auto* pet = r.GetProperty(match.data, "pet", petBaseInfo);
                     if (pet) guid = r.PropertyValue<std::uint64_t>(pet, "guid");
                 } else guid = r.PropertyValue<std::uint64_t>(match.data, "petGuid");
-                PairEgg(*c, r, mine, key, batch, guid, match.request.egg, match.request.sample);
                 break;
             }
             case EventKind::Inventory:
@@ -244,7 +321,7 @@ CabbirdStatusV1 CABBIRD_CALL ReceiptRuntime(void* raw, const CabbirdIl2CppApiV2*
                 if (!event.self || r.TypeName(event.self) != batchResult) return Ok();
                 const auto egg = r.PropertyValue<std::uint32_t>(event.self, "eggGuid");
                 if (!egg) return Ok();
-                PairEgg(*c, r, mine, key, batch, guid, egg);
+                match.request.egg = egg;
                 break;
             }
             case EventKind::EggOut:
@@ -253,8 +330,36 @@ CabbirdStatusV1 CABBIRD_CALL ReceiptRuntime(void* raw, const CabbirdIl2CppApiV2*
                 guid = r.PropertyValue<std::uint64_t>(event.reply, "guid");
                 break;
         }
-        if (guid) batch.sources[guid] = event.kind == EventKind::Capture ?
-            AcquisitionSource::ConfirmedCapture : AcquisitionSource::ConfirmedHatch;
+        if (guid && event.kind == EventKind::Capture) batch.sources[guid] = AcquisitionSource::ConfirmedCapture;
+        else if (guid) hatched.insert(guid);
+        if (!hatched.empty()) {
+            // A shared reward collection does not specify which egg produced
+            // which pet. Count verified pets, never zip two result lists.
+            const auto exactEgg = [&](std::uint64_t id) {
+                if (const auto it = paired.find(id); it != paired.end()) return it->second;
+                return hatched.size() == 1 ? match.request.egg : 0u;
+            };
+            auto times = hatched.size() == 1 ? match.request.times : HatchTimes{};
+            if (!ready) {
+                const auto clock = ReadGameClock(r);
+                if (!clock.Synced() || key != CurrentPlayer(r, mine)) return Ok();
+                times[2] = static_cast<std::uint32_t>(clock.Now());
+                const auto day = clock.Day();
+                for (const auto pet : hatched) {
+                    const auto egg = exactEgg(pet);
+                    auto sample = match.request.sample;
+                    if (egg && !sample.id) sample = ReadLiveEgg(*c, r, mine, egg);
+                    std::scoped_lock lock(c->mutex);
+                    QueueLoginHatch(*c, key, day, pet, {times, egg, sample});
+                }
+                return Ok();
+            }
+            for (const auto pet : hatched) {
+                batch.sources[pet] = AcquisitionSource::ConfirmedHatch;
+                if (times[1]) batch.hatchTimes[pet] = times;
+                if (const auto egg = exactEgg(pet)) PairEgg(*c, r, mine, key, batch, pet, egg, match.request.sample);
+            }
+        }
         if ((!batch.sources.empty() || !captures.empty()) && key == CurrentPlayer(r, mine) && today == c->clock.Day())
             ApplyScan(*c, key, today, captures, {}, &batch);
     } catch (...) {}
@@ -351,23 +456,23 @@ void CABBIRD_CALL HatchResponse(rt::Object* self, rt::Object* msg, const Cabbird
 
 template<class Install>
 void InstallReceipts(Context& c, const Install& install) {
-    install("OnSocket_10714", "cabbird.special-kibo-daily.capture", c.receiptHooks[0], receiptCallbacks[0],
+    install("OnSocket_10714", CABBIRD_DAILY_ID ".capture", c.receiptHooks[0], receiptCallbacks[0],
         reinterpret_cast<void*>(&CaptureReceipt), battleParser, "System.Void",
         {StringView("System.Int32"), StringView(catchPet)});
-    install("get_petGuid", "cabbird.special-kibo-daily.hatch", c.receiptHooks[1], receiptCallbacks[1],
+    install("get_petGuid", CABBIRD_DAILY_ID ".hatch", c.receiptHooks[1], receiptCallbacks[1],
         reinterpret_cast<void*>(&EggReceipt<EventKind::EggFinish>), hatchFinish, "System.UInt64", {});
-    install("get_petGuid", "cabbird.special-kibo-daily.batch-hatch", c.receiptHooks[2], receiptCallbacks[2],
+    install("get_petGuid", CABBIRD_DAILY_ID ".batch-hatch", c.receiptHooks[2], receiptCallbacks[2],
         reinterpret_cast<void*>(&EggReceipt<EventKind::EggBatch>), batchResult, "System.UInt64", {});
-    install("get_pet", "cabbird.special-kibo-daily.egg-out", c.receiptHooks[3], receiptCallbacks[3],
+    install("get_pet", CABBIRD_DAILY_ID ".egg-out", c.receiptHooks[3], receiptCallbacks[3],
         reinterpret_cast<void*>(&EggOutReceipt<EventKind::EggOut>), hatchOut, petBaseInfo, {});
-    install("SyncPetBaseInfo", "cabbird.special-kibo-daily.inventory", c.receiptHooks[4], receiptCallbacks[4],
+    install("SyncPetBaseInfo", CABBIRD_DAILY_ID ".inventory", c.receiptHooks[4], receiptCallbacks[4],
         reinterpret_cast<void*>(&InventoryReceipt<EventKind::Inventory>), petStore, "System.Void", {StringView(petBagInfo)});
-    install("SyncPetEggBaseInfo", "cabbird.special-kibo-daily.eggs", c.receiptHooks[5], receiptCallbacks[5],
+    install("SyncPetEggBaseInfo", CABBIRD_DAILY_ID ".eggs", c.receiptHooks[5], receiptCallbacks[5],
         reinterpret_cast<void*>(&InventoryReceipt<EventKind::EggInventory>), petStore, "System.Void", {StringView(eggBag)});
-    install("get_incubationInfos", "cabbird.special-kibo-daily.pools", c.receiptHooks[6], receiptCallbacks[6],
+    install("get_incubationInfos", CABBIRD_DAILY_ID ".pools", c.receiptHooks[6], receiptCallbacks[6],
         reinterpret_cast<void*>(&EggOutReceipt<EventKind::Pools>), poolSync, poolsInfo, {});
-    install("AddListenerOnce", "cabbird.special-kibo-daily.egg-request", c.receiptHooks[7], receiptCallbacks[7],
+    install("AddListenerOnce", CABBIRD_DAILY_ID ".egg-request", c.receiptHooks[7], receiptCallbacks[7],
         reinterpret_cast<void*>(&HatchRequest), netCallbacks, "System.Void", {StringView(netEvent), StringView(netCallback)});
-    install("ReceiveNetMsg", "cabbird.special-kibo-daily.egg-result", c.receiptHooks[8], receiptCallbacks[8],
+    install("ReceiveNetMsg", CABBIRD_DAILY_ID ".egg-result", c.receiptHooks[8], receiptCallbacks[8],
         reinterpret_cast<void*>(&HatchResponse), netCallbacks, "System.Void", {StringView(netEvent)});
 }

@@ -223,16 +223,7 @@ void DrawHatchStudy(const CabbirdUiServiceV1* ui, Context& c) {
     if (!view.sample.count) return line(c.text.Text("egg.no_match", "No matches. Clear the search or change the filter."));
     variants(view.sample);
     line(c.text.Text("egg.sample", "Species and variant shares use all hatches in this group. They are observed results, not game odds."));
-    JournalRow filters(ui);
-    for (int type : {-1,0,1,2,3,4,5}) {
-        const auto label = type == -1 ? c.text.Text("egg.all", "All types") :
-            type ? SpecialTypeText(c.text, type) : c.text.Text("apt.ordinary", "Ordinary");
-        filters.Next(label, type == -1);
-        if (DailyButton(ui, label + "###skd-hatch-filter-" + std::to_string(type), c.hatchSpecial == type)) {
-            c.hatchSpecial = type;
-            return changed();
-        }
-    }
+    if (JournalVariant(ui, c, c.hatchSpecial, c.text.Text("egg.all", "All types"))) return changed();
     search(c.hatchQuery, c.text.Text("factor.search", "Name or ID") + "###skd-hatch-query");
     if (view.species.empty()) return line(c.text.Text("egg.no_match", "No matches. Clear the search or change the filter."));
     constexpr std::size_t pageSize = 8;

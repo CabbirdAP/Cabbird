@@ -316,7 +316,10 @@ target_include_directories(SpecialKiboMarkers PRIVATE
 
 cabbird_add_plugin(SpecialKiboDaily
     SOURCES plugins/SpecialKiboDaily/plugin.cpp plugins/SpecialKiboDaily/calendar_data.hpp
-        plugins/SpecialKiboDaily/page_controls.hpp
+        plugins/SpecialKiboDaily/page_controls.hpp plugins/SpecialKiboDaily/responsive_list.hpp
+        plugins/SpecialKiboDaily/tracker.hpp plugins/GachaTracker/gacha_data.hpp plugins/GachaTracker/gacha_native.hpp
+        plugins/SpecialKiboDaily/draw_tracker.hpp plugins/SpecialKiboDaily/draw_summary.hpp
+        plugins/SpecialKiboDaily/reward_upload.hpp plugins/SpecialKiboDaily/memory_receipts.hpp
         plugins/SpecialKiboDaily/observations.hpp plugins/SpecialKiboDaily/wild_identity.hpp
         plugins/SpecialKiboDaily/wild_survey.hpp plugins/SpecialKiboDaily/community.hpp
         plugins/SpecialKiboDaily/hatch_receipts.hpp plugins/SpecialKiboDaily/hatch_ui.hpp
@@ -511,11 +514,16 @@ cabbird_add_plugin(EquipHelper
     MANIFEST plugins/EquipHelper/manifest.json
     PACKAGE_NAME EquipHelper)
 target_link_libraries(EquipHelper PRIVATE nlohmann_json::nlohmann_json)
-cabbird_add_plugin(GachaTracker
-    SOURCES plugins/GachaTracker/plugin.cpp
-    MANIFEST plugins/GachaTracker/manifest.json
-    PACKAGE_NAME GachaTracker)
-target_link_libraries(GachaTracker PRIVATE nlohmann_json::nlohmann_json bcrypt)
+# The game exposes a single draw-history reply slot. Azur Daily includes
+# the tracker. An existing standalone installation takes precedence.
+option(CABBIRD_BUILD_STANDALONE_GACHA_TRACKER "Also package the original GachaTracker instead of syncing draws in Azur Daily" OFF)
+if(CABBIRD_BUILD_STANDALONE_GACHA_TRACKER)
+    cabbird_add_plugin(GachaTracker
+        SOURCES plugins/GachaTracker/plugin.cpp
+        MANIFEST plugins/GachaTracker/manifest.json
+        PACKAGE_NAME GachaTracker)
+    target_link_libraries(GachaTracker PRIVATE nlohmann_json::nlohmann_json bcrypt)
+endif()
 
 cabbird_add_plugin(KiboSkillAuto
     SOURCES plugins/KiboSkillAuto/plugin.cpp

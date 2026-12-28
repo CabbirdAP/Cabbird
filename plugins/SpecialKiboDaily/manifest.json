@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "id": "cabbird.special-kibo-daily",
-  "name": "Kibo Daily",
-  "description": "Keeps local history of overworld sightings, captures, witnessed defeats and hatches. Days close at 04:00 server time. Anonymous sharing of completed days is on by default. Turn it off in Community.",
-  "author": "z1364525045 / Stars426 / CarolBicsi",
+  "name": "Azur Daily",
+  "description": "Tracks wild Kibos, hatches and draw history. Kibo summaries use daily deduplication codes and are shared by default at the 04:00 server cutoff. Draw sharing is optional.",
+  "author": "z1364525045 / Stars426 / Sakuya / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.3.7",
+  "version": "1.4.4",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -49,6 +49,14 @@
       "minVersion": 1
     },
     {
+      "id": "cabbird.game-lifecycle",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.plugin-state",
+      "minVersion": 1
+    },
+    {
       "id": "cabbird.storage",
       "minVersion": 1
     },
@@ -58,7 +66,8 @@
     },
     {
       "id": "cabbird.profile",
-      "minVersion": 1
+      "minVersion": 1,
+      "optional": true
     },
     {
       "id": "cabbird.json",

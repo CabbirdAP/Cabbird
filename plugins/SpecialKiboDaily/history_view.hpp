@@ -74,9 +74,14 @@ struct HistoryView {
     } remove;
     struct Range {
         Volume all;
+        std::array<std::uint64_t, 2> excluded{};
         std::map<int, Volume> species;
 
         std::vector<std::pair<std::size_t, Volume>> trend;
+        // A row without a species represents the measured observation time for this map.
+        using ClockKey = std::array<int, 7>;
+        std::map<ClockKey, std::uint64_t> hours;
+        std::map<std::array<int, 4>, std::uint64_t> memories;
         skd_share::Totals totals;
         std::array<std::array<int, 4>, 6> pairs{};
         std::map<std::pair<int, int>, std::array<int, 6>> focus;
@@ -106,6 +111,12 @@ struct HistoryView {
                 if (skd_share::Measured(group.source)) Merge(totals[group], counts);
             }
             trend.emplace_back(index, daily);
+            for (const auto& [speciesId, event, variant, eggId, affixes, map, hour, basis, count] : report.timing.hours) {
+                // The egg breakdown, including the confirmed affixes, has its own tab.
+                hours[{(hour + 20) % 24, map, event, speciesId, variant, basis, eggId}] += count;
+            }
+            for (const auto& [map, hour, seconds] : report.timing.watch)
+                hours[{(hour + 20) % 24, map, 0, 0, 0, 0, 0}] += seconds;
             if (!report.field) return;
             const auto [duration, n, prior, later] = *report.field;
             ++tracked;
@@ -131,11 +142,13 @@ struct HistoryView {
     std::string account, client, today, until;
     std::uint64_t revision{}, liveRevision{};
     std::vector<Daily> dates;
-    std::map<int, std::string> species, eggs, factors;
+    std::map<int, std::string> species, eggs, factors, souls;
+    skd_share::Memories liveMemories;
     skd_share::Report live;
+    std::array<std::uint64_t, 2> liveExcluded{};
     Range range;
     int lastDays{-2}, kind{-1}, pet{}, egg{}, mask{-2}, source{}, sort{};
-    std::size_t page{}, datePage{};
+    std::size_t page{}, datePage{}, hourCapacity{};
     std::array<char, 128> query{}, eggQuery{};
     bool calendar{}, pickSpecies{}, pickEgg{}, showMasks{};
 
@@ -146,7 +159,7 @@ struct HistoryView {
         return buffer;
     }
 
-    void Select(int days) {
+    void Select(int days, bool memoryOnly = false) {
         range = {};
         lastDays = days;
         const auto current = skd_share::Date(today);
@@ -168,7 +181,15 @@ struct HistoryView {
             if (entry.status == Receipt::Unreadable) { ++range.unreadable; continue; }
             if (entry.status == Receipt::Sent) ++range.sent;
             if (entry.status == Receipt::Blocked || entry.status == Receipt::Pending) ++range.pending;
-            range.Add(i, entry.closed ? entry.closed->report : live);
+            if (memoryOnly) range.trend.emplace_back(i, Volume{});
+            else {
+                range.Add(i, entry.closed ? entry.closed->report : live);
+                const auto& excluded = entry.closed ? entry.closed->excluded : liveExcluded;
+                range.excluded[0] += excluded[0];
+                range.excluded[1] += excluded[1];
+            }
+            for (const auto& [key, count] : entry.closed ? entry.closed->memories : liveMemories)
+                if (count > 0) range.memories[key] += count;
         }
     }
 };

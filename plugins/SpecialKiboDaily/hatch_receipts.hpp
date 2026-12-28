@@ -52,16 +52,20 @@ rt::Object* OwnEgg(rt::Runtime& r, rt::Object* store, std::uint32_t guid) {
     return egg && r.Read<std::uint32_t>(egg, "guid", "System.UInt32") == guid ? egg : nullptr;
 }
 
+skd_share::Egg ReadLiveEgg(Context& c, rt::Runtime& r, rt::Object* mine, std::uint32_t guid) noexcept {
+    if (guid) try {
+        if (auto* egg = OwnEgg(r, r.GetProperty(mine, "petData", eggStore), guid))
+            return EggDetails(c, r, egg);
+    } catch (...) {}
+    return {};
+}
+
 // Never join by species, order, nearest time or which item disappeared.
 // Keep only exact local identifiers for eggs actually in incubation. A
 // short-lived pre-removal snapshot also handles reversed callback order.
 skd_share::Egg FindEgg(Context& c, rt::Runtime& r, rt::Object* mine, std::uint32_t guid) {
     if (!guid) return {};
-    skd_share::Egg fresh;
-    try {
-        if (auto* egg = OwnEgg(r, r.GetProperty(mine, "petData", eggStore), guid))
-            fresh = EggDetails(c, r, egg);
-    } catch (...) {}
+    const auto fresh = ReadLiveEgg(c, r, mine, guid);
     std::scoped_lock lock(c.mutex);
     auto saved = c.incubating.find(guid);
     if (saved != c.incubating.end()) {
@@ -155,15 +159,18 @@ void LoadEggQueue(Context& c, rt::Runtime& r, rt::Object* mine, const std::strin
 void IncubationPools(Context& c, rt::Runtime& r, rt::Object* info) {
     if (!info || r.TypeName(info) != poolsInfo) return;
     auto* list = r.GetProperty(info, "incubationPoolInfos", "System.Collections.Generic.List<Protocal.Cs.IncubationPoolInfo>");
-    std::map<std::uint32_t, std::uint32_t> pools;
+    std::map<std::uint32_t, std::uint32_t> pools, finishes;
     for (auto* pool : r.Items(list, 4096)) {
         if (!pool) continue;
         const auto id = r.PropertyValue<std::uint32_t>(pool, "guid");
         const auto egg = r.PropertyValue<std::uint32_t>(pool, "eggGuid");
-        if (id && !pools.emplace(id, egg).second) pools[id] = 0;
+        if (!id) continue;
+        if (!pools.emplace(id, egg).second) pools[id] = 0;
+        else if (egg) finishes[id] = r.PropertyValue<std::uint32_t>(pool, "finishTime");
     }
     std::scoped_lock lock(c.mutex);
     c.hatching.pools = std::move(pools);
+    c.hatching.poolFinish = std::move(finishes);
 }
 
 void PairEgg(Context& c, rt::Runtime& r, rt::Object* mine, const std::string& key,
@@ -180,4 +187,61 @@ void PairEgg(Context& c, rt::Runtime& r, rt::Object* mine, const std::string& ke
     c.hatching.removed.erase(guid);
     std::erase_if(c.hatching.pools, [=](const auto& item) { return item.second == guid; });
     if (c.incubating.erase(guid)) SavePlayer(c);
+}
+
+// HomeAutomation collects a completed egg with ReqProductFinishByPGuidList,
+// just as it collects other products. Only a validated hatch stake can
+// provide hatch evidence. Snapshot the exact queue entry before it vanishes.
+bool ReadHatchProduct(rt::Runtime& r, rt::Object* ops, HatchSession::Request& request) {
+    constexpr auto storeType = "Lens.Gameplay.UI.Home.HomeStore";
+    const bool direct = request.egg != 0;
+    auto building = r.PropertyValue<std::uint32_t>(ops, direct ? "buildGuid" : "guid");
+    if (!building) return false;
+    auto* store = r.Invoke(r.Method(storeType, "GetStore", storeType, {}, true), nullptr);
+    if (!store) return false;
+    auto* build = r.Invoke(r.Method(storeType, "GetBuildData", "Lens.Gameplay.UI.Home.HomeBuildData",
+                                  {"System.UInt32"}), store, {&building});
+    if (!build || r.Read<std::uint32_t>(build, "guid", "System.UInt32") != building) return false;
+    constexpr auto kind = "Protocal.Cs.WorldMapBuildType";
+    if (r.Value<std::int32_t>(r.Invoke(r.Method(r.ClassOf(build), "GetBuildType", kind), build)) !=
+        r.Enum(kind, "WmbtHatch")) return false;
+    std::uint32_t product{};
+    if (!direct) {
+        request.building = building;
+        if (r.PropertyValue<bool>(ops, "isAll")) return true;
+        const auto products = r.Items(r.GetProperty(ops, "productGuids", "System.UInt32[]"), 4096);
+        if (products.size() != 1) return !products.empty();
+        product = r.Value<std::uint32_t>(products.front());
+        if (!product) return false;
+    }
+    auto* queue = r.Read<rt::Object*>(build, "products",
+        "System.Collections.Generic.List<Lens.Gameplay.UI.Home.HomeBuildProductData>");
+    for (auto* row : r.Items(queue, 256)) {
+        if (!row) continue;
+        const auto egg = r.Read<std::uint32_t>(row, "specialGuid", "System.UInt32");
+        if (direct ? egg != request.egg : r.Read<std::uint32_t>(row, "guid", "System.UInt32") != product)
+            continue;
+        request.egg = egg;
+        request.times[0] = r.Read<std::uint32_t>(row, "startTime", "System.UInt32");
+        request.times[1] = r.Read<std::uint32_t>(row, "finishTime", "System.UInt32");
+        break;
+    }
+    return true;
+}
+
+std::set<std::uint64_t> HatchProductPets(rt::Runtime& r, rt::Object* reply, std::uint32_t building) {
+    auto* build = r.GetProperty(reply, "build", "Protocal.Cs.WorldMapHomeBuild");
+    if (build && r.PropertyValue<std::uint32_t>(build, "guid") != building) return {};
+    const auto petType = r.Enum("Azur.Gameplay.Modules.EItemType", "Pet");
+    std::set<std::uint64_t> result;
+    for (auto* field : {"reward", "specialReward"}) {
+        auto* reward = r.GetProperty(reply, field, "Protocal.Cs.Rewards");
+        if (!reward) continue;
+        auto* items = r.GetProperty(reward, "rewards", "System.Collections.Generic.List<Protocal.Cs.CommonItem>");
+        for (auto* item : r.Items(items, 4096)) {
+            if (!item || r.PropertyValue<std::uint32_t>(item, "itemtype") != static_cast<unsigned>(petType)) continue;
+            if (const auto guid = r.PropertyValue<std::uint64_t>(item, "guid")) result.insert(guid);
+        }
+    }
+    return result;
 }

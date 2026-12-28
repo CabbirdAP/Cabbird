@@ -6,6 +6,7 @@ bool QueueSettings(Context& c) {
     nlohmann::json state{{"labor", c.selectedLabor}};
     if (c.queryDays != 7) state["queryDays"] = c.queryDays;
     if (c.querySource != 3) state["querySource"] = c.querySource;
+    if (c.memoryDays != -1) state["memoryDays"] = c.memoryDays;
     if (c.historyDays != 7) state["historyDays"] = c.historyDays;
     if (c.historySection) state["historySection"] = c.historySection;
     if (c.historyKind != -1) state["historyKind"] = c.historyKind;
@@ -22,10 +23,11 @@ bool QueueSettings(Context& c) {
     if (c.eggQuery[0]) state["eggQuery"] = c.eggQuery.data();
     if (c.hatchQuery[0]) state["hatchQuery"] = c.hatchQuery.data();
     if (!c.declined.empty()) state["declined"] = c.declined;
-    if (!c.grants.empty()) {
+    if (!c.grants.empty() || !c.drawGrants.empty()) {
         state["sharingScope"] = 3;
         state["destination"] = skd_share::Origin;
         state["sharing"] = c.grants;
+        if (!c.drawGrants.empty()) state["shareDraws"] = c.drawGrants;
     }
     c.settingsError = !c.settings.Queue(state.dump());
     return !c.settingsError;
@@ -41,6 +43,10 @@ bool SessionReady(const Context& c) {
 }
 
 bool ShareReady(const Context& c) { return c.clock.Synced() && InventoryKnown(c) && SessionReady(c); }
+
+bool ShareDraws(const Context& c) {
+    return !c.account.empty() && c.drawGrants.contains(PlayerKey(c, c.account));
+}
 
 bool Sharing(const Context& c) {
     return skd_share::Configured && skd_share::KnownClient(c.client) &&
@@ -138,17 +144,17 @@ void PauseSharing(Context& c) {
     ++c.query.epoch;
     c.readyUntil = {};
     c.manual = false;
+    c.rewardRequest.reset();
     c.earlyRequested = false;
 }
 
-// Explicit one-day authority never enters the automatic sharing settings.
-// A request survives as a frozen local snapshot, but a restart does not
-// press the user's Retry button for them.
+// A manual snapshot does not change the player's automatic sharing setting.
+// The live journal keeps accepting events while a snapshot is being sent.
 const skd_share::Report* EarlyReady(const Context& c) {
     if (!c.earlyRequested || !ShareReady(c) || c.dayZone != c.clock.zone || c.storageError ||
         c.community.unreadable || c.community.limitedUntil > c.clock.Now()) return nullptr;
     const auto* report = c.community.Early(c.ledger.date);
-    if (!report || !report->durable || report->earlyCleared || report->earlyOrigin != skd_share::Origin ||
+    if (!report || (!report->draws.empty() && !ShareDraws(c)) || !report->durable || report->earlyCleared || report->earlyOrigin != skd_share::Origin ||
         report->sent || report->conflict || report->tooLarge || report->zone != c.clock.zone ||
         (report->earlyStatus == 429 && report->next > c.clock.Now())) return nullptr;
     return report;
@@ -161,26 +167,25 @@ bool RequestEarly(Context& c, const std::string& today, std::uint64_t epoch, boo
     if (!skd_share::KnownClient(c.client) || epoch != c.shareEpoch ||
         !ShareReady(c) || c.ledger.date != today || c.dayZone != c.clock.zone ||
         c.earlyRequested || c.manual || c.sending || c.storageError || c.deleteStatus == 1 ||
-        c.community.unreadable || c.history.days.contains(today) || c.history.sentDates.contains(today) ||
+        c.LocalOnly(today) || c.community.unreadable || c.history.days.contains(today) || c.history.sentDates.contains(today) ||
         c.community.limitedUntil > c.clock.Now()) return false;
     auto& book = c.community;
-    if (const auto* frozen = book.Early(today)) {
-        if (!retry || frozen->earlyCleared || frozen->sent || frozen->conflict || frozen->tooLarge ||
-            frozen->earlyOrigin != skd_share::Origin || frozen->zone != c.clock.zone ||
-            (frozen->earlyStatus == 429 && frozen->next > c.clock.Now())) return false;
+    const auto* previous = book.Early(today);
+    const bool same = previous && !book.HasNewActivity(*previous);
+    if (same) {
+        if (!retry || previous->earlyCleared || previous->sent || previous->conflict || previous->tooLarge ||
+            previous->earlyOrigin != skd_share::Origin || previous->zone != c.clock.zone ||
+            (previous->earlyStatus == 429 && previous->next > c.clock.Now())) return false;
     } else {
-        if (retry || (c.clearSerial && book.totals.empty()) || !skd_share::ValidTotals(book.totals)) return false;
-        book.Refresh(today, c.clock.Now(), c.dayZone);
+        if (retry || book.totals.empty() || !skd_share::ValidTotals(book.totals)) return false;
+        book.Refresh(today, c.clock.Now(), c.dayZone, true);
         const auto found = book.reports.find(today);
         if (found == book.reports.end() || found->second.sent || found->second.zone != c.clock.zone ||
-            found->second.totals != book.totals) return false;
+            found->second.totals != book.totals || found->second.conflict || found->second.rejected) return false;
         auto& report = found->second;
         report.earlyOrigin = skd_share::Origin;
+        report.revisable = true;
         report.durable = false;
-        c.pendingSources.clear();
-        c.pendingEggs.clear();
-        c.pendingPlaces.clear();
-        c.carried.clear();
         ++c.todayRevision;
         ++c.history.revision;
     }
@@ -193,12 +198,13 @@ bool RequestEarly(Context& c, const std::string& today, std::uint64_t epoch, boo
 // existing unchanged token. Never recreate a cleared day from its reply.
 void FinishEarly(Context& c, const skd_share::Exchange& request, unsigned status) {
     const auto now = c.clock.Now();
+    const auto revision = std::exchange(c.earlyRevision, 0);
     const auto apply = [&](AccountRecords& owner, const std::string& key) {
         auto& book = owner.community;
         if (auto it = book.reports.find(request.day); it != book.reports.end() &&
             it->second.id == request.earlyId && !it->second.earlyCleared) {
             auto& report = it->second;
-            book.Finish(request.day, report, report.revision, status, now, request.retryAfter);
+            book.Finish(request.day, report, revision, status, now, request.retryAfter);
             report.earlyStatus = status;
             report.earlyAt = now;
             report.durable = false;
@@ -207,7 +213,7 @@ void FinishEarly(Context& c, const skd_share::Exchange& request, unsigned status
             const auto found = owner.history.deliveries.find(request.day);
             if (found == owner.history.deliveries.end() || found->second.id != request.earlyId) return false;
             auto& delivery = found->second;
-            book.Finish(request.day, delivery, delivery.revision, status, now, request.retryAfter);
+            book.Finish(request.day, delivery, revision, status, now, request.retryAfter);
         }
         ++owner.history.revision;
         std::scoped_lock lock(c.persistMutex);
@@ -220,6 +226,9 @@ void FinishEarly(Context& c, const skd_share::Exchange& request, unsigned status
 }
 
 bool Pending(const Context& c, std::string_view day, const skd_share::Delivery& report) {
+    if (const auto it = c.history.days.find(std::string(day)); it != c.history.days.end() &&
+        it->second && ((it->second->report.totals.empty() && it->second->report.draws.empty()) ||
+        (!it->second->report.draws.empty() && !ShareDraws(c)))) return false;
     return c.clock.Synced() && !report.unreadable && report.zone == c.clock.zone && !report.sent && !report.conflict &&
         !report.rejected && !report.tooLarge && skd_share::EligibleDay(day, c.ledger.date);
 }
@@ -260,6 +269,48 @@ std::vector<skd_share::OutgoingDay> PickBatch(const Context& c) {
     return entries;
 }
 
+using RewardSource = skd_share::RewardSource;
+
+bool RewardAllowed(const Context& c, RewardSource source) {
+    if (!ShareReady(c) || !skd_share::KnownClient(c.client) || c.dayZone != c.clock.zone ||
+        c.settingsError || c.storageError || c.deleteStatus == 1 || c.community.unreadable || c.history.remaining ||
+        c.community.limitedUntil > c.clock.Now()) return false;
+    return c.rewardRequest ? *c.rewardRequest == source :
+        Sharing(c) && ShareDraws(c) && c.clock.Now() >= c.community.lastAt + 60;
+}
+
+std::optional<RewardSource> NextRewards(Context& c) {
+    for (auto source : {RewardSource::Pulls, RewardSource::Memories}) {
+        if (!RewardAllowed(c, source)) continue;
+        const auto& queue = c.Queue(source);
+        const auto now = c.clock.Now();
+        for (const auto& [date, entry] : queue.days)
+            if (date <= c.ledger.date && queue.Ready(entry, c.dayZone, now)) return source;
+    }
+    return {};
+}
+
+void FinishRewards(Context& c, unsigned status, unsigned retryAfter) {
+    auto batch = std::move(*c.rewardPost);
+    c.rewardPost.reset();
+    auto key = std::exchange(c.rewardOwner, {});
+    const auto old = c.inactive.find(key);
+    if (key != c.account && old == c.inactive.end()) return;
+    auto& owner = key == c.account ? static_cast<AccountRecords&>(c) : old->second;
+    auto& queue = owner.Queue(batch.source);
+    queue.Finish(owner.community, batch, status, c.clock.Now(), retryAfter, owner.ledger.date);
+    if (key == c.account && c.rewardRequest == batch.source) {
+        const bool more = std::ranges::any_of(queue.days, [](const auto& pair) {
+            const auto& pending = pair.second;
+            return pending.Pending() && pending.goal > pending.acknowledged;
+        });
+        if (status != 204 || !more) c.rewardRequest.reset();
+    }
+    std::scoped_lock lock(c.persistMutex);
+    c.savePlayers.insert(key);
+    SchedulePersistLocked(c, 0);
+}
+
 void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcept;
 
 void WakeCommunity(Context& c) {
@@ -268,7 +319,7 @@ void WakeCommunity(Context& c) {
         // was temporarily unavailable. Never start a query from a scan.
         if (c.query.pending && !c.query.task.id) ScheduleSummary(c, 50);
         if (c.networkTask.id || !c.running.load()) return;
-        if (!c.sending && (c.earlyRequested ? !EarlyReady(c) : !NextReport(c))) return;
+        if (!c.sending && (c.earlyRequested ? !EarlyReady(c) : !NextReport(c) && !NextRewards(c))) return;
         CabbirdGenerationHandleV1 task{};
         const auto status = c.scheduler->schedule(c.scheduler->user, c.sending ? 100u : 0u, NetworkTask, &c, &task);
         if (Succeeded(status) && task.id) c.networkTask = task;
@@ -281,6 +332,7 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
     try {
         std::vector<skd_share::OutgoingDay> pending;
         std::optional<skd_share::Report> early;
+        std::optional<skd_share::RewardBatch> rewards;
         std::string today;
         std::uint64_t epoch{};
         {
@@ -288,18 +340,53 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
             if (c.networkTask.id != task.id || c.networkTask.generation != task.generation) return;
             if (!c.post) {
                 if (const auto* frozen = EarlyReady(c)) early = *frozen;
-                else if (!c.earlyRequested && NextReport(c)) pending = PickBatch(c);
-                if (!early && pending.empty()) {
+                else if (!c.earlyRequested) {
+                    if (!c.rewardRequest && NextReport(c)) pending = PickBatch(c);
+                    else if (const auto source = NextRewards(c))
+                        rewards = c.Queue(*source).Pick(*source, c.ledger.date, c.dayZone, c.clock.Now());
+                }
+                if (!early && !rewards && pending.empty()) {
                     c.networkTask = {};
                     return;
                 }
                 epoch = c.shareEpoch.load();
                 today = c.ledger.date;
+            } else if (c.rewardPost) {
+                if (c.post->epoch != c.shareEpoch || c.rewardOwner != c.account) c.completed = 0;
             } else if (c.post->earlyId.empty() &&
                        (c.post->epoch != c.shareEpoch || !ShareReady(c) || !Sharing(c))) c.completed = 0;
         }
-        if (early) {
-            auto body = skd_share::Payload(c.client, today, *early);
+        if (rewards) {
+            auto& batch = *rewards;
+            const auto& first = batch.parts.front();
+            std::string body;
+            if (batch.today)
+                body = skd_share::Payload(c.client, today, batch.days.front().summary->report, nullptr, false, true);
+            else {
+                auto envelope = skd_share::Pack(c.client, today, batch.days);
+                if (!envelope.dates.empty()) batch.parts.resize(envelope.dates.size());
+                body = std::move(envelope.body);
+            }
+            batch.days.clear();
+            const bool saved = c.settings.Flush();
+            {
+                std::scoped_lock lock(c.mutex);
+                if (!saved || epoch != c.shareEpoch || c.ledger.date != today || !RewardAllowed(c, batch.source)) {
+                    if (!saved) c.settingsError = true;
+                    c.rewardRequest.reset();
+                    c.networkTask = {};
+                    return;
+                }
+                c.post = std::make_unique<skd_share::Exchange>(epoch, batch.parts.back().date,
+                    batch.today ? first.id : std::string{});
+                c.rewardOwner = c.account;
+                c.rewardPost = std::move(batch);
+                c.sending = true;
+            }
+            if (body.empty()) c.completed = 413;
+            else if (!c.post->Begin(std::move(body), c.shareEpoch)) c.completed = 0;
+        } else if (early) {
+            auto body = skd_share::Payload(c.client, today, *early, nullptr, false, early->revisable);
             {
                 std::scoped_lock lock(c.mutex);
                 const auto* live = EarlyReady(c);
@@ -308,6 +395,7 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
                     return;
                 }
                 c.post = std::make_unique<skd_share::Exchange>(epoch, today, early->id);
+                c.earlyRevision = early->revision;
                 c.earlyRequested = false;
                 c.sending = true;
             }
@@ -363,7 +451,9 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
             auto finished = std::move(c.post);
             c.sending = false;
             const auto status = *std::exchange(c.completed, {});
-            if (!finished->earlyId.empty()) {
+            if (c.rewardPost) {
+                FinishRewards(c, status, finished->retryAfter);
+            } else if (!finished->earlyId.empty()) {
                 FinishEarly(c, *finished, status);
             } else if (finished->epoch == c.shareEpoch && Sharing(c)) {
                 c.history.Finish(c.community, status, c.clock.Now(), finished->retryAfter);

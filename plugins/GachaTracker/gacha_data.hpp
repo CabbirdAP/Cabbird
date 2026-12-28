@@ -41,6 +41,7 @@ struct Record {
     std::uint32_t poolId{};
     std::uint64_t time{};
     std::vector<Item> items;
+    bool operator==(const Record&) const = default;
 };
 using Records = std::vector<Record>;   // one gacha type, newest first
 using Store = std::map<std::uint32_t, std::shared_ptr<const Records>>;
@@ -51,21 +52,31 @@ inline bool Newer(const Record& a, const Record& b) {
 
 // Adds the records not yet kept; returns how many were new. `known` tells whether any of them
 // was already there, which ends an incremental sync.
-inline std::size_t Merge(Store& store, std::uint32_t type, const Records& incoming, bool* known = nullptr) {
+inline std::size_t Merge(Store& store, std::uint32_t type, const Records& incoming, bool* known = nullptr,
+                         bool fromGame = false) {
     auto& slot = store[type];
     Records merged = slot ? *slot : Records{};
-    std::set<std::uint64_t> ids;
-    for (const auto& record : merged) ids.insert(record.recordId);
+    std::map<std::uint64_t, std::size_t> ids;
+    for (std::size_t i{}; i < merged.size(); ++i) ids.emplace(merged[i].recordId, i);
+    bool corrected{};
+    std::set<std::uint64_t> incomingIds;
     std::size_t added{};
     for (const auto& record : incoming) {
-        if (!ids.insert(record.recordId).second) {
+        if (const auto it = ids.find(record.recordId); it != ids.end()) {
             if (known) *known = true;
+            if (fromGame && merged[it->second] != record) {
+                merged[it->second] = record;
+                corrected = true;
+            }
             continue;
         }
+        // Only a record kept before this page ends incremental sync. A duplicate within
+        // the reply is still deduplicated, but must not hide the remaining history.
+        if (!incomingIds.insert(record.recordId).second) continue;
         merged.push_back(record);
         ++added;
     }
-    if (added) {
+    if (added || corrected) {
         std::stable_sort(merged.begin(), merged.end(), Newer);
         slot = std::make_shared<const Records>(std::move(merged));
     }
@@ -115,14 +126,56 @@ inline Store FromJson(const Json& document) {
     return store;
 }
 
+// Checkpoints belong only to the plugin's own client/character cache.
+// FromJson deliberately ignores these fields on all manual imports.
+struct VerifiedHistory {
+    Store rows;
+    std::set<std::uint32_t> finished;
+};
+
+inline std::string CacheJson(const Store& store, const VerifiedHistory& verified) {
+    auto doc = ToJson(store);
+    if (!verified.finished.empty()) {
+        doc["completeTypes"] = verified.finished;
+        std::set<std::pair<std::uint32_t, std::uint64_t>> seen;
+        for (const auto& [type, rows] : verified.rows)
+            if (rows) for (const auto& row : *rows) seen.emplace(type, row.recordId);
+        for (auto& entry : doc["records"])
+            if (seen.contains({entry.at("type").get<std::uint32_t>(), entry.at("id").get<std::uint64_t>()}))
+                entry["fromGame"] = true;
+    }
+    return doc.dump();
+}
+
+inline VerifiedHistory ReadVerified(const Json& doc) {
+    VerifiedHistory verified;
+    try {
+        if (!doc.contains("completeTypes")) return {};
+        verified.finished = doc.at("completeTypes").get<std::set<std::uint32_t>>();
+        Json original{{"schemaVersion", 1}, {"records", Json::array()}};
+        for (const auto& row : doc.at("records"))
+            if (row.value("fromGame", false) && verified.finished.contains(row.at("type").get<std::uint32_t>()))
+                original["records"].push_back(row);
+        verified.rows = FromJson(original);
+        std::size_t count{};
+        for (const auto& [type, rows] : verified.rows) count += rows->size();
+        if (count != original["records"].size()) return {};
+    } catch (...) { return {}; }
+    return verified;
+}
+
 // The server sends seconds; a value that large can only be milliseconds.
 inline std::time_t Seconds(std::uint64_t time) {
     return static_cast<std::time_t>(time > 100000000000ULL ? time / 1000 : time);
 }
-inline std::string TimeText(std::uint64_t time) {
-    const auto seconds = Seconds(time);
+inline std::string TimeText(std::uint64_t time, int zone = 99) {
+    auto seconds = Seconds(time);
+    if (seconds <= 0 || seconds >= 253402214400LL) return {};
     std::tm local{};
-    if (localtime_s(&local, &seconds) != 0) return std::to_string(time);
+    if (zone >= -12 && zone <= 14) {
+        seconds += zone * 3600LL;
+        if (gmtime_s(&local, &seconds) != 0) return {};
+    } else if (localtime_s(&local, &seconds) != 0) return {};
     char text[32]{};
     std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &local);
     return text;
@@ -137,6 +190,8 @@ struct PoolInfo {
     std::string name;
     std::uint32_t gachaType{};
     std::set<std::uint64_t> up;   // Key(type, id) of the pool's rate-up SSR
+    std::int32_t timeId{};
+    std::uint64_t start{}, end{}; // UTC seconds from the active game's common times. 0 = absent.
 };
 struct GuaranteeInfo {
     std::string desc;
@@ -148,6 +203,8 @@ struct Infos {
     std::unordered_map<std::uint32_t, PoolInfo> pools;
     std::map<std::uint32_t, std::string> types;   // every gacha type the client knows, by id
     std::unordered_map<std::uint32_t, GuaranteeInfo> guarantees;
+    int zone{99}; // Server time zone, unknown until sync.
+    std::uint64_t scheduleRevision{};
 };
 
 // Names in another language, keyed by game id; anything missing keeps the client's own text.
@@ -279,7 +336,7 @@ inline std::string ToCsv(const Store& store, const Infos& infos) {
             for (const auto& item : record->items) {
                 const auto info = infos.items.find(Key(item.type, item.id));
                 csv += std::to_string(type) + ',' + CsvField(typeName) + ',' + std::to_string(record->recordId) + ',' +
-                    TimeText(record->time) + ',' + std::to_string(record->poolId) + ',' + CsvField(poolName) + ',' +
+                    TimeText(record->time, infos.zone) + ',' + std::to_string(record->poolId) + ',' + CsvField(poolName) + ',' +
                     std::to_string(item.type) + ',' + std::to_string(item.id) + ',' + std::to_string(item.num) + ',' +
                     CsvField(info == infos.items.end() ? std::string{} : info->second.name) + ',' +
                     std::to_string(info == infos.items.end() ? 0 : info->second.rarity) + "\r\n";

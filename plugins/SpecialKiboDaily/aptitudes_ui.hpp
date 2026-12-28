@@ -113,15 +113,7 @@ void DrawAptitudes(const CabbirdUiServiceV1* ui, Context& c) {
         std::scoped_lock lock(c.mutex);
         QueueSettings(c);
     };
-    for (int type : {-1, 0, 1, 2, 3, 4, 5}) {
-        if (type != -1 && HAS_UI_FIELD(ui, same_line)) ui->same_line(ui->user, 0, -1);
-        const auto name = type == -1 ? c.text.Text("apt.special", "All special") :
-            type == 0 ? c.text.Text("apt.ordinary", "Ordinary") : SpecialTypeText(c.text, type);
-        if (DailyButton(ui, name + "###skd-apt-" + std::to_string(type), c.aptitudeFilter == type)) {
-            c.aptitudeFilter = type;
-            changed();
-        }
-    }
+    if (JournalVariant(ui, c, c.aptitudeFilter, c.text.Text("apt.special", "All special"))) changed();
     if (HAS_UI_FIELD(ui, input_text) && ui->input_text(ui->user,
         StringView(c.text.Text("factor.search", "Name or ID") + "###skd-apt-query"),
         c.aptitudeQuery.data(), c.aptitudeQuery.size(), 0)) changed();
@@ -174,6 +166,7 @@ struct EncounterStats {
         }
     };
     Row all;
+    std::array<std::uint64_t, 2> excluded{};
     bool scanned{};
     std::optional<std::array<int, 4>> field;
     std::vector<std::array<int, 4>> pairs;
@@ -181,6 +174,7 @@ struct EncounterStats {
     std::map<int, Row> species;
     void Read(const Context& c) {
         scanned = c.community.initialScanDone;
+        excluded = c.community.excludedCounts;
         field = c.community.survey.Stats();
         pairs = c.community.survey.Pairs();
         focus = c.community.survey.Focus();
@@ -259,9 +253,78 @@ void DrawStudySamples(const CabbirdUiServiceV1* ui, const Context& c, const auto
     line(c.text.Text("field.caution", "Includes witnessed overworld deaths regardless of attacker. Timing alone cannot establish a cause."));
 }
 
+std::string ClockLabel(int minute) {
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", minute / 60, minute % 60);
+    return buf;
+}
+
+std::string WorldLabel(Context& c, int map) {
+    switch (map) {
+    case 100: return c.text.Text("hour.valley", "Verdant Valley");
+    case 101: return c.text.Text("hour.city", "Flis City");
+    case 200: return c.text.Text("hour.village", "Xialulu Village");
+    default: return c.text.Text("hour.world", "Overworld · map unconfirmed");
+    }
+}
+
+std::string MomentLabel(Context& c, int source, int basis) {
+    switch (source) {
+    case 5: return c.text.Text("hour.caught", "Caught");
+    case 6:
+        if (basis == 2) return c.text.Text("hour.estimated", "Estimated hatch");
+        if (basis == 1) return c.text.Text("hour.received", "Hatch reward observed");
+        return c.text.Text("hour.hatched", "Hatched");
+    case 8: return c.text.Text("hour.initial", "Initial scan");
+    case 9: return c.text.Text("hour.respawn", "Respawn observed");
+    default: return c.text.Text("hour.later", "Seen later · spawn time unknown");
+    }
+}
+
 void DrawField(const CabbirdUiServiceV1* ui, Context& c, const EncounterStats& stats) {
     const auto line = [&](const std::string& value) { DailyLine(ui, StringView(value)); };
     DrawRoundCounts(ui, c, stats.all);
+    DrawExcludedDeaths(ui, c, stats.excluded);
+    if (DailyButton(ui, c.text.Text("hour.today", "Compare today's hours") + "##skd-today-hours", false)) {
+        auto& view = c.historyView;
+        view.pet = 0;
+        view.page = 0;
+        view.until.clear();
+        view.lastDays = -2;
+        view.calendar = view.pickSpecies = false;
+        std::scoped_lock lock(c.mutex);
+        c.skdPage = 9;
+        c.historyDays = -1;
+        c.historySection = 7;
+        QueueSettings(c);
+        return;
+    }
+    constexpr std::size_t pageSize = 8;
+    std::vector<skd_share::Book::Encounter> sightings;
+    std::size_t count{};
+    {
+        std::scoped_lock lock(c.mutex);
+        const auto& book = c.community;
+        if (!c.waiting && book.wild.size() > book.ignoredWild) {
+            count = book.wild.size() - book.ignoredWild;
+            c.sightingsPage = (std::min)(c.sightingsPage, (count - 1) / pageSize);
+            const auto end = book.wild.size() - c.sightingsPage * pageSize;
+            for (auto i = end; i > book.ignoredWild && sightings.size() < pageSize; --i)
+                sightings.push_back(book.wild[i - 1]);
+        }
+    }
+    if (count) {
+        line(c.text.Text("hour.seen", "First seen · server time, newest first"));
+        if (cabbird::plugins::DrawPageControls(ui, c.text, count, pageSize, c.sightingsPage, "skd-encounters")) return;
+        for (const auto& e : sightings) {
+            const auto it = stats.species.find(e.species);
+            const auto name = SpeciesTitle(c, e.species, it == stats.species.end() ? "" : it->second.name);
+            line((e.minute < 0 ? std::string("–") : ClockLabel(e.minute)) + " · " +
+                WorldLabel(c, skd_share::PublicWorld(static_cast<std::uint32_t>(e.world))) +
+                " · " + name + " · " + SpecialTypeText(c.text, e.special) + " · " + MomentLabel(c, e.source, 1));
+        }
+        ui->separator(ui->user);
+    }
     if (!stats.scanned || !stats.field)
         return line(c.text.Text("field.no_scan", "A complete map scan in the overworld starts the observation period."));
     const auto [minutes, deaths, before, after] = *stats.field;
@@ -278,26 +341,44 @@ void DrawField(const CabbirdUiServiceV1* ui, Context& c, const EncounterStats& s
     }, c.fieldPage);
 }
 
+std::string EncounterText(Context& c, const EncounterStats::Row& row, const std::string& title) {
+    const auto seen = std::to_string(row.amounts[0]), caught = std::to_string(row.amounts[1]);
+    const auto defeats = std::to_string(row.amounts[2]);
+    const std::string_view args[]{title, seen, caught, defeats};
+    return c.text.Format("status.day_totals", "{0} · seen {1} · captured {2} · seen defeated {3}", args);
+}
+
 void DrawEncounterRows(const CabbirdUiServiceV1* ui, Context& c, const EncounterStats& stats) {
-    const auto rowText = [&](const EncounterStats::Row& row, const std::string& title) {
-        const auto seen = std::to_string(row.amounts[0]), caught = std::to_string(row.amounts[1]);
-        const auto defeats = std::to_string(row.amounts[2]);
-        const std::string_view args[]{title, seen, caught, defeats};
-        return c.text.Format("status.day_totals", "{0} · seen {1} · captured {2} · seen defeated {3}", args);
-    };
-    DailyLine(ui, StringView(rowText(stats.all, c.text.Text("field.special", "Overworld · special"))));
-    DrawRoundCounts(ui, c, stats.all);
     if (stats.species.empty()) return;
-    constexpr std::size_t pageSize = 6;
+    float width{}, height{}, unused{}, em{};
+    if (HAS_UI_FIELD(ui, get_window_size)) ui->get_window_size(ui->user, &width, &height);
+    if (HAS_UI_FIELD(ui, overlay_measure_text))
+        ui->overlay_measure_text(ui->user, StringView("Ag"), 0, &unused, &em);
+    // Reserve the totals and pagination, then fill tall windows with more
+    // species. Keep the former first species on the page after a resize.
+    const bool columns = em > 0 && width >= 76 * em && HAS_UI_FIELD(ui, begin_table) &&
+        HAS_UI_FIELD(ui, table_next_column) && HAS_UI_FIELD(ui, end_table);
+    const auto rows = em > 0 && width >= 32 * em ?
+        static_cast<std::size_t>((std::max)(6.f, (height / em - 14.f) / 2.8f)) : 6u;
+    const auto pageSize = columns ? 2 * rows : rows;
+    if (c.summaryCapacity && c.summaryCapacity != pageSize)
+        c.summaryPage = c.summaryPage * c.summaryCapacity / pageSize;
+    c.summaryCapacity = pageSize;
     if (cabbird::plugins::DrawPageControls(ui, c.text, stats.species.size(), pageSize, c.summaryPage)) return;
+    const bool grid = columns && ui->begin_table(ui->user, StringView("##skd-species"), 2, 0, 0, 0);
+    struct EndSpecies {
+        const CabbirdUiServiceV1* ui;
+        ~EndSpecies() { if (ui) ui->end_table(ui->user); }
+    } end{grid ? ui : nullptr};
     std::size_t index{};
     for (const auto& [id, row] : stats.species) {
         if (index++ / pageSize != c.summaryPage) continue;
+        if (grid) ui->table_next_column(ui->user);
         const auto title = id ? SpeciesTitle(c, id, row.name) :
             c.text.Text("apt.unidentified", "Species not yet identified");
         const auto focus = id ? id : -1;
         const bool special = row.amounts != std::array<int, 3>{};
-        std::string label = special ? rowText(row, title) : title;
+        std::string label = special ? EncounterText(c, row, title) : title;
         if (row.ordinaryDefeats) {
             const auto amount = std::to_string(row.ordinaryDefeats);
             const std::string_view args[]{amount};
@@ -310,7 +391,7 @@ void DrawEncounterRows(const CabbirdUiServiceV1* ui, Context& c, const Encounter
         }
         JournalRow layout(ui);
         layout.Fits(label, true);
-        const bool split = !layout.used || layout.used > layout.width - 64.0f;
+        const bool split = !layout.used || layout.used > layout.width / (grid ? 2.f : 1.f) - 64.0f;
         if (split) DailyLine(ui, StringView(label));
         const auto button = split ? c.text.Text("field.details", "Variant details") : label;
         if (DailyButton(ui, button + "###skd-seen-" + std::to_string(id), c.focusedSpecies == focus))
@@ -321,7 +402,7 @@ void DrawEncounterRows(const CabbirdUiServiceV1* ui, Context& c, const Encounter
             if (!row.special[0][i] && !row.special[1][i] && !row.special[2][i]) continue;
             EncounterStats::Row single;
             single.amounts = {row.special[0][i], row.special[1][i], row.special[2][i]};
-            DailyLine(ui, StringView(rowText(single, SpecialTypeText(c.text, i + 1))));
+            DailyLine(ui, StringView(EncounterText(c, single, SpecialTypeText(c.text, i + 1))));
         }
     }
 }

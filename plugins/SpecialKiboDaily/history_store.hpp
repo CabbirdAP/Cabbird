@@ -15,26 +15,34 @@ void SealDay(Context& c, const std::string& today, bool online) {
     const bool baseline = c.ledger.baseline && c.normalBaseline && !c.importedBaseline;
     const bool details = !c.ledger.captures.empty() || !c.normalCaptures.empty() ||
         !c.eggCaptures.empty() || !c.unknownCaptures.empty();
-    const bool recorded = (baseline && !c.clearSerial) || details || !book.totals.empty() ||
+    const bool recorded = !c.memories.empty() || (baseline && !c.clearSerial) || details || !book.totals.empty() ||
         c.ledger.total || c.ledger.normalKills || c.ledger.eliteKills || c.ledger.bossKills;
     const bool seal = recorded && skd_share::EligibleDay(date, today) && !c.history.days.contains(date);
     if (seal) {
-        const bool verified = baseline && c.dayZone != 99 && skd_share::KnownClient(c.client) && !book.unreadable;
-        book.Refresh(date, c.clock.Now(), verified ? c.dayZone : 99);
+        const bool verified = baseline && !c.LocalOnly(date) && c.dayZone != 99 &&
+            skd_share::KnownClient(c.client) && !book.unreadable;
+        book.Refresh(date, c.clock.Now(), verified ? c.dayZone : 99, true);
         if (const auto* early = book.Early(date); early && early->earlyOrigin != skd_share::Origin)
             book.reports.at(date).rejected = true;
         if (!verified && book.reports.contains(date)) book.reports.at(date).zone = 99;
     }
+    const auto excluded = book.excludedCounts;
     book.Roll(today, date, c.clock.Now(), online);
     auto closed = book.reports.extract(date);
-    if (!seal) return;
+    c.openings.Plan(skd_share::RewardSource::Memories, today);
+    if (!seal) { c.memories.clear(); return; }
 
     auto summary = std::make_shared<skd_share::DaySummary>();
+    summary->memories.swap(c.memories);
+    summary->excluded = excluded;
     summary->baseline = baseline;
     summary->exact = c.ledger.exact;
     summary->ordinary = {c.normalCaptures.size(), c.eggCaptures.size(), c.unknownCaptures.size()};
     summary->kills = {c.ledger.normalKills, c.ledger.eliteKills, c.ledger.bossKills};
     if (!closed.empty()) summary->report = std::move(closed.mapped());
+    // Keep an empty personal day local. Login alone is not a wild sample.
+    if (summary->report.totals.empty() && summary->report.draws.empty() &&
+        !summary->report.sent) summary->report.zone = 99;
     summary->details = details;
     if (details) {
         auto snapshot = std::make_shared<DailyRecords>();
@@ -66,8 +74,10 @@ void ClearToday(DailyRecords& day) {
     auto& book = day.community;
     for (const auto& entry : day.unknownCaptures) day.normalSeen.insert(entry.guid);
     for (const auto& [guid, source] : day.pendingSources) day.normalSeen.insert(guid);
+    day.memories.clear();
     day.pendingSources.clear();
     day.pendingEggs.clear();
+    day.pendingHatchTimes.clear();
     day.pendingPlaces.clear();
     day.carried.clear();
     day.ledger.captures.clear();
@@ -78,16 +88,21 @@ void ClearToday(DailyRecords& day) {
     day.ledger.exact.fill(0);
     day.baselineCount = day.ledger.seen.size();
     book.observations.clear();
+    book.ClearTimes();
     book.matchedCaptures = 0;
     book.totals.clear();
     book.ignoredWild = book.wild.size();
     book.ignoredDefeats = book.defeats.size();
+    book.excluded.reset();
+    book.excludedCounts = {};
     book.survey = {};
     if (book.Early(day.ledger.date)) {
         auto& report = book.reports.at(day.ledger.date);
         report.earlyCleared = report.rejected = true;
         report.totals.clear();
         report.field.reset();
+        report.timing = {};
+        report.draws.clear();
         report.focus.clear();
         report.pairs.clear();
     } else book.reports.erase(day.ledger.date);
@@ -114,6 +129,10 @@ bool DeleteHistory(Context& c, const std::string& player, const std::set<std::st
         history.limit = skd_share::MaxDays;
     }
     for (const auto& date : dates) {
+        history.drawExcluded.insert(date);
+        c.pulls.days.erase(date);
+        c.openings.days.erase(date);
+        c.rewardRequest.reset();
         if (date == c.ledger.date) {
             if (const auto* early = c.community.Early(date)) {
                 if (early->sent) history.sentDates.insert(date);
@@ -216,15 +235,16 @@ struct HistoryWrite {
     std::map<std::string, std::shared_ptr<const DailyRecords>> details;
     bool published{};
 
-    bool Take(AccountRecords& records) {
+    bool Take(AccountRecords& records, std::string_view scope) {
         auto& live = records.history;
         if (live.revision == live.saved) return true;
-        if (!live.Prepare()) return false;
+        if (!live.Prepare(scope)) return false;
         snapshot.revision = live.revision;
         snapshot.deliveries = live.deliveries;
         snapshot.batch = live.batch;
         snapshot.removing = live.removing;
         snapshot.sentDates = live.sentDates;
+        snapshot.drawExcluded = live.drawExcluded;
         snapshot.clearDate = live.clearDate;
         snapshot.clearSerial = live.clearSerial;
         snapshot.limit = live.limit;
@@ -234,7 +254,7 @@ struct HistoryWrite {
         return true;
     }
 
-    CabbirdStatusV1 Save(Context& c, const std::string& key, const skd_share::Book& book) {
+    CabbirdStatusV1 Save(Context& c, const std::string& key, DailyRecords& journal) {
         if (!snapshot.revision) return Ok();
         for (const auto& [date, rows] : details) {
             DailyRecords::Segments parts{};
@@ -250,7 +270,8 @@ struct HistoryWrite {
             const auto status = WritePlayer(c, HistoryPath(key, date), parts, ArchiveBytes(skd_share::SerializeDay(date, *day)));
             if (!Succeeded(status)) return status;
         }
-        const auto status = WritePlayer(c, HistoryPath(key), indexParts, snapshot.Index(c.client, book));
+        journal.archiveIndex = std::make_shared<const std::string>(snapshot.Index(c.client, journal.community));
+        const auto status = WritePlayer(c, HistoryPath(key), indexParts, *journal.archiveIndex);
         published = Succeeded(status);
         return status;
     }
@@ -307,9 +328,12 @@ bool ReadHistory(Context& c, const std::string& key, AccountRecords& records) {
     const auto path = HistoryPath(key);
     const auto state = ReadState(c.storage, path, buffer);
     if (state == StateRead::Failed) return false;
-    if (state == StateRead::Present) {
+    const bool recover = state == StateRead::Missing && records.archiveIndex;
+    if (state == StateRead::Present || recover) {
+        // The separately published index always wins, including pending
+        // deletions. A missing index can be rebuilt from the last journal.
         DailyRecords page;
-        auto index = nlohmann::json::parse(buffer);
+        auto index = nlohmann::json::parse(recover ? *records.archiveIndex : buffer);
         if (!ReadSegments(c, path, page, index) || index.at("version") != 1 ||
             index.at("client") != c.client || !index.at("dates").is_object()) return false;
         records.indexParts = page.segments;
@@ -327,6 +351,9 @@ bool ReadHistory(Context& c, const std::string& key, AccountRecords& records) {
             index.at("limitedUntil").get_to(book.limitedUntil);
         }
         history.saved = history.revision = 1;
+        if (recover) ++history.revision;
+        else records.archiveIndex = std::make_shared<const std::string>(index.dump());
+        if (index.contains("drawExcluded")) index.at("drawExcluded").get_to(history.drawExcluded);
         if (index.contains("sentDates")) index.at("sentDates").get_to(history.sentDates);
         if (index.contains("removing")) index.at("removing").get_to(history.removing);
         for (const auto& date : history.removing)

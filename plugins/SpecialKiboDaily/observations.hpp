@@ -160,6 +160,15 @@ inline std::optional<bool> IsOverworld(Runtime& r, std::uint64_t* world = nullpt
            ExplorationMap(r, static_cast<std::int32_t>(id));
 }
 
+// Only the actor's own terminal state can confirm a death. A manager
+// flag by itself cannot distinguish a kill from a streaming unload.
+inline bool ConfirmedDead(Runtime& r, Object* data) {
+    constexpr auto alive = "Lens.Gameplay.Modules.BigWorld.AliveData";
+    constexpr auto state = "Lens.Gameplay.Modules.BigWorld.EEntityAliveState";
+    const auto* read = r.Method(alive, "get_aliveState", state);
+    return r.Value<std::int32_t>(r.Invoke(read, data), state) == r.Enum(state, "Dead");
+}
+
 // Called only from the Game-domain death observer. Damage type and killer
 // are irrelevant. A disappearance or an inactive group never calls this.
 inline Seen Defeat(Runtime& r, Object* data, Object* config, Cursor* cursor) {
@@ -497,10 +506,17 @@ inline void Nearby(Runtime& r, Cursor& cursor, std::vector<Seen>& sightings, std
             auto lookup = index;
             if (!r.Value<bool>(r.Invoke(isDead, nullptr, {&lookup}))) continue;
             auto* old = r.Invoke(find, nullptr, {&lookup});
-            if (old && r.Value<bool>(r.Invoke(valid, old))) {
-                auto* actor = r.Invoke(entity, old);
-                auto* row = actor ? r.Read<Object*>(actor, data) : nullptr;
-                if (!row || !r.Is(row, monster) || r.Read<std::uint64_t>(row, uuid) != live.uuid) continue;
+            if (!old || !r.Value<bool>(r.Invoke(valid, old))) continue;
+            auto* actor = r.Invoke(entity, old);
+            auto* row = actor ? r.Read<Object*>(actor, data) : nullptr;
+            if (!row || !r.Is(row, monster) || r.Read<std::uint64_t>(row, uuid) != live.uuid ||
+                r.Value<std::int32_t>(r.Invoke(entityId, row)) != index ||
+                r.Value<std::int32_t>(r.Invoke(worldId, row)) != static_cast<std::int32_t>(id)) continue;
+            try {
+                if (!ConfirmedDead(r, row)) continue;
+            } catch (...) {
+                cursor.partial = true;
+                continue;
             }
             auto event = live.seen;
             event.actor = live.uuid;
