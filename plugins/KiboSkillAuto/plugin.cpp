@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.35";
+constexpr auto kPluginVersion = "1.0.36";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -517,6 +517,7 @@ struct Context {
     std::chrono::steady_clock::time_point crossMapNext{};
     std::chrono::steady_clock::time_point crossMapDeadline{};
     int crossMapTries{};
+    std::map<std::int32_t,int> capturePetFailures;
     bool captureAwaitLoad{};
     std::chrono::steady_clock::time_point captureLoadDeadline{};
     bool captureAutoByAutoFill{false};
@@ -848,6 +849,7 @@ int TeleportToMissingPoint(Context& c, const CabbirdIl2CppApiV2& api) {
         const auto pid = std::atoi(cols[1].c_str());
         if (pid > 0) missing.insert(pid);
     }
+    for (auto& kv : c.capturePetFailures) if (kv.second >= 2) missing.erase(kv.first);
     if (missing.empty()) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: no missing no-path targets"); return 0; }
     try {
         const azur::Runtime rt(api.v1);
@@ -1067,6 +1069,7 @@ bool AttemptCaptureNearby(Context& c, const CabbirdIl2CppApiV2& api) {
             auto creature = native::ReadCaptureCreature(r, handle);
             if (!creature || creature->hp <= 0) continue;
             if (!missing.contains(creature->petId)) continue;
+            { auto fit = c.capturePetFailures.find(creature->petId); if (fit != c.capturePetFailures.end() && fit->second >= 2) continue; }
             if (!creature->catchable) {
                 if (!creature->boss) continue;
                 if (!c.weakenReady) { c.weakenAura.Configure({705283724u, 104u, 500602u, 310670u, 8u}); c.weakenReady = true; }
@@ -1254,6 +1257,7 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                         + " guid=" + std::to_string(result.guid)
                         + " ball=" + std::to_string(result.ball)
                         + " error=" + result.error);
+                    if (!result.success && result.target.petId > 0) ++c.capturePetFailures[result.target.petId];
                     static_cast<void>(c.capture->Forget(cr, c.capture_token));
                     c.capture.reset();
                     c.capture_token = 0;
@@ -1448,6 +1452,7 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                 c.crossMapTarget = 0;
                 c.captureAwaitLoad = false;
                 c.captureTriedPointIndices.clear();
+                c.capturePetFailures.clear();
                 SaveTriedPoints(c);
                 c.captureAutoAt = std::chrono::steady_clock::now();
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: started by auto-fill");
