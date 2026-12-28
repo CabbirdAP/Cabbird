@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.36";
+constexpr auto kPluginVersion = "1.0.37";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -520,6 +520,7 @@ struct Context {
     std::map<std::int32_t,int> capturePetFailures;
     bool captureAwaitLoad{};
     std::chrono::steady_clock::time_point captureLoadDeadline{};
+    std::chrono::steady_clock::time_point captureNoControlUntil{};
     bool captureAutoByAutoFill{false};
     int captureAutoMisses{0};
     std::chrono::steady_clock::time_point captureAutoAt{};
@@ -907,6 +908,7 @@ int TeleportToMissingPoint(Context& c, const CabbirdIl2CppApiV2& api) {
         return 1;
     } catch (const std::exception& e) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-tp error: ") + e.what());
+        if (std::string_view(e.what()).find("No controlled player") != std::string_view::npos) return -2;
         return -1;
     }
 }
@@ -1214,6 +1216,10 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         return;
     }
     const int tp = TeleportToMissingPoint(c, api);
+    if (tp == -2) {
+        if (c.captureNoControlUntil.time_since_epoch().count() == 0) c.captureNoControlUntil = now + std::chrono::seconds(30);
+        if (now < c.captureNoControlUntil) { if (c.captureAutoMisses > 0) --c.captureAutoMisses; c.captureAutoAt = now + std::chrono::seconds(2); return; }
+    }
     if (tp < 0 && c.captureAutoMisses > 3) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap-auto: teleport failed repeatedly, stopped");
         c.captureAuto = false;
@@ -1221,7 +1227,7 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         TryCaptureFollowup(c, api);
         return;
     }
-    if (tp > 0) { c.captureAutoMisses = 0; c.captureAwaitLoad = true; { float ws = 15.0f; { std::scoped_lock lk(c.settings_mutex); ws = std::clamp(c.settings.spotWaitSeconds, 1.0f, 60.0f); } c.captureLoadDeadline = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<float>(ws)); } c.captureAutoAt = now + std::chrono::seconds(1); }
+    if (tp > 0) { c.captureNoControlUntil = {}; c.captureAutoMisses = 0; c.captureAwaitLoad = true; { float ws = 15.0f; { std::scoped_lock lk(c.settings_mutex); ws = std::clamp(c.settings.spotWaitSeconds, 1.0f, 60.0f); } c.captureLoadDeadline = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<float>(ws)); } c.captureAutoAt = now + std::chrono::seconds(1); }
     else if (tp == 0) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: no remaining missing spawn point in this world, stopped");
         c.captureAuto = false;
@@ -1452,7 +1458,7 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                 c.crossMapTarget = 0;
                 c.captureAwaitLoad = false;
                 c.captureTriedPointIndices.clear();
-                c.capturePetFailures.clear();
+                c.capturePetFailures.clear(); c.captureNoControlUntil = {};
                 SaveTriedPoints(c);
                 c.captureAutoAt = std::chrono::steady_clock::now();
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: started by auto-fill");
