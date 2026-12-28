@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.17";
+constexpr auto kPluginVersion = "1.0.18";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -1067,10 +1067,17 @@ void ClickBlankToDismiss() noexcept {
         if (!hwnd) return;
         DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
         if (pid != GetCurrentProcessId()) return;
+        POINT old{}; if (!GetCursorPos(&old)) return;
+        const int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        if (sw <= 0 || sh <= 0) return;
+        SetCursorPos(sw / 2, sh / 5);
+        Sleep(40);
         INPUT in[2]{};
         in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
         in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
         SendInput(2, in, sizeof(INPUT));
+        Sleep(40);
+        SetCursorPos(old.x, old.y);
     } catch (...) {}
 }
 
