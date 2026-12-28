@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.27";
+constexpr auto kPluginVersion = "1.0.28";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -452,6 +452,7 @@ enum class Action : std::uint32_t {
     RefreshTables = 10,
     StepActivate = 11,
     StepRetry = 12,
+    ResetCaptureTries = 13,
 };
 
 struct Context {
@@ -1400,6 +1401,11 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                     force_refresh = true;
                     force_tables = true;
                     break;
+                case Action::ResetCaptureTries:
+                    c.captureTriedPointIndices.clear();
+                    SaveTriedPoints(c);
+                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: capture tried points reset");
+                    break;
                 default:
                     break;
             }
@@ -1818,6 +1824,9 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
     if (ui->button_enabled(ui->user, StringView(c.text.Label("wf.refresh", "Refresh Plan & Lists", "wf_ref")),
                            0, 0, d.luaInstalled ? 1 : 0)) {
         EnqueueAction(c, Action::Scan);
+    }
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("wf.reset_tries", "重置尝试记录")), 0, 0, 1)) {
+        EnqueueAction(c, Action::ResetCaptureTries);
     }
 
     ui->separator(ui->user);

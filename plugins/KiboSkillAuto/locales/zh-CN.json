@@ -137,6 +137,7 @@
     "hint.hatch_held": "；袋中候选蛋{0}",
     "hint.hatch_via_base": "（先孵基础形态再进化）",
     "hint.list_sep": "、",
-    "cfg.allow_dup": "允许同队编入同种奇波（最多3只提速）"
+    "cfg.allow_dup": "允许同队编入同种奇波（最多3只提速）",
+    "wf.reset_tries": "重置尝试记录"
   }
 }
