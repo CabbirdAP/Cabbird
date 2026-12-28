@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.37";
+constexpr auto kPluginVersion = "1.0.38";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -1073,7 +1073,6 @@ bool AttemptCaptureNearby(Context& c, const CabbirdIl2CppApiV2& api) {
             if (!missing.contains(creature->petId)) continue;
             { auto fit = c.capturePetFailures.find(creature->petId); if (fit != c.capturePetFailures.end() && fit->second >= 2) continue; }
             if (!creature->catchable) {
-                if (!creature->boss) continue;
                 if (!c.weakenReady) { c.weakenAura.Configure({705283724u, 104u, 500602u, 310670u, 8u}); c.weakenReady = true; }
                 c.weakenActive = true; c.weakenEntity = creature->entityId; c.weakenUuid = creature->uuid;
                 auto res = c.weakenAura.HitTarget(api, creature->entityId, creature->uuid, true, 64, true);
