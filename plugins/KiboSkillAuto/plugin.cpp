@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.16";
+constexpr auto kPluginVersion = "1.0.17";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -938,11 +938,10 @@ bool TickWeakenBoss(Context& c, const CabbirdIl2CppApiV2& api) {
         auto* handle = native::CaptureHandleOf(r, c.weakenEntity);
         auto current = native::ReadCaptureCreature(r, handle);
         if (!current || current->uuid != c.weakenUuid) { c.weakenActive = false; return false; }
-        if (current->catchable) { c.weakenActive = false; return false; }
         auto* data = native::CaptureData(r, handle);
         const auto percent = cabbird::plugins::native_aura::Aura::RemainingPercent(r, data);
         if (percent && *percent <= 15.0f) {
-            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap: boss reached 15% HP but is still not catchable; stopping weaken");
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: weakened to 15% HP, trying capture");
             c.weakenActive = false; return false;
         }
         auto res = c.weakenAura.HitTarget(api, c.weakenEntity, c.weakenUuid, true, 1, false);
@@ -991,6 +990,18 @@ bool AttemptCaptureNearby(Context& c, const CabbirdIl2CppApiV2& api) {
                 if (res.error.empty()) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: begin weakening boss pet=" + std::to_string(creature->petId) + " entity=" + std::to_string(creature->entityId));
                 else { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken start error: " + res.error); c.weakenActive = false; }
                 return res.error.empty();
+            }
+            {
+                auto* data = native::CaptureData(r, handle);
+                const auto percent = cabbird::plugins::native_aura::Aura::RemainingPercent(r, data);
+                if (percent && *percent > 15.0f) {
+                    if (!c.weakenReady) { c.weakenAura.Configure({705283724u, 104u, 500602u, 310670u, 8u}); c.weakenReady = true; }
+                    c.weakenActive = true; c.weakenEntity = creature->entityId; c.weakenUuid = creature->uuid;
+                    auto res = c.weakenAura.HitTarget(api, creature->entityId, creature->uuid, true, 1, false);
+                    if (res.error.empty()) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: begin weakening pet=" + std::to_string(creature->petId) + " hp=" + std::to_string(*percent) + "%");
+                    else { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken start error: " + res.error); c.weakenActive = false; }
+                    return res.error.empty();
+                }
             }
             chosen = creature;
             break;
