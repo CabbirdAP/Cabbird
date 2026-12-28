@@ -145,6 +145,12 @@ cabbird_add_plugin(AutoShop
     PACKAGE_NAME AutoShop)
 target_link_libraries(AutoShop PRIVATE nlohmann_json::nlohmann_json)
 
+cabbird_add_plugin(AutoGift
+    SOURCES plugins/AutoGift/plugin.cpp
+    MANIFEST plugins/AutoGift/manifest.json
+    PACKAGE_NAME AutoGift)
+target_link_libraries(AutoGift PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(EasyRotation
     SOURCES plugins/EasyRotation/plugin.cpp
     MANIFEST plugins/EasyRotation/manifest.json
@@ -156,6 +162,7 @@ cabbird_add_plugin(ChiyoTeamAuto
     MANIFEST plugins/ChiyoTeamAuto/manifest.json
     PACKAGE_NAME ChiyoTeamAuto)
 target_link_libraries(ChiyoTeamAuto PRIVATE nlohmann_json::nlohmann_json)
+
 cabbird_add_plugin(CombatTools
     SOURCES plugins/CombatTools/plugin.cpp
     MANIFEST plugins/CombatTools/manifest.json
@@ -301,6 +308,11 @@ cabbird_add_plugin(SpecialKiboMarkers
     MANIFEST plugins/SpecialKiboMarkers/manifest.json
     PACKAGE_NAME SpecialKiboMarkers)
 target_link_libraries(SpecialKiboMarkers PRIVATE nlohmann_json::nlohmann_json)
+target_sources(SpecialKiboMarkers PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/src/managed.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/src/teleport.cpp")
+target_include_directories(SpecialKiboMarkers PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include")
 
 cabbird_add_plugin(SpecialKiboDaily
     SOURCES plugins/SpecialKiboDaily/plugin.cpp
@@ -509,6 +521,14 @@ target_link_libraries(GlobalExtermination PRIVATE nlohmann_json::nlohmann_json)
 target_compile_definitions(GlobalExtermination PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(GlobalExtermination PRIVATE /utf-8)
 
+cabbird_add_plugin(ButterflyBatExtermination
+    SOURCES plugins/ButterflyBatExtermination/plugin.cpp
+    MANIFEST plugins/ButterflyBatExtermination/manifest.json
+    PACKAGE_NAME ButterflyBatExtermination)
+target_link_libraries(ButterflyBatExtermination PRIVATE nlohmann_json::nlohmann_json)
+target_compile_definitions(ButterflyBatExtermination PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ButterflyBatExtermination PRIVATE /utf-8)
+
 if(MSVC AND CABBIRD_ENABLE_PLUGIN_PCH)
     # Shared precompiled header for in-tree builtin plugins (omitting <windows.h>
     # so plugins keep full control over Win32 header inclusion order).
@@ -608,11 +628,3 @@ if(TARGET cabbird_platform_preview)
         add_dependencies(cabbird_platform_preview ${cabbird_plugin_target}_preview_package)
     endforeach()
 endif()
-
-cabbird_add_plugin(CharacterBody
-    SOURCES plugins/CharacterBody/plugin.cpp
-    MANIFEST plugins/CharacterBody/manifest.json
-    PACKAGE_NAME CharacterBody)
-
-target_link_libraries(CharacterBody PRIVATE nlohmann_json::nlohmann_json)
-
