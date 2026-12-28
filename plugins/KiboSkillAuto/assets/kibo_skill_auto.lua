@@ -3662,6 +3662,7 @@ function M.get_catalog_tsv(view_mode, filter_kw)
             end
             local working_only = (not item.isDone and item.idleCount == 0 and item.workingCount > 0)
             local no_path = ((item.noHouse or working_only) and not item.isDone and item.worldCapture and not item.giftOnly and not item.specialBoss and not item.periodicBoss) and 1 or 0
+            if acq == "-" and working_only and no_path == 1 then acq = "world_capture" end
             lines[#lines + 1] = string.format("%s\t%d\t%d/%d\t%d\t%d\t%d\t%s\t%d",
                 safe_str(item.name), item.petId, item.count, item.target,
                 item.remaining, item.idleCount, item.workingCount, acq, no_path)
