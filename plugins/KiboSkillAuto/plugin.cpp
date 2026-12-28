@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.22";
+constexpr auto kPluginVersion = "1.0.23";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -1167,7 +1167,7 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         TryCaptureFollowup(c, api);
         return;
     }
-    if (tp > 0) { c.captureAutoAt = now + std::chrono::seconds(3); }
+    if (tp > 0) { c.captureAutoMisses = 0; c.captureAutoAt = now + std::chrono::seconds(8); }
     else if (tp == 0) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: no remaining missing spawn point in this world, stopped");
         c.captureAuto = false;
