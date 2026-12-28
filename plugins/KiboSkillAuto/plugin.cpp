@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.23";
+constexpr auto kPluginVersion = "1.0.24";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -876,6 +876,7 @@ int TeleportToMissingPoint(Context& c, const CabbirdIl2CppApiV2& api) {
             std::int32_t other = 0;
             for (int i = 0; i < ksa::kCapturePointCount && !other; ++i) {
                 const auto& p2 = ksa::kCapturePoints[i];
+                if (c.captureTriedPointIndices.contains(i)) continue;
                 if (p2.scene == world || !missing.contains(p2.petId)) continue;
                 const bool special_catchable2 = (p2.petId == 500304 || p2.petId == 500211);
                 if (special_catchable2) { if (p2.kind != 'w' && p2.kind != 'f') continue; }
