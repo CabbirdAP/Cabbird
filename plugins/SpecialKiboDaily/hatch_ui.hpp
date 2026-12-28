@@ -223,6 +223,12 @@ void DrawHatchStudy(const CabbirdUiServiceV1* ui, Context& c) {
     if (!view.sample.count) return line(c.text.Text("egg.no_match", "No matches. Clear the search or change the filter."));
     variants(view.sample);
     line(c.text.Text("egg.sample", "Species and variant shares use all hatches in this group. They are observed results, not game odds."));
+    if (view.sample.count < 10) {
+        const auto n = std::to_string(view.sample.count);
+        const std::string_view args[]{n};
+        line(c.text.Format("egg.small_sample",
+            "Only {0} hatches recorded; these percentages are not stable yet", args));
+    }
     JournalRow filters(ui);
     for (int type : {-1,0,1,2,3,4,5}) {
         const auto label = type == -1 ? c.text.Text("egg.all", "All types") :

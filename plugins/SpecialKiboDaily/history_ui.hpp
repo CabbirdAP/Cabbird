@@ -178,6 +178,24 @@ struct HistoryPanel {
             const std::string_view values[]{other};
             Line(c.text.Format("history.other", "Other or unconfirmed special gains {0}", values));
         }
+        if (v.range.trend.size() > 1) {
+            Rule();
+            Line(c.text.Text("history.trend_title", "Recent special gains by day"));
+            std::uint64_t peak{};
+            for (const auto& [index, volume] : v.range.trend)
+                peak = (std::max)(peak, Volume::Special(volume.caught) + Volume::Special(volume.hatched));
+            const auto shown = (std::min)(v.range.trend.size(), std::size_t{10});
+            for (std::size_t i = 0; i < shown; ++i) {
+                const auto& [index, volume] = v.range.trend[i];
+                const auto count = Volume::Special(volume.caught) + Volume::Special(volume.hatched);
+                auto width = peak ? count * 24u / peak : 0u;
+                if (count && !width) width = 1;
+                const std::string bar(static_cast<std::size_t>(width), '#');
+                const std::string countText = std::to_string(count);
+                const std::string_view trendArgs[]{v.dates[index].day, bar, countText};
+                Line(c.text.Format("history.trend_row", "{0} {1} {2}", trendArgs));
+            }
+        }
     }
     void Manage() const {
         auto& remove = v.remove;

@@ -23,6 +23,18 @@ constexpr auto monsterType = "Lens.Gameplay.Modules.BigWorld.MonsterData";
 constexpr auto groupUnitType = "Lens.Gameplay.Modules.Azur.EnemyGroupUnit";
 constexpr auto enemyType = "Azur.Gameplay.Table.TDEnemy";
 
+// Server-authoritative appearance of one map group, including ordinary groups
+// whose SpecialType is zero. Local MonsterData can be modified at runtime, so
+// live observations prefer this server value whenever it is available.
+struct ServerSpecial {
+    bool known{};
+    std::int32_t type{}, index{-1};
+};
+
+inline Object* MapService(Runtime& r);
+inline ServerSpecial ReadServerSpecial(Runtime& r, Object* service, std::int32_t current,
+                                      std::int32_t scene, std::int32_t objectId);
+
 // A new visit, loss of visibility and an extended marker lifetime are not a
 // new spawn. Keep one counter per map object across scene changes. A positive
 // group completion followed by a live slot, or an expired interval followed
@@ -170,9 +182,18 @@ inline Seen Defeat(Runtime& r, Object* data, Object* config, Cursor* cursor) {
     if (r.Value<std::int32_t>(r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.WorldEntityData",
             "get_worldId", "System.Int32"), data)) != static_cast<std::int32_t>(world)) return {};
     const auto id = r.Read<std::uint64_t>(data, "UUID", "System.UInt64");
-    const auto kind = r.Value<std::int32_t>(r.Invoke(r.Method(monsterType, "get_SpecialTypeParam", specialType),
-                                                     data), specialType);
+    int kind = r.Value<std::int32_t>(r.Invoke(r.Method(monsterType, "get_SpecialTypeParam", specialType),
+                                             data), specialType);
     if (!id || kind < 0 || kind > 5) return {};
+    try {
+        auto* service = MapService(r);
+        const auto server = ReadServerSpecial(r, service, static_cast<std::int32_t>(world),
+            static_cast<std::int32_t>(world), static_cast<std::int32_t>(static_cast<std::uint32_t>(id)));
+        if (server.known) {
+            const auto index = static_cast<std::int32_t>((id >> 32) & 0xFFFFFFULL);
+            kind = server.type > 0 && server.index == index ? server.type : 0;
+        }
+    } catch (...) {}
     // Match GlobalExtermination for ordinary monsters; variants use the base species.
     auto pet = r.Value<std::int32_t>(r.Invoke(r.Method(enemyType, "get_petId", "System.Int32"), config));
     if (kind || pet <= 0) pet = r.Value<std::int32_t>(r.Invoke(r.Method(enemyType, "GetBasePetId", "System.Int32"), config));
@@ -255,6 +276,31 @@ struct Slot {
     std::int32_t index{}, special{};
     bool inactive{}, completed{};
 };
+
+inline ServerSpecial ReadServerSpecial(Runtime& r, Object* service, std::int32_t current,
+                                      std::int32_t scene, std::int32_t objectId) {
+    ServerSpecial result;
+    if (!service || objectId <= 0) return result;
+    auto* row = current == scene ?
+        r.Invoke(r.Method(mapType, "GetServerData", serverDataType, {"System.Int32"}), service, {&objectId}) :
+        r.Invoke(r.Method(mapType, "GetRemoteServerData", serverDataType, {"System.Int32", "System.Int32"}),
+                 service, {&scene, &objectId});
+    if (!row || r.Read<std::int32_t>(row, "objectId", "System.Int32") != objectId) return result;
+    const auto map = r.Read<std::int32_t>(row, "mapId", "System.Int32");
+    if (map && map != scene) return result;
+    if (!r.Read<bool>(row, "active", "System.Boolean")) return result;
+    auto* sync = r.Read<Object*>(row, "_syncData", "Azur.Gameplay.World.Service.Map.SyncData");
+    if (!r.Is(sync, r.Class(enemySyncType))) return result;
+    const auto type = r.Value<std::int32_t>(r.Invoke(r.Method(enemySyncType, "get_SpecialType",
+        "System.Int32"), sync));
+    if (type < 0 || type > 5) return result;
+    result.known = true;
+    result.type = type;
+    if (type > 0)
+        result.index = r.Value<std::int32_t>(r.Invoke(r.Method(enemySyncType, "get_SpecialIndex",
+            "System.Int32"), sync));
+    return result;
+}
 
 // Read the synchronised cache used by the map and RarityScan. Neither getter
 // issues an object query. Do not turn an inactive slot into a defeat.
@@ -455,7 +501,8 @@ inline void CachedGroups(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<
     }
 }
 
-inline void Nearby(Runtime& r, Cursor& cursor, std::vector<Seen>& sightings, std::vector<Seen>& deaths) {
+inline void Nearby(Runtime& r, Cursor& cursor, Object* mapService,
+                   std::vector<Seen>& sightings, std::vector<Seen>& deaths) {
     constexpr auto entities = "Lens.Gameplay.Modules.BigWorld.EntityManager";
     constexpr auto handleType = "Lens.Gameplay.Modules.BigWorld.EntityHandle";
     constexpr auto entityType = "Lens.Gameplay.Modules.BigWorld.Entity";
@@ -521,8 +568,18 @@ inline void Nearby(Runtime& r, Cursor& cursor, std::vector<Seen>& sightings, std
         if (!r.Is(row, monster)) continue;
         const auto key = r.Read<std::uint64_t>(row, uuid);
         if (!key) continue;
-        const auto type = r.Value<std::int32_t>(r.Invoke(getSpecial, row), specialType);
+        int type = r.Value<std::int32_t>(r.Invoke(getSpecial, row), specialType);
         if (type < 0 || type > 5) continue;
+        if (type > 0 && mapService) {
+            try {
+                const auto server = ReadServerSpecial(r, mapService, static_cast<std::int32_t>(id),
+                    static_cast<std::int32_t>(id), static_cast<std::int32_t>(static_cast<std::uint32_t>(key)));
+                if (server.known) {
+                    const auto index = static_cast<std::int32_t>((key >> 32) & 0xFFFFFFULL);
+                    type = server.type > 0 && server.index == index ? server.type : 0;
+                }
+            } catch (...) {}
+        }
         auto index = r.Value<std::int32_t>(r.Invoke(entityId, row));
         if (index <= 0 || (isDead && r.Value<bool>(r.Invoke(isDead, nullptr, {&index})))) continue;
         auto* config = r.Invoke(getConfig, row);
@@ -568,7 +625,7 @@ inline std::vector<Seen> Observe(Runtime& r, Cursor& cursor, std::vector<Seen>& 
         try { CachedGroups(r, cursor, scan, sightings); } catch (...) { cursor.partial = true; }
         scan.CheckCleared();
     }
-    try { Nearby(r, cursor, sightings, deaths); } catch (...) { cursor.partial = true; }
+    try { Nearby(r, cursor, service, sightings, deaths); } catch (...) { cursor.partial = true; }
     // Each enemy group has one SpecialIndex. A map marker can lag behind
     // the current group, and a nearby entity is the most direct evidence.
     // Keep the last source for each point, leaving UUID-only actors separate.

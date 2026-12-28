@@ -9,11 +9,14 @@
 #include <cabbird/sdk/cpp.hpp>
 #include <cabbird/sdk/localization.hpp>
 #include <cabbird/sdk/services/platform.h>
+#include <cabbird/sdk/services/plugin_state.h>
 #include <cabbird/sdk/profile.hpp>
 #include <cabbird/sdk/services/unity_method_hook.h>
 #include <nlohmann/json.hpp>
 
 #include <windows.h>
+#include <objidl.h>
+#include <gdiplus.h>
 
 #include <algorithm>
 #include <array>
@@ -27,6 +30,8 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -268,6 +273,8 @@ struct Ledger {
     std::vector<CaptureEntry> captures;
 };
 
+#include "export_data.hpp"
+
 // Scoped to the current, verified login. Requests are never serialized.
 struct HatchSession {
     using Clock = std::chrono::steady_clock;
@@ -338,6 +345,7 @@ struct Context : AccountRecords {
     std::atomic<bool> running{};
     std::mutex mutex;
     std::string client;
+    std::string stateDirectory;
     GameClock clock;
     std::set<std::string> grants, declined;
     std::atomic<std::uint64_t> shareEpoch{1};
@@ -394,6 +402,9 @@ struct Context : AccountRecords {
     std::size_t hatchPage{}, hatchSpeciesPage{};
     int aptitudeFilter{-1}, focusedSpecies{};
     std::size_t aptitudePage{}, summaryPage{}, fieldPage{};
+    std::array<char, 64> summaryQuery{};
+    int summarySort{};
+    std::array<char, 160> wishlistText{};
     std::array<char, 128> aptitudeQuery{};
     cabbird::sdk::ConfigSaveQueue settings;
     std::mutex persistMutex;
@@ -401,6 +412,12 @@ struct Context : AccountRecords {
     std::deque<std::pair<std::string, std::string>> readSummaries;
     CabbirdGenerationHandleV1 persistTask{};
     bool persistStopping{};
+    int exportRequest{}; // under persistMutex
+    std::string exportNotice; // under mutex
+    bool exportSuccess{};
+    bool copyTried{}, copyOk{};
+    bool restoreArmed{};
+    std::string restoreNotice;
     std::chrono::steady_clock::time_point nextPoll{};
 };
 
@@ -413,6 +430,67 @@ std::string SerializeCaptures(const std::vector<CaptureEntry>& captures, bool eg
 std::string PlayerPath(const std::string& id) { return "daily-" + id + ".json"; }
 std::string PlayerKey(const Context& c, const std::string& id) {
     return (c.client.empty() ? "local" : c.client) + "-" + id;
+}
+
+std::string PluginStateDirectoryString(const CabbirdPluginStateServiceV1* state) {
+    if (!state || !state->directory) return {};
+    std::size_t size{};
+    auto status = state->directory(state->user, nullptr, &size);
+    if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_BUFFER_TOO_SMALL) return {};
+    std::string directory(size, '\0');
+    if (!Succeeded(state->directory(state->user, directory.data(), &size))) return {};
+    while (!directory.empty() && directory.back() == '\0') directory.pop_back();
+    return directory;
+}
+
+std::string PathUtf8(const std::filesystem::path& path) {
+    const auto bytes = path.u8string();
+    return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+}
+
+// A restore is applied by Load before the daily state is opened. The UI only
+// writes a tiny pending marker; the next plugin generation copies it in.
+void ApplyPendingRestore(Context& c) noexcept {
+    if (c.stateDirectory.empty()) return;
+    try {
+        const auto directory = std::filesystem::path(std::u8string(
+            reinterpret_cast<const char8_t*>(c.stateDirectory.data()), c.stateDirectory.size()));
+        const auto marker = directory / L"restore.pending";
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(marker, ec)) return;
+        std::string name;
+        {
+            std::ifstream in(marker);
+            std::getline(in, name);
+        }
+        std::filesystem::remove(marker, ec);
+        if (name.empty() || name == "." || name == ".." ||
+            name.find_first_of("/\\:") != std::string::npos) return;
+        const auto backup = directory.parent_path() /
+            (directory.filename().wstring() + L"-backups") / std::filesystem::path(name);
+        if (!std::filesystem::is_directory(backup, ec)) return;
+        std::filesystem::copy(backup, directory,
+            std::filesystem::copy_options::recursive |
+                std::filesystem::copy_options::overwrite_existing, ec);
+    } catch (...) {}
+}
+
+std::string LatestBackupName(const Context& c) {
+    if (c.stateDirectory.empty()) return {};
+    try {
+        const auto directory = std::filesystem::path(std::u8string(
+            reinterpret_cast<const char8_t*>(c.stateDirectory.data()), c.stateDirectory.size()));
+        const auto root = directory.parent_path() / (directory.filename().wstring() + L"-backups");
+        std::error_code ec;
+        std::string latest;
+        if (!std::filesystem::is_directory(root, ec)) return latest;
+        for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_directory(ec)) continue;
+            const std::string name = PathUtf8(it->path().filename());
+            if (name > latest) latest = name;
+        }
+        return latest;
+    } catch (...) { return {}; }
 }
 
 enum class StateRead { Missing, Present, Failed };
@@ -506,7 +584,8 @@ void LogPersistFailure(Context& c, std::string_view path, std::uint32_t code,
 }
 
 bool HasPendingWrites(const Context& c) noexcept {
-    return c.detailRequest || !c.readSummaries.empty() || !c.loadPlayers.empty() || !c.savePlayers.empty();
+    return c.detailRequest || !c.readSummaries.empty() || !c.loadPlayers.empty() || !c.savePlayers.empty() ||
+           c.exportRequest != 0;
 }
 
 // Called with persistMutex held, including when replacing a completed task.
@@ -560,7 +639,86 @@ bool LoadEggCaptures(DailyRecords&, std::string_view) noexcept;
 bool ReadPlayer(Context& c, const std::string& key);
 void WakeCommunity(Context& c);
 
+// Runs on the persistence worker: snapshot the day under the player lock, then
+// serialize and write without blocking rendering or game threads.
+void RunExport(Context& c, int kind) noexcept {
+    std::string name;
+    bool ok{};
+    try {
+        if (kind == 3) {
+            if (!c.stateDirectory.empty()) {
+                const auto directory = std::filesystem::path(std::u8string(
+                    reinterpret_cast<const char8_t*>(c.stateDirectory.data()), c.stateDirectory.size()));
+                SYSTEMTIME now{};
+                GetLocalTime(&now);
+                char stamp[32]{};
+                std::snprintf(stamp, sizeof(stamp), "%04u%02u%02u-%02u%02u%02u",
+                    now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+                const auto target = directory.parent_path() /
+                    (directory.filename().wstring() + L"-backups") / std::filesystem::path(stamp);
+                std::error_code ec;
+                std::filesystem::create_directories(target, ec);
+                if (!ec) {
+                    std::filesystem::copy(directory, target,
+                        std::filesystem::copy_options::recursive |
+                            std::filesystem::copy_options::overwrite_existing, ec);
+                }
+                ok = !ec;
+                name = PathUtf8(target);
+            }
+        } else {
+            Ledger ledger;
+            std::vector<CaptureEntry> normal, eggs, unknown;
+            {
+                std::scoped_lock lock(c.mutex);
+                ledger = c.ledger;
+                normal = c.normalCaptures;
+                eggs = c.eggCaptures;
+                unknown = c.unknownCaptures;
+            }
+            if (!ledger.date.empty()) {
+                SYSTEMTIME now{};
+                GetLocalTime(&now);
+                char file[96]{};
+                std::snprintf(file, sizeof(file), "export-%s-%02u%02u%02u-%03u.%s",
+                    ledger.date.c_str(), now.wHour, now.wMinute, now.wSecond,
+                    now.wMilliseconds, kind == 1 ? "json" : "csv");
+                const std::string bytes = kind == 1 ? skd_export::TodayJson(ledger, normal, eggs, unknown)
+                                                    : skd_export::TodayCsv(ledger, normal, eggs, unknown);
+                const auto status = c.storage->write_atomic(c.storage->user, StringView(file),
+                    {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
+                ok = Succeeded(status);
+                if (ok && !c.stateDirectory.empty()) {
+                    const auto full = std::filesystem::path(std::u8string(
+                        reinterpret_cast<const char8_t*>(c.stateDirectory.data()), c.stateDirectory.size())) /
+                        std::filesystem::path(file);
+                    name = PathUtf8(full);
+                } else {
+                    name = file;
+                }
+            }
+        }
+    } catch (...) {}
+    std::scoped_lock lock(c.mutex);
+    c.exportNotice = std::move(name);
+    c.exportSuccess = ok;
+}
+
+void QueueExport(Context& c, int kind) {
+    std::scoped_lock lock(c.persistMutex);
+    if (c.persistStopping) return;
+    c.exportRequest = kind;
+    SchedulePersistLocked(c, 0u);
+}
+
 bool FlushPersist(Context& c) {
+    int exportKind{};
+    {
+        std::scoped_lock lock(c.persistMutex);
+        exportKind = c.exportRequest;
+        c.exportRequest = 0;
+    }
+    if (exportKind) RunExport(c, exportKind);
     std::set<std::string> loadPlayers, savePlayers;
     std::optional<std::pair<std::string, std::string>> requested;
     std::vector<std::pair<std::string, std::string>> summaries;
@@ -2415,7 +2573,7 @@ CabbirdStatusV1 LoadFilter(Context& c, const CabbirdHostApiV1* host) {
     constexpr std::string_view id = "filter";
     constexpr std::uint32_t version = 1;
     constexpr std::string_view schema =
-        R"({"type":"object","properties":{"queryDays":{"type":"integer"},"querySource":{"type":"integer"},"historyKind":{"type":"integer","minimum":-1,"maximum":5},"historySource":{"type":"integer","minimum":0,"maximum":1},"historySort":{"type":"integer","minimum":0,"maximum":3},"historyDays":{"type":"integer","minimum":-1,"maximum":36500},"historySection":{"type":"integer","minimum":0,"maximum":63},"labor":{"type":"integer","minimum":0,"maximum":11},"hatchEgg":{"type":"integer","minimum":-2},"hatchMask":{"type":"integer","minimum":-2,"maximum":4095},"hatchSpecial":{"type":"integer","minimum":-1,"maximum":5},"hatchQuery":{"type":"string"},"eggQuery":{"type":"string"},"sharingScope":{"type":"integer"},"declined":{"type":"array","items":{"type":"string"}},"destination":{"type":"string"},"sharing":{"type":"array","items":{"type":"string"}},"factorFilter":{"type":"integer"},"factorQuery":{"type":"string"},"factorSpecies":{"type":"integer","minimum":0},"aptitudeFilter":{"type":"integer","minimum":-1,"maximum":5},"aptitudeQuery":{"type":"string"}},"required":["labor"],"additionalProperties":false})";
+        R"({"type":"object","properties":{"queryDays":{"type":"integer"},"querySource":{"type":"integer"},"historyKind":{"type":"integer","minimum":-1,"maximum":5},"historySource":{"type":"integer","minimum":0,"maximum":1},"historySort":{"type":"integer","minimum":0,"maximum":3},"historyDays":{"type":"integer","minimum":-1,"maximum":36500},"historySection":{"type":"integer","minimum":0,"maximum":63},"labor":{"type":"integer","minimum":0,"maximum":11},"hatchEgg":{"type":"integer","minimum":-2},"hatchMask":{"type":"integer","minimum":-2,"maximum":4095},"hatchSpecial":{"type":"integer","minimum":-1,"maximum":5},"hatchQuery":{"type":"string"},"eggQuery":{"type":"string"},"sharingScope":{"type":"integer"},"declined":{"type":"array","items":{"type":"string"}},"destination":{"type":"string"},"sharing":{"type":"array","items":{"type":"string"}},"factorFilter":{"type":"integer"},"factorQuery":{"type":"string"},"factorSpecies":{"type":"integer","minimum":0},"aptitudeFilter":{"type":"integer","minimum":-1,"maximum":5},"aptitudeQuery":{"type":"string"},"wishlist":{"type":"string"}},"required":["labor"],"additionalProperties":false})";
     CabbirdGenerationHandleV1 handle{};
     auto status = config->register_schema(config->user, StringView(id), version,
         {reinterpret_cast<const std::uint8_t*>(schema.data()), schema.size()}, &handle);
@@ -2463,6 +2621,9 @@ CabbirdStatusV1 LoadFilter(Context& c, const CabbirdHostApiV1* host) {
     const auto aptitudeQuery = saved.value("aptitudeQuery", "");
     if (aptitudeQuery.size() < c.aptitudeQuery.size())
         std::memcpy(c.aptitudeQuery.data(), aptitudeQuery.data(), aptitudeQuery.size());
+    const auto wishlist = saved.value("wishlist", "");
+    if (wishlist.size() < c.wishlistText.size())
+        std::memcpy(c.wishlistText.data(), wishlist.data(), wishlist.size());
     if (saved.contains("declined")) saved.at("declined").get_to(c.declined);
     if constexpr (skd_share::Configured) {
         if (saved.value("sharingScope", 0) == 3 && saved.value("destination", "") == skd_share::Origin &&
@@ -2496,6 +2657,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->il2cpp = services.Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2u).get();
         c->hooks = services.Query<CabbirdUnityMethodHookServiceV1>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID).get();
         c->storage = services.Query<CabbirdStorageServiceV1>(CABBIRD_STORAGE_SERVICE_V1_ID, CABBIRD_STORAGE_SERVICE_V1_VERSION).get();
+        if (const auto* state = services.Query<CabbirdPluginStateServiceV1>(CABBIRD_PLUGIN_STATE_SERVICE_V1_ID).get())
+            c->stateDirectory = PluginStateDirectoryString(state);
+        ApplyPendingRestore(*c);
         c->scheduler = services.Query<CabbirdSchedulerServiceV1>(CABBIRD_SCHEDULER_SERVICE_V1_ID, CABBIRD_SCHEDULER_SERVICE_V1_VERSION).get();
         if (!c->core || !c->core->log || !c->ui || !c->windows ||
             !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
@@ -2591,6 +2755,147 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
 void DailyLine(const CabbirdUiServiceV1* ui, CabbirdStringViewV1 text) {
     if (HAS_UI_FIELD(ui, text_wrapped)) ui->text_wrapped(ui->user, text);
     else ui->text(ui->user, text);
+}
+
+bool CopyClipboardUtf8(std::string_view utf8) noexcept {
+    if (utf8.empty() || utf8.size() > 0x7FFFFFFFu) return false;
+    try {
+        const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (length <= 0) return false;
+        HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, (static_cast<std::size_t>(length) + 1u) * sizeof(wchar_t));
+        if (!block) return false;
+        auto* wide = static_cast<wchar_t*>(GlobalLock(block));
+        if (!wide) { GlobalFree(block); return false; }
+        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide, length);
+        wide[length] = L'\0';
+        GlobalUnlock(block);
+        if (!OpenClipboard(nullptr)) { GlobalFree(block); return false; }
+        EmptyClipboard();
+        if (!SetClipboardData(CF_UNICODETEXT, block)) {
+            CloseClipboard();
+            GlobalFree(block);
+            return false;
+        }
+        CloseClipboard();
+        return true;
+    } catch (...) { return false; }
+}
+
+std::string HtmlEscape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 16);
+    for (char ch : text) {
+        if (ch == '&') out += "&amp;";
+        else if (ch == '<') out += "&lt;";
+        else if (ch == '>') out += "&gt;";
+        else if (ch == '"') out += "&quot;";
+        else out.push_back(ch);
+    }
+    return out;
+}
+
+std::wstring WideFromUtf8(std::string_view text) {
+    if (text.empty()) return {};
+    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (length <= 0) return {};
+    std::wstring wide(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), length);
+    return wide;
+}
+
+// Rasterizes the daily summary into a shareable vertical PNG with GDI+.
+bool SaveDailyCardPng(const std::filesystem::path& path, std::string_view title, std::string_view body) noexcept {
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) return false;
+    bool ok{};
+    {
+        constexpr int width = 720, height = 1080;
+        Gdiplus::Bitmap bitmap(width, height, PixelFormat32bppARGB);
+        if (bitmap.GetLastStatus() == Gdiplus::Ok) {
+            Gdiplus::Graphics graphics(&bitmap);
+            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+            Gdiplus::LinearGradientBrush background(Gdiplus::Rect(0, 0, width, height),
+                Gdiplus::Color(255, 42, 58, 122), Gdiplus::Color(255, 138, 77, 119), 62.0f);
+            graphics.FillRectangle(&background, 0, 0, width, height);
+            Gdiplus::SolidBrush white(Gdiplus::Color(255, 244, 247, 255));
+            Gdiplus::SolidBrush accent(Gdiplus::Color(180, 255, 220, 150));
+            const auto titleWide = WideFromUtf8(title);
+            Gdiplus::Font titleFont(L"Microsoft YaHei", 32.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+            graphics.DrawString(titleWide.c_str(), static_cast<INT>(titleWide.size()), &titleFont,
+                Gdiplus::PointF(44.0f, 26.0f), &white);
+            graphics.FillRectangle(&accent, 44, 88, 90, 3);
+            const auto bodyWide = WideFromUtf8(body);
+            Gdiplus::Font bodyFont(L"Microsoft YaHei", 21.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            Gdiplus::StringFormat format;
+            format.SetTrimming(Gdiplus::StringTrimmingWord);
+            const Gdiplus::RectF layout(44.0f, 112.0f, width - 88.0f, height - 150.0f);
+            graphics.DrawString(bodyWide.c_str(), static_cast<INT>(bodyWide.size()), &bodyFont,
+                layout, &format, &white);
+            CLSID png{};
+            UINT count{}, bytes{};
+            Gdiplus::GetImageEncodersSize(&count, &bytes);
+            std::vector<BYTE> encoders(bytes);
+            bool found{};
+            if (bytes && Gdiplus::GetImageEncoders(count, bytes,
+                    reinterpret_cast<Gdiplus::ImageCodecInfo*>(encoders.data())) == Gdiplus::Ok) {
+                auto* infos = reinterpret_cast<Gdiplus::ImageCodecInfo*>(encoders.data());
+                for (UINT i = 0; i < count; ++i)
+                    if (std::wcscmp(infos[i].MimeType, L"image/png") == 0) {
+                        png = infos[i].Clsid;
+                        found = true;
+                        break;
+                    }
+            }
+            if (found) ok = bitmap.Save(path.wstring().c_str(), &png, nullptr) == Gdiplus::Ok;
+        }
+    }
+    Gdiplus::GdiplusShutdown(token);
+    return ok;
+}
+
+bool WriteDailyCard(Context& c, const std::string& summary) {
+    if (c.stateDirectory.empty() || !c.storage) return false;
+    try {
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        char file[72]{};
+        std::snprintf(file, sizeof(file), "card-%04u%02u%02u-%02u%02u%02u.html",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+        const std::string title = HtmlEscape(c.text.Text("window.title", "Kibo Daily"));
+        const std::string html =
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>" + title + "</title>"
+            "<style>html,body{margin:0;background:#131722}body{min-height:100vh;display:flex;"
+            "justify-content:center;align-items:flex-start;font-family:'Microsoft YaHei','PingFang SC',"
+            "sans-serif;color:#f4f7ff}.card{width:680px;margin:28px;padding:34px 38px;border-radius:28px;"
+            "background:linear-gradient(150deg,#2a3a7a 0%,#543b8b 45%,#8a4d77 100%);"
+            "box-shadow:0 22px 70px rgba(0,0,0,.45)}.head{font-size:15px;letter-spacing:2px;opacity:.8;"
+            "margin-bottom:14px}pre{margin:0;white-space:pre-wrap;word-break:break-word;font-size:18px;"
+            "line-height:1.8}</style></head><body><div class=\"card\"><div class=\"head\">" + title +
+            "</div><pre>" + HtmlEscape(summary) + "</pre></div></body></html>";
+        const auto directory = std::filesystem::path(std::u8string(
+            reinterpret_cast<const char8_t*>(c.stateDirectory.data()), c.stateDirectory.size()));
+        bool htmlOk{};
+        {
+            std::ofstream htmlOut(directory / file, std::ios::binary | std::ios::trunc);
+            htmlOut.write(html.data(), static_cast<std::streamsize>(html.size()));
+            htmlOut.close();
+            htmlOk = !htmlOut.fail();
+        }
+        std::string pngName(file);
+        pngName.resize(pngName.size() - 5);
+        pngName += ".png";
+        const bool png = SaveDailyCardPng(directory / pngName, c.text.Text("window.title", "Kibo Daily"), summary);
+        if (htmlOk || png) {
+            c.exportNotice = PathUtf8(directory / (png ? pngName : std::string(file)));
+            c.exportSuccess = true;
+            return true;
+        }
+    } catch (...) {}
+    c.exportNotice = {};
+    c.exportSuccess = false;
+    return false;
 }
 
 // Keep a complete chip or statistic on one line where possible. The host
@@ -3124,6 +3429,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         EncounterStats encounters;
         std::int32_t labor{};
         std::size_t ordinaryHatches{};
+        std::array<std::uint32_t, 8> acquisitionBins{};
+        std::uint32_t acquisitionTotal{};
+        std::vector<std::string> firstToday;
+        std::string exportNotice;
+        bool exportSuccess{};
         {
             std::unique_lock lock(c.mutex);
             if (c.waiting) {
@@ -3133,6 +3443,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             }
             const auto& day = static_cast<const DailyRecords&>(c);
             const auto& ledger = day.ledger;
+            exportNotice = c.exportNotice;
+            exportSuccess = c.exportSuccess;
             snapshot.date = ledger.date;
             snapshot.total = ledger.total;
             ordinaryHatches = day.eggCaptures.size();
@@ -3159,6 +3471,35 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     } else {
                         ++wildSource;
                         if (entry.special >= 1u && entry.special <= 5u) ++wildExact[entry.special - 1u];
+                    }
+                    if (entry.caughtAt.size() >= 2 && entry.caughtAt[0] >= '0' && entry.caughtAt[0] <= '9' &&
+                        entry.caughtAt[1] >= '0' && entry.caughtAt[1] <= '9') {
+                        const int hour = (entry.caughtAt[0] - '0') * 10 + (entry.caughtAt[1] - '0');
+                        if (hour >= 0 && hour < 24) {
+                            ++acquisitionBins[static_cast<std::size_t>(hour / 3)];
+                            ++acquisitionTotal;
+                        }
+                    }
+                }
+                bool historyReady = true;
+                for (const auto& [date, summary] : c.history.days)
+                    if (!summary) { historyReady = false; break; }
+                if (historyReady) {
+                    std::set<std::pair<int, std::uint32_t>> known;
+                    for (const auto& [date, summary] : c.history.days)
+                        for (const auto& [group, counts] : summary->report.totals)
+                            if (counts.amount > 0 && !skd_share::EncounterSource(group.source) &&
+                                !skd_share::DefeatSource(group.source))
+                                known.emplace(group.species, static_cast<std::uint32_t>(group.special));
+                    for (const auto& entry : ledger.captures) {
+                        if (known.contains({entry.configId, entry.special})) continue;
+                        std::string name = entry.speciesName.empty() ? entry.name : entry.speciesName;
+                        if (name.empty()) {
+                            const auto number = std::to_string(entry.configId);
+                            const std::string_view numberArgs[]{number};
+                            name = c.text.Format("apt.unnamed", "Kibo #{0}", numberArgs);
+                        }
+                        firstToday.push_back(name + " " + SpecialTypeText(c.text, entry.special));
                     }
                 }
             } else {
@@ -3227,6 +3568,34 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 DailyLine(ui, StringView(c.text.Format("status.unknown_specials",
                     "Source unknown: {0}", unknownArgs)));
             }
+            if (acquisitionTotal) {
+                DailyLine(ui, StringView(c.text.Text("status.hours_title", "Today's special acquisition times")));
+                const auto peak = *std::max_element(acquisitionBins.begin(), acquisitionBins.end());
+                for (std::size_t i = 0; i < acquisitionBins.size(); ++i) {
+                    if (!acquisitionBins[i]) continue;
+                    char label[16]{};
+                    std::snprintf(label, sizeof(label), "%02u-%02u", static_cast<unsigned>(i * 3),
+                                  static_cast<unsigned>(i * 3 + 2));
+                    const auto width = std::max<std::size_t>(1,
+                        static_cast<std::size_t>(acquisitionBins[i]) * 24u / peak);
+                    const std::string bar(width, '#');
+                    const std::string count = std::to_string(acquisitionBins[i]);
+                    const std::string_view args[]{label, bar, count};
+                    DailyLine(ui, StringView(c.text.Format("status.hours_row", "{0} {1} {2}", args)));
+                }
+            }
+            if (!firstToday.empty()) {
+                std::string names;
+                for (std::size_t i = 0; i < firstToday.size() && i < 5; ++i) {
+                    if (!names.empty()) names += " · ";
+                    names += firstToday[i];
+                }
+                if (firstToday.size() > 5) names += " ...";
+                const auto count = std::to_string(firstToday.size());
+                const std::string_view firstArgs[]{count, names};
+                DailyLine(ui, StringView(c.text.Format("summary.first_today",
+                    "First in local history: {0} · {1}", firstArgs)));
+            }
             if (snapshot.total == 0u && encounters.species.empty())
                 DailyLine(ui, StringView(c.text.Text("status.none", "No special Kibos recorded.")));
             if (button(c.text.Text("field.legacy", "All recorded deaths · includes unverified areas") +
@@ -3252,6 +3621,92 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                 DailyLine(ui, StringView(c.text.Format("status.baseline",
                     "Baseline: {0} existing special Kibos are not counted today.", baselineArgs)));
             }
+            ui->separator(ui->user);
+            if (ui->button(ui->user, StringView(c.text.Text("export.json", "Export today's JSON") +
+                                                "##skd-export-json"), 0.0f, 0.0f) != 0)
+                QueueExport(c, 1);
+            if (HAS_UI_FIELD(ui, same_line)) ui->same_line(ui->user, 0.0f, -1.0f);
+            if (ui->button(ui->user, StringView(c.text.Text("export.csv", "Export today's CSV") +
+                                                "##skd-export-csv"), 0.0f, 0.0f) != 0)
+                QueueExport(c, 2);
+            if (HAS_UI_FIELD(ui, same_line)) ui->same_line(ui->user, 0.0f, -1.0f);
+            const auto makeDailySummary = [&] {
+                std::string text = c.text.Format("status.date", "Journal for {0}", dateArgs);
+                text += "\n" + c.text.Format("status.total", "Special Kibos acquired: {0}", totalArgs);
+                text += "\n" + c.text.Format("status.breakdown",
+                    "Color {2} / Flash {0} / Color Flash {4} / Star {1} / Star Flash {3}", breakdownArgs);
+                const std::string seen = std::to_string(encounters.all.amounts[0]),
+                    caught = std::to_string(encounters.all.amounts[1]),
+                    defeated = std::to_string(encounters.all.amounts[2]);
+                const std::string_view dayArgs[]{c.text.Text("field.special", "Overworld · special"),
+                                                  seen, caught, defeated};
+                text += "\n" + c.text.Format("status.day_totals",
+                    "{0} · seen {1} · captured {2} · seen defeated {3}", dayArgs);
+                text += "\n" + c.text.Format("status.captured_specials",
+                    "Confirmed special catches {0}", wildArgs);
+                text += "\n" + sourceBreakdown(wildExact);
+                text += "\n" + c.text.Format("status.hatched_specials",
+                    "Special hatches {0} · {1} confirmed · {2} likely", eggArgs);
+                text += "\n" + sourceBreakdown(eggExact);
+                return text;
+            };
+            if (ui->button(ui->user, StringView(c.text.Text("share.copy_summary", "Copy today's summary") +
+                                                "##skd-copy-summary"), 0.0f, 0.0f) != 0) {
+                const std::string text = makeDailySummary();
+                c.copyOk = CopyClipboardUtf8(text);
+                c.copyTried = true;
+            }
+            if (HAS_UI_FIELD(ui, same_line)) ui->same_line(ui->user, 0.0f, -1.0f);
+            if (ui->button(ui->user, StringView(c.text.Text("share.save_card", "Save daily card (HTML)") +
+                                                "##skd-save-card"), 0.0f, 0.0f) != 0) {
+                WriteDailyCard(c, makeDailySummary());
+                exportNotice = c.exportNotice;
+                exportSuccess = c.exportSuccess;
+            }
+            if (c.copyTried) {
+                DailyLine(ui, StringView(c.text.Text(c.copyOk ? "share.copied" :
+                    "share.copy_failed", c.copyOk ? "Copied today's summary to the clipboard" :
+                    "Copy failed; another program may be holding the clipboard")));
+            }
+            if (ui->button(ui->user, StringView(c.text.Text("export.backup_all", "Back up all local data") +
+                                                "##skd-backup-all"), 0.0f, 0.0f) != 0)
+                QueueExport(c, 3);
+            const std::string restoreLabel = c.text.Text(
+                c.restoreArmed ? "export.restore_confirm" : "export.restore_latest",
+                c.restoreArmed ? "Confirm: restore the latest backup" : "Restore latest backup") +
+                "##skd-restore-latest";
+            if (ui->button(ui->user, StringView(restoreLabel), 0.0f, 0.0f) != 0) {
+                if (!c.restoreArmed) {
+                    c.restoreArmed = true;
+                } else {
+                    c.restoreArmed = false;
+                    bool queued{};
+                    try {
+                        const auto latest = LatestBackupName(c);
+                        if (!latest.empty() && !c.stateDirectory.empty()) {
+                            const auto directory = std::filesystem::path(std::u8string(
+                                reinterpret_cast<const char8_t*>(c.stateDirectory.data()), c.stateDirectory.size()));
+                            std::ofstream out(directory / L"restore.pending", std::ios::binary | std::ios::trunc);
+                            out << latest;
+                            queued = out.good();
+                        }
+                    } catch (...) {}
+                    c.restoreNotice = c.text.Text(queued ? "export.restore_pending" :
+                        "export.restore_unavailable", queued ?
+                        "Restore scheduled: reload Kibo Daily to apply it" :
+                        "No backup found, or the restore could not be scheduled");
+                }
+            }
+            if (!c.restoreNotice.empty()) DailyLine(ui, StringView(c.restoreNotice));
+            if (!exportNotice.empty()) {
+                if (exportSuccess) {
+                    const std::string_view args[]{exportNotice};
+                    DailyLine(ui, StringView(c.text.Format("export.saved", "Saved: {0}", args)));
+                } else {
+                    DailyLine(ui, StringView(c.text.Text("export.failed",
+                        "Export failed; check write access to the plugin state directory")));
+                }
+            }
         }
     } catch (...) {}
 }
@@ -3264,6 +3719,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("cabbird.special-kibo-daily"), StringView("Kibo Daily"),
-        StringView("z1364525045 / Stars426 / CarolBicsi"), StringView("1.3.7"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("Stars426 / CarolBicsi"), StringView("1.3.8"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -256,6 +256,20 @@ void DrawStudySamples(const CabbirdUiServiceV1* ui, const Context& c, const auto
         const std::string_view cells[]{name, labels[band], count, own, other};
         line(c.text.Format("field.focus", "{0} · {1} defeats · {2} samples · same-species respawns {3} · comparison {4}", cells));
     }
+    const std::array<int, 6>* best{};
+    for (const auto& item : focus) {
+        const auto [id, band, n, following, same, seen] = item;
+        if (!n || !following || !same) continue;
+        if (!best || same * (*best)[3] > (*best)[4] * following) best = &item;
+    }
+    if (best) {
+        const auto [id, band, n, following, same, seen] = *best;
+        const auto name = species(id), count = std::to_string(n);
+        const auto pct = CarrierShare(same, following);
+        const std::string_view cells[]{name, count, pct};
+        line(c.text.Format("field.predict",
+            "Next watch · {0} ({1} samples) · same-species respawns about {2}", cells));
+    }
     line(c.text.Text("field.caution", "Includes witnessed overworld deaths regardless of attacker. Timing alone cannot establish a cause."));
 }
 
@@ -287,12 +301,116 @@ void DrawEncounterRows(const CabbirdUiServiceV1* ui, Context& c, const Encounter
     };
     DailyLine(ui, StringView(rowText(stats.all, c.text.Text("field.special", "Overworld · special"))));
     DrawRoundCounts(ui, c, stats.all);
+    std::vector<std::string> missing;
+    for (const auto& [id, row] : stats.species)
+        if (row.amounts[0] > row.amounts[1]) missing.push_back(SpeciesTitle(c, id, row.name));
+    if (!missing.empty()) {
+        std::string names;
+        for (std::size_t i = 0; i < missing.size() && i < 5; ++i) {
+            if (!names.empty()) names += " · ";
+            names += missing[i];
+        }
+        if (missing.size() > 5) names += " ...";
+        const auto count = std::to_string(missing.size());
+        const std::string_view args[]{count, names};
+        DailyLine(ui, StringView(c.text.Format("summary.missed",
+            "Seen but not obtained today: {0} · {1}", args)));
+    }
     if (stats.species.empty()) return;
-    constexpr std::size_t pageSize = 6;
-    if (cabbird::plugins::DrawPageControls(ui, c.text, stats.species.size(), pageSize, c.summaryPage)) return;
-    std::size_t index{};
+    const auto lowerAscii = [](std::string value) {
+        for (char& ch : value)
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        return value;
+    };
+    if (HAS_UI_FIELD(ui, input_text) &&
+        ui->input_text(ui->user, StringView(c.text.Text("summary.search", "Search species or ID") +
+                                            "##skd-summary-search"), c.summaryQuery.data(),
+                       c.summaryQuery.size(), 0u))
+        c.summaryPage = 0;
+    if (HAS_UI_FIELD(ui, input_text) &&
+        ui->input_text(ui->user, StringView(c.text.Text("summary.wish_label", "Wishlist names or IDs (comma separated)") +
+                                            "##skd-summary-wishlist"), c.wishlistText.data(),
+                       c.wishlistText.size(), 0u))
+        QueueSettings(c);
+    const std::string query = lowerAscii(c.summaryQuery.data());
+    std::vector<int> ids;
+    ids.reserve(stats.species.size());
     for (const auto& [id, row] : stats.species) {
-        if (index++ / pageSize != c.summaryPage) continue;
+        if (query.empty() || lowerAscii(SpeciesTitle(c, id, row.name) + " " + std::to_string(id)).find(query) !=
+                                 std::string::npos)
+            ids.push_back(id);
+    }
+    if (DailyButton(ui, c.text.Text("summary.sort_count", "Sort by count") + "##skd-summary-sort",
+                    c.summarySort != 0))
+        c.summarySort = c.summarySort ? 0 : 1;
+    if (c.summarySort) {
+        const auto score = [](const EncounterStats::Row& row) {
+            return row.amounts[0] + row.amounts[1] + row.amounts[2] + row.ordinaryDefeats;
+        };
+        std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) {
+            const auto sa = score(stats.species.at(a)), sb = score(stats.species.at(b));
+            return sa != sb ? sa > sb : a < b;
+        });
+    }
+    std::vector<int> wishes;
+    std::string wishText(c.wishlistText.data());
+    for (const auto [from, to] : {std::pair{"，", ","}, {"、", ","}, {"；", ","}}) {
+        for (std::size_t pos; (pos = wishText.find(from)) != std::string::npos;) wishText.replace(pos, std::strlen(from), to);
+    }
+    for (char& ch : wishText)
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';') ch = ',';
+    for (std::size_t start = 0; start <= wishText.size();) {
+        auto finish = wishText.find(',', start);
+        if (finish == std::string::npos) finish = wishText.size();
+        const auto token = std::string_view(wishText).substr(start, finish - start);
+        if (!token.empty()) {
+            bool numeric = true;
+            for (const char ch : token) if (ch < '0' || ch > '9') { numeric = false; break; }
+            int value{};
+            if (numeric) {
+                const auto [end, ec] = std::from_chars(token.data(), token.data() + token.size(), value);
+                if (ec == std::errc{}) wishes.push_back(value);
+            } else {
+                const auto wanted = lowerAscii(std::string(token));
+                for (const auto& [id, name] : c.speciesNames)
+                    if (!name.empty() && lowerAscii(name) == wanted) { wishes.push_back(id); break; }
+            }
+        }
+        if (finish == wishText.size()) break;
+        start = finish + 1;
+    }
+    std::sort(wishes.begin(), wishes.end());
+    wishes.erase(std::unique(wishes.begin(), wishes.end()), wishes.end());
+    if (!wishes.empty()) {
+        DailyLine(ui, StringView(c.text.Text("summary.wish_title", "Wishlist")));
+        for (std::size_t i = 0; i < wishes.size() && i < 12; ++i) {
+            const int id = wishes[i];
+            const auto found = stats.species.find(id);
+            std::string name = c.text.Text("apt.unidentified", "Unidentified");
+            if (id) {
+                const auto number = std::to_string(id);
+                const std::string_view numberArgs[]{number};
+                name = c.text.Format("apt.unnamed", "Kibo #{0}", numberArgs);
+            }
+            std::string state = c.text.Text("summary.wish_missing", "not seen today");
+            if (found != stats.species.end()) {
+                name = SpeciesTitle(c, id, found->second.name);
+                if (found->second.amounts[1] > 0) state = c.text.Text("summary.wish_caught", "obtained today");
+                else if (found->second.amounts[0] > 0) state = c.text.Text("summary.wish_seen", "seen today");
+            }
+            const std::string_view args[]{name, state};
+            DailyLine(ui, StringView(c.text.Format("summary.wish_line", "{0} · {1}", args)));
+        }
+        if (wishes.size() > 12) DailyLine(ui, StringView("..."));
+    }
+    if (ids.empty())
+        return DailyLine(ui, StringView(c.text.Text("summary.no_match", "No matching species")));
+    constexpr std::size_t pageSize = 12;
+    if (cabbird::plugins::DrawPageControls(ui, c.text, ids.size(), pageSize, c.summaryPage,
+                                           "skd-summary")) return;
+    for (auto pos = c.summaryPage * pageSize; pos < (std::min)(ids.size(), (c.summaryPage + 1) * pageSize); ++pos) {
+        const auto id = ids[pos];
+        const auto& row = stats.species.at(id);
         const auto title = id ? SpeciesTitle(c, id, row.name) :
             c.text.Text("apt.unidentified", "Species not yet identified");
         const auto focus = id ? id : -1;

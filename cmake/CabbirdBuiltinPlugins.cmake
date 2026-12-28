@@ -326,9 +326,10 @@ cabbird_add_plugin(SpecialKiboDaily
         plugins/SpecialKiboDaily/community_query.hpp plugins/SpecialKiboDaily/community_summary.hpp
         plugins/SpecialKiboDaily/community_ui.hpp plugins/SpecialKiboDaily/receipts.hpp
         plugins/SpecialKiboDaily/rainbow_ui.hpp plugins/SpecialKiboDaily/aptitudes_ui.hpp
+        plugins/SpecialKiboDaily/export_data.hpp
     MANIFEST plugins/SpecialKiboDaily/manifest.json
     PACKAGE_NAME SpecialKiboDaily)
-target_link_libraries(SpecialKiboDaily PRIVATE nlohmann_json::nlohmann_json cabbird_miniz winhttp bcrypt)
+target_link_libraries(SpecialKiboDaily PRIVATE nlohmann_json::nlohmann_json cabbird_miniz winhttp bcrypt gdiplus)
 # Public site only. Sharing defaults on for new profiles and can be disabled in Community.
 # Distributors may explicitly set the cache entry to "" for an offline build.
 set(CABBIRD_KIBO_STATS_ORIGIN "https://kibo-daily-production.up.railway.app" CACHE STRING "Community Kibo Daily HTTPS origin, empty for offline only")

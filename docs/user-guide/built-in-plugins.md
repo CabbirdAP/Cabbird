@@ -44,7 +44,7 @@
 | 奇波放生（Kibo Release） | `cabbird.kibo-release` | Cabbird / Sakuya | 按规则放生、批量锁定或解锁仓库奇波，并导出包裹、家园与奇波数据 |
 | 奇波技能图鉴自动机（Kibo Skill Auto） | `mayuzumi.kibo-skill-auto` | mayuzumi | 读取图鉴主动技能任务与小屋闲置奇波，编排 3 槽工作流（支持同种奇波、默认排除打工奇波），支持日常委托（银光闪闪 Lv1）与日渡尘影（塑流圜影Ⅰ，独立编队不改大世界队伍 + 一键重开）双方案循环施放主动技能直到满 50 次；图鉴显示「小屋没有」与获取途径，挂机结束后列出缺口待办，可开启默认关闭的自动进化与自动捕捉 |
 | 家园自动化（Home Automation） | `cabbird.home-automation` | Cabbird / Sakuya / YuFermion (Kibo Care) | 浇水、收获、补种、牧场与家园奖励，石磨加工作物，孵蛋、烹饪与制作商品，耕作、出售与奇波抚摸 |
-| 奇波日报（Kibo Daily） | `cabbird.special-kibo-daily` | z1364525045 / Stars426 / CarolBicsi | 按服区记录野外遇见、捕捉、目击被击败和孵化，可查个人历史并选择匿名分享 |
+| 奇波日报（Kibo Daily） | `cabbird.special-kibo-daily` | Stars426 / CarolBicsi | 按服区记录野外遇见、捕捉、目击被击败和孵化，可查个人历史并选择匿名分享 |
 
 | 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
 | 一键送礼（Auto Gift） | `cabbird.auto-gift` | Cabbird / mowuwuwu | 为勾选角色批量赠送好感礼物，支持偏好优先、满级防溢出与每日上限保护 |

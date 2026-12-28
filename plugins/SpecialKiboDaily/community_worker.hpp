@@ -21,6 +21,7 @@ bool QueueSettings(Context& c) {
     if (c.hatchSpecial != -1) state["hatchSpecial"] = c.hatchSpecial;
     if (c.eggQuery[0]) state["eggQuery"] = c.eggQuery.data();
     if (c.hatchQuery[0]) state["hatchQuery"] = c.hatchQuery.data();
+    if (c.wishlistText[0]) state["wishlist"] = c.wishlistText.data();
     if (!c.declined.empty()) state["declined"] = c.declined;
     if (!c.grants.empty()) {
         state["sharingScope"] = 3;
