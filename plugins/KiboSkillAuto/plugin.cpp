@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.18";
+constexpr auto kPluginVersion = "1.0.19";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -509,6 +509,10 @@ struct Context {
     bool weakenActive{false};
     std::int32_t weakenEntity{};
     std::uint64_t weakenUuid{};
+    std::int32_t crossMapTarget{};
+    std::chrono::steady_clock::time_point crossMapNext{};
+    std::chrono::steady_clock::time_point crossMapDeadline{};
+    int crossMapTries{};
     bool captureAutoByAutoFill{false};
     int captureAutoMisses{0};
     std::chrono::steady_clock::time_point captureAutoAt{};
@@ -807,6 +811,23 @@ void RefreshDisplayFromLua(Context& c, const CabbirdIl2CppApiV2& api, bool refre
     }
 }
 
+void RequestKsaMap(native::Runtime& r, std::int32_t city) {
+    constexpr auto kProxy = "Azur.Gameplay.World.Proxy.ProxyManager";
+    constexpr auto kInt = "System.Int32", kBool = "System.Boolean";
+    const auto* center = r.Method("Lens.Gameplay.Modules.Azur.AzurWorld", "get_proxyCenter", kProxy, {}, true);
+    const auto* query = r.Method("Azur.Gameplay.Table.TDWorldBorthposTable", "QueryCityBirthPos", kBool, {kInt, "System.Int32&"}, true);
+    const auto* request = r.Method(kProxy, "RequestTransfer", "System.Void",
+        {kInt, kInt, "Azur.Gameplay.World.Proxy.ETranslateLoadingType", kBool, kBool, kInt, kInt, "Azur.Gameplay.Core.Net.OnNetMsgCallback"});
+    auto* proxy = r.Invoke(center);
+    native::Require(proxy != nullptr, "The map transfer is unavailable");
+    std::int32_t point{};
+    const bool found = r.Value<bool>(r.Invoke(query, nullptr, {&city, &point}));
+    native::Require(found && point != 0, "Map " + std::to_string(city) + " has no arrival point");
+    std::int32_t loading{}, zero{};
+    bool no{};
+    r.Invoke(request, proxy, {&city, &point, &loading, &no, &no, &zero, &zero, nullptr});
+}
+
 int TeleportToMissingPoint(Context& c, const CabbirdIl2CppApiV2& api) {
     const auto tsv = c.lua.DoString(api,
         "local m=rawget(_G,'KiboSkillAuto'); return m and m.get_catalog_tsv(4,'') or ''", "ksa_tp_missing_tsv");
@@ -851,7 +872,25 @@ int TeleportToMissingPoint(Context& c, const CabbirdIl2CppApiV2& api) {
             const double score = d + (p.hasAppear ? 1.0e18 : 0.0);
             if (score < bestd) { bestd = score; best = &p; bestIndex = i; }
         }
-        if (!best) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-tp: no remaining untried missing point on current world"); return 0; }
+        if (!best) {
+            std::int32_t other = 0;
+            for (int i = 0; i < ksa::kCapturePointCount && !other; ++i) {
+                const auto& p2 = ksa::kCapturePoints[i];
+                if (p2.scene == world || !missing.contains(p2.petId)) continue;
+                const bool special_catchable2 = (p2.petId == 500304 || p2.petId == 500211);
+                if (special_catchable2) { if (p2.kind != 'w' && p2.kind != 'f') continue; }
+                else if (p2.kind != 'f' || p2.hasAppear) continue;
+                other = p2.scene;
+            }
+            if (other) {
+                c.crossMapTarget = other; c.crossMapTries = 0;
+                c.crossMapNext = std::chrono::steady_clock::now();
+                c.crossMapDeadline = c.crossMapNext + std::chrono::seconds(90);
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: no point here; switching map to " + std::to_string(other));
+                return 1;
+            }
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-tp: no remaining untried missing point on current world"); return 0;
+        }
         c.captureTriedPointIndices.insert(bestIndex);
         azur::Vec3 target{best->x, best->y, best->z};
         mover.Place(m, player, target);
@@ -1089,6 +1128,27 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
     if (c.weakenActive && TickWeakenBoss(c, api)) { c.captureAutoMisses = 0; return; }
     const auto scan = c.lua.DoString(api, "local m=rawget(_G,'KiboSkillAuto'); if not m then return 'missing' end; local ok,ret=pcall(m.scan,true); return tostring(ok)..' '..tostring(ret)", "ksa_cap_auto_scan");
     if (!scan.ok) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-cap-auto scan error: ") + scan.error); c.captureAuto = false; NotifyAutoCaptureDone(c, api, "scan-error"); return; }
+    if (c.crossMapTarget) {
+        int w = -1;
+        try {
+            azur::Runtime rt(api.v1); azur::Managed m(rt); azur::Mover mv; mv.Bind(m);
+            if (mv.Bound() && mv.WorldReady(m)) w = mv.CurrentWorld(m);
+        } catch (...) {}
+        if (w == c.crossMapTarget) {
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: arrived on map " + std::to_string(w) + "; continue auto capture");
+            c.crossMapTarget = 0; c.captureAutoMisses = 0; c.captureAutoAt = now; return;
+        }
+        if (now >= c.crossMapDeadline) {
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-tp: map switch timed out");
+            c.crossMapTarget = 0; c.captureAuto = false; NotifyAutoCaptureDone(c, api, "map-timeout"); return;
+        }
+        if (now >= c.crossMapNext && c.crossMapTries < 3) {
+            try { native::Runtime r(api); RequestKsaMap(r, c.crossMapTarget); Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: requested transfer to " + std::to_string(c.crossMapTarget)); }
+            catch (const std::exception& e) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-tp: transfer request error: ") + e.what()); }
+            ++c.crossMapTries; c.crossMapNext = now + std::chrono::seconds(15);
+        }
+        return;
+    }
     if (AttemptCaptureNearby(c, api)) { c.captureAutoMisses = 0; return; }
     ++c.captureAutoMisses;
     if (c.captureAutoMisses == 1 || c.captureAutoMisses == 4) ClickBlankToDismiss();
@@ -1329,7 +1389,7 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                 c.captureAuto = true;
                 c.captureAutoByAutoFill = true;
                 c.captureAutoMisses = 0;
-                c.captureTriedPointIndices.clear();
+                c.captureTriedPointIndices.clear(); c.crossMapTarget = 0;
                 c.captureAutoAt = std::chrono::steady_clock::now();
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: started by auto-fill");
             } else if (!want_auto_capture && c.captureAuto && c.captureAutoByAutoFill) {
