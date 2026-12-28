@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.34";
+constexpr auto kPluginVersion = "1.0.35";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -49,7 +49,7 @@ constexpr auto kDungeonDiagPath = "dungeon_scan.txt";
 constexpr std::size_t kMaxOverrideBytes = 512u * 1024u;
 
 constexpr auto kSchema =
-    R"({"type":"object","required":["dungeonKeyword","dungeonIdOverride","enterMode","excludeWorking","swapDelay","enterWait","castDelay","exitWait","stallLimit"],"additionalProperties":false,"properties":{"farmMode":{"type":"integer","minimum":0,"maximum":1},"dungeonKeyword":{"type":"string","maxLength":120},"dungeonIdOverride":{"type":"integer","minimum":0,"maximum":2000000000},"enterMode":{"type":"integer","minimum":0,"maximum":3},"excludeWorking":{"type":"integer","minimum":0,"maximum":1},"allowDuplicateSpecies":{"type":"integer","minimum":0,"maximum":1},"swapDelay":{"type":"number","minimum":0.05,"maximum":10.0},"enterWait":{"type":"number","minimum":0.10,"maximum":20.0},"castDelay":{"type":"number","minimum":0.02,"maximum":10.0},"exitWait":{"type":"number","minimum":0.20,"maximum":20.0},"stallLimit":{"type":"integer","minimum":1,"maximum":20},"showDebugTab":{"type":"integer","minimum":0,"maximum":1},"captureBall":{"type":"integer","minimum":0,"maximum":99999999},"allowedBalls":{"type":"integer","minimum":0,"maximum":1023},"ballList":{"type":"string","maxLength":512},"autoEvolve":{"type":"integer","minimum":0,"maximum":1},"autoCapture":{"type":"integer","minimum":0,"maximum":1}}})";
+    R"({"type":"object","required":["dungeonKeyword","dungeonIdOverride","enterMode","excludeWorking","swapDelay","enterWait","castDelay","exitWait","stallLimit"],"additionalProperties":false,"properties":{"farmMode":{"type":"integer","minimum":0,"maximum":1},"dungeonKeyword":{"type":"string","maxLength":120},"dungeonIdOverride":{"type":"integer","minimum":0,"maximum":2000000000},"enterMode":{"type":"integer","minimum":0,"maximum":3},"excludeWorking":{"type":"integer","minimum":0,"maximum":1},"allowDuplicateSpecies":{"type":"integer","minimum":0,"maximum":1},"swapDelay":{"type":"number","minimum":0.05,"maximum":10.0},"enterWait":{"type":"number","minimum":0.10,"maximum":20.0},"castDelay":{"type":"number","minimum":0.02,"maximum":10.0},"exitWait":{"type":"number","minimum":0.20,"maximum":20.0},"stallLimit":{"type":"integer","minimum":1,"maximum":20},"showDebugTab":{"type":"integer","minimum":0,"maximum":1},"captureBall":{"type":"integer","minimum":0,"maximum":99999999},"allowedBalls":{"type":"integer","minimum":0,"maximum":1023},"ballList":{"type":"string","maxLength":512},"autoEvolve":{"type":"integer","minimum":0,"maximum":1},"autoCapture":{"type":"integer","minimum":0,"maximum":1},"spotWaitSeconds":{"type":"number","minimum":1.0,"maximum":60.0}}})";
 
 struct Settings {
     int farmMode{0};  // 0=Daily Entrust (Lv1), 1=Abyss (Suliu I fast retry)
@@ -70,6 +70,7 @@ struct Settings {
     std::string ballList;           // explicit allowed ids; when not empty it replaces allowedBalls
     int autoEvolve{0};  // default OFF: automatic evolution of missing catalogue entries
     int autoCapture{0}; // default OFF: automatic teleport/capture of missing entries
+    float spotWaitSeconds{15.0f};  // how long to wait at a capture point for the target to spawn
 };
 
 constexpr std::array<std::uint32_t, 10> kCaptureCardIds{
@@ -143,7 +144,7 @@ std::string SerializeSettings(const Settings& s) {
     char tail[512]{};
     const int n = std::snprintf(
         tail, sizeof(tail),
-        R"(","dungeonIdOverride":%u,"enterMode":%d,"excludeWorking":%d,"allowDuplicateSpecies":%d,"swapDelay":%.2f,"enterWait":%.2f,"castDelay":%.2f,"exitWait":%.2f,"stallLimit":%u,"showDebugTab":%d,"autoEvolve":%d,"autoCapture":%d,"captureBall":%u,"allowedBalls":%u,"ballList":")",
+        R"(","dungeonIdOverride":%u,"enterMode":%d,"excludeWorking":%d,"allowDuplicateSpecies":%d,"swapDelay":%.2f,"enterWait":%.2f,"castDelay":%.2f,"exitWait":%.2f,"stallLimit":%u,"showDebugTab":%d,"autoEvolve":%d,"autoCapture":%d,"spotWaitSeconds":%.2f,"captureBall":%u,"allowedBalls":%u,"ballList":")",
         static_cast<unsigned>(s.dungeonIdOverride),
         std::clamp(s.enterMode, 0, 3),
         s.excludeWorking ? 1 : 0,
@@ -156,6 +157,7 @@ std::string SerializeSettings(const Settings& s) {
         s.showDebugTab ? 1 : 0,
         s.autoEvolve ? 1 : 0,
         s.autoCapture ? 1 : 0,
+        std::clamp(s.spotWaitSeconds, 1.0f, 60.0f),
         static_cast<unsigned>(std::min<std::uint32_t>(s.captureBall, 99999999u)),
         static_cast<unsigned>(std::min<std::uint32_t>(s.allowedBalls, 1023u)));
     if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(tail)) {
@@ -275,6 +277,7 @@ void ParseSettings(const CabbirdJsonServiceV1* json, std::string_view doc, Setti
     if (ReadJsonNumber(json, root.Raw(), "showDebugTab", d)) out.showDebugTab = (d != 0.0) ? 1 : 0;
     if (ReadJsonNumber(json, root.Raw(), "autoEvolve", d)) out.autoEvolve = (d != 0.0) ? 1 : 0;
     if (ReadJsonNumber(json, root.Raw(), "autoCapture", d)) out.autoCapture = (d != 0.0) ? 1 : 0;
+    if (ReadJsonNumber(json, root.Raw(), "spotWaitSeconds", d)) out.spotWaitSeconds = std::clamp(static_cast<float>(d), 1.0f, 60.0f);
     if (ReadJsonNumber(json, root.Raw(), "captureBall", d) && d >= 0.0 && d <= 99999999.0) {
         out.captureBall = static_cast<std::uint32_t>(d);
     }
@@ -1215,7 +1218,7 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         TryCaptureFollowup(c, api);
         return;
     }
-    if (tp > 0) { c.captureAutoMisses = 0; c.captureAwaitLoad = true; c.captureLoadDeadline = now + std::chrono::seconds(15); c.captureAutoAt = now + std::chrono::seconds(1); }
+    if (tp > 0) { c.captureAutoMisses = 0; c.captureAwaitLoad = true; { float ws = 15.0f; { std::scoped_lock lk(c.settings_mutex); ws = std::clamp(c.settings.spotWaitSeconds, 1.0f, 60.0f); } c.captureLoadDeadline = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<float>(ws)); } c.captureAutoAt = now + std::chrono::seconds(1); }
     else if (tp == 0) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: no remaining missing spawn point in this world, stopped");
         c.captureAuto = false;
@@ -1731,6 +1734,10 @@ void DrawControlTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnaps
         }
         if (ui->slider_float(ui->user, StringView(c.text.Text("cfg.exit_wait", "Post-Exit Wait (s)")),
                              &cfg.exitWait, 0.20f, 5.0f)) {
+            changed = true;
+        }
+        if (ui->slider_float(ui->user, StringView(c.text.Text("cfg.spot_wait_seconds", "Wait per capture point (s)")),
+                             &cfg.spotWaitSeconds, 1.0f, 60.0f)) {
             changed = true;
         }
     }

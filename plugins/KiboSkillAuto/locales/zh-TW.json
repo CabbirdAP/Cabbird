@@ -138,6 +138,7 @@
     "hint.hatch_via_base": "（先孵基礎形態再進化）",
     "hint.list_sep": "、",
     "cfg.allow_dup": "允許同隊編入同種奇波（最多3隻提速）",
-    "wf.reset_tries": "重置嘗試記錄"
+    "wf.reset_tries": "重置嘗試記錄",
+    "cfg.spot_wait_seconds": "每點等待載入（秒）"
   }
 }
