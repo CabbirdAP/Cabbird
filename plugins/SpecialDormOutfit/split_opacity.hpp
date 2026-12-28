@@ -65,15 +65,17 @@ class SplitOpacitySupport {
   class TransientToken {
     Runtime &r_;
     Object *token_;
+    Object *owner_;
   public:
-    TransientToken(Runtime &r, Object *token) : r_(r), token_(token) {}
+    TransientToken(Runtime &r, Object *token, Object *owner) : r_(r), token_(token), owner_(owner) {}
     TransientToken(const TransientToken &) = delete;
     TransientToken &operator=(const TransientToken &) = delete;
     ~TransientToken() {
       if (!token_)
         return;
       try {
-        if (Alive(r_, token_))
+        // Tokens are boxed value types; only the renderer is a Unity object.
+        if (Alive(r_, owner_))
           Invoke(r_, token_, "Cancel", "System.Boolean");
       } catch (...) {
       }
@@ -105,7 +107,7 @@ class SplitOpacitySupport {
     for (auto it = entry.tokens.begin(); it != entry.tokens.end();) {
       bool cancelled = false;
       cleanup.Step([&] {
-        if (auto *value = it->Get(r); Alive(r, value))
+        if (auto *value = it->Get(r); value && Alive(r, entry.renderer.Get(r)))
           Invoke(r, value, "Cancel", "System.Boolean");
         cancelled = true;
       });
@@ -121,15 +123,16 @@ class SplitOpacitySupport {
     if (!Alive(r, renderer) || percent >= 100.f)
       return;
     auto layer = r.Enum("Lens.Gameplay.Managers.ERenderLayer", "Editor");
+    float fade = percent / 100.f;
     auto *token =
         r.Invoke(r.Method("Lens.Gameplay.Managers.RendererSetterExtension",
                           "AZSetFade", "@value",
                           {"UnityEngine.Renderer", "System.Single",
                            "Lens.Gameplay.Managers.ERenderLayer"},
                           true),
-                 nullptr, {renderer, &percent, &layer});
+                 nullptr, {renderer, &fade, &layer});
     Require(token, failure);
-    TransientToken pending(r, token);
+    TransientToken pending(r, token, renderer);
     entry.tokens.emplace_back(r, token);
     token = pending.Release();
     Require(r.Value<bool>(Invoke(r, token, "get_isValid", "System.Boolean")),
@@ -144,7 +147,7 @@ class SplitOpacitySupport {
                             true),
                    nullptr, {renderer, &enabled, &layer});
       Require(token, failure);
-      TransientToken enablePending(r, token);
+      TransientToken enablePending(r, token, renderer);
       entry.tokens.emplace_back(r, token);
       token = enablePending.Release();
       Require(r.Value<bool>(Invoke(r, token, "get_isValid", "System.Boolean")),
@@ -477,11 +480,12 @@ public:
                       "System.Boolean"},
                      true),
             nullptr, {renderer, parentBone, &keepWorld});
-        Require(clone, "Bow split clone could not be created");
+        Require(clone && Alive(r, clone), "Bow split clone could not be created");
         TransientObject ownedClone(r, clone);
         entry.bowRenderer = Managed(r, clone);
         ownedClone.Release();
         auto *go = Invoke(r, clone, "get_gameObject", "UnityEngine.GameObject");
+        Require(Alive(r, go), "Bow split clone has no active GameObject");
         Invoke(r, go, "set_name", "System.Void", {"System.String"},
                {r.String("mesh_clothtrans_bow_split")});
         Invoke(r, clone, "set_sharedMesh", "System.Void", {"UnityEngine.Mesh"},
