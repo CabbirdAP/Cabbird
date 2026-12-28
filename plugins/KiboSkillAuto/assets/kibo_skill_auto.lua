@@ -1324,7 +1324,7 @@ function M.scan(quiet)
     local no_path_cnt = 0
     for _, it in ipairs(list) do
         -- 能捕捉的优先捕捉：不再要求蛋=0、可进化=0；所有大世界可抓的无小屋缺口先抓。
-        if not it.isDone and it.noHouse and it.worldCapture and not it.giftOnly and not it.specialBoss and not it.periodicBoss then
+        if not it.isDone and (it.noHouse or (it.idleCount == 0 and it.workingCount > 0)) and it.worldCapture and not it.giftOnly and not it.specialBoss and not it.periodicBoss then
             no_path_cnt = no_path_cnt + 1
         end
     end
@@ -3639,7 +3639,7 @@ function M.get_catalog_tsv(view_mode, filter_kw)
         if view_mode == 0 then ok = (not item.isDone and item.idleCount > 0)
         elseif view_mode == 1 then ok = (not item.isDone and item.idleCount == 0)
         elseif view_mode == 2 then ok = item.isDone
-        elseif view_mode == 4 then ok = (not item.isDone and item.noHouse == true)
+        elseif view_mode == 4 then ok = (not item.isDone and (item.noHouse == true or (item.idleCount == 0 and item.workingCount > 0)))
         end
         if ok and filter_kw ~= "" then
             local nm = lower_str(item.name)
@@ -3660,7 +3660,8 @@ function M.get_catalog_tsv(view_mode, filter_kw)
                 elseif item.eggCount > 0 then acq = "egg"
                 else acq = "no_path" end
             end
-            local no_path = (item.noHouse and not item.isDone and item.worldCapture and not item.giftOnly and not item.specialBoss and not item.periodicBoss) and 1 or 0
+            local working_only = (not item.isDone and item.idleCount == 0 and item.workingCount > 0)
+            local no_path = ((item.noHouse or working_only) and not item.isDone and item.worldCapture and not item.giftOnly and not item.specialBoss and not item.periodicBoss) and 1 or 0
             lines[#lines + 1] = string.format("%s\t%d\t%d/%d\t%d\t%d\t%d\t%s\t%d",
                 safe_str(item.name), item.petId, item.count, item.target,
                 item.remaining, item.idleCount, item.workingCount, acq, no_path)
