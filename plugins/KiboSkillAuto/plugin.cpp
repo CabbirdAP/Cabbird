@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.19";
+constexpr auto kPluginVersion = "1.0.20";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -1094,8 +1094,8 @@ void TryCaptureFollowup(Context& c, const CabbirdIl2CppApiV2& api) {
 void NotifyAutoCaptureDone(Context& c, const CabbirdIl2CppApiV2& api, const char* why) {
     c.captureAutoByAutoFill = false;
     const std::string src =
-        std::string("local m=rawget(_G,'KiboSkillAuto'); if m and m.on_auto_capture_done then return tostring(m.on_auto_capture_done('") +
-        why + "')) else return 'missing' end";
+        std::string("local m=rawget(_G,'KiboSkillAuto'); if m and m.on_auto_capture_done then local r=m.on_auto_capture_done('") +
+        why + "'); return tostring(r) else return 'missing' end";
     const auto r = c.lua.DoString(api, src, "ksa_cap_autofill_done");
     if (!r.ok) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap-autofill callback error: " + r.error);
 }
@@ -1136,7 +1136,7 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         } catch (...) {}
         if (w == c.crossMapTarget) {
             Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-tp: arrived on map " + std::to_string(w) + "; continue auto capture");
-            c.crossMapTarget = 0; c.captureAutoMisses = 0; c.captureAutoAt = now; return;
+            c.crossMapTarget = 0; c.captureAutoMisses = 0; c.captureAutoAt = now + std::chrono::seconds(10); return;
         }
         if (now >= c.crossMapDeadline) {
             Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-tp: map switch timed out");
