@@ -24,8 +24,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <windows.h>
 #include <memory>
+#include <map>
 #include <set>
 #include <mutex>
 #include <string>
@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.39";
+constexpr auto kPluginVersion = "1.0.40";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -50,6 +50,8 @@ constexpr std::size_t kMaxOverrideBytes = 512u * 1024u;
 
 constexpr auto kSchema =
     R"({"type":"object","required":["dungeonKeyword","dungeonIdOverride","enterMode","excludeWorking","swapDelay","enterWait","castDelay","exitWait","stallLimit"],"additionalProperties":false,"properties":{"farmMode":{"type":"integer","minimum":0,"maximum":1},"dungeonKeyword":{"type":"string","maxLength":120},"dungeonIdOverride":{"type":"integer","minimum":0,"maximum":2000000000},"enterMode":{"type":"integer","minimum":0,"maximum":3},"excludeWorking":{"type":"integer","minimum":0,"maximum":1},"allowDuplicateSpecies":{"type":"integer","minimum":0,"maximum":1},"swapDelay":{"type":"number","minimum":0.05,"maximum":10.0},"enterWait":{"type":"number","minimum":0.10,"maximum":20.0},"castDelay":{"type":"number","minimum":0.02,"maximum":10.0},"exitWait":{"type":"number","minimum":0.20,"maximum":20.0},"stallLimit":{"type":"integer","minimum":1,"maximum":20},"showDebugTab":{"type":"integer","minimum":0,"maximum":1},"captureBall":{"type":"integer","minimum":0,"maximum":99999999},"allowedBalls":{"type":"integer","minimum":0,"maximum":1023},"ballList":{"type":"string","maxLength":512},"autoEvolve":{"type":"integer","minimum":0,"maximum":1},"autoCapture":{"type":"integer","minimum":0,"maximum":1},"spotWaitSeconds":{"type":"number","minimum":1.0,"maximum":60.0}}})";
+
+constexpr cabbird::plugins::native_aura::Compatibility kWeakenCompat{705283724u, 104u, 500602u, 310670u, 8u};
 
 struct Settings {
     int farmMode{0};  // 0=Daily Entrust (Lv1), 1=Abyss (Suliu I fast retry)
@@ -981,18 +983,6 @@ void RefreshCaptureBallCounts(DisplaySnapshot& d, const CabbirdIl2CppApiV2& api)
     } catch (...) {}
 }
 
-bool AnyCreatureNearby(const CabbirdIl2CppApiV2& api) {
-    try {
-        native::Runtime r(api);
-        auto* list = r.Invoke(r.Method(native::kCaptureEntities, "GetAllMonsters",
-            "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>", {}, true), nullptr, {});
-        if (!list) return false;
-        auto* cls = r.Api().v1.il2cpp_object_get_class(list);
-        const int count = r.Value<int>(r.Invoke(r.Method(cls, "get_Count", "System.Int32", {}), list, {}));
-        return count > 0;
-    } catch (...) { return false; }
-}
-
 void SaveTriedPoints(Context& c) {
     try {
         if (!c.storage || !c.storage->write_atomic) return;
@@ -1023,25 +1013,30 @@ void LoadTriedPoints(Context& c) {
     } catch (...) {}
 }
 
+void EndWeaken(Context& c, const CabbirdIl2CppApiV2& api) noexcept {
+    EndWeaken(c, api);
+    try { if (c.weakenAura.Owned()) c.weakenAura.Stop(api); } catch (...) {}
+}
+
 bool TickWeakenBoss(Context& c, const CabbirdIl2CppApiV2& api) {
     try {
         native::Runtime r(api);
         auto* handle = native::CaptureHandleOf(r, c.weakenEntity);
         auto current = native::ReadCaptureCreature(r, handle);
-        if (!current || current->uuid != c.weakenUuid) { c.weakenActive = false; return false; }
+        if (!current || current->uuid != c.weakenUuid) { EndWeaken(c, api); return false; }
         auto* data = native::CaptureData(r, handle);
         const auto percent = cabbird::plugins::native_aura::Aura::RemainingPercent(r, data);
         if (percent && *percent <= 15.0f) {
             Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: weakened to 15% HP, trying capture");
-            c.weakenActive = false; return false;
+            EndWeaken(c, api); return false;
         }
         auto res = c.weakenAura.HitTarget(api, c.weakenEntity, c.weakenUuid, true, 64, true);
-        if (!res.error.empty()) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken error: " + res.error); c.weakenActive = false; return false; }
+        if (!res.error.empty()) { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken error: " + res.error); EndWeaken(c, api); return false; }
         return true;
     } catch (const std::exception& e) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, std::string("ksa-cap weaken exception: ") + e.what());
-        c.weakenActive = false; return false;
-    } catch (...) { c.weakenActive = false; return false; }
+        EndWeaken(c, api); return false;
+    } catch (...) { EndWeaken(c, api); return false; }
 }
 
 bool AttemptCaptureNearby(Context& c, const CabbirdIl2CppApiV2& api) {
@@ -1075,22 +1070,22 @@ bool AttemptCaptureNearby(Context& c, const CabbirdIl2CppApiV2& api) {
             if (!missing.contains(creature->petId)) continue;
             { auto fit = c.capturePetFailures.find(creature->petId); if (fit != c.capturePetFailures.end() && fit->second >= 2) continue; }
             if (!creature->catchable) {
-                if (!c.weakenReady) { c.weakenAura.Configure({705283724u, 104u, 500602u, 310670u, 8u}); c.weakenReady = true; }
+                if (!c.weakenReady) { c.weakenAura.Configure(kWeakenCompat); c.weakenReady = true; }
                 c.weakenActive = true; c.weakenEntity = creature->entityId; c.weakenUuid = creature->uuid;
                 auto res = c.weakenAura.HitTarget(api, creature->entityId, creature->uuid, true, 64, true);
                 if (res.error.empty()) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: begin weakening boss pet=" + std::to_string(creature->petId) + " entity=" + std::to_string(creature->entityId));
-                else { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken start error: " + res.error); c.weakenActive = false; }
+                else { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken start error: " + res.error); EndWeaken(c, api); }
                 return res.error.empty();
             }
             {
                 auto* data = native::CaptureData(r, handle);
                 const auto percent = cabbird::plugins::native_aura::Aura::RemainingPercent(r, data);
                 if (percent && *percent > 15.0f) {
-                    if (!c.weakenReady) { c.weakenAura.Configure({705283724u, 104u, 500602u, 310670u, 8u}); c.weakenReady = true; }
+                    if (!c.weakenReady) { c.weakenAura.Configure(kWeakenCompat); c.weakenReady = true; }
                     c.weakenActive = true; c.weakenEntity = creature->entityId; c.weakenUuid = creature->uuid;
                     auto res = c.weakenAura.HitTarget(api, creature->entityId, creature->uuid, true, 64, true);
                     if (res.error.empty()) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap: begin weakening pet=" + std::to_string(creature->petId) + " hp=" + std::to_string(*percent) + "%");
-                    else { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken start error: " + res.error); c.weakenActive = false; }
+                    else { Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap weaken start error: " + res.error); EndWeaken(c, api); }
                     return res.error.empty();
                 }
             }
@@ -1152,26 +1147,6 @@ void NotifyAutoCaptureDone(Context& c, const CabbirdIl2CppApiV2& api, const char
     if (!r.ok) Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap-autofill callback error: " + r.error);
 }
 
-void ClickBlankToDismiss() noexcept {
-    try {
-        HWND hwnd = GetForegroundWindow();
-        if (!hwnd) return;
-        DWORD pid = 0; GetWindowThreadProcessId(hwnd, &pid);
-        if (pid != GetCurrentProcessId()) return;
-        POINT old{}; if (!GetCursorPos(&old)) return;
-        const int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-        if (sw <= 0 || sh <= 0) return;
-        SetCursorPos(sw / 2, sh / 5);
-        Sleep(40);
-        INPUT in[2]{};
-        in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-        in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-        SendInput(2, in, sizeof(INPUT));
-        Sleep(40);
-        SetCursorPos(old.x, old.y);
-    } catch (...) {}
-}
-
 void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
     if (!c.captureAuto || c.capture) return;
     const auto now = std::chrono::steady_clock::now();
@@ -1208,7 +1183,6 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
     }
     if (AttemptCaptureNearby(c, api)) { c.captureAutoMisses = 0; return; }
     ++c.captureAutoMisses;
-    if (c.captureAutoMisses == 1 || c.captureAutoMisses == 4) ClickBlankToDismiss();
     if (c.captureAutoMisses > 20) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "ksa-cap-auto: no target after 20 attempts, stopped");
         c.captureAuto = false;
@@ -1347,6 +1321,8 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                 }
                 case Action::Start: {
                     PushConfigToLua(c, *api);
+                    c.captureTriedPointIndices.clear();
+                    SaveTriedPoints(c);
                     auto res = c.lua.DoString(*api,
                         "local m=rawget(_G,'KiboSkillAuto'); return m and m.start() or 'missing'", "ksa_start");
                     if (res.ok && res.value == "missing") {
@@ -1458,12 +1434,11 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                 c.captureAutoMisses = 0;
                 c.crossMapTarget = 0;
                 c.captureAwaitLoad = false;
-                c.captureTriedPointIndices.clear();
                 c.capturePetFailures.clear(); c.captureNoControlUntil = {};
-                SaveTriedPoints(c);
                 c.captureAutoAt = std::chrono::steady_clock::now();
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: started by auto-fill");
             } else if (!want_auto_capture && c.captureAuto && c.captureAutoByAutoFill) {
+                if (c.weakenActive) EndWeaken(c, *api);
                 c.captureAuto = false;
                 c.captureAutoByAutoFill = false;
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: stopped (auto-fill request cleared)");
@@ -1493,6 +1468,8 @@ CabbirdStatusV1 CABBIRD_CALL CleanupWork(void* raw, const CabbirdIl2CppApiV2* ap
             c.capture_token = 0;
             c.captureAuto = false;
         }
+        if (api && api->struct_size >= sizeof(*api) && api->api_version == 2) { try { if (c.weakenAura.Owned()) c.weakenAura.Stop(*api); } catch (...) {} }
+        c.weakenActive = false;
         c.lua.Reset();
         c.lua_installed = false;
         return Ok();
@@ -1840,7 +1817,7 @@ void DrawWorkflowTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnap
                            0, 0, d.luaInstalled ? 1 : 0)) {
         EnqueueAction(c, Action::Scan);
     }
-    if (ui->button_enabled(ui->user, StringView(c.text.Text("wf.reset_tries", "重置尝试记录")), 0, 0, 1)) {
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("wf.reset_tries", "Reset capture attempts")), 0, 0, 1)) {
         EnqueueAction(c, Action::ResetCaptureTries);
     }
 
