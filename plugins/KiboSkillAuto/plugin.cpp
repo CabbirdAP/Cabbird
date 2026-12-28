@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.30";
+constexpr auto kPluginVersion = "1.0.31";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -1200,9 +1200,9 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         return;
     }
     if (c.captureAwaitLoad) {
-        if (now >= c.captureLoadDeadline) c.captureAwaitLoad = false;
-        else if (!AnyCreatureNearby(api)) { c.captureAutoAt = now + std::chrono::seconds(1); return; }
-        else c.captureAwaitLoad = false;
+        if (AttemptCaptureNearby(c, api)) { c.captureAwaitLoad = false; c.captureAutoMisses = 0; return; }
+        if (now < c.captureLoadDeadline) return;
+        c.captureAwaitLoad = false;
     }
     if (AttemptCaptureNearby(c, api)) { c.captureAutoMisses = 0; return; }
     ++c.captureAutoMisses;
@@ -1222,7 +1222,7 @@ void TickCaptureAuto(Context& c, const CabbirdIl2CppApiV2& api) {
         TryCaptureFollowup(c, api);
         return;
     }
-    if (tp > 0) { c.captureAutoMisses = 0; c.captureAwaitLoad = true; c.captureLoadDeadline = now + std::chrono::seconds(20); c.captureAutoAt = now + std::chrono::seconds(1); }
+    if (tp > 0) { c.captureAutoMisses = 0; c.captureAwaitLoad = true; c.captureLoadDeadline = now + std::chrono::seconds(15); c.captureAutoAt = now + std::chrono::seconds(1); }
     else if (tp == 0) {
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: no remaining missing spawn point in this world, stopped");
         c.captureAuto = false;
