@@ -41,7 +41,7 @@ namespace native = cabbird::plugins::native;
 constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
-constexpr auto kPluginVersion = "1.0.28";
+constexpr auto kPluginVersion = "1.0.29";
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -1450,6 +1450,9 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateWork(void* raw, const CabbirdIl2CppApiV2*
                 c.captureAutoByAutoFill = true;
                 c.captureAutoMisses = 0;
                 c.crossMapTarget = 0;
+                c.captureAwaitLoad = false;
+                c.captureTriedPointIndices.clear();
+                SaveTriedPoints(c);
                 c.captureAutoAt = std::chrono::steady_clock::now();
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO, "ksa-cap-auto: started by auto-fill");
             } else if (!want_auto_capture && c.captureAuto && c.captureAutoByAutoFill) {
