@@ -110,7 +110,7 @@ Game=ap
 
 由宿主在首次扫描插件后创建/更新，Schema 见
 [`schemas/plugin-enablement.schema.json`](../../schemas/plugin-enablement.schema.json)。
-同一份文件里的 `defaultEnabled` 决定新插件的初始状态。宿主对这个文件挂了文件监听，
+同一份文件里的 `defaultEnabled` 决定新插件的初始状态。随包奇波日报在没有单独设置时默认加载，手动停用后不会自行恢复。宿主对这个文件挂了文件监听，
 **改动会被热加载**（`src/plugin/plugin_manager.cpp` 的 `enablement_file_watcher_`）。
 
 ## 4. `plugin-repositories.json`
