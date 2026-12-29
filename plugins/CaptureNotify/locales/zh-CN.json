@@ -13,6 +13,7 @@
     "settings.events": "推送事件",
     "settings.notify_special": "发现特殊个体（异色 / 闪光 / 星彩）",
     "settings.notify_capture": "捕捉成功（仅特殊个体，普通奇波不推送）",
+    "settings.notify_stall": "警醒邮件（推荐开启）",
     "settings.notify_fail": "捕捉失败提醒",
     "filter.no_config": "未检测到路线捕捉配置文件，请先在路线捕捉中设置名单",
     "filter.empty": "当前同步名单为空（0 种），请先在路线捕捉中勾选杀戮或捕捉名单",
@@ -94,6 +95,7 @@
     "push.caught": "已捕捉 {0}{1}",
     "push.failed": "捕捉失败 {0}",
     "push.failed_detail": "捕捉失败 {0}（{1}）",
+    "push.stall": "捕捉功能可能卡住，请上号自行检查",
     "push.multi_title": "{0}（共 {1} 条）",
     "push.test_title": "捕捉推送测试",
     "push.test_all_body": "这是一条捕捉推送测试消息，收到说明配置正常",
@@ -107,6 +109,7 @@
     "error.tg_missing": "Bot Token 或 Chat ID 未填写",
     "error.no_channel": "尚未开启任何推送渠道，请先到渠道配置页启用",
     "log.save_failed": "捕捉推送：设置保存失败",
-    "log.worker_failed": "捕捉推送：后台发送线程创建失败"
+    "log.worker_failed": "捕捉推送：后台发送线程创建失败",
+    "log.stall_triggered": "捕捉推送：路线捕捉运行中连续 30 分钟无击杀，已触发警醒推送"
   }
 }

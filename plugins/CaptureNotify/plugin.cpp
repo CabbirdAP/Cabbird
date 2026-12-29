@@ -90,6 +90,7 @@ struct Settings {
     int enabled{};
     int notifySpecial{1};
     int notifyCapture{1};
+    int notifyStall{1};
     int notifyFail{};
     int filterByRouteList{};
 
@@ -147,7 +148,7 @@ struct Settings {
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
     Settings,
-    enabled, notifySpecial, notifyCapture, notifyFail, filterByRouteList,
+    enabled, notifySpecial, notifyCapture, notifyStall, notifyFail, filterByRouteList,
     smtpEnabled, smtpHost, smtpPort, sender, authCode, recipient,
     serverChanEnabled, serverChanKey,
     pushPlusEnabled, pushPlusToken, pushPlusTopic,
@@ -167,6 +168,7 @@ Json Schema() {
         {"enabled", ToggleSchema()},
         {"notifySpecial", ToggleSchema()},
         {"notifyCapture", ToggleSchema()},
+        {"notifyStall", ToggleSchema()},
         {"notifyFail", ToggleSchema()},
         {"filterByRouteList", ToggleSchema()},
         {"smtpEnabled", ToggleSchema()},
@@ -202,8 +204,8 @@ Json Schema() {
 }
 
 bool Valid(const Settings& s) {
-    return Toggle(s.enabled) && Toggle(s.notifySpecial) && Toggle(s.notifyCapture) && Toggle(s.notifyFail) &&
-           Toggle(s.filterByRouteList) &&
+    return Toggle(s.enabled) && Toggle(s.notifySpecial) && Toggle(s.notifyCapture) && Toggle(s.notifyStall) &&
+           Toggle(s.notifyFail) && Toggle(s.filterByRouteList) &&
            Toggle(s.smtpEnabled) && Toggle(s.serverChanEnabled) && Toggle(s.pushPlusEnabled) &&
            Toggle(s.barkEnabled) && Toggle(s.weComEnabled) && Toggle(s.dingTalkEnabled) &&
            Toggle(s.feishuEnabled) && Toggle(s.discordEnabled) && Toggle(s.telegramEnabled) &&
@@ -295,6 +297,12 @@ struct Context {
     std::string logPartial;
     bool logBaseline{};
     Clock::time_point nextLogPoll{};
+
+    // Stall watchdog (Update / Game thread only): arms only after RouteCapture emits live run logs
+    static constexpr auto kStallTimeout = std::chrono::minutes(30);
+    bool stallArmed{};
+    bool stallAlertSent{};
+    Clock::time_point lastKillActivity{};
 
     // Runtime scan
     native::Cache cache;
@@ -588,14 +596,62 @@ bool MatchesRouteList(Context& c, std::uint32_t petId, const std::string& name) 
 // ---------------------------------------------------------------------------
 // Runtime log monitor: logs/cabbird-runtime.jsonl
 // ---------------------------------------------------------------------------
+void ResetStallWatchdog(Context& c, Clock::time_point now) {
+    c.stallArmed = true;
+    c.stallAlertSent = false;
+    c.lastKillActivity = now;
+}
+
+bool IsRouteCaptureTimestampedLog(const Json& entry, const std::string& message) {
+    const auto pidIt = entry.find("plugin_id");
+    if (pidIt == entry.end() || !pidIt->is_string() ||
+        pidIt->get_ref<const std::string&>() != "sakuya.route-capture") {
+        return false;
+    }
+    static constexpr std::string_view kPrefix = "RouteCapture: ";
+    if (message.size() < kPrefix.size() + 9 || message.compare(0, kPrefix.size(), kPrefix) != 0) {
+        return false;
+    }
+    const auto d = [&](std::size_t off) {
+        const unsigned char ch = static_cast<unsigned char>(message[kPrefix.size() + off]);
+        return ch >= '0' && ch <= '9';
+    };
+    return d(0) && d(1) && message[kPrefix.size() + 2] == ':' &&
+           d(3) && d(4) && message[kPrefix.size() + 5] == ':' &&
+           d(6) && d(7) && message[kPrefix.size() + 8] == ' ';
+}
+
+bool IsRouteCaptureStopLog(const std::string& message) {
+    // "已停止" (matches both zh-CN and zh-TW, including 已自动停止 / 捕捉已停止) + English fallback.
+    static constexpr const char* kStoppedZh = "\xE5\xB7\xB2\xE5\x81\x9C\xE6\xAD\xA2";
+    return message.find(kStoppedZh) != std::string::npos ||
+           message.find("stopped") != std::string::npos;
+}
+
 void HandleLogLine(Context& c, const Json& entry, const Settings& s) {
     if (!s.enabled || !entry.is_object()) return;
     const auto messageIt = entry.find("message");
     if (messageIt == entry.end() || !messageIt->is_string()) return;
     const std::string& message = messageIt->get_ref<const std::string&>();
-    // Runtime log markers emitted by RouteCapture (UTF-8 escapes for zh-CN + English fallback).
+    if (IsRouteCaptureTimestampedLog(entry, message)) {
+        if (IsRouteCaptureStopLog(message)) {
+            c.stallArmed = false;
+            c.stallAlertSent = false;
+        } else if (!c.stallArmed) {
+            ResetStallWatchdog(c, Clock::now());
+        }
+    }
+    // Runtime log markers emitted by RouteCapture (UTF-8 escapes for zh-CN / zh-TW + English fallback).
+    static constexpr const char* kKilledZhCn = "\xE5\xB7\xB2\xE5\x87\xBB\xE6\x9D\x80\xEF\xBC\x9A";
+    static constexpr const char* kKilledZhTw = "\xE5\xB7\xB2\xE6\x93\x8A\xE6\xAE\xBA\xEF\xBC\x9A";
     static constexpr const char* kSpecialZh = "\xE8\xAE\xB0\xE5\xBD\x95\xE7\x89\xB9\xE6\xAE\x8A\xE4\xB8\xAA\xE4\xBD\x93\xEF\xBC\x9A";
     static constexpr const char* kFailZh = "\xE6\x8D\x95\xE6\x8D\x89\xE5\xA4\xB1\xE8\xB4\xA5\xEF\xBC\x9A";
+    if (message.find(kKilledZhCn) != std::string::npos ||
+        message.find(kKilledZhTw) != std::string::npos ||
+        message.find("Killed:") != std::string::npos) {
+        ResetStallWatchdog(c, Clock::now());
+        return;
+    }
     std::string name, detail;
     if (ExtractMarked(message, kSpecialZh, name, detail) ||
         ExtractMarked(message, "Recorded special:", name, detail)) {
@@ -825,6 +881,7 @@ void ReadDex(native::Runtime& r, Context& c, const Settings& s, Clock::time_poin
         const auto found = c.dex.find(pet);
         const int previous = found == c.dex.end() ? 0 : found->second;
         if (count <= previous) continue;
+        if (c.stallArmed) ResetStallWatchdog(c, now);
         if (!s.enabled || !s.notifyCapture) continue;
         std::string name = "#" + std::to_string(pet);
         std::string kind;
@@ -1269,6 +1326,18 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             } catch (...) {}
         }
         if (!s.enabled) c.dexBaseline = false;
+        if (s.enabled && s.notifyStall) {
+            if (c.stallArmed && !c.stallAlertSent && (now - c.lastKillActivity >= Context::kStallTimeout)) {
+                c.stallAlertSent = true;
+                EnqueueFresh(c, c.text.Text("push.stall", "Auto-capture may be stalled; please check your game"));
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                    c.text.Text("log.stall_triggered",
+                        "CaptureNotify: no kills for 30 minutes while RouteCapture is active; stall alert sent"));
+            }
+        } else {
+            c.stallArmed = false;
+            c.stallAlertSent = false;
+        }
         if (!c.fresh.empty()) {
             std::size_t dropped = 0;
             {
@@ -1360,6 +1429,9 @@ void DrawOverviewTab(Context& c, Settings& s, const std::vector<std::string>& en
     int v2 = s.notifyCapture;
     const auto evCapture = c.text.Text("settings.notify_capture", "Special captured (ordinary captures ignored)") + "###cn-ev-capture";
     if (ui->checkbox(ui->user, StringView(evCapture), &v2)) s.notifyCapture = v2;
+    int vStall = s.notifyStall;
+    const auto evStall = c.text.Text("settings.notify_stall", "Stall alert (recommended)") + "###cn-ev-stall";
+    if (ui->checkbox(ui->user, StringView(evStall), &vStall)) s.notifyStall = vStall;
     int v3 = s.notifyFail;
     const auto evFail = c.text.Text("settings.notify_fail", "Capture failed") + "###cn-ev-fail";
     if (ui->checkbox(ui->user, StringView(evFail), &v3)) s.notifyFail = v3;
