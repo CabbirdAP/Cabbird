@@ -38,6 +38,7 @@ struct ItemInfo {
     std::string name;
     int quality{};  // 0 = non-starred, 1..5 = star grade
     int type{};
+    int rarity{};   // TDCommonItem.rarity (low -> high)
 };
 
 struct IngredientCandidate {
@@ -59,11 +60,14 @@ struct RecipeDef {
     int outputItem{};        // Reward item id
     std::int64_t outputCount{1};
     int quality{};           // 0 = non-starred, 1..5 = star grade
+    int rarity{};            // TDCommonItem.rarity of output item
+    int gameOrder{};         // Discovery order from native PageList
     RecipeKind kind{RecipeKind::Normal};
     Category category{Category::Material};
     bool locked{};
     std::string name;
-    std::string buildingTag; // i18n tag such as "mill", "cook", "workbench", "furnace", etc.
+    std::string buildingTag; // Primary i18n tag such as "mill", "cook", "workbench", "furnace", etc.
+    std::vector<std::string> buildingTags; // All facility tags that can craft this recipe
     std::vector<int> buildingIds;
     std::vector<IngredientSlot> ingredients;
 };
@@ -163,7 +167,8 @@ struct WorkState {
         std::vector<std::pair<int, int>> orderItems;
         std::vector<int> orderPicks;
     };
-    std::map<int, StepAccum> steps;  // keyed by recipe.key
+    using StepKey = std::pair<int, std::vector<int>>;  // {recipe.key, orderPicks}
+    std::map<StepKey, StepAccum> steps;
 };
 
 class PlannerEngine {
@@ -193,21 +198,18 @@ public:
         return s;
     }
 
-    // Choose the best concrete candidate for a selectable slot given current working state.
-    const IngredientCandidate* PickCandidate(const IngredientSlot& slot, const WorkState& state) const {
-        if (slot.candidates.empty()) return nullptr;
-        if (slot.candidates.size() == 1) return &slot.candidates.front();
-
-        // Check whether candidates have distinct star qualities.
-        bool hasQualityDiff = false;
-        const int firstQ = slot.candidates.front().quality;
-        for (const auto& c : slot.candidates) {
-            if (c.quality != firstQ) { hasQualityDiff = true; break; }
-        }
-
+    // Return candidates ordered by StarPolicy (when starred) or by current craftable stock (when non-starred).
+    std::vector<const IngredientCandidate*> OrderedCandidates(const IngredientSlot& slot, const WorkState& state) const {
         std::vector<const IngredientCandidate*> ordered;
         ordered.reserve(slot.candidates.size());
         for (const auto& c : slot.candidates) ordered.push_back(&c);
+        if (ordered.size() <= 1) return ordered;
+
+        bool hasQualityDiff = false;
+        const int firstQ = ordered.front()->quality;
+        for (const auto* c : ordered) {
+            if (c->quality != firstQ) { hasQualityDiff = true; break; }
+        }
 
         if (hasQualityDiff) {
             std::sort(ordered.begin(), ordered.end(), [&](const IngredientCandidate* a, const IngredientCandidate* b) {
@@ -216,67 +218,108 @@ public:
                 }
                 return a->itemId < b->itemId;
             });
-            for (const auto* c : ordered) {
-                const auto it = state.stock.find(c->itemId);
-                if (it != state.stock.end() && it->second >= c->perUnit) return c;
-                if (recipesByOutput_.contains(c->itemId)) return c;
-            }
-            return ordered.front();
+            return ordered;
         }
 
-        // Same/non-starred optional group (e.g. softwood vs hardwood, or element particles):
-        // pick the option that yields the highest craftable count from current stock.
-        const IngredientCandidate* best = ordered.front();
-        std::int64_t bestUnits = -1;
+        std::sort(ordered.begin(), ordered.end(), [&](const IngredientCandidate* a, const IngredientCandidate* b) {
+            const auto ia = state.stock.find(a->itemId);
+            const auto ib = state.stock.find(b->itemId);
+            const std::int64_t ha = ia == state.stock.end() ? 0 : ia->second;
+            const std::int64_t hb = ib == state.stock.end() ? 0 : ib->second;
+            const std::int64_t ca = a->perUnit > 0 ? ha / a->perUnit : 0;
+            const std::int64_t cb = b->perUnit > 0 ? hb / b->perUnit : 0;
+            if (ca != cb) return ca > cb;
+            return a->itemId < b->itemId;
+        });
+        return ordered;
+    }
+
+    const IngredientCandidate* PickCandidate(const IngredientSlot& slot, const WorkState& state) const {
+        const auto ordered = OrderedCandidates(slot, state);
+        if (ordered.empty()) return nullptr;
+        if (ordered.size() == 1) return ordered.front();
         for (const auto* c : ordered) {
             const auto it = state.stock.find(c->itemId);
-            const std::int64_t have = it == state.stock.end() ? 0 : it->second;
-            const std::int64_t canMake = c->perUnit > 0 ? have / c->perUnit : 0;
-            if (canMake > bestUnits) {
-                bestUnits = canMake;
-                best = c;
-            }
+            if (it != state.stock.end() && it->second >= c->perUnit) return c;
+            if (recipesByOutput_.contains(c->itemId)) return c;
         }
-        return best;
+        return ordered.front();
     }
 
     // Expand a concrete recipe for `crafts` executions at `depth`.
+    // When a recipe contains a selectable ingredient slot (e.g. softwood/hardwood charcoal or element particles),
+    // relay across candidates sequentially so combined stock from multiple candidates can be utilized.
     void ExpandRecipe(const RecipeDef& recipe, std::int64_t crafts, int depth, WorkState& state,
                       std::set<int>& visiting) const {
         if (crafts <= 0) return;
 
-        std::vector<std::pair<int, int>> chosenItems;
-        std::vector<int> chosenPicks;
+        // Check if there is a multi-candidate selectable slot to relay across.
+        int multiSlotIdx = -1;
+        for (int i = 0; i < static_cast<int>(recipe.ingredients.size()); ++i) {
+            if (recipe.ingredients[static_cast<std::size_t>(i)].candidates.size() > 1) {
+                multiSlotIdx = i;
+                break;
+            }
+        }
 
-        visiting.insert(recipe.outputItem);
+        auto expandSingleChoice = [&](std::int64_t batchCrafts, const IngredientCandidate* forcedCand) {
+            if (batchCrafts <= 0) return;
+            std::vector<std::pair<int, int>> chosenItems;
+            std::vector<int> chosenPicks;
 
-        for (const auto& slot : recipe.ingredients) {
-            const auto* cand = PickCandidate(slot, state);
+            visiting.insert(recipe.outputItem);
+            for (int i = 0; i < static_cast<int>(recipe.ingredients.size()); ++i) {
+                const auto& slot = recipe.ingredients[static_cast<std::size_t>(i)];
+                const auto* cand = (i == multiSlotIdx && forcedCand != nullptr) ? forcedCand : PickCandidate(slot, state);
+                if (!cand || cand->itemId <= 0 || cand->perUnit <= 0) continue;
+                chosenItems.emplace_back(cand->itemId, static_cast<int>(std::min<std::int64_t>(cand->perUnit, INT32_MAX)));
+                if (cand->optionRowId > 0) chosenPicks.push_back(cand->optionRowId);
+
+                const std::int64_t need = SatMul(batchCrafts, cand->perUnit);
+                FulfillItem(cand->itemId, need, depth + 1, false, state, visiting);
+            }
+            visiting.erase(recipe.outputItem);
+
+            const WorkState::StepKey stepKey{recipe.key, chosenPicks};
+            auto& acc = state.steps[stepKey];
+            if (!acc.recipe) {
+                acc.recipe = &recipe;
+                acc.maxDepth = depth;
+                acc.orderItems = std::move(chosenItems);
+                acc.orderPicks = std::move(chosenPicks);
+            } else {
+                acc.maxDepth = std::max(acc.maxDepth, depth);
+            }
+            acc.crafts = SatAdd(acc.crafts, batchCrafts);
+        };
+
+        if (multiSlotIdx < 0) {
+            expandSingleChoice(crafts, nullptr);
+            return;
+        }
+
+        const auto& multiSlot = recipe.ingredients[static_cast<std::size_t>(multiSlotIdx)];
+        const auto ordered = OrderedCandidates(multiSlot, state);
+        if (ordered.empty()) return;
+
+        std::int64_t remain = crafts;
+        for (const auto* cand : ordered) {
+            if (remain <= 0) break;
             if (!cand || cand->itemId <= 0 || cand->perUnit <= 0) continue;
-            chosenItems.emplace_back(cand->itemId, static_cast<int>(std::min<std::int64_t>(cand->perUnit, INT32_MAX)));
-            if (cand->optionRowId > 0) chosenPicks.push_back(cand->optionRowId);
-
-            const std::int64_t need = SatMul(crafts, cand->perUnit);
-            FulfillItem(cand->itemId, need, depth + 1, false, state, visiting);
+            const auto stIt = state.stock.find(cand->itemId);
+            const std::int64_t haveStock = stIt == state.stock.end() ? 0 : stIt->second;
+            const auto flIt = useInFlight_ ? state.inFlight.find(cand->itemId) : state.inFlight.end();
+            const std::int64_t haveInFlight = (useInFlight_ && flIt != state.inFlight.end()) ? flIt->second : 0;
+            const std::int64_t avail = SatAdd(haveStock, haveInFlight);
+            const std::int64_t canCover = avail / cand->perUnit;
+            if (canCover <= 0) continue;
+            const std::int64_t take = std::min(remain, canCover);
+            expandSingleChoice(take, cand);
+            remain -= take;
         }
 
-        visiting.erase(recipe.outputItem);
-
-        auto& acc = state.steps[recipe.key];
-        if (!acc.recipe) {
-            acc.recipe = &recipe;
-            acc.maxDepth = depth;
-            acc.orderItems = std::move(chosenItems);
-            acc.orderPicks = std::move(chosenPicks);
-        } else {
-            acc.maxDepth = std::max(acc.maxDepth, depth);
-        }
-        acc.crafts = SatAdd(acc.crafts, crafts);
-
-        // Surplus output (when outputCount > 1) stays in working stock for sibling branches.
-        const std::int64_t totalProduced = SatMul(crafts, recipe.outputCount);
-        if (depth > 0 && totalProduced > 0) {
-            // Caller (FulfillItem) accounts for exact consumption; only surplus is returned by FulfillItem.
+        if (remain > 0) {
+            expandSingleChoice(remain, ordered.front());
         }
     }
 
@@ -525,6 +568,53 @@ inline CraftPlan BuildPlan(const Catalog& catalog, const PlanRequest& request) {
     }
 
     return empty;
+}
+
+inline std::int64_t ComputeMaxCraftable(const Catalog& catalog, const PlanRequest& request,
+                                        std::int64_t cap = 100000) {
+    if (cap <= 0) return 0;
+    detail::PlannerEngine engine(catalog, request.starPolicy, request.useInFlight);
+    auto state = engine.InitialState();
+
+    if (request.targetItem > 0) {
+        const auto* candidates = engine.RecipesForItem(request.targetItem);
+        if (!candidates || candidates->empty()) return 0;
+        const RecipeDef* root = candidates->front();
+        const std::int64_t maxCrafts = engine.MaxFeasibleCrafts(*root, detail::CeilDiv(cap, root->outputCount), state);
+        return std::min(cap, detail::SatMul(maxCrafts, root->outputCount));
+    }
+
+    if (request.autoRecipeId > 0) {
+        std::vector<const RecipeDef*> variants;
+        for (const auto& r : catalog.recipes) {
+            if (!r.locked && r.recipeId == request.autoRecipeId && r.kind == request.autoKind) {
+                variants.push_back(&r);
+            }
+        }
+        if (variants.empty()) return 0;
+
+        std::sort(variants.begin(), variants.end(), [&](const RecipeDef* a, const RecipeDef* b) {
+            if (a->quality != b->quality) {
+                return request.starPolicy == StarPolicy::LowToHigh ? a->quality < b->quality : a->quality > b->quality;
+            }
+            return a->key < b->key;
+        });
+
+        std::int64_t total = 0;
+        for (const auto* variant : variants) {
+            const std::int64_t remainCap = cap - total;
+            if (remainCap <= 0) break;
+            const std::int64_t maxCrafts = engine.MaxFeasibleCrafts(
+                *variant, detail::CeilDiv(remainCap, variant->outputCount), state);
+            if (maxCrafts <= 0) continue;
+            std::set<int> visiting;
+            engine.ExpandRecipe(*variant, maxCrafts, 0, state, visiting);
+            total = std::min(cap, detail::SatAdd(total, detail::SatMul(maxCrafts, variant->outputCount)));
+        }
+        return total;
+    }
+
+    return 0;
 }
 
 } // namespace cabbird::plugins::ae2

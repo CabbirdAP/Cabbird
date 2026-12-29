@@ -7,6 +7,7 @@
 #include "planner.hpp"
 #include "cabbird/plugin_support/home_names.hpp"
 #include "cabbird/plugin_support/native_runtime.hpp"
+#include "cabbird/sdk/localization.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -77,6 +78,7 @@ enum class ExecOutcome {
     Sent,
     WaitConfirm,
     WaitingQueue,
+    WaitingUpstream,
     Collected,
     Done,
     Stalled,
@@ -200,16 +202,43 @@ inline std::int64_t StockOf(Runtime& r, const Layout& layout, Object* bag, int i
         0, r.Value<std::int32_t>(Call(r, bag, "getItemNumByItemId", "System.Int32", {"System.Int32"}, {&id})));
 }
 
-inline std::string ItemName(Runtime& r, int id) {
+inline std::string ParticleName(const sdk::Localizer& text, int id) {
+    switch (id) {
+        case 700: return text.Text("particle.700", "Earth Particle");
+        case 701: return text.Text("particle.701", "Water Particle");
+        case 702: return text.Text("particle.702", "Fire Particle");
+        case 703: return text.Text("particle.703", "Wind Particle");
+        case 704: return text.Text("particle.704", "Ice Particle");
+        case 705: return text.Text("particle.705", "Thunder Particle");
+        case 706: return text.Text("particle.706", "Wood Particle");
+        case 707: return text.Text("particle.707", "Light Particle");
+        case 708: return text.Text("particle.708", "Dark Particle");
+        default: return {};
+    }
+}
+
+inline std::string ItemName(Runtime& r, const Layout& layout, const sdk::Localizer& text, int id) {
+    if (id >= layout.particleItemMin && id <= layout.particleItemMax) {
+        const auto p = ParticleName(text, id);
+        if (!p.empty()) return p;
+    }
     if (const auto* name = home_names::Shared().Find(home_names::Item, id)) return *name;
     auto* row = Row(r, "TDCommonItem", id);
     auto* name = row ? Call(r, row, "get_name", "Lens.Gameplay.Modules.BigWorld.Config.LangString") : nullptr;
-    const auto text = name ? Text(r, Call(r, name, "get_value", "System.String")) : std::string{};
-    return text.empty() ? std::to_string(id) : text;
+    const auto str = name ? Text(r, Call(r, name, "get_value", "System.String")) : std::string{};
+    return str.empty() ? std::to_string(id) : str;
 }
 
 inline int ItemType(Runtime& r, int id) {
     return Int(r, Row(r, "TDCommonItem", id), "get_type");
+}
+
+inline int ItemRarity(Runtime& r, int id) {
+    try {
+        return Int(r, Row(r, "TDCommonItem", id), "get_rarity");
+    } catch (...) {
+        return 0;
+    }
 }
 
 inline std::vector<Object*> QueueItems(Runtime& r, Object* build) {
@@ -250,6 +279,11 @@ inline std::string BuildingTag(const Layout& layout, std::int32_t group) {
     return {};
 }
 
+inline int FacilityTier(const Layout& layout, std::int32_t group) noexcept {
+    if (group == layout.studioGroup || group == layout.cookShopGroup || group == layout.smeltGroup) return 1;
+    return 0;
+}
+
 inline std::vector<BuildingInfo> AllProductionBuildings(Runtime& r, const Layout& layout) {
     std::vector<BuildingInfo> result;
     auto* builds = Call(r, Store(r), "GetBuildDatas",
@@ -275,8 +309,31 @@ public:
         materialGroupLoaded_ = false;
     }
 
+    // Lightweight building queue status refresh (used during active execution to avoid full recipe rescans).
+    std::vector<BuildingStatus> ScanBuildings(Runtime& r, const Layout& layout) const {
+        std::vector<BuildingStatus> statuses;
+        auto* store = game::Store(r);
+        auto* module = game::Products(r, store);
+        for (const auto& b : game::AllProductionBuildings(r, layout)) {
+            BuildingStatus st;
+            st.guid = b.guid;
+            st.buildId = b.id;
+            st.tag = b.tag;
+            st.maxQueue = game::MaxQueue(r, module, b.id);
+            st.canReward = r.Value<bool>(game::Call(r, b.data, "CanReward", "System.Boolean"));
+            for (auto* entry : game::QueueItems(r, b.data)) {
+                if (!entry) continue;
+                ++st.queued;
+                st.left += static_cast<int>(r.Read<std::uint32_t>(entry, "totalCount", "System.UInt32"));
+                st.done += static_cast<int>(r.Read<std::uint32_t>(entry, "finishCount", "System.UInt32"));
+            }
+            statuses.push_back(std::move(st));
+        }
+        return statuses;
+    }
+
     // Scan all owned home production buildings, recipes, bag/wallet stock, and in-flight queues.
-    Catalog ScanCatalog(Runtime& r, const Layout& layout, std::vector<BuildingStatus>& statuses) {
+    Catalog ScanCatalog(Runtime& r, const Layout& layout, const sdk::Localizer& text, std::vector<BuildingStatus>& statuses) {
         Catalog cat;
         statuses.clear();
 
@@ -292,8 +349,9 @@ public:
             auto& info = cat.items[id];
             if (info.id == 0) {
                 info.id = id;
-                info.name = game::ItemName(r, id);
+                info.name = game::ItemName(r, layout, text, id);
                 info.type = game::ItemType(r, id);
+                info.rarity = game::ItemRarity(r, id);
             }
             if (quality > 0 && info.quality == 0) info.quality = quality;
             if (!cat.stock.contains(id)) {
@@ -335,8 +393,12 @@ public:
         }
 
         // Helper to deduplicate and merge buildingIds for identical recipe keys.
+        int gameOrder = 0;
         std::map<int, std::size_t> recipeIndexByKey;
         auto addRecipe = [&](RecipeDef def) {
+            if (def.buildingTags.empty() && !def.buildingTag.empty()) {
+                def.buildingTags.push_back(def.buildingTag);
+            }
             if (auto it = recipeIndexByKey.find(def.key); it != recipeIndexByKey.end()) {
                 auto& existing = cat.recipes[it->second];
                 for (int bid : def.buildingIds) {
@@ -344,8 +406,17 @@ public:
                         existing.buildingIds.push_back(bid);
                     }
                 }
+                for (const auto& tag : def.buildingTags) {
+                    if (std::find(existing.buildingTags.begin(), existing.buildingTags.end(), tag) == existing.buildingTags.end()) {
+                        existing.buildingTags.push_back(tag);
+                    }
+                }
                 existing.locked = existing.locked && def.locked;
                 return;
+            }
+            def.gameOrder = ++gameOrder;
+            if (const auto infoIt = cat.items.find(def.outputItem); infoIt != cat.items.end()) {
+                def.rarity = infoIt->second.rarity;
             }
             recipeIndexByKey[def.key] = cat.recipes.size();
             cat.recipes.push_back(std::move(def));
@@ -479,66 +550,68 @@ public:
             }
         }
 
-        // 4. Scan Workbench, Studio, Furnace, Tannery, Textile, Smelt, Element Furnace, Resonance, Alchemy.
+        // 4. Scan Workbench, Studio (goods only), Furnace, Tannery, Textile, Smelt, Element Furnace, Resonance, Alchemy.
         for (const auto& b : buildings) {
             if (b.group == layout.millGroup || b.group == layout.cookGroup || b.group == layout.cookShopGroup) continue;
-            std::vector<int> tabs;
-            if (b.group == layout.workbenchGroup || b.group == layout.studioGroup) {
-                tabs = {layout.goodsTab, 0};
-            } else {
-                tabs = {0};
+            const bool isGoodsFacility = (b.group == layout.workbenchGroup || b.group == layout.studioGroup);
+            auto configs = game::PageList(r, module, b.id, isGoodsFacility ? layout.goodsTab : -1);
+            if (!isGoodsFacility && configs.empty()) {
+                configs = game::PageList(r, module, b.id, 0);
             }
-            for (int tab : tabs) {
-                for (auto* config : game::PageList(r, module, b.id, tab)) {
-                    if (!config) continue;
-                    const int id = r.Read<std::int32_t>(config, "Id", "System.Int32");
-                    const bool locked = r.Read<bool>(config, "IsLock", "System.Boolean");
-                    const auto rewards = game::ProductEntries(r, id, "get_rewardId");
-                    if (rewards.empty()) continue;
-                    const int outItem = rewards.front().first;
-                    const int outCount = rewards.front().second;
-                    registerItem(outItem, 0);
+            for (auto* config : configs) {
+                if (!config) continue;
+                const int id = r.Read<std::int32_t>(config, "Id", "System.Int32");
+                const bool locked = r.Read<bool>(config, "IsLock", "System.Boolean");
+                const auto rewards = game::ProductEntries(r, id, "get_rewardId");
+                if (rewards.empty()) continue;
+                const int outItem = rewards.front().first;
+                const int outCount = rewards.front().second;
+                registerItem(outItem, 0);
+                if (isGoodsFacility && cat.items[outItem].type != layout.goodsItemType) continue;
 
-                    RecipeDef def;
-                    def.key = id;
-                    def.recipeId = id;
-                    def.productId = id;
-                    def.outputItem = outItem;
-                    def.outputCount = outCount;
-                    def.quality = 0;
-                    def.kind = RecipeKind::Normal;
-                    def.category = (cat.items[outItem].type == layout.goodsItemType) ? Category::Goods : Category::Material;
-                    def.locked = locked;
+                RecipeDef def;
+                def.key = id;
+                def.recipeId = id;
+                def.productId = id;
+                def.outputItem = outItem;
+                def.outputCount = outCount;
+                def.quality = 0;
+                def.kind = RecipeKind::Normal;
+                def.category = isGoodsFacility ? Category::Goods : Category::Material;
+                def.locked = locked;
+                if (outItem >= layout.particleItemMin && outItem <= layout.particleItemMax) {
+                    def.name = cat.items[outItem].name;
+                } else {
                     const auto* sharedName = home_names::Shared().Find(home_names::Item, outItem);
                     def.name = sharedName ? *sharedName : game::Text(r, r.Read<Object*>(config, "ItemName", "System.String"));
                     if (def.name.empty()) def.name = cat.items[outItem].name;
-                    def.buildingTag = b.tag;
-                    def.buildingIds = {b.id};
-
-                    for (const auto& [item, count] : game::ProductEntries(r, id, "get_material")) {
-                        registerItem(item, 0);
-                        def.ingredients.push_back({{{item, count, 0, 0}}});
-                    }
-
-                    // Selectable material groups (read from TDProductsMaterialGroup).
-                    try {
-                        auto* prodRow = game::Row(r, "TDProducts", id);
-                        auto* select = prodRow ? game::Call(r, prodRow, "get_materialSelect",
-                            "System.Collections.Generic.List<System.Int32>") : nullptr;
-                        for (int groupId : select ? r.Ints(select, 64) : std::vector<std::int32_t>{}) {
-                            const auto it = materialGroupCache_.find(groupId);
-                            if (it == materialGroupCache_.end() || it->second.empty()) continue;
-                            IngredientSlot slot;
-                            for (const auto& opt : it->second) {
-                                registerItem(opt.itemId, 0);
-                                slot.candidates.push_back(opt);
-                            }
-                            if (!slot.candidates.empty()) def.ingredients.push_back(std::move(slot));
-                        }
-                    } catch (...) {}
-
-                    if (!def.ingredients.empty()) addRecipe(std::move(def));
                 }
+                def.buildingTag = b.tag;
+                def.buildingIds = {b.id};
+
+                for (const auto& [item, count] : game::ProductEntries(r, id, "get_material")) {
+                    registerItem(item, 0);
+                    def.ingredients.push_back({{{item, count, 0, 0}}});
+                }
+
+                // Selectable material groups (read from TDProductsMaterialGroup).
+                try {
+                    auto* prodRow = game::Row(r, "TDProducts", id);
+                    auto* select = prodRow ? game::Call(r, prodRow, "get_materialSelect",
+                        "System.Collections.Generic.List<System.Int32>") : nullptr;
+                    for (int groupId : select ? r.Ints(select, 64) : std::vector<std::int32_t>{}) {
+                        const auto it = materialGroupCache_.find(groupId);
+                        if (it == materialGroupCache_.end() || it->second.empty()) continue;
+                        IngredientSlot slot;
+                        for (const auto& opt : it->second) {
+                            registerItem(opt.itemId, 0);
+                            slot.candidates.push_back(opt);
+                        }
+                        if (!slot.candidates.empty()) def.ingredients.push_back(std::move(slot));
+                    }
+                } catch (...) {}
+
+                if (!def.ingredients.empty()) addRecipe(std::move(def));
             }
         }
 
@@ -592,19 +665,33 @@ public:
     [[nodiscard]] bool Active() const noexcept { return active_; }
     [[nodiscard]] const std::vector<StepProgress>& Progress() const noexcept { return progress_; }
 
-    ExecTickResult Tick(Runtime& r, const Layout& layout, bool autoCollect, double confirmWait) {
+    ExecTickResult Tick(Runtime& r, const Layout& layout, bool autoCollect, double confirmWait, bool preferHighTier) {
         ExecTickResult res;
         if (!active_) return res;
 
         auto* store = game::Store(r);
         auto* module = game::Products(r, store);
         auto* bag = game::Bag(r);
-        const auto buildings = game::AllProductionBuildings(r, layout);
+        auto buildings = game::AllProductionBuildings(r, layout);
         if (buildings.empty()) {
             res.outcome = ExecOutcome::NoBuilding;
             active_ = false;
             return res;
         }
+        std::map<std::int32_t, int> maxQueues;
+        for (const auto& b : buildings) {
+            if (!maxQueues.contains(b.id)) maxQueues[b.id] = game::MaxQueue(r, module, b.id);
+        }
+        std::sort(buildings.begin(), buildings.end(), [&](const BuildingInfo& a, const BuildingInfo& b) {
+            const int ta = game::FacilityTier(layout, a.group);
+            const int tb = game::FacilityTier(layout, b.group);
+            if (ta != tb) return preferHighTier ? ta > tb : ta < tb;
+            const int qa = maxQueues[a.id];
+            const int qb = maxQueues[b.id];
+            if (qa != qb) return preferHighTier ? qa > qb : qa < qb;
+            if (a.id != b.id) return preferHighTier ? a.id > b.id : a.id < b.id;
+            return a.guid < b.guid;
+        });
 
         // 1. Auto-collect finished queues on relevant buildings.
         if (autoCollect) {
@@ -679,6 +766,7 @@ public:
         }
 
         // 4. Try to dispatch the earliest bottom-up step whose materials & building slot are ready.
+        bool blockedByFullQueue = false;
         for (std::size_t idx = 0; idx < steps_.size(); ++idx) {
             const auto& step = steps_[idx];
             const auto& prog = progress_[idx];
@@ -698,10 +786,12 @@ public:
             const int units = static_cast<int>(std::min<std::int64_t>(canAfford, INT32_MAX));
             if (units <= 0) continue;
 
+            bool matchedAnyBuilding = false;
             for (const auto& b : buildings) {
                 if (std::find(step.buildingIds.begin(), step.buildingIds.end(), b.id) == step.buildingIds.end()) continue;
+                matchedAnyBuilding = true;
                 const int queued = static_cast<int>(game::QueueItems(r, b.data).size());
-                if (queued >= game::MaxQueue(r, module, b.id)) continue;
+                if (queued >= maxQueues[b.id]) continue;
 
                 const int watchItem = step.orderItems.front().first;
                 const auto beforeStock = game::StockOf(r, layout, bag, watchItem);
@@ -712,10 +802,12 @@ public:
                 res.sentUnits = units;
                 return res;
             }
+            if (matchedAnyBuilding) blockedByFullQueue = true;
         }
 
         if (anyRelevantInProgress || res.collected > 0) {
-            res.outcome = res.collected > 0 ? ExecOutcome::Collected : ExecOutcome::WaitingQueue;
+            if (res.collected > 0) res.outcome = ExecOutcome::Collected;
+            else res.outcome = blockedByFullQueue ? ExecOutcome::WaitingQueue : ExecOutcome::WaitingUpstream;
             return res;
         }
 

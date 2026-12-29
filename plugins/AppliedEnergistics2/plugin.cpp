@@ -28,15 +28,16 @@
 
 namespace cabbird::plugins::ae2 {
 struct Settings {
-    int starPolicy{0};    // 0: LowToHigh, 1: HighToLow
-    int useInFlight{1};   // 1: reuse in-flight building output for intermediates
-    int autoCollect{1};   // 1: automatically collect completed production queues
-    int category{0};      // 0: All, 1: Cook, 2: Mill, 3: Goods, 4: Material
+    int starPolicy{0};        // 0: LowToHigh, 1: HighToLow
+    int facilityPriority{1};  // 0: LowTierFirst, 1: HighTierFirst
+    int useInFlight{1};       // 1: reuse in-flight building output for intermediates
+    int autoCollect{1};       // 1: automatically collect completed production queues
+    int category{0};          // 0: All, 1: Cook, 2: Mill, 3: Goods, 4: Material
     float interval{2.0f};
     float confirmWait{5.0f};
     bool operator==(const Settings&) const = default;
 };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, starPolicy, useInFlight, autoCollect, category, interval, confirmWait)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, starPolicy, facilityPriority, useInFlight, autoCollect, category, interval, confirmWait)
 } // namespace cabbird::plugins::ae2
 
 namespace {
@@ -55,6 +56,14 @@ constexpr auto kPluginVersion = "0.1.0";
 constexpr std::size_t kMaxLogLines = 80;
 constexpr std::size_t kFilterBufSize = 96;
 
+struct TargetKey {
+    bool isAutoMultiStar{};
+    int targetItem{};
+    int recipeId{};
+    RecipeKind kind{RecipeKind::Normal};
+    bool operator==(const TargetKey&) const = default;
+};
+
 struct TargetEntry {
     bool isAutoMultiStar{};
     int targetItem{};
@@ -62,9 +71,14 @@ struct TargetEntry {
     RecipeKind kind{RecipeKind::Normal};
     Category category{Category::Material};
     int quality{};
+    int rarity{};
+    int gameOrder{};
     std::string name;
     std::string buildingTag;
+    std::vector<std::string> buildingTags;
     std::vector<int> availableQualities;
+
+    TargetKey Key() const noexcept { return {isAutoMultiStar, targetItem, recipeId, kind}; }
 };
 
 enum class CmdKind { Refresh, StartPlan, StopPlan };
@@ -76,6 +90,7 @@ struct Command {
 struct Snapshot {
     bool scanned{};
     bool running{};
+    ExecOutcome lastOutcome{ExecOutcome::Idle};
     Catalog catalog;
     std::vector<BuildingStatus> buildings;
     std::vector<StepProgress> progress;
@@ -120,8 +135,11 @@ struct Context {
     std::uint64_t uiSnapVersion{};
     std::vector<TargetEntry> targets;
     int selectedTargetIdx{-1};
+    std::optional<TargetKey> selectedKey;
     int selectedQuality{0};  // 0 = Auto (by StarPolicy), 1..5 = specific star
+    std::string materialBuildingFilter;  // empty = all buildings under Material category
     std::uint32_t targetUnits{1};
+    std::uint32_t maxCraftable{0};
     char searchBuf[kFilterBufSize]{};
     CraftPlan previewPlan;
     bool previewDirty{true};
@@ -129,6 +147,7 @@ struct Context {
 
 bool ValidSettings(const Settings& s) noexcept {
     return (s.starPolicy == 0 || s.starPolicy == 1) &&
+           (s.facilityPriority == 0 || s.facilityPriority == 1) &&
            Toggle(s.useInFlight) && Toggle(s.autoCollect) &&
            s.category >= 0 && s.category <= 4 &&
            Range(s.interval, 1.0, 30.0) && Range(s.confirmWait, 2.0, 30.0);
@@ -137,6 +156,7 @@ bool ValidSettings(const Settings& s) noexcept {
 Json SettingsSchema() {
     return ObjectSchema({
         {"starPolicy", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1}}},
+        {"facilityPriority", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1}}},
         {"useInFlight", ToggleSchema()},
         {"autoCollect", ToggleSchema()},
         {"category", {{"type", "integer"}, {"minimum", 0}, {"maximum", 4}}},
@@ -195,8 +215,19 @@ void RebuildTargetList(Context& c) {
                 entry.recipeId = r.recipeId;
                 entry.kind = r.kind;
                 entry.category = r.category;
+                entry.rarity = r.rarity;
+                entry.gameOrder = r.gameOrder;
                 entry.name = r.name;
                 entry.buildingTag = r.buildingTag;
+                entry.buildingTags = r.buildingTags;
+            } else {
+                entry.rarity = std::min(entry.rarity, r.rarity);
+                entry.gameOrder = std::min(entry.gameOrder, r.gameOrder);
+                for (const auto& tag : r.buildingTags) {
+                    if (std::find(entry.buildingTags.begin(), entry.buildingTags.end(), tag) == entry.buildingTags.end()) {
+                        entry.buildingTags.push_back(tag);
+                    }
+                }
             }
             if (r.quality > 0 &&
                 std::find(entry.availableQualities.begin(), entry.availableQualities.end(), r.quality) ==
@@ -211,8 +242,12 @@ void RebuildTargetList(Context& c) {
             e.kind = r.kind;
             e.category = r.category;
             e.quality = r.quality;
+            e.rarity = r.rarity;
+            e.gameOrder = r.gameOrder;
             e.name = r.name;
             e.buildingTag = r.buildingTag;
+            e.buildingTags = r.buildingTags;
+            if (e.buildingTags.empty() && !e.buildingTag.empty()) e.buildingTags.push_back(e.buildingTag);
             singles.push_back(std::move(e));
         }
     }
@@ -235,12 +270,25 @@ void RebuildTargetList(Context& c) {
     for (auto& e : singles) c.targets.push_back(std::move(e));
 
     std::sort(c.targets.begin(), c.targets.end(), [](const TargetEntry& a, const TargetEntry& b) {
-        if (a.category != b.category) return static_cast<int>(a.category) < static_cast<int>(b.category);
-        if (a.name != b.name) return a.name < b.name;
+        if (a.rarity != b.rarity) return a.rarity < b.rarity;
+        if (a.gameOrder != b.gameOrder) return a.gameOrder < b.gameOrder;
         return a.recipeId < b.recipeId;
     });
 
-    if (c.selectedTargetIdx >= static_cast<int>(c.targets.size())) {
+    if (c.selectedKey.has_value()) {
+        int restored = -1;
+        for (int i = 0; i < static_cast<int>(c.targets.size()); ++i) {
+            if (c.targets[static_cast<std::size_t>(i)].Key() == *c.selectedKey) {
+                restored = i;
+                break;
+            }
+        }
+        c.selectedTargetIdx = restored;
+        if (restored < 0) {
+            c.selectedKey.reset();
+            c.selectedQuality = 0;
+        }
+    } else if (c.selectedTargetIdx >= static_cast<int>(c.targets.size())) {
         c.selectedTargetIdx = c.targets.empty() ? -1 : 0;
         c.selectedQuality = 0;
     }
@@ -249,13 +297,12 @@ void RebuildTargetList(Context& c) {
 
 void RecomputePreview(Context& c, const Settings& s) {
     c.previewPlan = {};
+    c.maxCraftable = 0;
     c.previewDirty = false;
     if (c.selectedTargetIdx < 0 || c.selectedTargetIdx >= static_cast<int>(c.targets.size())) return;
-    if (c.targetUnits == 0) return;
 
     const auto& entry = c.targets[static_cast<std::size_t>(c.selectedTargetIdx)];
     PlanRequest req;
-    req.units = static_cast<std::int64_t>(c.targetUnits);
     req.starPolicy = s.starPolicy == 1 ? StarPolicy::HighToLow : StarPolicy::LowToHigh;
     req.useInFlight = s.useInFlight != 0;
 
@@ -275,6 +322,23 @@ void RecomputePreview(Context& c, const Settings& s) {
         req.targetItem = entry.targetItem;
     }
 
+    const auto maxUnits = ComputeMaxCraftable(c.uiSnap.catalog, req, 100000);
+    c.maxCraftable = static_cast<std::uint32_t>(std::clamp<std::int64_t>(maxUnits, 0, 100000));
+
+    if (c.maxCraftable == 0) {
+        c.targetUnits = 0;
+        req.units = 1;
+        c.previewPlan = BuildPlan(c.uiSnap.catalog, req);
+        return;
+    }
+
+    if (c.targetUnits > c.maxCraftable) {
+        c.targetUnits = c.maxCraftable;
+    } else if (c.targetUnits == 0) {
+        c.targetUnits = 1;
+    }
+
+    req.units = static_cast<std::int64_t>(c.targetUnits);
     c.previewPlan = BuildPlan(c.uiSnap.catalog, req);
 }
 
@@ -292,20 +356,23 @@ CabbirdStatusV1 CABBIRD_CALL RunGameWork(void* user, const CabbirdIl2CppApiV2* a
             s = c.settings;
         }
 
-        bool needScan = false;
+        bool needFullScan = false;
+        bool needBuildingRefresh = false;
         for (const auto& cmd : c.work) {
             if (cmd.kind == CmdKind::Refresh) {
-                needScan = true;
+                needFullScan = true;
             } else if (cmd.kind == CmdKind::StopPlan) {
                 if (c.executor.Active()) {
                     c.executor.Reset();
                     PushLog(c, c.text.Text("log.stopped", "Crafting plan stopped"));
                 }
                 c.local.running = false;
-                needScan = true;
+                c.local.lastOutcome = ExecOutcome::Idle;
+                needFullScan = true;
             } else if (cmd.kind == CmdKind::StartPlan) {
                 if (c.executor.Begin(cmd.plan)) {
                     c.local.running = true;
+                    c.local.lastOutcome = ExecOutcome::Idle;
                     c.nextTick = {};
                     const auto stepsStr = std::to_string(cmd.plan.steps.size());
                     const std::string_view args[]{stepsStr};
@@ -316,7 +383,9 @@ CabbirdStatusV1 CABBIRD_CALL RunGameWork(void* user, const CabbirdIl2CppApiV2* a
         c.work.clear();
 
         if (c.executor.Active() && Clock::now() >= c.nextTick) {
-            const auto tick = c.executor.Tick(r, c.layout, s.autoCollect != 0, static_cast<double>(s.confirmWait));
+            const auto tick = c.executor.Tick(r, c.layout, s.autoCollect != 0, static_cast<double>(s.confirmWait),
+                                              s.facilityPriority == 1);
+            c.local.lastOutcome = tick.outcome;
             if (tick.collected > 0) {
                 const auto cnt = std::to_string(tick.collected);
                 const std::string_view args[]{cnt};
@@ -334,11 +403,11 @@ CabbirdStatusV1 CABBIRD_CALL RunGameWork(void* user, const CabbirdIl2CppApiV2* a
             if (tick.outcome == ExecOutcome::Done) {
                 PushLog(c, c.text.Text("log.done", "All crafting steps completed"));
                 c.local.running = false;
-                needScan = true;
+                needFullScan = true;
             } else if (tick.outcome == ExecOutcome::Stalled) {
                 PushLog(c, c.text.Text("log.stalled", "Stopped: remaining steps lack materials or were refused"));
                 c.local.running = false;
-                needScan = true;
+                needFullScan = true;
             } else if (tick.outcome == ExecOutcome::NoBuilding) {
                 PushLog(c, c.text.Text("log.no_building", "Stopped: no production buildings found in home"));
                 c.local.running = false;
@@ -347,13 +416,15 @@ CabbirdStatusV1 CABBIRD_CALL RunGameWork(void* user, const CabbirdIl2CppApiV2* a
                                            ? 0.5
                                            : static_cast<double>(s.interval);
                 c.nextTick = Clock::now() + std::chrono::milliseconds(static_cast<std::int64_t>(waitSec * 1000.0));
-                needScan = true;
+                needBuildingRefresh = true;
             }
         }
 
-        if (needScan) {
-            c.local.catalog = c.bridge.ScanCatalog(r, c.layout, c.local.buildings);
+        if (needFullScan) {
+            c.local.catalog = c.bridge.ScanCatalog(r, c.layout, c.text, c.local.buildings);
             c.local.scanned = true;
+        } else if (needBuildingRefresh) {
+            c.local.buildings = c.bridge.ScanBuildings(r, c.layout);
         }
         c.local.running = c.executor.Active();
         c.local.progress = c.executor.Progress();
@@ -458,7 +529,7 @@ void DrawTerminalTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool
         c.text.Text("cat.cook", "Cooking"),
         c.text.Text("cat.mill", "Mill"),
         c.text.Text("cat.goods", "Goods"),
-        c.text.Text("cat.material", "Materials")
+        c.text.Text("cat.material", "Other")
     };
     for (int i = 0; i < 5; ++i) {
         if (i > 0) ui->same_line(ui->user, 0, 4);
@@ -473,11 +544,45 @@ void DrawTerminalTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool
         }
     }
 
+    // Sub-filter by production building when "Materials" category is active
+    if (s.category == static_cast<int>(Category::Material)) {
+        static const std::array<const char*, 7> kBuildingOrder{
+            "furnace", "tannery", "textile",
+            "smelt", "element_furnace", "resonance", "alchemy"
+        };
+        std::vector<std::string> presentTags;
+        for (const char* tag : kBuildingOrder) {
+            const bool hasAny = std::any_of(c.targets.begin(), c.targets.end(), [&](const TargetEntry& t) {
+                return t.category == Category::Material &&
+                       std::find(t.buildingTags.begin(), t.buildingTags.end(), tag) != t.buildingTags.end();
+            });
+            if (hasAny) presentTags.emplace_back(tag);
+        }
+        if (!presentTags.empty()) {
+            const auto allLbl = c.text.Text("cat.building_all", "All Facilities") + "##ae2_mb_all";
+            const bool allSel = c.materialBuildingFilter.empty();
+            const bool allClick = ui->button_selected
+                                      ? ui->button_selected(ui->user, StringView(allLbl), 0, 0, allSel ? 1 : 0, 1) != 0
+                                      : ui->button(ui->user, StringView(allLbl), 0, 0) != 0;
+            if (allClick) c.materialBuildingFilter.clear();
+
+            for (const auto& tag : presentTags) {
+                ui->same_line(ui->user, 0, 4);
+                const auto lbl = BuildingLabel(c.text, tag) + "##ae2_mb_" + tag;
+                const bool sel = c.materialBuildingFilter == tag;
+                const bool clicked = ui->button_selected
+                                         ? ui->button_selected(ui->user, StringView(lbl), 0, 0, sel ? 1 : 0, 1) != 0
+                                         : ui->button(ui->user, StringView(lbl), 0, 0) != 0;
+                if (clicked) c.materialBuildingFilter = tag;
+            }
+        }
+    }
+
     ui->set_next_item_width(ui->user, 220.0f);
     ui->input_text(ui->user, StringView(c.text.Text("terminal.search", "Search") + "##ae2_search"),
                    c.searchBuf, sizeof(c.searchBuf), CABBIRD_UI_TEXT_INPUT_V1_NONE);
 
-    // Target list child
+    // Target list child (ImGui/Cabbird requires end_child unconditionally after begin_child)
     if (ui->begin_child(ui->user, StringView("ae2_targets"), 0, 160.0f, 0)) {
         if (!c.uiSnap.scanned) {
             ui->text(ui->user, StringView(c.text.Text("terminal.not_scanned", "Click Refresh inside Home to load recipes")));
@@ -488,25 +593,31 @@ void DrawTerminalTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool
             for (int i = 0; i < static_cast<int>(c.targets.size()); ++i) {
                 const auto& t = c.targets[static_cast<std::size_t>(i)];
                 if (s.category != 0 && static_cast<int>(t.category) != s.category) continue;
+                if (s.category == static_cast<int>(Category::Material) &&
+                    !c.materialBuildingFilter.empty() &&
+                    std::find(t.buildingTags.begin(), t.buildingTags.end(), c.materialBuildingFilter) == t.buildingTags.end()) {
+                    continue;
+                }
                 if (!filter.empty() && ui->filter_match &&
                     !ui->filter_match(ui->user, StringView(filter), StringView(t.name))) {
                     continue;
                 }
-                const auto bTag = BuildingLabel(c.text, t.buildingTag);
-                const auto label = "[" + bTag + "] " + t.name + "##ae2_tgt_" + std::to_string(i);
+                const auto label = t.name + "##ae2_tgt_" + std::to_string(i);
                 const bool sel = c.selectedTargetIdx == i;
                 const bool clicked = ui->button_selected
                                          ? ui->button_selected(ui->user, StringView(label), -1.0f, 0, sel ? 1 : 0, 1) != 0
                                          : ui->button(ui->user, StringView(label), -1.0f, 0) != 0;
                 if (clicked) {
                     c.selectedTargetIdx = i;
+                    c.selectedKey = t.Key();
                     c.selectedQuality = 0;
+                    c.targetUnits = 1;
                     c.previewDirty = true;
                 }
             }
         }
-        ui->end_child(ui->user);
     }
+    ui->end_child(ui->user);
 
     ui->separator(ui->user);
 
@@ -517,26 +628,53 @@ void DrawTerminalTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool
     const std::string_view targetArgs[]{entry.name};
     ui->text(ui->user, StringView(c.text.Format("terminal.selected", "Target: {0}", targetArgs)));
 
-    // Quantity input + quick buttons
-    ui->set_next_item_width(ui->user, 130.0f);
-    if (ui->input_uint32(ui->user, StringView(c.text.Text("terminal.units", "Units") + "##ae2_units"),
-                         &c.targetUnits, 1, 10)) {
-        if (c.targetUnits > 100000u) c.targetUnits = 100000u;
+    if (c.previewDirty) RecomputePreview(c, s);
+
+    // Quantity input + quick subtract/add buttons (strictly clamped to [minUnits, maxCraftable])
+    const std::uint32_t minUnits = c.maxCraftable > 0 ? 1u : 0u;
+    const bool canSub = c.targetUnits > minUnits;
+    const bool canAdd = c.targetUnits < c.maxCraftable;
+
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("terminal.sub_50", "-50") + "##ae2_s50"), 0, 0, canSub ? 1 : 0)) {
+        c.targetUnits = c.targetUnits > minUnits + 50u ? (c.targetUnits - 50u) : minUnits;
+        c.previewDirty = true;
+    }
+    ui->same_line(ui->user, 0, 4);
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("terminal.sub_10", "-10") + "##ae2_s10"), 0, 0, canSub ? 1 : 0)) {
+        c.targetUnits = c.targetUnits > minUnits + 10u ? (c.targetUnits - 10u) : minUnits;
+        c.previewDirty = true;
+    }
+    ui->same_line(ui->user, 0, 4);
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("terminal.sub_1", "-1") + "##ae2_s1"), 0, 0, canSub ? 1 : 0)) {
+        c.targetUnits = c.targetUnits > minUnits ? (c.targetUnits - 1u) : minUnits;
         c.previewDirty = true;
     }
     ui->same_line(ui->user, 0, 6);
-    if (ui->button(ui->user, StringView(c.text.Text("terminal.add_1", "+1") + "##ae2_u1"), 0, 0)) {
-        c.targetUnits = std::min<std::uint32_t>(100000u, c.targetUnits + 1u);
+    ui->set_next_item_width(ui->user, 110.0f);
+    if (ui->input_uint32(ui->user, StringView(c.text.Text("terminal.units", "Units") + "##ae2_units"),
+                         &c.targetUnits, 1, 10)) {
+        if (c.targetUnits > c.maxCraftable) c.targetUnits = c.maxCraftable;
+        if (c.maxCraftable > 0 && c.targetUnits == 0) c.targetUnits = 1;
+        c.previewDirty = true;
+    }
+    ui->same_line(ui->user, 0, 6);
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("terminal.add_1", "+1") + "##ae2_u1"), 0, 0, canAdd ? 1 : 0)) {
+        c.targetUnits = std::min<std::uint32_t>(c.maxCraftable, c.targetUnits + 1u);
         c.previewDirty = true;
     }
     ui->same_line(ui->user, 0, 4);
-    if (ui->button(ui->user, StringView(c.text.Text("terminal.add_10", "+10") + "##ae2_u10"), 0, 0)) {
-        c.targetUnits = std::min<std::uint32_t>(100000u, c.targetUnits + 10u);
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("terminal.add_10", "+10") + "##ae2_u10"), 0, 0, canAdd ? 1 : 0)) {
+        c.targetUnits = std::min<std::uint32_t>(c.maxCraftable, c.targetUnits + 10u);
         c.previewDirty = true;
     }
     ui->same_line(ui->user, 0, 4);
-    if (ui->button(ui->user, StringView(c.text.Text("terminal.add_50", "+50") + "##ae2_u50"), 0, 0)) {
-        c.targetUnits = std::min<std::uint32_t>(100000u, c.targetUnits + 50u);
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("terminal.add_50", "+50") + "##ae2_u50"), 0, 0, canAdd ? 1 : 0)) {
+        c.targetUnits = std::min<std::uint32_t>(c.maxCraftable, c.targetUnits + 50u);
+        c.previewDirty = true;
+    }
+    ui->same_line(ui->user, 0, 4);
+    if (ui->button_enabled(ui->user, StringView(c.text.Text("terminal.max", "Max") + "##ae2_umax"), 0, 0, canAdd ? 1 : 0)) {
+        c.targetUnits = c.maxCraftable;
         c.previewDirty = true;
     }
 
@@ -574,18 +712,17 @@ void DrawTerminalTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool
     // Plan summary & Execute button
     const auto& plan = c.previewPlan;
     if (plan.valid) {
+        const auto maxStr = std::to_string(c.maxCraftable);
         const auto reqStr = std::to_string(plan.requestedUnits);
-        const auto canStr = std::to_string(plan.craftableUnits);
         const auto stepStr = std::to_string(plan.steps.size());
-        if (plan.feasible) {
-            const std::string_view args[]{reqStr, stepStr};
-            ui->text(ui->user, StringView(c.text.Format("plan.ready", "Plan ready: {0} units, {1} steps", args)));
+        if (c.maxCraftable > 0 && plan.feasible) {
+            const std::string_view args[]{reqStr, maxStr, stepStr};
+            ui->text(ui->user, StringView(c.text.Format("plan.ready", "Plan ready: {0} / {1} max units, {2} steps", args)));
         } else {
-            const std::string_view args[]{canStr, reqStr};
-            ui->text(ui->user, StringView(c.text.Format("plan.missing", "Insufficient materials: craftable {0} / {1}", args)));
+            ui->text(ui->user, StringView(c.text.Text("plan.insufficient", "Insufficient materials (0 craftable)")));
         }
 
-        const bool canStart = plan.feasible && !c.uiSnap.running;
+        const bool canStart = c.maxCraftable > 0 && plan.feasible && !c.uiSnap.running;
         if (ui->button_enabled(ui->user, StringView(c.text.Text("action.start", "Start Craft") + "##ae2_start"),
                                0, 0, canStart ? 1 : 0)) {
             std::scoped_lock lock(c.mutex);
@@ -597,18 +734,42 @@ void DrawTerminalTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool
                 std::scoped_lock lock(c.mutex);
                 c.inbox.push_back({CmdKind::StopPlan, {}});
             }
+            std::size_t doneSteps = 0;
+            for (const auto& p : c.uiSnap.progress) {
+                if (p.remainingCrafts <= 0) ++doneSteps;
+            }
+            std::string stateTag;
+            if (c.uiSnap.lastOutcome == ExecOutcome::WaitingQueue) {
+                stateTag = c.text.Text("exec.wait_queue", "Waiting for queue slot");
+            } else if (c.uiSnap.lastOutcome == ExecOutcome::WaitingUpstream) {
+                stateTag = c.text.Text("exec.wait_upstream", "Waiting for upstream output");
+            } else if (c.uiSnap.lastOutcome == ExecOutcome::WaitConfirm || c.uiSnap.lastOutcome == ExecOutcome::Sent) {
+                stateTag = c.text.Text("exec.confirming", "Confirming order");
+            } else {
+                stateTag = c.text.Text("exec.running_short", "Running");
+            }
+            const auto dStr = std::to_string(doneSteps);
+            const auto tStr = std::to_string(c.uiSnap.progress.size());
+            const std::string_view pArgs[]{dStr, tStr, stateTag};
+            ui->same_line(ui->user, 0, 10);
+            ui->text(ui->user, StringView(c.text.Format("exec.inline_progress", "Progress: {0}/{1} steps ({2})", pArgs)));
         }
 
-        // Material Consumption & Remainder table
+        // Material Consumption & Remainder table (omit Missing column when fully craftable)
         ui->separator(ui->user);
         ui->text(ui->user, StringView(c.text.Text("plan.materials_title", "Materials (Consumption & Remainder)")));
-        if (ui->begin_table(ui->user, StringView("ae2_mat_table"), 5, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
+        const bool showMissing = (c.maxCraftable == 0 || !plan.feasible);
+        const std::int32_t matCols = showMissing ? 5 : 4;
+        if (ui->begin_table(ui->user, StringView(showMissing ? "ae2_mat_table_5" : "ae2_mat_table_4"),
+                            matCols, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0)) {
             ui->table_next_row(ui->user);
             ui->table_next_column(ui->user); ui->text(ui->user, StringView(c.text.Text("col.item", "Item")));
             ui->table_next_column(ui->user); ui->text(ui->user, StringView(c.text.Text("col.stock", "Stock")));
             ui->table_next_column(ui->user); ui->text(ui->user, StringView(c.text.Text("col.consume", "Consume")));
             ui->table_next_column(ui->user); ui->text(ui->user, StringView(c.text.Text("col.remain", "Remain")));
-            ui->table_next_column(ui->user); ui->text(ui->user, StringView(c.text.Text("col.missing", "Missing")));
+            if (showMissing) {
+                ui->table_next_column(ui->user); ui->text(ui->user, StringView(c.text.Text("col.missing", "Missing")));
+            }
 
             for (const auto& m : plan.materials) {
                 ui->table_next_row(ui->user);
@@ -628,9 +789,11 @@ void DrawTerminalTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool
                 ui->table_next_column(ui->user);
                 ui->text(ui->user, StringView(std::to_string(m.remaining)));
 
-                ui->table_next_column(ui->user);
-                const auto missText = m.missing > 0 ? ("-" + std::to_string(m.missing)) : std::string("0");
-                ui->text(ui->user, StringView(missText));
+                if (showMissing) {
+                    ui->table_next_column(ui->user);
+                    const auto missText = m.missing > 0 ? ("-" + std::to_string(m.missing)) : std::string("0");
+                    ui->text(ui->user, StringView(missText));
+                }
             }
             ui->end_table(ui->user);
         }
@@ -723,6 +886,32 @@ void DrawMonitorTab(Context& c, const CabbirdUiServiceV1* ui) {
 }
 
 void DrawSettingsAndLogTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s, bool& settingsChanged) {
+    ui->text(ui->user, StringView(c.text.Text("opt.facility_priority", "Facility dispatch priority:")));
+    ui->same_line(ui->user, 0, 6);
+    const auto lowFacLbl = c.text.Text("opt.facility_low", "Low-tier first") + "##ae2_fac_low";
+    const auto highFacLbl = c.text.Text("opt.facility_high", "High-tier first") + "##ae2_fac_high";
+    if (ui->button_selected) {
+        if (ui->button_selected(ui->user, StringView(lowFacLbl), 0, 0, s.facilityPriority == 0 ? 1 : 0, 1) && s.facilityPriority != 0) {
+            s.facilityPriority = 0;
+            settingsChanged = true;
+        }
+        ui->same_line(ui->user, 0, 4);
+        if (ui->button_selected(ui->user, StringView(highFacLbl), 0, 0, s.facilityPriority == 1 ? 1 : 0, 1) && s.facilityPriority != 1) {
+            s.facilityPriority = 1;
+            settingsChanged = true;
+        }
+    } else {
+        if (ui->button(ui->user, StringView(lowFacLbl), 0, 0) && s.facilityPriority != 0) {
+            s.facilityPriority = 0;
+            settingsChanged = true;
+        }
+        ui->same_line(ui->user, 0, 4);
+        if (ui->button(ui->user, StringView(highFacLbl), 0, 0) && s.facilityPriority != 1) {
+            s.facilityPriority = 1;
+            settingsChanged = true;
+        }
+    }
+
     if (ui->checkbox(ui->user, StringView(c.text.Text("opt.use_inflight", "Reuse in-flight intermediates")), &s.useInFlight)) {
         settingsChanged = true;
         c.previewDirty = true;
@@ -745,8 +934,8 @@ void DrawSettingsAndLogTab(Context& c, const CabbirdUiServiceV1* ui, Settings& s
         for (const auto& line : c.uiSnap.log) {
             ui->text_wrapped(ui->user, StringView(line));
         }
-        ui->end_child(ui->user);
     }
+    ui->end_child(ui->user);
 }
 
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
@@ -762,7 +951,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
     try {
         int visible = 0;
-        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0u, &visible)) || !visible) return;
+        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0u, &visible))) return;
+        if (!visible) {
+            c.windows->end(c.windows->user, c.window);
+            return;
+        }
 
         Settings s;
         bool snapUpdated = false;
