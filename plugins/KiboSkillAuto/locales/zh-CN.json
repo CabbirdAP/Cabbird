@@ -89,7 +89,7 @@
     "view.no_house": "小屋没有",
     "col.acq": "获取途径",
     "wf.acq_summary": "缺失可补：蛋可补 {0} 只（可立即孵 {3} 只）· 可进化 {1} 只 · 只能孵蛋 {4} 只 · 可尝试捕捉 {2} 只",
-    "wf.periodic_boss_summary": "周期Boss奇波（每周一/周四刷新，也可孵蛋，尚缺 {0} 只）",
+    "wf.periodic_boss_summary": "周期奇波（每周一/周四刷新，也可孵蛋，尚缺 {0} 只）",
     "wf.special_boss_summary": "特殊Boss奇波（每周星结1次，也可孵蛋，尚缺 {0} 只）",
     "wf.gift_only_summary": "好感度/剧情赠送奇波（图鉴 A/B 后缀，尚缺 {0} 只）",
     "tab.log": "日志",
@@ -118,7 +118,7 @@
     "cfg.auto_capture": "自动传送/捕捉缺失奇波（默认关）",
     "acq.gift": "好感度/剧情赠送",
     "acq.special_boss": "特殊Boss（每周星结1次，也可孵蛋）",
-    "acq.periodic_boss": "周期Boss（每周一/周四刷新，也可孵蛋）",
+    "acq.periodic_boss": "周期奇波（每周一/周四刷新，也可孵蛋）",
     "acq.evo": "可进化",
     "acq.world_capture_egg": "可捕捉，也可孵",
     "acq.world_capture": "可捕捉",
@@ -136,6 +136,9 @@
     "hint.hatch_more": " 共{0}种候选蛋",
     "hint.hatch_held": "；袋中候选蛋{0}",
     "hint.hatch_via_base": "（先孵基础形态再进化）",
-    "hint.list_sep": "、"
+    "hint.list_sep": "、",
+    "cfg.allow_dup": "允许同队编入同种奇波（最多3只提速）",
+    "wf.reset_tries": "重置尝试记录",
+    "cfg.spot_wait_seconds": "每点等待加载（秒）"
   }
 }

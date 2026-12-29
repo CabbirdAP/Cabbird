@@ -370,7 +370,7 @@ end
 --------------------------------------------------------------------------------
 -- 大世界可自动捕捉物种：capture_points.generated.hpp 里有 kind=f 且 hasAppear=0 的固定点。
 -- 没在这个表里、又不能进化却能用蛋出的缺口，只做手孵提示，不自动孵化。
-local WORLD_CAPTURE_SPECIES = { [500001]=true, [500002]=true, [500003]=true, [500005]=true, [500006]=true, [500007]=true, [500023]=true, [500024]=true, [500025]=true, [500035]=true, [500037]=true, [500038]=true, [500040]=true, [500041]=true, [500043]=true, [500044]=true, [500045]=true, [500046]=true, [500047]=true, [500051]=true, [500052]=true, [500053]=true, [500057]=true, [500058]=true, [500064]=true, [500065]=true, [500066]=true, [500067]=true, [500068]=true, [500083]=true, [500084]=true, [500092]=true, [500093]=true, [500095]=true, [500096]=true, [500097]=true, [500098]=true, [500114]=true, [500115]=true, [500117]=true, [500118]=true, [500120]=true, [500126]=true, [500127]=true, [500129]=true, [500130]=true, [500132]=true, [500133]=true, [500134]=true, [500135]=true, [500138]=true, [500139]=true, [500140]=true, [500147]=true, [500148]=true, [500156]=true, [500157]=true, [500158]=true, [500164]=true, [500165]=true, [500166]=true, [500173]=true, [500174]=true, [500175]=true, [500179]=true, [500180]=true, [500181]=true, [500185]=true, [500186]=true, [500187]=true, [500206]=true, [500207]=true, [500208]=true, [500209]=true, [500213]=true, [500214]=true, [500215]=true, [500216]=true, [500220]=true, [500247]=true, [500248]=true, [500249]=true, [500254]=true, [500255]=true, [500256]=true, [500293]=true, [500294]=true, [500295]=true, [500313]=true, [500353]=true, [500354]=true, [500355]=true, [500357]=true, [500358]=true, [500360]=true, [500365]=true, [500366]=true, [500367]=true, [500368]=true, [500369]=true, [500370]=true, [500371]=true, [500399]=true, [500419]=true, [500420]=true, [500421]=true, [500467]=true, [500468]=true, [500469]=true, [500470]=true, [500516]=true, [500517]=true, [500518]=true, [500557]=true, [500558]=true, [500573]=true, [500574]=true, [500575]=true, [500576]=true, [500599]=true, [500600]=true, [500601]=true, [500605]=true, [500606]=true, [500713]=true, [500714]=true, [500715]=true, [500812]=true, [500813]=true, [500817]=true, [500818]=true, [500819]=true, [500820]=true, [500896]=true, [500897]=true, [500932]=true, [500933]=true }
+local WORLD_CAPTURE_SPECIES = { [500001]=true, [500002]=true, [500003]=true, [500005]=true, [500006]=true, [500007]=true, [500023]=true, [500024]=true, [500025]=true, [500035]=true, [500037]=true, [500038]=true, [500040]=true, [500041]=true, [500043]=true, [500044]=true, [500045]=true, [500046]=true, [500047]=true, [500051]=true, [500052]=true, [500053]=true, [500057]=true, [500058]=true, [500064]=true, [500065]=true, [500066]=true, [500067]=true, [500068]=true, [500083]=true, [500084]=true, [500092]=true, [500093]=true, [500095]=true, [500096]=true, [500097]=true, [500098]=true, [500114]=true, [500115]=true, [500117]=true, [500118]=true, [500120]=true, [500126]=true, [500127]=true, [500129]=true, [500130]=true, [500132]=true, [500133]=true, [500134]=true, [500135]=true, [500138]=true, [500139]=true, [500140]=true, [500147]=true, [500148]=true, [500156]=true, [500157]=true, [500158]=true, [500164]=true, [500165]=true, [500166]=true, [500173]=true, [500174]=true, [500175]=true, [500179]=true, [500180]=true, [500181]=true, [500185]=true, [500186]=true, [500187]=true, [500206]=true, [500207]=true, [500208]=true, [500209]=true, [500213]=true, [500214]=true, [500215]=true, [500216]=true, [500220]=true, [500247]=true, [500248]=true, [500249]=true, [500254]=true, [500255]=true, [500256]=true, [500293]=true, [500294]=true, [500295]=true, [500313]=true, [500353]=true, [500354]=true, [500355]=true, [500357]=true, [500358]=true, [500360]=true, [500365]=true, [500366]=true, [500367]=true, [500368]=true, [500369]=true, [500370]=true, [500371]=true, [500399]=true, [500419]=true, [500420]=true, [500421]=true, [500467]=true, [500468]=true, [500469]=true, [500470]=true, [500516]=true, [500517]=true, [500518]=true, [500557]=true, [500558]=true, [500573]=true, [500574]=true, [500575]=true, [500576]=true, [500599]=true, [500600]=true, [500601]=true, [500605]=true, [500606]=true, [500713]=true, [500714]=true, [500715]=true, [500812]=true, [500813]=true, [500817]=true, [500818]=true, [500819]=true, [500820]=true, [500896]=true, [500897]=true, [500932]=true, [500933]=true, [500004]=true, [500021]=true, [500022]=true, [500039]=true, [500042]=true, [500048]=true, [500072]=true, [500082]=true, [500085]=true, [500091]=true, [500123]=true, [500124]=true, [500131]=true, [500137]=true, [500149]=true, [500211]=true, [500212]=true, [500231]=true, [500296]=true, [500304]=true, [500305]=true, [500306]=true, [500309]=true, [500364]=true, [500537]=true, [500814]=true, [500816]=true, [500116]=true, [500128]=true }
 -- 用户确认：以下大世界没有对应奇波、没有其他来源，只能孵蛋（或孵出基础形态后进化）。
 -- 图鉴编号 NO.1–9 / 157–158 / 166–167 / 176–186 / 190–195 / 198（不含 A 后缀变体）。
 local HATCH_ONLY_SPECIES = { [500026]=true, [500054]=true, [500055]=true, [500056]=true, [500069]=true, [500070]=true, [500079]=true, [500080]=true, [500081]=true, [500110]=true, [500111]=true, [500167]=true, [500168]=true, [500244]=true, [500245]=true, [500246]=true, [500258]=true, [500259]=true, [500260]=true, [500261]=true, [500262]=true, [500263]=true, [500319]=true, [500320]=true, [500609]=true, [500610]=true, [500611]=true, [500764]=true, [500765]=true, [500766]=true, [500871]=true, [500020]=true}
@@ -908,22 +908,16 @@ local PET_CODEX = {
 }
 
 local function build_workflow_from_list()
+    local allow_dup = state.cfg.allowDuplicateSpecies
+    local sim = {}
     local pool = {}
+
     for _, e in ipairs(state.catalogList) do
         if not e.isDone and e.remaining > 0 and #e.idleGuids > 0 then
+            sim[e.petId] = e.remaining
             pool[#pool + 1] = e
         end
     end
-
-    -- 按图鉴编号升序排队；固定一队三只不同图鉴（每槽一个物种）。
-    table.sort(pool, function(a, b)
-        local ca, cb = PET_CODEX[a.petId] or 999999, PET_CODEX[b.petId] or 999999
-        if ca ~= cb then return ca < cb end
-        return a.petId < b.petId
-    end)
-
-    local sim = {}
-    for _, e in ipairs(pool) do sim[e.petId] = e.remaining end
 
     local batches = {}
     local total_runs = 0
@@ -932,43 +926,104 @@ local function build_workflow_from_list()
     for _ = 1, 1000 do
         local active = {}
         for _, e in ipairs(pool) do
-            if (sim[e.petId] or 0) > 0 then active[#active + 1] = e end
+            if (sim[e.petId] or 0) > 0 then
+                active[#active + 1] = e
+            end
         end
         if #active == 0 then break end
 
+        table.sort(active, function(a, b)
+            local ra, rb = sim[a.petId], sim[b.petId]
+            if ra ~= rb then return ra > rb end
+            return a.petId < b.petId
+        end)
+
         local slots = {}
-        for i = 1, math.min(3, #active) do
-            local e = active[i]
-            local guid = e.idleGuids[1]
+        local copies = {}
+        local used_guid = {}
+
+        local function push_slot(entry, guid)
+            local gstr = tostring(guid)
+            if used_guid[gstr] then return false end
+            used_guid[gstr] = true
             slots[#slots + 1] = {
-                petId = e.petId,
-                name = e.name,
+                petId = entry.petId,
+                name = entry.name,
                 guid = guid,
-                guidStr = tostring(guid),
-                cur = e.count,
-                target = e.target,
-                simRem = sim[e.petId],
+                guidStr = gstr,
+                cur = entry.count,
+                target = entry.target,
+                simRem = sim[entry.petId],
             }
+            copies[entry.petId] = (copies[entry.petId] or 0) + 1
+            return true
         end
 
-        -- 跑 runs 轮后，本队里剩余最小的那个物种刚好满50；它的槽位下一批由后续编号补上，
-        -- 其余没满的物种继续留在队里（滚动窗口）。
+        if allow_dup then
+            local lead = active[1]
+            local max_take = math.min(3, #lead.idleGuids, sim[lead.petId])
+            local taken = 0
+            for i = 1, #lead.idleGuids do
+                if taken >= max_take then break end
+                if push_slot(lead, lead.idleGuids[i]) then taken = taken + 1 end
+            end
+            local lead_runs = math.max(1, math.ceil(sim[lead.petId] / math.max(1, taken)))
+
+            -- 其余空槽优先匹配剩余所需轮数最接近 lead_runs 的物种
+            local safety = 0
+            while #slots < 3 and safety < 10 do
+                safety = safety + 1
+                local best = nil
+                local best_diff = 1e9
+                for _, cand in ipairs(active) do
+                    local cused = copies[cand.petId] or 0
+                    if cused < #cand.idleGuids and sim[cand.petId] > cused then
+                        local diff = math.abs(sim[cand.petId] - lead_runs)
+                        if diff < best_diff then
+                            best_diff = diff
+                            best = cand
+                        end
+                    end
+                end
+                if not best then break end
+                local cused = copies[best.petId] or 0
+                local can_add = math.min(3 - #slots, #best.idleGuids - cused, sim[best.petId] - cused)
+                local added = 0
+                for i = 1, #best.idleGuids do
+                    if added >= can_add then break end
+                    if push_slot(best, best.idleGuids[i]) then added = added + 1 end
+                end
+                if added == 0 then break end
+            end
+        else
+            for i = 1, math.min(3, #active) do
+                push_slot(active[i], active[i].idleGuids[1])
+            end
+        end
+
+        if #slots == 0 then break end
+
+        -- 计算本批持续轮数：直到任意物种达成 0（以便尽快切换满编空槽）
         local runs = 1e9
-        for _, sl in ipairs(slots) do
-            local r = math.ceil(sim[sl.petId])
+        for pid, cp in next, copies do
+            local r = math.ceil((sim[pid] or 0) / math.max(1, cp))
             if r < 1 then r = 1 end
             if r < runs then runs = r end
         end
         if runs == 1e9 then runs = 1 end
 
-        for _, sl in ipairs(slots) do
-            sim[sl.petId] = math.max(0, sim[sl.petId] - runs)
+        for pid, cp in next, copies do
+            sim[pid] = math.max(0, (sim[pid] or 0) - runs * cp)
         end
 
         total_batches = total_batches + 1
         total_runs = total_runs + runs
         if #batches < MAX_PREVIEW_BATCHES then
-            batches[#batches + 1] = { index = total_batches, slots = slots, runs = runs }
+            batches[#batches + 1] = {
+                index = total_batches,
+                slots = slots,
+                runs = runs,
+            }
         end
     end
 
@@ -1269,7 +1324,7 @@ function M.scan(quiet)
     local no_path_cnt = 0
     for _, it in ipairs(list) do
         -- 能捕捉的优先捕捉：不再要求蛋=0、可进化=0；所有大世界可抓的无小屋缺口先抓。
-        if not it.isDone and it.noHouse and it.worldCapture and not it.giftOnly and not it.specialBoss and not it.periodicBoss then
+        if not it.isDone and (it.noHouse or (it.idleCount == 0 and it.workingCount > 0)) and it.worldCapture and not it.giftOnly then
             no_path_cnt = no_path_cnt + 1
         end
     end
@@ -3022,6 +3077,7 @@ end
 -- 没有缺口返回 false，让调用方按原流程停止。
 function M.try_auto_fill_after_farm()
     if not state.autoFill then return false end
+    if not (state.cfg.autoEvolve or state.cfg.autoCapture) then return false end
     if type(state.catalogList) ~= "table" or #state.catalogList == 0 then
         if not M.scan(true) then return false end
     end
@@ -3333,19 +3389,6 @@ local function step_auto_fill(dt)
         state.autoFillNextAt = state.totalClock + 3.0
         return
     end
-    if #state.workflow > 0 then
-        state.running = false
-        local r = M.start()
-        if r == "started" then
-            add_log("自动挂机：已补齐奇波，继续自动刷技能")
-            return
-        end
-        state.running = true
-        set_phase("AUTO_FILL", string.format("补齐后重新启动失败：%s", tostring(r)))
-        state.autoFillNextAt = state.totalClock + 3.0
-        return
-    end
-
     local missing = auto_fill_missing_count()
     if missing <= 0 then
         state.autoFill = false
@@ -3385,6 +3428,19 @@ local function step_auto_fill(dt)
         state.autoFillCaptureTried = true
     end
 
+    if #state.workflow > 0 then
+        state.running = false
+        local r = M.start()
+        if r == "started" then
+            add_log("自动挂机：已补齐奇波，继续自动刷技能")
+            return
+        end
+        state.running = true
+        set_phase("AUTO_FILL", string.format("补齐后重新启动失败：%s", tostring(r)))
+        state.autoFillNextAt = state.totalClock + 3.0
+        return
+    end
+
     -- 自动挂机真正结束后才生成待办（只在「日志」页展示，不在扫描后常驻工作流页）
     -- Lua 只返回结构化数据，显示文案由 C++ 按当前语言本地化
     local gift_names = {}
@@ -3411,7 +3467,7 @@ local function step_auto_fill(dt)
     end
     local periodic_missing = state.summary.periodicBossCount or 0
     if periodic_missing > 0 then
-        stop_msg = stop_msg .. string.format("（其中 %d 种是每周一/周四刷新的周期Boss，也可孵蛋）", periodic_missing)
+        stop_msg = stop_msg .. string.format("（其中 %d 种是每周一/周四刷新的周期奇波，也可孵蛋）", periodic_missing)
     end
     M.stop(stop_msg)
 end
@@ -3583,7 +3639,7 @@ function M.get_catalog_tsv(view_mode, filter_kw)
         if view_mode == 0 then ok = (not item.isDone and item.idleCount > 0)
         elseif view_mode == 1 then ok = (not item.isDone and item.idleCount == 0)
         elseif view_mode == 2 then ok = item.isDone
-        elseif view_mode == 4 then ok = (not item.isDone and item.noHouse == true)
+        elseif view_mode == 4 then ok = (not item.isDone and (item.noHouse == true or (item.idleCount == 0 and item.workingCount > 0)))
         end
         if ok and filter_kw ~= "" then
             local nm = lower_str(item.name)
@@ -3604,7 +3660,9 @@ function M.get_catalog_tsv(view_mode, filter_kw)
                 elseif item.eggCount > 0 then acq = "egg"
                 else acq = "no_path" end
             end
-            local no_path = (item.noHouse and not item.isDone and item.worldCapture and not item.giftOnly and not item.specialBoss and not item.periodicBoss) and 1 or 0
+            local working_only = (not item.isDone and item.idleCount == 0 and item.workingCount > 0)
+            local no_path = ((item.noHouse or working_only) and not item.isDone and item.worldCapture and not item.giftOnly) and 1 or 0
+            if acq == "-" and working_only and no_path == 1 then acq = "world_capture" end
             lines[#lines + 1] = string.format("%s\t%d\t%d/%d\t%d\t%d\t%d\t%s\t%d",
                 safe_str(item.name), item.petId, item.count, item.target,
                 item.remaining, item.idleCount, item.workingCount, acq, no_path)
