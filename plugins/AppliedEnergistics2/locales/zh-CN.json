@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "应用能源2",
+    "plugin.description": "参照 AE2 的家园合成规划与统筹下单终端，计算现有材料与多级中间产物，支持食材低星优先与高星优先策略，并展示消耗与剩余数量"
+  }
+}
