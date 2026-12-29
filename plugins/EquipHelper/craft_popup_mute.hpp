@@ -52,6 +52,11 @@ class UiOpenMute final {
     static constexpr const char* kLabel = "sakuya.equip-helper.craft-ui-open";
 public:
     const CabbirdUnityMethodHookServiceV1* service{};
+    ~UiOpenMute() noexcept {
+        // A failed release can leave this instance published after Stop().
+        auto* expected = this;
+        active_.compare_exchange_strong(expected, nullptr, std::memory_order_release, std::memory_order_relaxed);
+    }
     // Return false only on the first failure so the caller logs it once.
     bool Begin(native::Runtime& r) noexcept {
         if (!service || unavailable_ || releaseFailed_) return true;

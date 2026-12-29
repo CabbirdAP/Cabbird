@@ -116,11 +116,11 @@ inline Block SmeltBlock(const Item& item, Kind kind, const Rule& keep, const Gua
 // decompose return at each internal level. The plugin never derives costs from the game at
 // runtime; it only reads live balances to check affordability and to reconcile after a request.
 
-constexpr int kEssenceFirst = 1600031;   // 普通の霊精 (white)
-constexpr int kEssenceLast = 1600035;    // 幻彩の霊精 (gold)
+constexpr int kEssenceFirst = 1600031;   // 白灵粹
+constexpr int kEssenceLast = 1600035;    // 金灵粹
 constexpr int kParticleFirst = 700;      // element particle currency ids 700..708
 constexpr int kParticleLast = 708;
-constexpr int kUniCurrency = 2;          // ユニ
+constexpr int kUniCurrency = 2;          // 尤尼
 constexpr int kEssenceCount = kEssenceLast - kEssenceFirst + 1;    // 5
 constexpr int kParticleCount = kParticleLast - kParticleFirst + 1; // 9
 constexpr int kEnhancePlus3 = 3;         // "+3": the game shows the internal level as +N

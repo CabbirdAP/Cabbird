@@ -377,7 +377,7 @@ struct Layout {
         float width{}, height{};
         if (ui->struct_size >= offsetof(CabbirdUiServiceV1, get_window_size) + sizeof(ui->get_window_size) &&
             ui->get_window_size) ui->get_window_size(ui->user, &width, &height);
-        available = (width > 0 ? width : 640.0f) - 48.0f * scale; // padding and scrollbar
+        available = std::max(0.0f, (width > 0 ? width : 640.0f) - 48.0f * scale); // padding and scrollbar
     }
     float TextWidth(const CabbirdUiServiceV1* ui, std::string_view label) const {
         label = label.substr(0, label.find("##"));
@@ -2503,7 +2503,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         const auto extended = sdk::Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
         c->il2cpp = extended && extended->struct_size >= sizeof(*extended.get()) ? extended.get() : nullptr;
-        c->craftMute.service = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
+        const auto* hook = sdk::Host(host).Query<CabbirdUnityMethodHookServiceV1>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID).get();
+        c->craftMute.service = hook && hook->struct_size >= sizeof(*hook) ? hook : nullptr;
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c->core || !c->core->log || !c->core->plugin_directory ||
             !ui || ui->struct_size < kRequiredUiSize || !ui->button || !ui->button_enabled || !ui->button_selected || !ui->checkbox || !ui->checkbox_square ||
