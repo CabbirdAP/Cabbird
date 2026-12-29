@@ -16,9 +16,11 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace capture_notify::http {
 
@@ -101,7 +103,11 @@ inline std::wstring Utf8ToWide(std::string_view text) {
 }
 
 inline bool IsLoopbackHost(const std::wstring& host) {
-    return host == L"localhost" || host == L"127.0.0.1" || host == L"::1" || host == L"[::1]";
+    std::wstring lower = host;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t ch) {
+        return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+    });
+    return lower == L"localhost" || lower == L"127.0.0.1" || lower == L"::1" || lower == L"[::1]";
 }
 
 struct Response {
@@ -262,9 +268,63 @@ inline bool PostJson(const std::string& url, const std::string& jsonBody, Respon
     return true;
 }
 
-inline std::string ShortBody(const std::string& body) {
+inline void ReplaceAllInPlace(std::string& text, std::string_view needle, std::string_view repl) {
+    if (needle.size() < 4 || text.empty()) return;
+    std::size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        text.replace(pos, needle.size(), repl);
+        pos += repl.size();
+    }
+}
+
+// Redact secrets/tokens/webhooks (and query/path tokens extracted from URLs) before surfacing server bodies.
+inline std::string ShortBody(const std::string& body, std::initializer_list<std::string_view> secrets = {}) {
     if (body.empty()) return {};
-    std::string s = body.substr(0, 120);
+    std::string redacted = body;
+    std::vector<std::string_view> fragments;
+    fragments.reserve(secrets.size() * 3);
+    for (std::string_view secret : secrets) {
+        if (secret.size() < 4) continue;
+        fragments.push_back(secret);
+        if (const auto schemeEnd = secret.find("://"); schemeEnd != std::string_view::npos) {
+            const auto pathStart = secret.find('/', schemeEnd + 3);
+            if (pathStart != std::string_view::npos) {
+                const auto queryStart = secret.find('?', pathStart);
+                const std::string_view pathPart =
+                    secret.substr(pathStart + 1, queryStart == std::string_view::npos ? std::string_view::npos
+                                                                                      : queryStart - pathStart - 1);
+                // Redact long path tokens (e.g., Discord/Feishu/Bark/ServerChan path segments).
+                std::size_t segPos = 0;
+                while (segPos < pathPart.size()) {
+                    const auto slash = pathPart.find('/', segPos);
+                    const std::string_view seg =
+                        pathPart.substr(segPos, slash == std::string_view::npos ? std::string_view::npos : slash - segPos);
+                    if (seg.size() >= 12) fragments.push_back(seg);
+                    if (slash == std::string_view::npos) break;
+                    segPos = slash + 1;
+                }
+                // Redact query values (e.g., ?key=..., ?access_token=...).
+                if (queryStart != std::string_view::npos) {
+                    std::size_t qPos = queryStart + 1;
+                    while (qPos < secret.size()) {
+                        const auto amp = secret.find('&', qPos);
+                        const std::string_view pair =
+                            secret.substr(qPos, amp == std::string_view::npos ? std::string_view::npos : amp - qPos);
+                        if (const auto eq = pair.find('='); eq != std::string_view::npos) {
+                            const std::string_view val = pair.substr(eq + 1);
+                            if (val.size() >= 6) fragments.push_back(val);
+                        }
+                        if (amp == std::string_view::npos) break;
+                        qPos = amp + 1;
+                    }
+                }
+            }
+        }
+    }
+    std::sort(fragments.begin(), fragments.end(),
+              [](std::string_view a, std::string_view b) { return a.size() > b.size(); });
+    for (std::string_view frag : fragments) ReplaceAllInPlace(redacted, frag, "***");
+    std::string s = redacted.substr(0, 120);
     for (char& c : s) {
         if (c == '\r' || c == '\n') c = ' ';
     }
@@ -308,14 +368,14 @@ inline bool SendServerChan(const std::string& key, const std::string& title, con
     Response resp;
     if (!PostJson(url, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {key, url});
         return false;
     }
     try {
         const auto j = Json::parse(resp.body);
         if (j.contains("code") && j["code"].is_number_integer() && j["code"].get<int>() != 0) {
             error = "ServerChan error(" + std::to_string(j["code"].get<int>()) + "): " +
-                    j.value("message", ShortBody(resp.body));
+                    ShortBody(j.value("message", resp.body), {key, url});
             return false;
         }
     } catch (...) {}
@@ -332,14 +392,14 @@ inline bool SendPushPlus(const std::string& token, const std::string& topic, con
     Response resp;
     if (!PostJson(endpoint, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {token});
         return false;
     }
     try {
         const auto j = Json::parse(resp.body);
         if (j.contains("code") && j["code"].is_number_integer() && j["code"].get<int>() != 200) {
             error = "PushPlus error(" + std::to_string(j["code"].get<int>()) + "): " +
-                    j.value("msg", ShortBody(resp.body));
+                    ShortBody(j.value("msg", resp.body), {token});
             return false;
         }
     } catch (...) {}
@@ -357,14 +417,14 @@ inline bool SendBark(const std::string& keyOrUrl, const std::string& group, cons
     Response resp;
     if (!PostJson(url, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {keyOrUrl, url});
         return false;
     }
     try {
         const auto j = Json::parse(resp.body);
         if (j.contains("code") && j["code"].is_number_integer() && j["code"].get<int>() != 200) {
             error = "Bark error(" + std::to_string(j["code"].get<int>()) + "): " +
-                    j.value("message", ShortBody(resp.body));
+                    ShortBody(j.value("message", resp.body), {keyOrUrl, url});
             return false;
         }
     } catch (...) {}
@@ -378,14 +438,14 @@ inline bool SendWeCom(const std::string& webhook, const std::string& title, cons
     Response resp;
     if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {webhook});
         return false;
     }
     try {
         const auto j = Json::parse(resp.body);
         if (j.contains("errcode") && j["errcode"].is_number_integer() && j["errcode"].get<int>() != 0) {
             error = "WeCom error(" + std::to_string(j["errcode"].get<int>()) + "): " +
-                    j.value("errmsg", ShortBody(resp.body));
+                    ShortBody(j.value("errmsg", resp.body), {webhook});
             return false;
         }
     } catch (...) {}
@@ -399,14 +459,14 @@ inline bool SendDingTalk(const std::string& webhook, const std::string& title, c
     Response resp;
     if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {webhook});
         return false;
     }
     try {
         const auto j = Json::parse(resp.body);
         if (j.contains("errcode") && j["errcode"].is_number_integer() && j["errcode"].get<int>() != 0) {
             error = "DingTalk error(" + std::to_string(j["errcode"].get<int>()) + "): " +
-                    j.value("errmsg", ShortBody(resp.body));
+                    ShortBody(j.value("errmsg", resp.body), {webhook});
             return false;
         }
     } catch (...) {}
@@ -420,7 +480,7 @@ inline bool SendFeishu(const std::string& webhook, const std::string& title, con
     Response resp;
     if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {webhook});
         return false;
     }
     try {
@@ -428,7 +488,7 @@ inline bool SendFeishu(const std::string& webhook, const std::string& title, con
         const int code = j.value("code", j.value("StatusCode", 0));
         if (code != 0) {
             error = "Feishu error(" + std::to_string(code) + "): " +
-                    j.value("msg", j.value("StatusMessage", ShortBody(resp.body)));
+                    ShortBody(j.value("msg", j.value("StatusMessage", resp.body)), {webhook});
             return false;
         }
     } catch (...) {}
@@ -442,7 +502,7 @@ inline bool SendDiscord(const std::string& webhook, const std::string& title, co
     Response resp;
     if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "Discord HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "Discord HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {webhook});
         return false;
     }
     return true;
@@ -459,13 +519,13 @@ inline bool SendTelegram(const std::string& apiBase, const std::string& botToken
     Response resp;
     if (!PostJson(url, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "Telegram HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "Telegram HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {botToken, url});
         return false;
     }
     try {
         const auto j = Json::parse(resp.body);
         if (j.contains("ok") && j["ok"].is_boolean() && !j["ok"].get<bool>()) {
-            error = "Telegram error: " + j.value("description", ShortBody(resp.body));
+            error = "Telegram error: " + ShortBody(j.value("description", resp.body), {botToken, url});
             return false;
         }
     } catch (...) {}
@@ -480,7 +540,7 @@ inline bool SendCustomWebhook(const std::string& webhook, const std::string& tit
     Response resp;
     if (!PostJson(webhook, payload.dump(), resp, error, cancel)) return false;
     if (resp.status < 200 || resp.status >= 300) {
-        error = "Webhook HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body);
+        error = "Webhook HTTP " + std::to_string(resp.status) + " " + ShortBody(resp.body, {webhook});
         return false;
     }
     return true;

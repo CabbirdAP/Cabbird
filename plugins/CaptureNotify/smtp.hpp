@@ -175,6 +175,10 @@ public:
         hints.ai_protocol = IPPROTO_TCP;
         addrinfo* result = nullptr;
         const std::string portText = std::to_string(port);
+        // Synchronous DNS resolution is intentionally used here for stack/lifetime simplicity across
+        // MSVC and MinGW toolchains; it is bounded by the OS resolver timeout and cannot be aborted
+        // mid-lookup by CancelToken, whereas connect(), TLS handshake, and SMTP I/O below all honour
+        // cooperative cancellation.
         if (getaddrinfo(host.c_str(), portText.c_str(), &hints, &result) != 0 || !result) {
             error = "DNS lookup failed for " + host;
             return false;

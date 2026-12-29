@@ -225,6 +225,7 @@ struct Outgoing {
     std::string text;
     bool test{};
     std::string targetChannel;
+    std::optional<Settings> settingsSnapshot;
 };
 
 struct HistoryEntry {
@@ -404,7 +405,7 @@ bool ExtractMarked(const std::string& message, const std::string& marker, std::s
 }
 
 void EnqueueFresh(Context& c, std::string text) {
-    c.fresh.push_back(Outgoing{std::move(text), false, {}});
+    c.fresh.push_back(Outgoing{std::move(text), false, {}, std::nullopt});
 }
 
 std::string ChannelName(const Context& c, std::string_view ch) {
@@ -602,12 +603,7 @@ void ResetStallWatchdog(Context& c, Clock::time_point now) {
     c.lastKillActivity = now;
 }
 
-bool IsRouteCaptureTimestampedLog(const Json& entry, const std::string& message) {
-    const auto pidIt = entry.find("plugin_id");
-    if (pidIt == entry.end() || !pidIt->is_string() ||
-        pidIt->get_ref<const std::string&>() != "sakuya.route-capture") {
-        return false;
-    }
+bool IsRouteCaptureTimestampedLog(const std::string& message) {
     static constexpr std::string_view kPrefix = "RouteCapture: ";
     if (message.size() < kPrefix.size() + 9 || message.compare(0, kPrefix.size(), kPrefix) != 0) {
         return false;
@@ -630,10 +626,15 @@ bool IsRouteCaptureStopLog(const std::string& message) {
 
 void HandleLogLine(Context& c, const Json& entry, const Settings& s) {
     if (!s.enabled || !entry.is_object()) return;
+    const auto pidIt = entry.find("plugin_id");
+    if (pidIt == entry.end() || !pidIt->is_string() ||
+        pidIt->get_ref<const std::string&>() != "sakuya.route-capture") {
+        return;
+    }
     const auto messageIt = entry.find("message");
     if (messageIt == entry.end() || !messageIt->is_string()) return;
     const std::string& message = messageIt->get_ref<const std::string&>();
-    if (IsRouteCaptureTimestampedLog(entry, message)) {
+    if (IsRouteCaptureTimestampedLog(message)) {
         if (IsRouteCaptureStopLog(message)) {
             c.stallArmed = false;
             c.stallAlertSent = false;
@@ -644,8 +645,10 @@ void HandleLogLine(Context& c, const Json& entry, const Settings& s) {
     // Runtime log markers emitted by RouteCapture (UTF-8 escapes for zh-CN / zh-TW + English fallback).
     static constexpr const char* kKilledZhCn = "\xE5\xB7\xB2\xE5\x87\xBB\xE6\x9D\x80\xEF\xBC\x9A";
     static constexpr const char* kKilledZhTw = "\xE5\xB7\xB2\xE6\x93\x8A\xE6\xAE\xBA\xEF\xBC\x9A";
-    static constexpr const char* kSpecialZh = "\xE8\xAE\xB0\xE5\xBD\x95\xE7\x89\xB9\xE6\xAE\x8A\xE4\xB8\xAA\xE4\xBD\x93\xEF\xBC\x9A";
-    static constexpr const char* kFailZh = "\xE6\x8D\x95\xE6\x8D\x89\xE5\xA4\xB1\xE8\xB4\xA5\xEF\xBC\x9A";
+    static constexpr const char* kSpecialZhCn = "\xE8\xAE\xB0\xE5\xBD\x95\xE7\x89\xB9\xE6\xAE\x8A\xE4\xB8\xAA\xE4\xBD\x93\xEF\xBC\x9A";
+    static constexpr const char* kSpecialZhTw = "\xE8\xA8\x98\xE9\x8C\x84\xE7\x89\xB9\xE6\xAE\x8A\xE5\x80\x8B\xE9\xAB\x94\xEF\xBC\x9A";
+    static constexpr const char* kFailZhCn = "\xE6\x8D\x95\xE6\x8D\x89\xE5\xA4\xB1\xE8\xB4\xA5\xEF\xBC\x9A";
+    static constexpr const char* kFailZhTw = "\xE6\x8D\x95\xE6\x8D\x89\xE5\xA4\xB1\xE6\x95\x97\xEF\xBC\x9A";
     if (message.find(kKilledZhCn) != std::string::npos ||
         message.find(kKilledZhTw) != std::string::npos ||
         message.find("Killed:") != std::string::npos) {
@@ -653,7 +656,8 @@ void HandleLogLine(Context& c, const Json& entry, const Settings& s) {
         return;
     }
     std::string name, detail;
-    if (ExtractMarked(message, kSpecialZh, name, detail) ||
+    if (ExtractMarked(message, kSpecialZhCn, name, detail) ||
+        ExtractMarked(message, kSpecialZhTw, name, detail) ||
         ExtractMarked(message, "Recorded special:", name, detail)) {
         if (s.notifySpecial) {
             if (s.filterByRouteList && !MatchesRouteList(c, 0, name)) return;
@@ -662,7 +666,8 @@ void HandleLogLine(Context& c, const Json& entry, const Settings& s) {
         }
         return;
     }
-    if (ExtractMarked(message, kFailZh, name, detail) ||
+    if (ExtractMarked(message, kFailZhCn, name, detail) ||
+        ExtractMarked(message, kFailZhTw, name, detail) ||
         ExtractMarked(message, "Capture failed:", name, detail)) {
         if (s.notifyFail) {
             if (s.filterByRouteList && !MatchesRouteList(c, 0, name)) return;
@@ -1100,12 +1105,16 @@ void WorkerLoop(Context* ctx) {
 
         std::vector<Outgoing> singleTests;
         std::vector<std::string> broadcastLines;
+        std::optional<Settings> broadcastTestSettings;
         bool broadcastHasTest = false;
         for (auto& item : batch) {
             if (!item.targetChannel.empty()) {
                 singleTests.push_back(std::move(item));
             } else {
-                if (item.test) broadcastHasTest = true;
+                if (item.test) {
+                    broadcastHasTest = true;
+                    if (item.settingsSnapshot) broadcastTestSettings = std::move(item.settingsSnapshot);
+                }
                 broadcastLines.push_back(std::move(item.text));
             }
         }
@@ -1115,10 +1124,11 @@ void WorkerLoop(Context* ctx) {
 
         for (const auto& testItem : singleTests) {
             if (c.stopWorker.load(std::memory_order_acquire)) return;
+            const Settings& testSettings = testItem.settingsSnapshot ? *testItem.settingsSnapshot : s;
             std::string label, err;
             const std::string title = c.text.Text("push.test_title", "Capture Notify Test");
             const std::string body = "[" + stamp + "] " + testItem.text;
-            if (SendOneChannel(c, s, testItem.targetChannel, title, body, label, err)) {
+            if (SendOneChannel(c, testSettings, testItem.targetChannel, title, body, label, err)) {
                 std::string_view args[]{label};
                 const auto msg = c.text.Format("status.test_ok", "Test sent: {0}", args);
                 RecordHistory(c, stamp, true, msg, {});
@@ -1132,19 +1142,20 @@ void WorkerLoop(Context* ctx) {
         }
 
         if (broadcastLines.empty()) continue;
-        if (!s.enabled && !broadcastHasTest) continue;
+        const Settings& broadcastSettings = broadcastTestSettings ? *broadcastTestSettings : s;
+        if (!broadcastSettings.enabled && !broadcastHasTest) continue;
 
         std::vector<std::string> channels;
-        if (s.smtpEnabled) channels.push_back("smtp");
-        if (s.serverChanEnabled) channels.push_back("serverchan");
-        if (s.pushPlusEnabled) channels.push_back("pushplus");
-        if (s.barkEnabled) channels.push_back("bark");
-        if (s.weComEnabled) channels.push_back("wecom");
-        if (s.dingTalkEnabled) channels.push_back("dingtalk");
-        if (s.feishuEnabled) channels.push_back("feishu");
-        if (s.discordEnabled) channels.push_back("discord");
-        if (s.telegramEnabled) channels.push_back("telegram");
-        if (s.customEnabled) channels.push_back("custom");
+        if (broadcastSettings.smtpEnabled) channels.push_back("smtp");
+        if (broadcastSettings.serverChanEnabled) channels.push_back("serverchan");
+        if (broadcastSettings.pushPlusEnabled) channels.push_back("pushplus");
+        if (broadcastSettings.barkEnabled) channels.push_back("bark");
+        if (broadcastSettings.weComEnabled) channels.push_back("wecom");
+        if (broadcastSettings.dingTalkEnabled) channels.push_back("dingtalk");
+        if (broadcastSettings.feishuEnabled) channels.push_back("feishu");
+        if (broadcastSettings.discordEnabled) channels.push_back("discord");
+        if (broadcastSettings.telegramEnabled) channels.push_back("telegram");
+        if (broadcastSettings.customEnabled) channels.push_back("custom");
 
         if (channels.empty()) {
             const auto msg = c.text.Text("error.no_channel", "No push channel is enabled");
@@ -1171,7 +1182,7 @@ void WorkerLoop(Context* ctx) {
         for (const auto& ch : channels) {
             if (c.stopWorker.load(std::memory_order_acquire)) return;
             std::string label, err;
-            if (SendOneChannel(c, s, ch, title, body, label, err)) {
+            if (SendOneChannel(c, broadcastSettings, ch, title, body, label, err)) {
                 okChannels.push_back(label);
             } else {
                 if (c.stopWorker.load(std::memory_order_acquire)) return;
@@ -1226,8 +1237,13 @@ void StopWorker(Context& c) {
 // ---------------------------------------------------------------------------
 // UI Helpers
 // ---------------------------------------------------------------------------
+#define CABBIRD_HAS_UI(uiPtr, field) \
+    ((uiPtr) != nullptr && \
+     (uiPtr)->struct_size >= offsetof(CabbirdUiServiceV1, field) + sizeof((uiPtr)->field) && \
+     (uiPtr)->field != nullptr)
+
 void TextWrapped(const CabbirdUiServiceV1* ui, std::string_view text) {
-    if (ui->struct_size >= offsetof(CabbirdUiServiceV1, text_wrapped) + sizeof(ui->text_wrapped) && ui->text_wrapped) {
+    if (CABBIRD_HAS_UI(ui, text_wrapped)) {
         ui->text_wrapped(ui->user, StringView(text));
     } else {
         ui->text(ui->user, StringView(text));
@@ -1235,36 +1251,38 @@ void TextWrapped(const CabbirdUiServiceV1* ui, std::string_view text) {
 }
 
 void NextFullWidth(const CabbirdUiServiceV1* ui) {
-    if (ui->struct_size >= offsetof(CabbirdUiServiceV1, set_next_item_width) + sizeof(ui->set_next_item_width) &&
-        ui->set_next_item_width) {
+    if (CABBIRD_HAS_UI(ui, set_next_item_width)) {
         ui->set_next_item_width(ui->user, -1.0f);
     }
 }
 
 void Indent(const CabbirdUiServiceV1* ui, float x) {
-    if (ui->struct_size >= offsetof(CabbirdUiServiceV1, set_cursor_pos_x) + sizeof(ui->set_cursor_pos_x) &&
-        ui->set_cursor_pos_x) {
+    if (CABBIRD_HAS_UI(ui, set_cursor_pos_x)) {
         ui->set_cursor_pos_x(ui->user, x);
     }
 }
 
 void SameLine(const CabbirdUiServiceV1* ui, float spacing = 8.0f) {
-    if (ui->struct_size >= offsetof(CabbirdUiServiceV1, same_line) + sizeof(ui->same_line) && ui->same_line) {
+    if (CABBIRD_HAS_UI(ui, same_line)) {
         ui->same_line(ui->user, 0.0f, spacing);
     }
 }
 
 void LinkIfSupported(const CabbirdUiServiceV1* ui, std::string_view label, std::string_view url) {
-    if (ui->struct_size >= offsetof(CabbirdUiServiceV1, text_link) + sizeof(ui->text_link) && ui->text_link) {
+    if (CABBIRD_HAS_UI(ui, text_link)) {
         ui->text_link(ui->user, StringView(label), StringView(url));
     }
+}
+
+bool HasUiTable(const CabbirdUiServiceV1* ui) noexcept {
+    return CABBIRD_HAS_UI(ui, begin_table) && CABBIRD_HAS_UI(ui, table_next_row) &&
+           CABBIRD_HAS_UI(ui, table_next_column) && CABBIRD_HAS_UI(ui, end_table);
 }
 
 bool ChannelHeader(const Context& c, const char* id, const std::string& title, bool enabled, bool open) {
     const auto badge = enabled ? c.text.Text("channel.state.on", "[ON]") : c.text.Text("channel.state.off", "[OFF]");
     std::string label = badge + " " + title + (open ? "   -###ch-" : "   +###ch-") + id;
-    if (c.ui->struct_size >= offsetof(CabbirdUiServiceV1, button_selected) + sizeof(c.ui->button_selected) &&
-        c.ui->button_selected) {
+    if (CABBIRD_HAS_UI(c.ui, button_selected)) {
         if (c.ui->button_selected(c.ui->user, StringView(label), -1.0f, 0.0f, enabled ? 1 : 0, 1)) open = !open;
     } else {
         if (c.ui->button(c.ui->user, StringView(label), -1.0f, 0.0f)) open = !open;
@@ -1290,11 +1308,23 @@ void LabeledInput(const CabbirdUiServiceV1* ui, const std::string& caption, cons
     }
 }
 
-void QueueSingleTest(Context& c, const char* channelId) {
+void SyncSettingsNow(Context& c, const Settings& s) {
+    if (!Valid(s)) return;
+    std::scoped_lock guard(c.lock);
+    if (!(c.settings == s)) {
+        c.settings = s;
+        if (!c.config.Queue(Json(c.settings))) {
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_ERROR, c.text.Text("log.save_failed", "CaptureNotify: failed to save settings"));
+        }
+    }
+}
+
+void QueueSingleTest(Context& c, const Settings& s, const char* channelId) {
+    SyncSettingsNow(c, s);
     const auto name = ChannelName(c, channelId);
     std::string_view args[]{name};
     const auto body = c.text.Format("push.test_single_body", "Test notification from Capture Notify ({0})", args);
-    EnqueueOne(c, Outgoing{body, true, channelId});
+    EnqueueOne(c, Outgoing{body, true, channelId, s});
 }
 
 // ---------------------------------------------------------------------------
@@ -1392,7 +1422,7 @@ void DrawOverviewTab(Context& c, Settings& s, const std::vector<std::string>& en
     ui->separator(ui->user);
 
     // 2. Concise status summary table
-    if (ui->begin_table && ui->begin_table(ui->user, StringView("##cn-summary"), 2,
+    if (HasUiTable(ui) && ui->begin_table(ui->user, StringView("##cn-summary"), 2,
             CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0.0f, 0.0f)) {
         auto row = [&](const std::string& k, const std::string& v) {
             ui->table_next_row(ui->user);
@@ -1439,8 +1469,9 @@ void DrawOverviewTab(Context& c, Settings& s, const std::vector<std::string>& en
     ui->separator(ui->user);
     const auto testAllLabel = c.text.Text("button.test_all", "Test all enabled channels") + "###cn-test-all";
     if (ui->button_enabled(ui->user, StringView(testAllLabel), -1.0f, 0.0f, enabledNames.empty() ? 0 : 1)) {
+        SyncSettingsNow(c, s);
         const auto testBody = c.text.Text("push.test_all_body", "Test notification from Capture Notify");
-        EnqueueOne(c, Outgoing{testBody, true, {}});
+        EnqueueOne(c, Outgoing{testBody, true, {}, s});
     }
 
     if (!lastSuccess.empty() || !lastError.empty()) {
@@ -1510,7 +1541,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         Indent(ui, 18.0f);
         NextFullWidth(ui);
         std::uint32_t port = s.smtpPort;
-        if (ui->input_uint32 && ui->input_uint32(ui->user, StringView("###in-smtp-port"), &port, 1, 10)) {
+        if (CABBIRD_HAS_UI(ui, input_uint32) && ui->input_uint32(ui->user, StringView("###in-smtp-port"), &port, 1, 10)) {
             if (port >= 1 && port <= 65535) s.smtpPort = port;
         }
         LabeledInput(ui, c.text.Text("field.smtp_sender", "Sender email"), "###in-smtp-sender", c.bufSender, s.sender);
@@ -1518,7 +1549,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.smtp_recipient", "Recipient email (blank = self)"), "###in-smtp-rcpt", c.bufRecipient, s.recipient);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-smtp";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "smtp");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "smtp");
     }
 
     // 2. ServerChan
@@ -1533,7 +1564,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.serverchan_key", "SendKey (SCT / sctp) or full URL"), "###in-sc-key", c.bufServerChanKey, s.serverChanKey, CABBIRD_UI_TEXT_INPUT_V1_PASSWORD);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-sc";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "serverchan");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "serverchan");
     }
 
     // 3. PushPlus
@@ -1549,7 +1580,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.pushplus_topic", "Topic (optional, blank for personal)"), "###in-pp-topic", c.bufPushPlusTopic, s.pushPlusTopic);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-pp";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "pushplus");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "pushplus");
     }
 
     // 4. Bark
@@ -1564,7 +1595,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.bark_sound", "Sound (optional, e.g. minuet)"), "###in-bark-sound", c.bufBarkSound, s.barkSound);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-bark";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "bark");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "bark");
     }
 
     // 5. WeCom
@@ -1577,7 +1608,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.webhook_url", "Webhook URL"), "###in-wecom-url", c.bufWeCom, s.weComWebhook, CABBIRD_UI_TEXT_INPUT_V1_PASSWORD);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-wecom";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "wecom");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "wecom");
     }
 
     // 6. DingTalk
@@ -1592,7 +1623,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.webhook_url", "Webhook URL"), "###in-ding-url", c.bufDingTalk, s.dingTalkWebhook, CABBIRD_UI_TEXT_INPUT_V1_PASSWORD);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-ding";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "dingtalk");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "dingtalk");
     }
 
     // 7. Feishu
@@ -1607,7 +1638,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.webhook_url", "Webhook URL"), "###in-feishu-url", c.bufFeishu, s.feishuWebhook, CABBIRD_UI_TEXT_INPUT_V1_PASSWORD);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-feishu";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "feishu");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "feishu");
     }
 
     // 8. Discord
@@ -1620,7 +1651,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.webhook_url", "Webhook URL"), "###in-dc-url", c.bufDiscord, s.discordWebhook, CABBIRD_UI_TEXT_INPUT_V1_PASSWORD);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-dc";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "discord");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "discord");
     }
 
     // 9. Telegram
@@ -1635,7 +1666,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.tg_chat", "Chat ID"), "###in-tg-chat", c.bufTgChatId, s.telegramChatId);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-tg";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "telegram");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "telegram");
     }
 
     // 10. Custom Webhook
@@ -1648,7 +1679,7 @@ void DrawChannelsTab(Context& c, Settings& s, const std::vector<std::string>& en
         LabeledInput(ui, c.text.Text("field.webhook_url", "Webhook URL"), "###in-custom-url", c.bufCustom, s.customWebhook, CABBIRD_UI_TEXT_INPUT_V1_PASSWORD);
         Indent(ui, 18.0f);
         const auto testLbl = c.text.Text("button.test_channel", "Test this channel") + "###test-custom";
-        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, "custom");
+        if (ui->button(ui->user, StringView(testLbl), 180.0f, 0.0f)) QueueSingleTest(c, s, "custom");
     }
 }
 
@@ -1734,8 +1765,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         }
         const auto enabledNames = EnabledChannelNames(c, s);
 
-        const bool hasTabs = c.ui->struct_size >= offsetof(CabbirdUiServiceV1, end_tab_bar) + sizeof(c.ui->end_tab_bar) &&
-                             c.ui->begin_tab_bar && c.ui->begin_tab_item && c.ui->end_tab_item && c.ui->end_tab_bar;
+        const bool hasTabs = CABBIRD_HAS_UI(c.ui, begin_tab_bar) && CABBIRD_HAS_UI(c.ui, begin_tab_item) &&
+                             CABBIRD_HAS_UI(c.ui, end_tab_item) && CABBIRD_HAS_UI(c.ui, end_tab_bar);
 
         if (hasTabs && c.ui->begin_tab_bar(c.ui->user, StringView("##cn-tabs"), CABBIRD_UI_TAB_BAR_V1_NONE)) {
             const auto tabOverview = c.text.Text("tab.overview", "Overview") + "###tab-overview";
@@ -1760,15 +1791,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
             DrawChannelsTab(c, s, enabledNames);
         }
 
-        if (Valid(s)) {
-            std::scoped_lock guard(c.lock);
-            if (!(c.settings == s)) {
-                c.settings = s;
-                if (!c.config.Queue(Json(c.settings))) {
-                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_ERROR, c.text.Text("log.save_failed", "CaptureNotify: failed to save settings"));
-                }
-            }
-        }
+        SyncSettingsNow(c, s);
     } catch (...) {}
 }
 
@@ -1795,8 +1818,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->il2cpp = il2cpp && il2cpp->struct_size >= sizeof(CabbirdIl2CppServiceV2) ? il2cpp.get() : nullptr;
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->state = Query<CabbirdPluginStateServiceV1>(host, CABBIRD_PLUGIN_STATE_SERVICE_V1_ID);
-        if (!c->core || !c->core->log || !c->core->plugin_directory || !UiAvailable(c->ui) || !c->ui->input_text ||
-            !c->ui->button_enabled || !c->ui->text || !c->ui->checkbox || !c->ui->separator || !c->windows ||
+        if (!c->core || !c->core->log || !c->core->plugin_directory || !UiAvailable(c->ui) ||
+            !CABBIRD_HAS_UI(c->ui, text) || !CABBIRD_HAS_UI(c->ui, button) || !CABBIRD_HAS_UI(c->ui, checkbox) ||
+            !CABBIRD_HAS_UI(c->ui, separator) || !CABBIRD_HAS_UI(c->ui, input_text) ||
+            !CABBIRD_HAS_UI(c->ui, button_enabled) || !c->windows ||
             !c->windows->register_window || !c->windows->release_window || !c->windows->begin || !c->windows->end ||
             !c->il2cpp || !c->il2cpp->with_runtime_v2 || !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
             !c->lifecycle->unregister_stop_cleanup || !c->state || !c->state->directory)
