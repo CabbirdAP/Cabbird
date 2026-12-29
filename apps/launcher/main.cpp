@@ -79,7 +79,7 @@ constexpr std::array kLauncherFontScales{2.00f};
 constexpr std::array<char32_t, 7> kLauncherIcons{
     0xe838, 0xe72c, 0xe768, 0xe73e, 0xe7ba, 0xe711, 0xe8b7};
 constexpr float kDefaultDpi = 96.0f;
-constexpr std::string_view kRepositoryUrl{"https://github.com/CabbirdAP/Cabbird"};
+const std::string kRepositoryUrl{CABBIRD_TEXT("https://github.com/CabbirdAP/Cabbird")};
 constexpr std::string_view kDiscordUrl{"https://discord.gg/tfeh8QQ9Vy"};
 
 ImVec4 ThemeColor(const unitymem::CabbirdUiColor& color) noexcept {
@@ -2810,15 +2810,16 @@ void DrawAppearanceSettings(const LauncherActions& actions, const LauncherSnapsh
     const cabbird::Translator& translator) {
     ImGui::TextColored(LauncherMutedInk(), "%s", Text(translator, cabbird::MessageId::LauncherAppearance));
     ImGui::TextUnformatted(Text(translator, cabbird::MessageId::SettingsPalette));
+    const auto hub_label = CABBIRD_TEXT("CabbirdHub");
     const std::array labels{
         Text(translator, cabbird::MessageId::SettingsPaletteNaiwa),
         Text(translator, cabbird::MessageId::SettingsPaletteMoss),
         Text(translator, cabbird::MessageId::SettingsPaletteAurora),
         Text(translator, cabbird::MessageId::SettingsPaletteEmber),
         Text(translator, cabbird::MessageId::SettingsPalettePaper),
-        "CabbirdHub",
+        hub_label.c_str(),
         Text(translator, cabbird::MessageId::SettingsPaletteCustom)};
-    constexpr std::array<std::string_view, 7> themes{"naiwa", "moss", "aurora", "ember", "paper", "cabbirdhub", "custom"};
+    const std::array<std::string, 7> themes{"naiwa", "moss", "aurora", "ember", "paper", CABBIRD_TEXT("cabbirdhub"), "custom"};
     const auto found = std::ranges::find(themes, snapshot.theme);
     int selected = found == themes.end() ? 0 : static_cast<int>(found - themes.begin());
     cabbird::glass::SegmentedOptions options;
@@ -3502,7 +3503,7 @@ void DrawAboutSettings(const cabbird::Translator& translator) {
         const char* id;
         std::string_view url;
     };
-    constexpr std::array<Address, 2> addresses{{
+    const std::array<Address, 2> addresses{{
         {cabbird::MessageId::LauncherAboutGithub, "##about-github", kRepositoryUrl},
         {cabbird::MessageId::LauncherAboutDiscord, "##about-discord", kDiscordUrl},
     }};

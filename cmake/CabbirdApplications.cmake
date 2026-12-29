@@ -5,27 +5,24 @@ set_target_properties(cabbird_cli PROPERTIES OUTPUT_NAME "cabbird-cli")
 target_include_directories(cabbird_cli PRIVATE include)
 target_compile_definitions(cabbird_cli PRIVATE ${CABBIRD_DEFS})
 target_compile_options(cabbird_cli PRIVATE /W3 /EHsc)
+target_link_libraries(cabbird_cli PRIVATE abc_platform_memory abc_platform_windows abc_diagnostics)
 
 add_executable(cabbird_plugin_tool
     apps/plugin_tool/main.cpp
-    src/plugin/plugin_manifest.cpp
-    src/plugin/plugin_capability_policy.cpp
-    src/plugin/plugin_package.cpp
-    src/plugin/semver.cpp
-    src/repository/artifact_bundle.cpp
-    src/repository/artifact_crypto.cpp)
+
+    src/game/azur/azur_plugin_capabilities.cpp
+)
 set_target_properties(cabbird_plugin_tool PROPERTIES OUTPUT_NAME "cabbird-plugin")
 target_include_directories(cabbird_plugin_tool PRIVATE include)
 target_compile_definitions(cabbird_plugin_tool PRIVATE ${CABBIRD_DEFS})
 target_compile_options(cabbird_plugin_tool PRIVATE /W4 /EHsc)
-target_link_libraries(cabbird_plugin_tool PRIVATE bcrypt
+target_link_libraries(cabbird_plugin_tool PRIVATE abc_engine_unity bcrypt abc_base abc_repository abc_services abc_i18n abc_plugin_host
     nlohmann_json::nlohmann_json nlohmann_json_schema_validator::validator)
 
 if(CABBIRD_BUILD_TEST_FIXTURES)
 add_executable(cabbird_platform_preview WIN32
       apps/render_fixture/platform_preview.cpp
       "${CABBIRD_PLATFORM_UI_RESOURCES_RC}"
-      ${CABBIRD_IMGUI_DX11_SOURCES}
       ${CABBIRD_IMGUI_WIN32_SOURCES}
 )
 set_target_properties(cabbird_platform_preview PROPERTIES
@@ -66,10 +63,9 @@ endif()
 add_executable(cabbird_launcher WIN32
     apps/launcher/main.cpp
     apps/launcher/CabbirdLauncher.manifest
-    src/launcher/release_update.cpp
+
     apps/launcher/desktop_surface.hpp
     "${CABBIRD_LAUNCHER_RESOURCES_RC}"
-    ${CABBIRD_IMGUI_DX11_SOURCES}
     ${CABBIRD_IMGUI_WIN32_SOURCES}
 )
 set_target_properties(cabbird_launcher PROPERTIES
@@ -92,6 +88,7 @@ target_link_libraries(cabbird_launcher PRIVATE
     cabbird_mem
     cabbird_core
     cabbird_manual_map
+    abc_launcher
     d3d11 dxgi dxguid dwmapi dcomp shell32 ole32 comdlg32
 )
 

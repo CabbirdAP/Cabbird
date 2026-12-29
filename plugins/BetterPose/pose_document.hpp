@@ -5,7 +5,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -54,7 +56,11 @@ inline bool DeserializePoseJson(const nlohmann::json& doc,
     outOffsets.assign(n, EulerAngles{});
     outRootOffset = {};
 
-    if (doc.contains("rootOffset") && doc["rootOffset"].is_array() && doc["rootOffset"].size() == 3) {
+    const auto numericTriple = [](const nlohmann::json& value) {
+        return value.is_array() && value.size() == 3 &&
+               value[0].is_number() && value[1].is_number() && value[2].is_number();
+    };
+    if (doc.contains("rootOffset") && numericTriple(doc["rootOffset"])) {
         const double rx = doc["rootOffset"][0].get<double>();
         const double ry = doc["rootOffset"][1].get<double>();
         const double rz = doc["rootOffset"][2].get<double>();
@@ -79,26 +85,26 @@ inline bool DeserializePoseJson(const nlohmann::json& doc,
 
     struct PendingEntry {
         EulerAngles euler{};
-        int fallbackIndex{-1};
+        size_t fallbackIndex;
     };
     std::vector<PendingEntry> unmatched;
     std::vector<bool> claimed(n, false);
 
     // Pass 1: Match by name first so name matches can never be overwritten by index fallbacks.
     for (const auto& entry : doc["bones"]) {
-        if (!entry.is_object() || !entry.contains("euler") || !entry["euler"].is_array() ||
-            entry["euler"].size() != 3) {
+        if (!entry.contains("euler") || !numericTriple(entry["euler"])) {
             ++outStats.skipped;
             continue;
         }
-        const float pitch = entry["euler"][0].get<float>();
-        const float yaw   = entry["euler"][1].get<float>();
-        const float roll  = entry["euler"][2].get<float>();
-        if (!std::isfinite(pitch) || !std::isfinite(yaw) || !std::isfinite(roll)) {
+        const auto& angles = entry["euler"];
+        if (!std::all_of(angles.begin(), angles.end(), [](const nlohmann::json& angle) {
+                return std::abs(angle.get<double>()) <= (std::numeric_limits<float>::max)();
+            })) {
             ++outStats.skipped;
             continue;
         }
-        const EulerAngles euler{WrapAngle180(pitch), WrapAngle180(yaw), WrapAngle180(roll)};
+        const EulerAngles euler{WrapAngle180(angles[0].get<float>()), WrapAngle180(angles[1].get<float>()),
+                                WrapAngle180(angles[2].get<float>())};
 
         size_t target = n;
         if (entry.contains("name") && entry["name"].is_string()) {
@@ -114,18 +120,20 @@ inline bool DeserializePoseJson(const nlohmann::json& doc,
             claimed[target] = true;
             ++outStats.matchedByName;
         } else {
-            const int fallbackIdx = (entry.contains("index") && entry["index"].is_number_integer())
-                ? entry["index"].get<int>() : -1;
-            unmatched.push_back({euler, fallbackIdx});
+            const auto index = entry.find("index");
+            if (index == entry.end() || !index->is_number_integer() || *index < 0 || *index >= n) {
+                ++outStats.skipped;
+                continue;
+            }
+            unmatched.push_back({euler, index->get<size_t>()});
         }
     }
 
     // Pass 2: Index fallback only for unclaimed target slots.
     for (const auto& item : unmatched) {
-        if (item.fallbackIndex >= 0 && static_cast<size_t>(item.fallbackIndex) < n &&
-            !claimed[static_cast<size_t>(item.fallbackIndex)]) {
-            outOffsets[static_cast<size_t>(item.fallbackIndex)] = item.euler;
-            claimed[static_cast<size_t>(item.fallbackIndex)] = true;
+        if (!claimed[item.fallbackIndex]) {
+            outOffsets[item.fallbackIndex] = item.euler;
+            claimed[item.fallbackIndex] = true;
             ++outStats.matchedByIndex;
         } else {
             ++outStats.skipped;

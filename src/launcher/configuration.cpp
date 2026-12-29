@@ -118,7 +118,8 @@ bool IsRegularFile(const std::filesystem::path& path) noexcept {
 // The launchers and game executables identify their client; sibling directories
 // distinguish the CN/Global builds that share executable names. Custom layouts
 // remain usable through explicitly selected paths.
-bool MatchesClientInstallation(std::filesystem::path directory, const AzurPromiliaClient client) {
+bool MatchesClientInstallation(
+    std::filesystem::path directory, const AzurPromiliaClient client, const bool allow_custom = true) {
     for (unsigned depth = 0; depth < 3 && !directory.empty(); ++depth) {
         for (const auto candidate : {AzurPromiliaClient::MainlandChina, AzurPromiliaClient::Global,
                  AzurPromiliaClient::Japan}) {
@@ -129,7 +130,7 @@ bool MatchesClientInstallation(std::filesystem::path directory, const AzurPromil
         }
         directory = directory.parent_path();
     }
-    return true;
+    return allow_custom;
 }
 
 std::string WideUtf8(const std::wstring_view value) {
@@ -223,10 +224,17 @@ std::filesystem::path ExecutableFromCommand(std::wstring value) {
         return closing == std::wstring::npos
             ? std::filesystem::path{} : std::filesystem::path(value.substr(1, closing - 1));
     }
-    const std::size_t comma = value.find(L',');
-    if (comma != std::wstring::npos) value.resize(comma);
-    const std::size_t executable = Fold(value).find(L".exe");
-    if (executable != std::wstring::npos) value.resize(executable + 4);
+    // DisplayIcon can append an icon index. Commas in the directory name
+    // belong to the path, and an uninstall command can also have arguments.
+    const auto folded = Fold(value);
+    for (auto at = folded.find(L".exe"); at != std::wstring::npos;
+         at = folded.find(L".exe", at + 4)) {
+        const auto end = at + 4;
+        if (end == value.size() || value[end] == L',' || std::iswspace(value[end])) {
+            value.resize(end);
+            break;
+        }
+    }
     return std::filesystem::path(value);
 }
 
@@ -236,8 +244,16 @@ bool LooksLikeAzurPromilia(const std::wstring_view value) {
     // D:\AzurPromilia\0.6.2.2\launcher.exe, and InstallLocation D:\AzurPromilia.
     const std::wstring folded = Fold(std::wstring(value));
     return folded.find(L"\u84dd\u8272\u661f\u539f") != std::wstring::npos ||
-        folded.find(L"azurpromilia") != std::wstring::npos ||
-        folded.find(L"launcher.exe") != std::wstring::npos;
+        folded.find(L"\u85cd\u8272\u661f\u539f") != std::wstring::npos ||
+        folded.find(L"azurpromilia") != std::wstring::npos;
+}
+
+// The generic launcher.exe is also used by unrelated applications. Automatic
+// candidates need a product name or a matching installation layout. Explicit
+// user selections still support custom paths without the downloaded game.
+bool IdentifiesProduct(const std::filesystem::path& directory, const AzurPromiliaClient client) {
+    return client == AzurPromiliaClient::Japan || LooksLikeAzurPromilia(directory.native()) ||
+        MatchesClientInstallation(directory, client, false);
 }
 
 void CollectAppPath(
@@ -252,10 +268,13 @@ void CollectAppPath(
         return;
     }
     if (const auto executable = ReadRegistryString(key.Get(), nullptr)) {
-        result.launcher_executables.emplace_back(*executable);
+        const auto path = ExecutableFromCommand(*executable);
+        if (!path.empty() && IdentifiesProduct(path.parent_path(), client)) {
+            result.launcher_executables.push_back(path);
+        }
     }
     if (const auto path = ReadRegistryString(key.Get(), L"Path")) {
-        result.roots.emplace_back(*path);
+        if (IdentifiesProduct(*path, client)) result.roots.emplace_back(*path);
     }
 }
 
@@ -573,7 +592,10 @@ LauncherConfigurationLoadResult LoadLauncherConfiguration(
         if (!document.is_object()) {
             throw std::invalid_argument("unsupported launcher configuration shape");
         }
-        const int schema_version = document.value("schemaVersion", 0);
+        const auto& schema_version = document.at("schemaVersion");
+        if (!schema_version.is_number_integer()) {
+            throw std::invalid_argument("invalid launcher configuration version");
+        }
         // Older schemas get the new default once. Startup's normal save records
         // schema 3, so subsequent user choices survive the next launch.
         if (schema_version == kConfigurationSchemaVersion) {
@@ -679,7 +701,7 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
             return result;
         }
         std::error_code error;
-        std::filesystem::create_directories(path.parent_path(), error);
+        if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), error);
         if (error) {
             result.win32_error = static_cast<DWORD>(error.value());
             result.message = "launcher configuration directory could not be created";
@@ -725,6 +747,11 @@ LauncherConfigurationSaveResult SaveLauncherConfiguration(
             }},
         };
         const std::string text = document.dump(2) + '\n';
+        if (text.size() > kMaximumConfigurationBytes) {
+            result.win32_error = ERROR_FILE_TOO_LARGE;
+            result.message = "launcher configuration exceeds 64 KiB";
+            return result;
+        }
         temporary = path.wstring() + L".tmp-" + std::to_wstring(GetCurrentProcessId()) +
             L"-" + std::to_wstring(GetCurrentThreadId());
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
@@ -803,8 +830,12 @@ LauncherClientConfiguration DiscoverLauncherConfiguration(
 
     std::vector<std::filesystem::path> roots;
     std::vector<std::filesystem::path> game_executables = options.running_game_executables;
-    std::vector<std::filesystem::path> launcher_executables =
-        options.running_launcher_executables;
+    std::vector<std::filesystem::path> launcher_executables;
+    for (const auto& running : options.running_launcher_executables) {
+        if (IdentifiesProduct(running.parent_path(), options.client)) {
+            launcher_executables.push_back(running);
+        }
+    }
     for (const auto& root : options.search_roots) AddUnique(roots, root);
     AddAncestors(roots, options.payload_root);
 

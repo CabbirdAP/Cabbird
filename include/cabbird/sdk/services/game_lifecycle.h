@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/game_lifecycle.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "cabbird/sdk/base.h"
 
@@ -11,7 +12,7 @@ extern "C" {
 typedef CabbirdStatusV1 (CABBIRD_CALL *CabbirdGameStopCleanupV1)(void* user);
 
 /* Scope-owned restoration of game state before plugin Stop/Unload. The host
- * freezes ordinary callbacks, removes hooks and drains their leases first, then
+ * freezes ordinary callbacks and drains their leases first, then
  * runs registered cleanups in reverse registration order on Game under a
  * lifecycle lease. No filesystem I/O is allowed in a cleanup. A failed cleanup
  * or deadline quarantines the generation; its DLL/context remain mapped.

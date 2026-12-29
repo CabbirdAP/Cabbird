@@ -328,6 +328,12 @@ struct Mat4 {
         return {static_cast<double>(At(0, 3)), static_cast<double>(At(1, 3)), static_cast<double>(At(2, 3))};
     }
 
+    Vec3 TransformPoint(const Vec3& p) const noexcept {
+        return {At(0, 0) * p.x + At(0, 1) * p.y + At(0, 2) * p.z + At(0, 3),
+                At(1, 0) * p.x + At(1, 1) * p.y + At(1, 2) * p.z + At(1, 3),
+                At(2, 0) * p.x + At(2, 1) * p.y + At(2, 2) * p.z + At(2, 3)};
+    }
+
     Vec3 ExtractScale() const noexcept {
         const double sx = Vec3{At(0, 0), At(1, 0), At(2, 0)}.Length();
         const double sy = Vec3{At(0, 1), At(1, 1), At(2, 1)}.Length();
@@ -641,6 +647,7 @@ inline void ComputeBindLocalTransforms(const std::vector<int>& parents,
         if (skinnedKids.size() >= 2 && capturedLocalPos.size() == n) {
             double bestArea = 1e-5;
             size_t bestA = 0, bestB = 0, bestC = 0;
+            Vec3 pivot{};
             bool useOriginPivot = false;
             if (skinnedKids.size() >= 3) {
                 for (size_t a = 0; a < skinnedKids.size(); ++a) {
@@ -658,22 +665,30 @@ inline void ComputeBindLocalTransforms(const std::vector<int>& parents,
                         }
                     }
                 }
-            } else {
-                // 2 children (e.g. Thigh_L + Thigh_R): check local vectors from u origin.
-                const Vec3 v1 = capturedLocalPos[skinnedKids[0]];
-                const Vec3 v2 = capturedLocalPos[skinnedKids[1]];
-                if (v1.Cross(v2).Length() > bestArea) {
+            } else if (capturedLocalPos[u].IsFinite()) {
+                // Two children need a third point: the joint origin in the known parent frame.
+                const int p = parents[u];
+                if (p < 0) {
+                    pivot = (u < rootParentInGo.size() && rootParentInGo[u].IsFinite())
+                                ? rootParentInGo[u].TransformPoint(capturedLocalPos[u])
+                                : capturedLocalPos[u];
                     useOriginPivot = true;
-                    bestA = skinnedKids[0];
-                    bestB = skinnedKids[1];
+                } else if (static_cast<size_t>(p) < n && hasBoneInGo[p]) {
+                    pivot = boneInGo[p].TransformPoint(capturedLocalPos[u]);
+                    useOriginPivot = true;
                 }
+                bestB = skinnedKids[0];
+                bestC = skinnedKids[1];
+                if (useOriginPivot) bestArea = capturedLocalPos[bestB].Cross(capturedLocalPos[bestC]).Length();
             }
 
-            if (!useOriginPivot && bestArea > 1e-5) {
-                const Vec3 l1 = capturedLocalPos[bestB] - capturedLocalPos[bestA];
-                const Vec3 l2 = capturedLocalPos[bestC] - capturedLocalPos[bestA];
-                const Vec3 b1 = boneInGo[bestB].ExtractPosition() - boneInGo[bestA].ExtractPosition();
-                const Vec3 b2 = boneInGo[bestC].ExtractPosition() - boneInGo[bestA].ExtractPosition();
+            if (bestArea > 1e-5) {
+                const Vec3 localOrigin = useOriginPivot ? Vec3{} : capturedLocalPos[bestA];
+                if (!useOriginPivot) pivot = boneInGo[bestA].ExtractPosition();
+                const Vec3 l1 = capturedLocalPos[bestB] - localOrigin;
+                const Vec3 l2 = capturedLocalPos[bestC] - localOrigin;
+                const Vec3 b1 = boneInGo[bestB].ExtractPosition() - pivot;
+                const Vec3 b2 = boneInGo[bestC].ExtractPosition() - pivot;
                 const Vec3 eL1 = l1.Normalized();
                 const Vec3 eL3 = eL1.Cross(l2).Normalized();
                 const Vec3 eL2 = eL3.Cross(eL1).Normalized();
@@ -685,11 +700,14 @@ inline void ComputeBindLocalTransforms(const std::vector<int>& parents,
                     const Quat qB = Quat::FromBasis(eB1, eB2, eB3);
                     const Quat rU = (qB * qL.Conjugate()).Normalized();
                     const double uniScale = b1.Length() / l1.Length();
-                    Vec3 posSum{};
-                    for (size_t k : skinnedKids) {
-                        posSum += boneInGo[k].ExtractPosition() - rU.Rotate(capturedLocalPos[k] * uniScale);
+                    Vec3 posU = pivot;
+                    if (!useOriginPivot) {
+                        Vec3 posSum{};
+                        for (size_t k : skinnedKids) {
+                            posSum += boneInGo[k].ExtractPosition() - rU.Rotate(capturedLocalPos[k] * uniScale);
+                        }
+                        posU = posSum / static_cast<double>(skinnedKids.size());
                     }
-                    const Vec3 posU = posSum / static_cast<double>(skinnedKids.size());
                     boneInGo[u] = Mat4::FromTrs(posU, rU, {uniScale, uniScale, uniScale});
                     hasBoneInGo[u] = true;
                     wasSynthesized[u] = true;
@@ -712,7 +730,7 @@ inline void ComputeBindLocalTransforms(const std::vector<int>& parents,
             if (primaryKid < capturedLocalPos.size() && capturedLocalPos[primaryKid].LengthSq() > 1e-4) {
                 const Vec3 cardLocal = NearestCardinalAxis(capturedLocalPos[primaryKid]);
                 const Vec3 kidBindPos = boneInGo[primaryKid].ExtractPosition();
-                const Vec3 rootBindPos = parentMat.ExtractPosition() + locPos;
+                const Vec3 rootBindPos = parentMat.TransformPoint(locPos);
                 const Vec3 deltaBind = kidBindPos - rootBindPos;
                 if (deltaBind.LengthSq() > 1e-4) {
                     const Vec3 cardBind = NearestCardinalAxis(deltaBind);

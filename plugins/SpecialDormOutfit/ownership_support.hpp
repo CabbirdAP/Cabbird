@@ -1,6 +1,7 @@
 #pragma once
 #include "runtime_helpers.hpp"
 #include "cabbird/sdk/services/unity_method_hook.h"
+#include "cabbird/sdk/hook.hpp"
 #include <atomic>
 #include <functional>
 
@@ -14,11 +15,10 @@ public:
  std::function<int(Runtime&)> clothingId;
  std::function<void(const std::string&)> log;
 private:
- const CabbirdUnityMethodHookServiceV1* hooks_{};
- CabbirdUnityMethodHookInfoV1 hook_{sizeof(hook_)};
- const CabbirdMethodInfoV1* method_{};
+ const CabbirdUnityMethodHookServiceV2* hooks_{};
+ cabbird::sdk::UnityMethodHook<void(Object*,const CabbirdMethodInfoV1*)> hook_;
  inline static std::atomic<OwnershipSupport*> active_{};
- inline static std::uintptr_t original_{};
+ inline static std::atomic<void(CABBIRD_CALL*)(Object*,const CabbirdMethodInfoV1*)> original_{};
  std::atomic<std::uint64_t> known_{},owned_{},epoch_{},revision_{};
  ManagedRef player_;std::uint32_t playerId_{};std::uint64_t seenEpoch_{};
  bool dormRead_{},clothingRead_{};
@@ -29,20 +29,20 @@ private:
  }
  void Invalidate(){known_.store(0,std::memory_order_release);owned_.store(0,std::memory_order_release);revision_.fetch_add(1,std::memory_order_acq_rel);}
  static void CABBIRD_CALL PlayerClear(Object* self,const CabbirdMethodInfoV1* method){
-  auto original=reinterpret_cast<void(CABBIRD_CALL*)(Object*,const CabbirdMethodInfoV1*)>(original_);auto* owner=active_.load();
-  if(!owner||((owner->hook_.flags&CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED)&&method!=owner->method_)){if(original)original(self,method);return;}
-  CabbirdGenerationHandleV1 lease{};if(!cabbird::sdk::Succeeded(owner->hooks_->begin_callback(owner->hooks_->user,owner->hook_.handle,&lease))){if(original)original(self,method);return;}
-  struct End{const CabbirdUnityMethodHookServiceV1* service;CabbirdGenerationHandleV1 lease;~End(){static_cast<void>(service->end_callback(service->user,lease));}}end{owner->hooks_,lease};
+  const auto original=original_.load(std::memory_order_acquire);auto* owner=active_.load(std::memory_order_acquire);
+  if(!owner||!owner->hook_.MatchesMethod(method)){if(original)original(self,method);return;}
+  auto lease=owner->hook_.EnterCallback();if(!lease){if(original)original(self,method);return;}
   owner->Invalidate();owner->epoch_.fetch_add(1,std::memory_order_acq_rel);
   if(original)original(self,method);
  }
- void Install(Runtime& r){
-  if(hook_.handle.id)return;using cabbird::sdk::StringView;
-  method_=r.Method("Azur.Gameplay.PlayerModule.MyPlayerData","Clear","System.Void");
-  CabbirdUnityMethodHookRequestV1 request{sizeof(request)};
+ void Install(Runtime&){
+  if(hook_.IsCreated())return;using cabbird::sdk::StringView;
+  CabbirdUnityMethodHookSpecV2 request{sizeof(request)};
   request.method={sizeof(request.method),CABBIRD_UNITY_METHOD_V1_INSTANCE,StringView("GameAssembly.dll"),StringView("Azur.Gameplay.PlayerModule.MyPlayerData"),StringView("Clear"),StringView("System.Void"),nullptr,0};
-  request.detour=reinterpret_cast<void*>(PlayerClear);request.passthrough=&original_;request.label=StringView("cabbird.special-dorm-outfit.ownership-session");active_.store(this);
-  auto status=hooks_->create(hooks_->user,&request,&hook_);if(!cabbird::sdk::Succeeded(status)){active_.store(nullptr);Require(false,"Ownership session callback unavailable");}
+  request.detour=reinterpret_cast<void*>(PlayerClear);request.label=StringView("cabbird.special-dorm-outfit.ownership-session");
+  auto status=hook_.Reset(hooks_,request);
+  if(cabbird::sdk::Succeeded(status)){original_.store(hook_.OriginalDisposeSafe(),std::memory_order_release);active_.store(this,std::memory_order_release);status=hook_.Enable();}
+  if(!cabbird::sdk::Succeeded(status)){active_.store(nullptr,std::memory_order_release);static_cast<void>(hook_.Release());Require(false,"Ownership session callback unavailable");}
  }
  void Publish(std::uint64_t known,std::uint64_t owned){
   owned_.fetch_or(owned,std::memory_order_release);known_.fetch_or(known,std::memory_order_release);revision_.fetch_add(1,std::memory_order_acq_rel);
@@ -82,8 +82,8 @@ public:
   Require(looks.size()<64,"Too many special outfit ownership entries");looks.push_back(std::move(look));return looks.size()-1;
  }
  bool OwnedKey(const std::string& key)const{for(std::size_t i=0;i<looks.size();++i)if(looks[i].key==key)return Owned(i);return false;}
- bool RequiresCleanup()const{return hook_.handle.id!=0||bool(player_);}
- void Bind(const CabbirdUnityMethodHookServiceV1* hooks){hooks_=hooks;}
+ bool RequiresCleanup()const{return hook_.IsCreated()||bool(player_);}
+ void Bind(const CabbirdUnityMethodHookServiceV2* hooks){hooks_=hooks;}
  bool Known(std::size_t index)const{return (known_.load(std::memory_order_acquire)&(std::uint64_t{1}<<index))!=0;}
  bool Owned(std::size_t index)const{return Known(index)&&(owned_.load(std::memory_order_acquire)&(std::uint64_t{1}<<index))!=0;}
  std::uint64_t Revision()const{return revision_.load(std::memory_order_acquire);}
@@ -100,8 +100,8 @@ public:
   if(!dormRead_)ReadDorm(r);
  }
  void Clear(Runtime&){
-  active_.store(nullptr);
-  if(hook_.handle.id){auto status=hooks_->release(hooks_->user,hook_.handle);Require(cabbird::sdk::Succeeded(status)||status.code==CABBIRD_STATUS_V1_NOT_FOUND,"Ownership session callback release pending");hook_={sizeof(hook_)};}
+  active_.store(nullptr,std::memory_order_release);
+  if(hook_.IsCreated()){auto status=hook_.Release();Require(cabbird::sdk::Succeeded(status)||status.code==CABBIRD_STATUS_V1_NOT_FOUND,"Ownership session callback release pending");}
   Invalidate();player_={};
  }
 };

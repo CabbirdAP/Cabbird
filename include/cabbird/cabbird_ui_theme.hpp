@@ -1,160 +1,39 @@
-// Shared palette, typography and geometry for the host and public plugin UI.
 #pragma once
-
-#include <cstdint>
-#include <filesystem>
-#include <span>
-#include <string_view>
-
-/* ImGui's font type, forward-declared at GLOBAL scope so this header needs no imgui.h.
- * It must be outside `namespace cabbird`: a `struct ImFont;` inside the namespace would declare a
- * different type that only shares the name. */
-struct ImFont;
-
+#include <abc/platform_ui_theme.hpp>
+#include <utility>
 namespace cabbird {
-
-enum class CabbirdUiPalette : std::uint8_t {
-    Moss,
-    Aurora,
-    Ember,
-    Paper,
-    CabbirdHub,
-    Custom,
-    Naiwa,
-};
-
-struct CabbirdUiColor final {
-    float red;
-    float green;
-    float blue;
-    float alpha;
-
-    friend bool operator==(const CabbirdUiColor&, const CabbirdUiColor&) = default;
-};
-
-/* The handful of tokens a user may override.  Everything else is derived from these by
- * BuildCustomTheme(), so a custom palette cannot end up half-themed. */
-struct CabbirdUiCustomColors final {
-    CabbirdUiColor accent{1.000f, 0.639f, 0.102f, 1.0f};
-    CabbirdUiColor text{0.950f, 0.950f, 0.950f, 1.0f};
-    CabbirdUiColor window_background{0.106f, 0.106f, 0.106f, 1.0f};
-    CabbirdUiColor child_background{0.161f, 0.161f, 0.161f, 1.0f};
-    CabbirdUiColor border{0.350f, 0.350f, 0.350f, 1.0f};
-
-    friend bool operator==(const CabbirdUiCustomColors&, const CabbirdUiCustomColors&) = default;
-};
-
-/* Shared colour tokens used by the ImGui style and by custom platform surfaces.
- * Plugins never see these: they get CabbirdUiServiceV1, whose controls are already
- * themed.  That is what makes "every plugin looks native" enforceable rather than
- * aspirational. */
-struct CabbirdUiThemeColors final {
-    CabbirdUiColor text;
-    CabbirdUiColor text_muted;
-    CabbirdUiColor window_background;
-    CabbirdUiColor child_background;
-    CabbirdUiColor popup_background;
-    CabbirdUiColor border;
-    CabbirdUiColor frame;
-    CabbirdUiColor frame_hovered;
-    CabbirdUiColor frame_active;
-    CabbirdUiColor button;
-    CabbirdUiColor button_hovered;
-    CabbirdUiColor button_active;
-    CabbirdUiColor accent;
-    CabbirdUiColor accent_hovered;
-    CabbirdUiColor accent_active;
-    CabbirdUiColor accent_soft;
-    CabbirdUiColor success;
-    CabbirdUiColor warning;
-    CabbirdUiColor danger;
-    CabbirdUiColor info;
-    CabbirdUiColor inverse_text;
-    CabbirdUiColor navigation_background;
-    CabbirdUiColor header_background;
-    CabbirdUiColor toolbar_background;
-    CabbirdUiColor panel_background;
-    CabbirdUiColor row_hovered;
-    CabbirdUiColor toggle_off;
-    CabbirdUiColor toggle_off_border;
-    CabbirdUiColor toggle_on_knob;
-    CabbirdUiColor icon_fill;
-    CabbirdUiColor icon_border;
-    CabbirdUiColor toast_background;
-};
-
-void SetCabbirdUiPalette(CabbirdUiPalette palette) noexcept;
-[[nodiscard]] CabbirdUiPalette GetCabbirdUiPalette() noexcept;
-void SetCabbirdUiCustomColors(const CabbirdUiCustomColors& colors) noexcept;
-[[nodiscard]] const CabbirdUiCustomColors& GetCabbirdUiCustomColors() noexcept;
-// Only surface fills are attenuated. The owner must first paint an opaque
-// canvas underneath its wallpaper/veil; text, controls and popups stay opaque.
-// One restores the palette's normal fills and is the default without artwork.
-inline constexpr float kCabbirdUiSurfaceAlphaMinimum = 0.0f;
-void SetCabbirdUiSurfaceAlpha(float alpha) noexcept;
-[[nodiscard]] float GetCabbirdUiSurfaceAlpha() noexcept;
-[[nodiscard]] CabbirdUiColor CabbirdUiSurfaceColor() noexcept;
-[[nodiscard]] const CabbirdUiThemeColors& CabbirdUiTheme() noexcept;
-[[nodiscard]] CabbirdUiPalette ParseCabbirdUiPalette(std::string_view value) noexcept;
-[[nodiscard]] std::string_view ToString(CabbirdUiPalette palette) noexcept;
-
-/* Where to find <root>/assets/fonts/.  Under manual map the image has no on-disk module
- * path, so this has to be supplied by whoever loaded us (the injector passes it in
- * CabbirdStartInfo.log_directory).  Empty means "system fonts only", which still works
- * but renders CJK text as missing glyphs -- a visible degradation, never silent. */
-void SetCabbirdUiRuntimeRoot(std::filesystem::path root) noexcept;
-[[nodiscard]] const std::filesystem::path& CabbirdUiRuntimeRoot() noexcept;
-
-/* Requires an active ImGui context.  Replaces StyleColorsDark(): the default style is
- * visibly not this product (different rounding, padding and accent). */
-void ApplyCabbirdUiStyle() noexcept;
-
-/* Bakes the font atlas: Segoe UI for Latin, Noto Sans CJK for Chinese, SegMDL2 for
- * icons, at several scales.  Must be called after CreateContext() and before the first
- * NewFrame()/backend device-object creation.
- *
- * Returns false when some font was unavailable.  That is worth reporting rather than
- * ignoring: a missing CJK font turns every Chinese label into '?' box glyphs. */
-struct CabbirdUiFontBake final {
-    // Empty spans retain the host's size ladder and full icon coverage.
-    std::span<const float> scales{};
-    std::span<const char32_t> icons{};
-    bool tight_atlas{false};
-    bool symbol_blocks{true};
-};
-[[nodiscard]] bool ConfigureCabbirdUiFontAtlas(
-    const std::filesystem::path& runtime_root = {}) noexcept;
-[[nodiscard]] bool ConfigureCabbirdUiFontAtlas(
-    const std::filesystem::path& runtime_root, const CabbirdUiFontBake& bake) noexcept;
-// Prepare on Worker/Lifecycle before installing Present hooks. The memory
-// variant never opens files, including when a source was unavailable, and
-// retains prepared inputs for subsequent device/atlas rebuilds.
-[[nodiscard]] bool PrepareCabbirdUiFontSources(
-    const std::filesystem::path& runtime_root = {}) noexcept;
-[[nodiscard]] bool ConfigureCabbirdUiFontAtlasFromMemory(
+using CabbirdUiPalette = abc::PlatformUiPalette;
+using CabbirdUiColor = abc::PlatformUiColor;
+using CabbirdUiCustomColors = abc::PlatformUiCustomColors;
+using CabbirdUiThemeColors = abc::PlatformUiThemeColors;
+using CabbirdUiFontBake = abc::PlatformUiFontBake;
+using CabbirdUiFontRetention = abc::PlatformUiFontRetention;
+inline constexpr float kCabbirdUiSurfaceAlphaMinimum = abc::kPlatformUiSurfaceAlphaMinimum;
+inline void SetCabbirdUiPalette(CabbirdUiPalette palette) noexcept { abc::SetPlatformUiPalette(palette); }
+inline CabbirdUiPalette GetCabbirdUiPalette() noexcept { return abc::GetPlatformUiPalette(); }
+inline void SetCabbirdUiCustomColors(const CabbirdUiCustomColors& colors) noexcept { abc::SetPlatformUiCustomColors(colors); }
+inline const CabbirdUiCustomColors& GetCabbirdUiCustomColors() noexcept { return abc::GetPlatformUiCustomColors(); }
+inline void SetCabbirdUiSurfaceAlpha(float alpha) noexcept { abc::SetPlatformUiSurfaceAlpha(alpha); }
+inline float GetCabbirdUiSurfaceAlpha() noexcept { return abc::GetPlatformUiSurfaceAlpha(); }
+inline CabbirdUiColor CabbirdUiSurfaceColor() noexcept { return abc::PlatformUiSurfaceColor(); }
+inline const CabbirdUiThemeColors& CabbirdUiTheme() noexcept { return abc::PlatformUiTheme(); }
+inline CabbirdUiPalette ParseCabbirdUiPalette(std::string_view value) noexcept { return abc::ParsePlatformUiPalette(value); }
+using abc::ToString;
+inline void SetCabbirdUiRuntimeRoot(std::filesystem::path root) noexcept { abc::SetPlatformUiRuntimeRoot(root); }
+inline const std::filesystem::path& CabbirdUiRuntimeRoot() noexcept { return abc::PlatformUiRuntimeRoot(); }
+inline void ApplyCabbirdUiStyle() noexcept { abc::ApplyPlatformUiStyle(); }
+inline bool ConfigureCabbirdUiFontAtlas(
+    const std::filesystem::path& runtime_root = {}) noexcept { return abc::ConfigurePlatformUiFontAtlas(runtime_root); }
+inline bool ConfigureCabbirdUiFontAtlas(
+    const std::filesystem::path& runtime_root, const CabbirdUiFontBake& bake) noexcept { return abc::ConfigurePlatformUiFontAtlas(runtime_root, bake); }
+inline bool PrepareCabbirdUiFontSources(
+    const std::filesystem::path& runtime_root = {}) noexcept { return abc::PreparePlatformUiFontSources(runtime_root); }
+inline bool ConfigureCabbirdUiFontAtlasFromMemory(
     const std::filesystem::path& runtime_root = {},
-    const CabbirdUiFontBake& bake = {}) noexcept;
-
-enum class CabbirdUiFontRetention : std::uint8_t { Rebuildable, Minimal };
-// Minimal is for a host that owns its entire font context and never rebuilds
-// it: it also releases the source files after the GPU upload has succeeded.
-void ReleaseCabbirdUiFontAtlas(CabbirdUiFontRetention retention) noexcept;
-[[nodiscard]] bool ApplyCabbirdUiFontScale(float scale) noexcept;
-[[nodiscard]] float CabbirdUiBaseFontSize() noexcept;
-[[nodiscard]] ::ImFont* CabbirdUiFontForScale(float scale) noexcept;
-
-/* The baked font to draw text `size_pixels` tall with, or null when the atlas was not built by
- * ConfigureCabbirdUiFontAtlas.
- *
- * THE OVERLAY MUST USE THIS.  ImDrawList::AddText scales RASTERISED glyphs, so drawing at a size
- * larger than the bake magnifies a bitmap: at 13px a Chinese ideograph's strokes are one or two
- * pixels wide, and magnifying them is what turns a bigger label into a blurry one.  The atlas
- * holds five bakes (13 to 26 pixels, CJK merged into each), so asking for the smallest bake that
- * is at least the requested size keeps the draw ratio at or below 1.0 -- a downscale, which stays
- * crisp.
- *
- * `ImFont` is forward-declared above, at global scope, so this header stays free of imgui.h while
- * callers that include imgui.h get the real type. */
-[[nodiscard]] ::ImFont* CabbirdUiFontForPixelSize(float size_pixels) noexcept;
-
-}  // namespace cabbird
+    const CabbirdUiFontBake& bake = {}) noexcept { return abc::ConfigurePlatformUiFontAtlasFromMemory(runtime_root, bake); }
+inline void ReleaseCabbirdUiFontAtlas(CabbirdUiFontRetention retention) noexcept { abc::ReleasePlatformUiFontAtlas(retention); }
+inline bool ApplyCabbirdUiFontScale(float scale) noexcept { return abc::ApplyPlatformUiFontScale(scale); }
+inline float CabbirdUiBaseFontSize() noexcept { return abc::PlatformUiBaseFontSize(); }
+inline ::ImFont* CabbirdUiFontForScale(float scale) noexcept { return abc::PlatformUiFontForScale(scale); }
+inline ::ImFont* CabbirdUiFontForPixelSize(float size_pixels) noexcept { return abc::PlatformUiFontForPixelSize(size_pixels); }
+}

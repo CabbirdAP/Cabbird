@@ -38,6 +38,7 @@
 #pragma once
 
 #include "cabbird/sdk/cpp.hpp"
+#include "cabbird/sdk/hook.hpp"
 #include "cabbird/sdk/il2cpp.hpp"
 #include "cabbird/sdk/services/interop.h"
 #include "cabbird/sdk/services/unity_metadata.h"
@@ -211,10 +212,7 @@ struct State {
     std::atomic<const Method*> get_position_method{nullptr};
     std::atomic<const Method*> set_position_method{nullptr};
     std::atomic<const Method*> get_rotation_method{nullptr};
-    // Host output storage: written before the hook is enabled, unchanged until it is drained.
-    std::uintptr_t hook_original{};
-    CabbirdGenerationHandleV1 hook{};
-    const CabbirdHookServiceV1* hooks{};
+    cabbird::sdk::Hook<void(const Method*)> hook;
     // The thread that ran the install. LateUpdate is a game-thread callback; anything else
     // calling the same entry would make the direct native calls unsafe.
     std::atomic<std::uint32_t> game_thread{0};
@@ -280,32 +278,19 @@ inline Vec3 OffsetFrom(const Vec3& base, const Quat& rotation, const double offs
 
 // The detour. It runs inside the game thread's LateUpdate and must never allocate, lock, log, or
 // throw across the boundary.
-inline void CABBIRD_CALL Detour(const Method* method, State* state,
-                                std::uintptr_t original_address,
-                                const CabbirdHookServiceV1* hooks,
-                                CabbirdGenerationHandleV1 hook) noexcept {
-    const auto original = reinterpret_cast<AfterLateFn>(original_address);
+inline void CABBIRD_CALL Detour(const Method* method, State* state) noexcept {
+    const auto original = state ? state->hook.Original() : nullptr;
     if (state == nullptr) return;
 
     // The lease is what lets the host know this code is on the stack. Without it a stop request
     // can unload the DLL mid-callback.
-    CabbirdGenerationHandleV1 lease{};
-    const bool leased = hooks && hooks->begin_callback &&
-                        Succeeded(hooks->begin_callback(hooks->user, hook, &lease)) && lease.id != 0;
-    struct LeaseGuard {
-        const CabbirdHookServiceV1* hooks;
-        CabbirdGenerationHandleV1 lease;
-        ~LeaseGuard() noexcept {
-            if (hooks && hooks->end_callback && lease.id != 0)
-                static_cast<void>(hooks->end_callback(hooks->user, lease));
-        }
-    } guard{hooks, lease};
+    auto guard = state->hook.EnterCallback();
 
     // The game's own LateUpdate work runs first: the camera position we are about to read must be
     // the one this frame computed, not last frame's.
     if (original) original(method);
 
-    if (!leased || !state->running.load(std::memory_order_acquire)) return;
+    if (!guard || !state->running.load(std::memory_order_acquire)) return;
     const std::uint32_t game_thread = state->game_thread.load(std::memory_order_relaxed);
     if (game_thread != 0 && GetCurrentThreadId() != game_thread) return;
 
@@ -535,28 +520,24 @@ struct Controller {
         return Status(CABBIRD_STATUS_V1_OK);
     }
 
-    CabbirdStatusV1 Install(const CabbirdHookServiceV1* hooks) {
+    CabbirdStatusV1 Install(const CabbirdHookServiceV2* hooks) {
         if (installed) return Status(CABBIRD_STATUS_V1_OK);
         if (attempted) return last_status;
-        if (!hooks || !hooks->create) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
+        if (!hooks || !hooks->create_v2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         if (!after_late_update.valid()) return Status(CABBIRD_STATUS_V1_NOT_FOUND);
         if (!abi_verified) return Status(CABBIRD_STATUS_V1_FAILED);
         attempted = true;
-        CabbirdHookRequestV1 request{sizeof(request), CABBIRD_HOOK_V1_FUNCTION,
-                                     after_late_update.address,
-                                     reinterpret_cast<void*>(&DetourEntry),
-                                     StringView("cabbird.character-scale.after-late")};
         state.game_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-        state.hooks = hooks;
+        auto status = cabbird::sdk::HookProvider(hooks).FromAddress(state.hook,after_late_update.address,
+            &DetourEntry,"cabbird.character-scale.after-late");
+        if (!Succeeded(status)) return last_status = status;
         g_active.store(&state, std::memory_order_release);
-        // These exact output slots outlive the hook. The host fills both before Enable,
-        // so even a detour entered inside create can acquire its lease and call original.
-        const auto status = hooks->create(hooks->user, &request, &state.hook_original, &state.hook);
-        if (!Succeeded(status) || state.hook_original == 0 || state.hook.id == 0) {
+        fallback_original.store(state.hook.OriginalDisposeSafe(),std::memory_order_release);
+        status = state.hook.Enable();
+        if (!Succeeded(status)) {
+            static_cast<void>(state.hook.Release());
             g_active.store(nullptr, std::memory_order_release);
-            last_status = Status(status.code == CABBIRD_STATUS_V1_CONFLICT
-                                     ? CABBIRD_STATUS_V1_CONFLICT : CABBIRD_STATUS_V1_FAILED);
-            return last_status;
+            return last_status = status;
         }
         installed = true;
         last_status = Status(CABBIRD_STATUS_V1_OK);
@@ -564,18 +545,15 @@ struct Controller {
     }
 
     // Lifecycle-safe: Unity restoration and GC handle release happen in Game cleanup.
-    CabbirdStatusV1 Release(const CabbirdHookServiceV1* hooks) noexcept {
+    CabbirdStatusV1 Release(const CabbirdHookServiceV2*) noexcept {
         state.running.store(false, std::memory_order_release);
-        if (installed && hooks && hooks->release && state.hook.id != 0) {
-            const auto status = hooks->release(hooks->user, state.hook);
+        if (state.hook.IsCreated()) {
+            const auto status = state.hook.Release();
             if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
         }
         // No callback can read these output slots after release has drained the hook.
         if (g_active.load(std::memory_order_acquire) == &state)
             g_active.store(nullptr, std::memory_order_release);
-        state.hook = {};
-        state.hook_original = 0;
-        state.hooks = nullptr;
         installed = false;
         attempted = false;
         state.offset.store(0.0, std::memory_order_relaxed);
@@ -593,9 +571,13 @@ struct Controller {
     // generation is the invariant that makes a single published pointer sufficient.
     static void CABBIRD_CALL DetourEntry(const Method* method) noexcept {
         auto* state = g_active.load(std::memory_order_acquire);
-        if (state == nullptr) return;
-        Detour(method, state, state->hook_original, state->hooks, state->hook);
+        if (state == nullptr) {
+            if (const auto original = fallback_original.load(std::memory_order_acquire)) original(method);
+            return;
+        }
+        Detour(method, state);
     }
+    inline static std::atomic<AfterLateFn> fallback_original{};
 
 };
 

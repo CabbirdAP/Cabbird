@@ -1,6 +1,7 @@
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/interop.h"
+#include "cabbird/sdk/hook.hpp"
 #include "cabbird/sdk/services/plugin_state.h"
 #include "cabbird/sdk/services/unity.h"
 #include "cabbird/sdk/services/unity_metadata.h"
@@ -457,13 +458,12 @@ struct Context {
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdUnityMetadataServiceV1* metadata{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
-    const CabbirdHookServiceV1* hook{};
+    const CabbirdHookServiceV2* hook{};
     const CabbirdSchedulerServiceV1* scheduler{};
 
     CabbirdGenerationHandleV1 window{};
     CabbirdGenerationHandleV1 cleanup{};
-    CabbirdGenerationHandleV1 afterLateHook{};
-    std::uintptr_t afterLateOriginal{};
+    cabbird::sdk::Hook<void(const CabbirdMethodInfoV1*)> afterLateHook;
 
     std::atomic_bool running{};
     std::atomic_bool stopping{};
@@ -587,6 +587,7 @@ struct Context {
 };
 
 std::atomic<Context*> g_activeDetourContext{nullptr};
+std::atomic<NativeAfterLateFn> g_after_late_original{};
 
 void LogOnceText(Context& c, uint32_t bit, std::string_view message) noexcept {
     try {
@@ -2071,7 +2072,7 @@ void ApplyPoseAndPublishNative(Context& c) {
     auto snap = std::make_shared<RenderSnapshot>();
     snap->revision = ++c.snapshotRevision;
     snap->bound = c.unity.bound;
-    snap->postLateHookActive = (c.afterLateHook.id != 0 && c.unity.nativeDirectVerified);
+    snap->postLateHookActive = (c.afterLateHook.IsCreated() && c.unity.nativeDirectVerified);
     snap->targetAlive = c.frameTargetAlive && !c.bones.empty();
     snap->useBindBase = c.useBindBase;
     snap->activeTargetId = c.activeTargetId;
@@ -2364,23 +2365,13 @@ void ApplyPoseAndPublishReflection(Context& c, const Runtime& rt, Object* cam) {
 
 void CABBIRD_CALL DetourAfterLateUpdate(const CabbirdMethodInfoV1* methodInfo) {
     Context* c = g_activeDetourContext.load(std::memory_order_acquire);
-    if (!c || !c->hook) return;
-
-    CabbirdGenerationHandleV1 lease{};
-    if (!Succeeded(c->hook->begin_callback(c->hook->user, c->afterLateHook, &lease)) || !lease.id) {
+    const auto orig = c ? c->afterLateHook.Original() : g_after_late_original.load(std::memory_order_acquire);
+    if (!c) { if (orig) orig(methodInfo); return; }
+    auto guard = c->afterLateHook.EnterCallback();
+    if (!guard) {
+        if (orig) orig(methodInfo);
         return;
     }
-    struct LeaseGuard {
-        const CabbirdHookServiceV1* hook;
-        CabbirdGenerationHandleV1 lease;
-        ~LeaseGuard() {
-            if (hook && hook->end_callback && lease.id) {
-                static_cast<void>(hook->end_callback(hook->user, lease));
-            }
-        }
-    } guard{c->hook, lease};
-
-    const auto orig = reinterpret_cast<NativeAfterLateFn>(c->afterLateOriginal);
     if (orig) orig(methodInfo);
 
     if (!c->running.load(std::memory_order_acquire) || c->stopping.load(std::memory_order_acquire)) return;
@@ -2465,30 +2456,28 @@ void CABBIRD_CALL DetourAfterLateUpdate(const CabbirdMethodInfoV1* methodInfo) {
 }
 
 void TryInstallAfterLateHook(Context& c) {
-    if (c.postLateHookAttempted || c.afterLateHook.id || !c.hook || !c.hook->create ||
+    if (c.postLateHookAttempted || c.afterLateHook.IsCreated() || !c.hook || !c.hook->create_v2 ||
         !c.unity.afterLateUpdateAddress || !c.unity.nativeDirectVerified) {
         return;
     }
     c.postLateHookAttempted = true;
-    g_activeDetourContext.store(&c, std::memory_order_release);
-    CabbirdHookRequestV1 req{sizeof(req), CABBIRD_HOOK_V1_FUNCTION,
-                             c.unity.afterLateUpdateAddress,
-                             reinterpret_cast<void*>(&DetourAfterLateUpdate),
-                             StringView("cabbird.better-pose.after-late")};
-    const auto st = c.hook->create(c.hook->user, &req, &c.afterLateOriginal, &c.afterLateHook);
+    auto st = cabbird::sdk::HookProvider(c.hook).FromAddress(c.afterLateHook,c.unity.afterLateUpdateAddress,
+        &DetourAfterLateUpdate,"cabbird.better-pose.after-late");
+    if (Succeeded(st)) {
+        g_activeDetourContext.store(&c, std::memory_order_release);
+        g_after_late_original.store(c.afterLateHook.OriginalDisposeSafe(),std::memory_order_release);
+        st = c.afterLateHook.Enable();
+    }
     if (!Succeeded(st)) {
-        c.afterLateHook = {};
-        c.afterLateOriginal = 0;
+        static_cast<void>(c.afterLateHook.Release());
         LogOnceText(c, 1U << 4U, c.text.Text("log.hook-fallback",
                     "BetterPose: post-LateUpdate hook unavailable; falling back to game tick."));
     }
 }
 
 void RemoveAfterLateHook(Context& c) noexcept {
-    if (!c.afterLateHook.id || !c.hook || !c.hook->release) return;
-    static_cast<void>(c.hook->release(c.hook->user, c.afterLateHook));
-    c.afterLateHook = {};
-    c.afterLateOriginal = 0;
+    const auto status = c.afterLateHook.Release();
+    if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return;
     g_activeDetourContext.store(nullptr, std::memory_order_release);
 }
 
@@ -3108,7 +3097,7 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateCallback(void* raw, const CabbirdIl2CppAp
             // Reflection fallback for facial BlendShapes if native direct BlendShape ABI is unavailable.
             if (c.mmd.motion && c.mmd.playExpressions && !c.unity.nativeBlendVerified &&
                 c.unity.smrSetBlendShapeWeight && !c.mmd.morphBindings.empty() &&
-                c.afterLateHook.id != 0 && c.unity.nativeDirectVerified && c.postLateDetourHits > 0) {
+                c.afterLateHook.IsCreated() && c.unity.nativeDirectVerified && c.postLateDetourHits > 0) {
                 const double vmdFrame = (c.mmd.motion->fps > 1e-3)
                                             ? (c.mmd.currentFrame * 30.0 / c.mmd.motion->fps)
                                             : c.mmd.currentFrame;
@@ -3154,7 +3143,7 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateCallback(void* raw, const CabbirdIl2CppAp
             }
         }
 
-        if (!c.afterLateHook.id || !c.unity.nativeDirectVerified || c.postLateDetourHits == 0) {
+        if (!c.afterLateHook.IsCreated() || !c.unity.nativeDirectVerified || c.postLateDetourHits == 0) {
             ApplyPoseAndPublishReflection(c, rt, cam);
         }
         return Ok();
@@ -5409,7 +5398,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** result) n
         c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
-        c->hook = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
+        c->hook = cabbird::sdk::HookProvider(host).Service();
         c->scheduler = Query<CabbirdSchedulerServiceV1>(host, CABBIRD_SCHEDULER_SERVICE_V1_ID);
 
         if (!c->core || !c->core->log || !c->core->read_memory || !c->core->module_base ||

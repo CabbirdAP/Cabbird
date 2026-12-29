@@ -3,7 +3,9 @@
 // SDK capabilities remain distinct; none has an independent host lifecycle.
 
 #include "cabbird/unity_adapter.hpp"
+#include <abc/path_utf8.hpp>
 #include "cabbird/dispatch_tick_hook.hpp"
+#include "cabbird/hook_manager.hpp"
 #include "cabbird/unity_build_profile.hpp"
 #include "cabbird/azur_player_binding.hpp"
 #include "cabbird/unity_metadata.hpp"
@@ -90,12 +92,13 @@ std::atomic<std::uint64_t> g_adapter_generation_sequence{1};
 class UnityAdapterServices final : public std::enable_shared_from_this<UnityAdapterServices> {
 public:
     explicit UnityAdapterServices(std::weak_ptr<void> state, std::filesystem::path profile_path,
-                                  UnitySnapshotSamplingOptions sampling)
-        : state_lifetime_(std::move(state)), profile_path_(std::move(profile_path)), sampling_(sampling) {
+                                  UnitySnapshotSamplingOptions sampling, std::shared_ptr<HookManager> hooks)
+        : state_lifetime_(std::move(state)), profile_path_(std::move(profile_path)), sampling_(sampling), hooks_(std::move(hooks)) {
         sampling_.player_tick_interval = (std::max)(1U, sampling_.player_tick_interval);
         sampling_.entity_tick_interval = (std::max)(1U, sampling_.entity_tick_interval);
     }
     [[nodiscard]] const UnitySnapshotSamplingOptions& Sampling() const noexcept { return sampling_; }
+    const std::shared_ptr<HookManager>& Hooks() const noexcept { return hooks_; }
     ~UnityAdapterServices();
     UnityAdapterServices(const UnityAdapterServices&) = delete;
     UnityAdapterServices& operator=(const UnityAdapterServices&) = delete;
@@ -120,9 +123,8 @@ public:
     // Component state is allocated by the adapter owner and is destroyed with that owner.  The
     // internal components define their concrete state types; they do not
     // own process-lifetime singleton state.
-    template <typename T>
-    T& Component(UnityAdapterComponent component) {
-        static_assert(std::is_default_constructible_v<T>);
+    template <typename T, typename... Args>
+    T& Component(UnityAdapterComponent component, Args&&... args) {
         const auto index = static_cast<std::size_t>(component);
         // Entry points retain an admission lease until their last component access;
         // Stop drains those leases before resetting storage. Cache hits therefore
@@ -132,7 +134,7 @@ public:
         }
         std::scoped_lock lock(component_mutex_);
         auto& slot = components_[index];
-        if (!slot) slot = std::make_shared<T>();
+        if (!slot) slot = std::make_shared<T>(std::forward<Args>(args)...);
         component_views_[index].store(slot.get(), std::memory_order_release);
         return *static_cast<T*>(slot.get());
     }
@@ -154,6 +156,7 @@ private:
     std::filesystem::path profile_path_;
     UnityBuildProfile build_profile_;
     UnitySnapshotSamplingOptions sampling_;
+    std::shared_ptr<HookManager> hooks_;
     std::atomic<std::shared_ptr<ServiceEndpoint>> endpoint_;
     std::atomic<bool> started_{};
     std::atomic<std::uint64_t> generation_{};
@@ -194,6 +197,7 @@ struct UnityAdapter::State final {
     // Owned here rather than by the host: resolving the game's dispatcher is a fact about the
     // game, and the host should not have to know that this game has one.
     std::unique_ptr<DispatchTickHook> dispatch_hook;
+    std::shared_ptr<HookManager> hooks;
     bool dispatch_hook_active{false};
 
     // The install-retry thread.  See `Start` for why the clock has to be retried at all, and
@@ -858,7 +862,7 @@ bool UnityAdapter::Start(TickCallback update, std::chrono::milliseconds frame_cl
     // `DispatchTickHook`.
     const auto build_clock = [&]() -> std::unique_ptr<DispatchTickHook> {
         if (clock_factory) return clock_factory(state->profile_path, frame_callback);
-        return std::make_unique<DispatchTickHook>(state->profile_path, frame_callback);
+        return std::make_unique<DispatchTickHook>(state->profile_path, frame_callback, state->hooks);
     };
 
     // THE INSTALL IS RETRIED, AND THAT IS THE WHOLE POINT.
@@ -900,7 +904,7 @@ bool UnityAdapter::Start(TickCallback update, std::chrono::milliseconds frame_cl
         // The last failure's reason is kept, because it is what the host logs when the whole
         // budget is spent -- "cannot resolve: metadata: ...; profile: module not loaded" is
         // exactly the text that identified this defect.
-        if (hook != nullptr) state->error = hook->LastError();
+        state->error = hook != nullptr ? hook->LastError() : std::string{};
         hook.reset();
 
         if (std::chrono::steady_clock::now() >= deadline) break;
@@ -1017,18 +1021,19 @@ UnityAdapter::State::~State() {
 
 UnityAdapter::UnityAdapter(std::filesystem::path frame_clock_profile,
                            std::shared_ptr<PluginManager> plugins,
-                           UnitySnapshotSamplingOptions snapshot_sampling)
+                           UnitySnapshotSamplingOptions snapshot_sampling, std::shared_ptr<HookManager> hooks)
     : state_(std::make_shared<State>()) {
     state_->profile_path = std::move(frame_clock_profile);
+    state_->hooks = hooks ? std::move(hooks) : std::make_shared<HookManager>(CreateMinHookBackend());
     // Captured as text at construction so the accessor can return a reference to stable storage
     // rather than build a string per call.
-    state_->profile_path_text = state_->profile_path.string();
+    state_->profile_path_text = abc::PathToUtf8(state_->profile_path);
     state_->plugins = std::move(plugins);
     // One mutex per manager, created here so that both the game-domain pump and the
     // render-domain pump serialize against the same lock object for this adapter's lifetime.
     state_->plugin_mutex = std::make_shared<std::mutex>();
     state_->services = std::make_shared<UnityAdapterServices>(
-        state_, state_->profile_path, snapshot_sampling);
+        state_, state_->profile_path, snapshot_sampling, state_->hooks);
 }
 
 UnityAdapter::~UnityAdapter() {
@@ -1088,7 +1093,7 @@ namespace {
 
 bool UnityAdapterServices::Start() {
     if (started_ || Endpoint()) return false;
-    build_profile_ = UnityBuildProfile::LoadFromFile(profile_path_, nullptr);
+    build_profile_ = UnityBuildProfile::LoadFromFile(profile_path_, nullptr, hooks_);
     LoadUnityMethodHookProfile(profile_path_);
     // Validate recorded executable entries on Lifecycle, before any feature is
     // used or installs a hook. The frame clock reports its own installation.
@@ -1370,12 +1375,24 @@ void PumpCapture() {
         Finish(result, {}, "Game-domain metadata capture failed");
     }
 }
+// v1 originally ended before progress. Preserve the caller's usable size on
+// every poll so reusing the same result cannot enlarge its advertised buffer.
+bool ValidDumpResult(const CabbirdDumpResultV1* result) noexcept {
+    return result && result->struct_size >= offsetof(CabbirdDumpResultV1, progress_elapsed_ms);
+}
+void CopyDumpResult(CabbirdDumpResultV1* result, const CabbirdDumpResultV1& value) noexcept {
+    const auto size = std::min<std::uint32_t>(result->struct_size, sizeof(value));
+    std::memcpy(result, &value, size);
+    result->struct_size = size;
+}
+
 CabbirdStatusV1 CABBIRD_CALL DumpRun(void*, const CabbirdDumpRequestV1* request, CabbirdDumpResultV1* result) {
     // The class filter is appended, so the minimum accepted request is the size before it; callers
     // that send the older size simply get an unfiltered walk.
     constexpr std::uint32_t kClassFilterOffset = offsetof(CabbirdDumpRequestV1, class_filter);
-    constexpr std::uint32_t kClassFilterEnd = kClassFilterOffset + sizeof(request->class_filter_size);
-    if (!result || result->struct_size < sizeof(*result) || !request || request->struct_size < kClassFilterOffset)
+    constexpr std::uint32_t kClassFilterEnd =
+        offsetof(CabbirdDumpRequestV1, class_filter_size) + sizeof(request->class_filter_size);
+    if (!ValidDumpResult(result) || !request || request->struct_size < kClassFilterOffset)
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     const bool has_class_filter = request->struct_size >= kClassFilterEnd;
     constexpr std::uint32_t flags = CABBIRD_DUMP_V1_FIELDS | CABBIRD_DUMP_V1_METHODS |
@@ -1402,25 +1419,25 @@ CabbirdStatusV1 CABBIRD_CALL DumpRun(void*, const CabbirdDumpRequestV1* request,
     auto& state = ComponentState();
     std::scoped_lock lock(state.mutex);
     if (state.running.load(std::memory_order_acquire)) {
-        *result = state.result; return MakeStatus(CABBIRD_STATUS_V1_CONFLICT, "A dump is already running");
+        CopyDumpResult(result, state.result); return MakeStatus(CABBIRD_STATUS_V1_CONFLICT, "A dump is already running");
     }
     if (!HasUnityIl2CppGameThread()) {
         state.result = {}; state.result.struct_size = sizeof(state.result);
         state.result.state = CABBIRD_DUMP_V1_RESULT_UNAVAILABLE;
         state.message = "Unity Game pump is unavailable; check the frame-clock Profile binding";
-        *result = state.result;
+        CopyDumpResult(result, state.result);
         return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE, state.message);
     }
     state.result = {}; state.result.struct_size = sizeof(state.result); state.result.state = CABBIRD_DUMP_V1_RESULT_PENDING;
     state.message.clear(); state.classes = 0; state.fields = 0; state.images = 0; state.elapsed = 0;
     state.started.store(NowTicks(), std::memory_order_relaxed);
     state.pending = std::move(pending); state.running.store(true, std::memory_order_release);
-    *result = state.result;
+    CopyDumpResult(result, state.result);
     return MakeStatus(CABBIRD_STATUS_V1_OK);
 }
 CabbirdStatusV1 CABBIRD_CALL DumpState(void*, CabbirdDumpResultV1* result) {
-    if (!result || result->struct_size < sizeof(*result)) return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
-    *result = Snapshot();
+    if (!ValidDumpResult(result)) return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
+    CopyDumpResult(result, Snapshot());
     auto& state = ComponentState(); std::scoped_lock lock(state.mutex);
     return MakeStatus(CABBIRD_STATUS_V1_OK, state.message);
 }
@@ -7703,7 +7720,10 @@ CabbirdStatusV1 MetadataQuery(const Request* request, Result* result, Query quer
 }
 CabbirdStatusV1 CABBIRD_CALL MetadataMethod(void*, const CabbirdUnityMethodRequestV1* request,
                                             CabbirdUnityMethodResultV1* result) {
-    return MetadataQuery(request, result, ResolveUnityMetadataMethod);
+    return MetadataQuery(request, result, [](const auto* method_request, auto* method_result) {
+        const auto* owner = UnityAdapterServices::Current();
+        return ResolveUnityMetadataMethod(method_request, method_result, owner ? owner->Hooks().get() : nullptr);
+    });
 }
 CabbirdStatusV1 CABBIRD_CALL MetadataField(void*, const CabbirdUnityFieldRequestV1* request,
                                            CabbirdUnityFieldResultV1* result) {
@@ -7983,16 +8003,21 @@ struct Subscription {
     std::uint64_t id{};
     CabbirdUnityOverlayDrawCallbackV1 callback{};
     void* callback_user{};
+    AdmissionGate calls;
 };
+using Subscribers = std::vector<std::shared_ptr<Subscription>>;
+ThreadLocalScalar<const Subscription*> g_drawing_subscription;
 
 struct OverlayState {
     std::mutex mutex;
-    std::vector<Subscription> subscriptions;
+    // Publish changes outside Present's hot path. Older frame snapshots
+    // share each entry's admission gate with the current subscriber list.
+    std::shared_ptr<const Subscribers> subscriptions = std::make_shared<Subscribers>();
     std::uint64_t next_id{1};
     std::uint64_t frame_count{};
-    std::uint64_t draw_calls{};
+    std::atomic<std::uint64_t> draw_calls{};
     std::uint64_t subscriptions_total{};
-    std::uint64_t projection_failures{};
+    std::atomic<std::uint64_t> projection_failures{};
     ProjectFn project{};
     void* project_user{};
 };
@@ -8189,7 +8214,13 @@ CabbirdStatusV1 CABBIRD_CALL OverlaySubscribe(
     if (id == 0) {
         return {CABBIRD_STATUS_V1_FAILED, 0, {}};
     }
-    state.subscriptions.push_back(Subscription{id, callback, callback_user});
+    auto entry = std::make_shared<Subscription>();
+    entry->id = id;
+    entry->callback = callback;
+    entry->callback_user = callback_user;
+    auto next = std::make_shared<Subscribers>(*state.subscriptions);
+    next->push_back(std::move(entry));
+    state.subscriptions = std::move(next);
     ++state.subscriptions_total;
     handle->id = id;
     handle->generation = UnityAdapterServices::Current()->Endpoint()->generation;
@@ -8197,23 +8228,30 @@ CabbirdStatusV1 CABBIRD_CALL OverlaySubscribe(
 }
 
 CabbirdStatusV1 CABBIRD_CALL OverlayUnsubscribe(
-    void*, CabbirdGenerationHandleV1 handle) noexcept {
+    void*, CabbirdGenerationHandleV1 handle) {
     if (handle.id == 0) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     if (handle.generation != UnityAdapterServices::Current()->Endpoint()->generation) {
         return {CABBIRD_STATUS_V1_NOT_FOUND, 0, {}};
     }
     auto& state = State();
-    std::scoped_lock lock(state.mutex);
-    const auto found = std::find_if(
-        state.subscriptions.begin(), state.subscriptions.end(),
-        [handle](const Subscription& entry) { return entry.id == handle.id; });
-    if (found == state.subscriptions.end()) {
-        // NOT_FOUND rather than OK: the plugin layer records this code, and "you asked me
-        // to remove something I do not have" is a fact worth keeping rather than hiding
-        // behind a success.
-        return {CABBIRD_STATUS_V1_NOT_FOUND, 0, {}};
+    std::shared_ptr<Subscription> removed;
+    {
+        std::scoped_lock lock(state.mutex);
+        const auto& entries = *state.subscriptions;
+        const auto found = std::find_if(entries.begin(), entries.end(),
+            [handle](const auto& entry) { return entry->id == handle.id; });
+        if (found == entries.end()) return {CABBIRD_STATUS_V1_NOT_FOUND, 0, {}};
+        auto next = std::make_shared<Subscribers>(entries);
+        next->erase(next->begin() + (found - entries.begin()));
+        removed = *found;
+        removed->calls.Close();
+        state.subscriptions = std::move(next);
     }
-    state.subscriptions.erase(found);
+    // A callback may remove itself. Other callers can release callback_user
+    // as soon as we return, so drain any in-flight draw outside the list lock.
+    if (g_drawing_subscription.Get() != removed.get()) {
+        static_cast<void>(removed->calls.DrainUntil(std::chrono::steady_clock::time_point::max()));
+    }
     return {CABBIRD_STATUS_V1_OK, 0, {}};
 }
 
@@ -8250,7 +8288,7 @@ HostOverlayStats SnapshotHostOverlay() {
     auto& state = State();
     std::scoped_lock lock(state.mutex);
     HostOverlayStats snapshot{};
-    snapshot.subscribers = state.subscriptions.size();
+    snapshot.subscribers = state.subscriptions->size();
     snapshot.frames = state.frame_count;
     snapshot.draw_calls = state.draw_calls;
     snapshot.subscriptions_total = state.subscriptions_total;
@@ -8264,13 +8302,13 @@ void RunHostOverlayFrame(void* imgui_context, OverlayFontSelector select_font) {
     if (!adapter_call) return;
     using namespace unity_adapter_overlay_detail;
     auto& state = State();
-    std::vector<Subscription> subscribers;
+    std::shared_ptr<const Subscribers> subscribers;
     {
         std::scoped_lock lock(state.mutex);
         subscribers = state.subscriptions;
         ++state.frame_count;
     }
-    if (subscribers.empty()) return;
+    if (subscribers->empty()) return;
     if (imgui_context == nullptr) return;
 
     ImDrawList* const draw_list = ImGui::GetBackgroundDrawList();
@@ -8291,19 +8329,17 @@ void RunHostOverlayFrame(void* imgui_context, OverlayFontSelector select_font) {
     frame.draw_line = &FrameDrawLine;
     frame.draw_rect = &FrameDrawRect;
 
-    // A COPY of the subscriber list, taken above, so a callback that unsubscribes itself
-    // (or is revoked by the plugin layer while it runs) cannot invalidate the iteration.
-    // Safe because each entry carries only a function pointer and an opaque user value
-    // that the plugin layer keeps alive for the duration of the call.
-    for (const Subscription& subscription : subscribers) {
-        if (subscription.callback == nullptr) continue;
+    for (const auto& subscription : *subscribers) {
+        if (!subscription->calls.TryEnter()) continue;
+        const auto previous = g_drawing_subscription.Get();
+        g_drawing_subscription.Set(subscription.get());
         try {
-            subscription.callback(subscription.callback_user, &frame);
+            subscription->callback(subscription->callback_user, &frame);
         } catch (...) {
-            // A throwing draw callback must not take the render pass with it.  The plugin
-            // layer marks the offending plugin faulted on its own side; here the only
-            // correct behaviour is to keep drawing for everyone else.
+            // Keep drawing the remaining subscribers after a plugin fault.
         }
+        g_drawing_subscription.Set(previous);
+        subscription->calls.Leave();
     }
 }
 
@@ -9845,7 +9881,8 @@ const CabbirdUnityTransformServiceV1* UnityTransformServiceTable() {
 // The component implementations above never publish independent service objects.
 namespace cabbird {
 static azur::PlayerMotionCoordinator& PlayerMotionOwner() {
-    return UnityAdapterServices::Current()->Component<azur::PlayerMotionCoordinator>(UnityAdapterComponent::Motion);
+    auto* services = UnityAdapterServices::Current();
+    return services->Component<azur::PlayerMotionCoordinator>(UnityAdapterComponent::Motion, services->Hooks());
 }
 namespace {
 

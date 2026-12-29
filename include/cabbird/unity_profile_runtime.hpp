@@ -18,6 +18,7 @@
 namespace cabbird {
 
 struct UnityProfileRuntimeOptions {
+    std::shared_ptr<HookManager> hooks;
     std::filesystem::path runtime_root;
     std::string game_id{"ap"};
     HMODULE game_module{};

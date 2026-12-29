@@ -23,7 +23,7 @@
     { "id": "cabbird.unity.il2cpp", "minVersion": 2 },
     { "id": "cabbird.unity.player", "minVersion": 1 },
     { "id": "cabbird.unity.transform", "minVersion": 1 },
-    { "id": "cabbird.unity.method-hook", "minVersion": 1 }
+    { "id": "cabbird.unity.method-hook", "minVersion": 2 }
   ],
   "capabilities": [
     "ui", "ui-window", "input", "configuration", "scheduler", "unity-il2cpp",

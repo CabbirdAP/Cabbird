@@ -1538,6 +1538,121 @@
           "size": 8
         }
       ]
+    },
+    {
+      "name": "CabbirdHookSpecV2",
+      "size": 104,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "kind", "offset": 4, "size": 4 },
+        { "name": "flags", "offset": 8, "size": 4 },
+        { "name": "priority", "offset": 12, "size": 4 },
+        { "name": "target", "offset": 16, "size": 8 },
+        { "name": "detour", "offset": 24, "size": 8 },
+        { "name": "label", "offset": 32, "size": 16 },
+        { "name": "module_name", "offset": 48, "size": 16 },
+        { "name": "secondary_name", "offset": 64, "size": 16 },
+        { "name": "symbol_or_pattern", "offset": 80, "size": 16 },
+        { "name": "ordinal_or_index", "offset": 96, "size": 4 },
+        { "name": "vtable_method_count", "offset": 100, "size": 4 }
+      ]
+    },
+    {
+      "name": "CabbirdHookInfoV2",
+      "size": 48,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "kind", "offset": 4, "size": 4 },
+        { "name": "flags", "offset": 8, "size": 4 },
+        { "name": "chain_index", "offset": 12, "size": 4 },
+        { "name": "resolved_target", "offset": 16, "size": 8 },
+        { "name": "original", "offset": 24, "size": 8 },
+        { "name": "handle", "offset": 32, "size": 16 }
+      ]
+    },
+    {
+      "name": "CabbirdHookStateV2",
+      "size": 40,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "enabled", "offset": 4, "size": 4 },
+        { "name": "chain_index", "offset": 8, "size": 4 },
+        { "name": "chain_length", "offset": 12, "size": 4 },
+        { "name": "priority", "offset": 16, "size": 4 },
+        { "name": "reserved", "offset": 20, "size": 4 },
+        { "name": "in_flight", "offset": 24, "size": 8 },
+        { "name": "resolved_target", "offset": 32, "size": 8 }
+      ]
+    },
+    {
+      "name": "CabbirdHookServiceV2",
+      "size": 88,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "service_version", "offset": 4, "size": 4 },
+        { "name": "user", "offset": 8, "size": 8 },
+        { "name": "create", "offset": 16, "size": 8 },
+        { "name": "release", "offset": 24, "size": 8 },
+        { "name": "begin_callback", "offset": 32, "size": 8 },
+        { "name": "end_callback", "offset": 40, "size": 8 },
+        { "name": "create_v2", "offset": 48, "size": 8 },
+        { "name": "enable", "offset": 56, "size": 8 },
+        { "name": "disable", "offset": 64, "size": 8 },
+        { "name": "state", "offset": 72, "size": 8 },
+        { "name": "read_original_bytes", "offset": 80, "size": 8 }
+      ]
+    },
+    {
+      "name": "CabbirdUnityMethodHookSpecV2",
+      "size": 144,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "flags", "offset": 4, "size": 4 },
+        { "name": "priority", "offset": 8, "size": 4 },
+        { "name": "reserved", "offset": 12, "size": 4 },
+        { "name": "method", "offset": 16, "size": 88 },
+        { "name": "detour", "offset": 104, "size": 8 },
+        { "name": "label", "offset": 112, "size": 16 },
+        { "name": "abi_evidence", "offset": 128, "size": 16 }
+      ]
+    },
+    {
+      "name": "CabbirdUnityMethodHookInfoV2",
+      "size": 48,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "flags", "offset": 4, "size": 4 },
+        { "name": "chain_index", "offset": 8, "size": 4 },
+        { "name": "enabled", "offset": 12, "size": 4 },
+        { "name": "resolved_target", "offset": 16, "size": 8 },
+        { "name": "original", "offset": 24, "size": 8 },
+        { "name": "handle", "offset": 32, "size": 16 }
+      ]
+    },
+    {
+      "name": "CabbirdUnityMethodHookServiceV2",
+      "size": 88,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "service_version", "offset": 4, "size": 4 },
+        { "name": "user", "offset": 8, "size": 8 },
+        { "name": "create", "offset": 16, "size": 8 },
+        { "name": "refresh", "offset": 24, "size": 8 },
+        { "name": "release", "offset": 32, "size": 8 },
+        { "name": "begin_callback", "offset": 40, "size": 8 },
+        { "name": "end_callback", "offset": 48, "size": 8 },
+        { "name": "with_runtime", "offset": 56, "size": 8 },
+        { "name": "create_v2", "offset": 64, "size": 8 },
+        { "name": "enable", "offset": 72, "size": 8 },
+        { "name": "disable", "offset": 80, "size": 8 }
+      ]
     }
   ]
 }

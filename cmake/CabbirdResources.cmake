@@ -3,43 +3,6 @@
 set(CABBIRD_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${CABBIRD_GENERATED_DIR}/cabbird")
 
-set(CABBIRD_HOST_EN_US_CATALOG_FILE "${CMAKE_SOURCE_DIR}/locales/host/en-US.json")
-if(NOT EXISTS "${CABBIRD_HOST_EN_US_CATALOG_FILE}")
-    message(FATAL_ERROR
-        "Missing i18n catalogue data: ${CABBIRD_HOST_EN_US_CATALOG_FILE}\n"
-        "It is real source material (copied verbatim from Anomaly), not a build product, so a "
-        "missing copy means the i18n port is incomplete -- not that it should be skipped.")
-endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${CABBIRD_HOST_EN_US_CATALOG_FILE}")
-
-file(READ "${CABBIRD_HOST_EN_US_CATALOG_FILE}" CABBIRD_HOST_EN_US_CATALOG_JSON)
-set(CABBIRD_HOST_EN_US_CATALOG_LITERALS "")
-string(LENGTH "${CABBIRD_HOST_EN_US_CATALOG_JSON}" CABBIRD_HOST_EN_US_CATALOG_LENGTH)
-set(CABBIRD_HOST_EN_US_CATALOG_OFFSET 0)
-while(CABBIRD_HOST_EN_US_CATALOG_OFFSET LESS CABBIRD_HOST_EN_US_CATALOG_LENGTH)
-    math(EXPR CABBIRD_HOST_EN_US_CATALOG_REMAINING
-        "${CABBIRD_HOST_EN_US_CATALOG_LENGTH} - ${CABBIRD_HOST_EN_US_CATALOG_OFFSET}")
-    if(CABBIRD_HOST_EN_US_CATALOG_REMAINING GREATER 8000)
-        set(CABBIRD_HOST_EN_US_CATALOG_CHUNK_LENGTH 8000)
-    else()
-        set(CABBIRD_HOST_EN_US_CATALOG_CHUNK_LENGTH ${CABBIRD_HOST_EN_US_CATALOG_REMAINING})
-    endif()
-    string(SUBSTRING "${CABBIRD_HOST_EN_US_CATALOG_JSON}"
-        ${CABBIRD_HOST_EN_US_CATALOG_OFFSET}
-        ${CABBIRD_HOST_EN_US_CATALOG_CHUNK_LENGTH}
-        CABBIRD_HOST_EN_US_CATALOG_CHUNK)
-    string(APPEND CABBIRD_HOST_EN_US_CATALOG_LITERALS
-        "    R\"cabbird_catalog(${CABBIRD_HOST_EN_US_CATALOG_CHUNK})cabbird_catalog\"\n")
-    math(EXPR CABBIRD_HOST_EN_US_CATALOG_OFFSET
-        "${CABBIRD_HOST_EN_US_CATALOG_OFFSET} + ${CABBIRD_HOST_EN_US_CATALOG_CHUNK_LENGTH}")
-endwhile()
-
-configure_file(
-    "${CMAKE_SOURCE_DIR}/cmake/i18n_embedded_catalog.hpp.in"
-    "${CABBIRD_GENERATED_DIR}/cabbird/i18n_embedded_catalog.hpp"
-    @ONLY)
-
 function(cabbird_encode_notice_payload input_file out_bytes_var out_size_var)
     if(NOT EXISTS "${input_file}")
         message(FATAL_ERROR "Missing notice document: ${input_file}")

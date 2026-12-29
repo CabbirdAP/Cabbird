@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/services/plugin_state.h.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "cabbird/sdk/base.h"
 #define CABBIRD_PLUGIN_STATE_SERVICE_V1_ID "cabbird.plugin-state"

@@ -1,17 +1,8 @@
 #pragma once
-
-#include "cabbird/sdk/services/unity_metadata.h"
-
+#include "cabbird/hook_manager.hpp"
+#include <abc/unity/unity_metadata.hpp>
 namespace cabbird {
-namespace il2cpp { struct MethodInfo; }
-
-// Internal implementation; the adapter validates generation and Game admission.
-CabbirdStatusV1 ResolveUnityMetadataMethod(
-    const CabbirdUnityMethodRequestV1* request, CabbirdUnityMethodResultV1* result);
-CabbirdStatusV1 ResolveUnityMetadataMethodHandle(
-    const CabbirdUnityMethodRequestV1* request, CabbirdUnityMethodResultV1* result,
-    const il2cpp::MethodInfo** selected);
-CabbirdStatusV1 ResolveUnityMetadataInstanceField(
-    const CabbirdUnityFieldRequestV1* request, CabbirdUnityFieldResultV1* result);
-
-}  // namespace cabbird
+using abc::unity::ResolveUnityMetadataMethod;
+using abc::unity::ResolveUnityMetadataMethodHandle;
+using abc::unity::ResolveUnityMetadataInstanceField;
+}

@@ -1,48 +1,23 @@
 #pragma once
 
-#include <filesystem>
-#include <string>
-#include <string_view>
-#include <vector>
+#include <abc/plugin_native_dependency.hpp>
 
 namespace cabbird {
 
-enum class PluginNativeDependencyDiagnosticCode {
-    InvalidPe,
-    InvalidImportName,
-    UnsupportedDelayImport,
-    UnsupportedStaticTls,
-    UnsupportedStaticCrt,
-    PrivateCrtModule,
-    PrivateSystemModule,
-    CrtRuntimeUnavailable,
-    MissingPrivateImport,
-    ModuleNameConflict,
-    InternalFailure,
-};
+using abc::PluginNativeDependencyDiagnosticCode;
+using abc::PluginNativeDependencyDiagnostic;
+using abc::PluginNativeDependencyPreflightResult;
+using abc::PluginNativeDependencyPreflightOptions;
+using abc::PluginNativeDependencyDiagnosticCodeName;
 
-struct PluginNativeDependencyDiagnostic {
-    PluginNativeDependencyDiagnosticCode code{
-        PluginNativeDependencyDiagnosticCode::InternalFailure};
-    std::filesystem::path requester;
-    std::wstring module_name;
-    std::filesystem::path expected_path;
-    std::filesystem::path loaded_path;
-    std::string message;
-};
-
-struct PluginNativeDependencyPreflightResult {
-    std::vector<PluginNativeDependencyDiagnostic> diagnostics;
-
-    [[nodiscard]] bool Ok() const noexcept { return diagnostics.empty(); }
-};
-
-[[nodiscard]] std::string_view PluginNativeDependencyDiagnosticCodeName(
-    PluginNativeDependencyDiagnosticCode code) noexcept;
-
-// Inspects the entry image plus package-private static and delay-load imports
-// without mapping them. Private DLLs must live alongside the requesting DLL.
-[[nodiscard]] PluginNativeDependencyPreflightResult PreflightPluginNativeDependencies(
-    const std::filesystem::path& entry_file) noexcept;
+[[nodiscard]] inline PluginNativeDependencyPreflightResult PreflightPluginNativeDependencies(
+    const std::filesystem::path& entry) noexcept {
+    abc::PluginNativeDependencyPreflightOptions options;
+    options.manual_mapping = true;
+#if defined(CABBIRD_ENABLE_ASAN)
+    options.allow_host_sanitizer_runtime = true;
+#endif
+    return abc::PreflightPluginNativeDependencies(entry, options);
+}
 
 }  // namespace cabbird

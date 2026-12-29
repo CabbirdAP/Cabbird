@@ -32,8 +32,7 @@
 **基本控件**：`text`、`button`、`button_enabled`、`checkbox`、`slider_float`、`input_uint32`、
 `input_double`、`input_text`、`color_edit4`、`text_link`、`combo`
 
-`input_uint32` 按十进制读取整个输入框的内容, 范围为 `0` 到 `4294967295`. 输入负数或超出上限时, 控件返回 `0` 并保留上一个有效值.
-`step` 为 `0` 时隐藏加减按钮. 按住 Ctrl 时优先使用非零的 `step_fast`. 加减以插件本帧传入的值为准, 到达上下限时停止.
+`input_uint32` 接受 0 到 4294967295 的十进制整数，允许前导 `+` 和首尾空格。负数、溢出或混有其他字符的输入会保留原值。加减按钮以插件传入的值为起点，到达边界后停止，按住 Ctrl 时优先使用非零的 `step_fast`。只有值发生变化时才返回 1。
 
 **容器**：`begin_table`、`table_next_row`、`table_next_column`、`end_table`、
 `begin_menu`、`end_menu`、`open_popup`、`begin_popup_modal`、`end_popup`、
@@ -43,7 +42,7 @@
 
 **世界空间绘制**：`draw_entity_bbox`、`draw_entity_box3d`、`draw_entity_label`
 
-`combo` 是追加的下拉选择控件，Windows x64 下位于偏移 464，完整表为 496 字节。
+Windows x64 下，宿主支持截至 `button_selected` 的 464 字节旧表和含 `combo` 的 472 字节旧表。`combo` 位于偏移 464。新增的三个入口分别位于偏移 472、480、488，完整表为 496 字节。使用前应分别检查 `struct_size` 和函数指针。
 
 | 可选入口 | 合同 |
 |---|---|
@@ -59,10 +58,9 @@
 | `checkbox_square` | 方形复选框，值变化时返回 1 |
 | `button_selected` | 带选中状态和禁用状态的按钮；标签可换行，高度为 0 时按内容确定 |
 | `combo` | 下拉选择；选项数组和每个字符串视图仅借用至本次调用结束，`selected_index` 在合法选择变化时回写 |
-| `item_hover_fraction` | 可选，在 on_draw 绘制控件或纹理后立即调用。鼠标悬停在该项时返回 1，并写入从左至右 0 到 1 的位置。调用前检查 struct_size 和函数指针 |
-| `draw_item_primitives` | 可选，紧跟控件绘制，在当前窗口内按上一控件左上角的相对像素坐标批量绘制，裁剪至控件和窗口的交集，图元格式同 `draw_screen_primitives` |
-| `item_pointer` | 可选，悬停时返回 1 并输出控件内相对像素坐标及鼠标左键本帧按下标记，仅在 `on_draw` 中使用，调用上述追加接口前检查各自的 `struct_size` 和函数指针 |
-
+| `item_hover_fraction` | 在 `on_draw` 绘制控件后调用。鼠标悬停时返回 1，写入从控件左端到右端的比例，取值范围为 0 到 1 |
+| `draw_item_primitives` | 在上一控件内绘制。图元格式同 `draw_screen_primitives`，坐标相对该控件左上角，裁剪范围为控件与窗口可见区域的交集 |
+| `item_pointer` | 悬停时返回 1，写入相对控件左上角的像素坐标。仅在鼠标左键按下的那一帧将 `pressed` 写为 1 |
 访问每个可选尾字段前，必须同时检查 `struct_size` 和函数指针，不能要求旧宿主提供新表的 `sizeof`：
 
 ```c
@@ -130,6 +128,8 @@ typedef struct CabbirdEspCameraV1 {
 
 窗口的**位置与尺寸由宿主持久化**（除非 `NO_SAVED_SETTINGS`），所以插件不需要自己存布局。
 
+对于只有一个已注册窗口的常驻覆盖层插件，`on_draw` 中显式调用 `set_open` 可以单独打开这个窗口并使其获得焦点。全局隐藏状态保持不变。启动注册或恢复上次配置不会自动打开隐藏的窗口。
+
 ## 6. `cabbird.font`（v1）
 
 | 入口 | 说明 |
@@ -171,6 +171,8 @@ typedef struct CabbirdEspCameraV1 {
 `register_hotkey` 遇到已占用的按键组合或当前插件 generation 内重复的 id 时返回 `CONFLICT`，
 输出句柄为空，既有绑定保持有效。插件必须仅跳过冲突绑定并继续初始化其余快捷键和功能，
 不得因此让 `on_load` / `on_start` 失败，也不得通过轮询绕过冲突。改绑冲突时保留之前成功的绑定。
+
+嵌入式窗口收到按下与抬起消息时，即使两条消息都发生在两帧之间，下一帧也能通过 `was_pressed` 读到这次短按。热键按按下时的修饰键组合匹配。
 
 `snapshot` 可在 Game 或 Draw 回调读取，`capture_state` 仍只在 Draw 可用。
 `was_pressed` / `register_hotkey` 对 `VK_LBUTTON`、`VK_RBUTTON`、`VK_MBUTTON`、

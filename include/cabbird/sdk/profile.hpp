@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/profile.hpp.in - DO NOT EDIT DIRECTLY */
 #pragma once
 
 #include "cabbird/sdk/cpp.hpp"
@@ -143,6 +144,7 @@ inline CabbirdStatusV1 ResolveProfileRva(
     const CabbirdCoreServiceV1* core, const Profile& profile,
     const ProfileCandidate& candidate, std::uintptr_t* address) {
     *address = 0;
+#if 1
     if (core == nullptr || core->struct_size < offsetof(CabbirdCoreServiceV1, module_base) +
             sizeof(core->module_base) || core->module_base == nullptr)
         return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {}};
@@ -153,6 +155,10 @@ inline CabbirdStatusV1 ResolveProfileRva(
     if (base == 0) return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {}};
     *address = base + found->second;
     return Ok();
+#else
+    static_cast<void>(core); static_cast<void>(profile); static_cast<void>(candidate);
+    return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {}};
+#endif
 }
 
 }  // namespace detail
@@ -243,12 +249,23 @@ struct ProfileSymbolResult final {
     [[nodiscard]] explicit operator bool() const noexcept { return address != 0; }
 };
 
+namespace detail {
+inline CabbirdStatusV1 ReadProfileBytes(const CabbirdCoreServiceV1* core,
+    const CabbirdHookServiceV2* hooks, std::uintptr_t address, CabbirdMutableByteSpanV1 bytes) noexcept {
+    if (hooks && hooks->service_version >= CABBIRD_HOOK_SERVICE_V2_VERSION &&
+        hooks->struct_size >= offsetof(CabbirdHookServiceV2, read_original_bytes) + sizeof(hooks->read_original_bytes) &&
+        hooks->read_original_bytes)
+        return hooks->read_original_bytes(hooks->user, address, bytes);
+    return core->read_memory(core->user, address, bytes);
+}
+} // namespace detail
+
 // Uses existing scoped signature and memory services. A match is published only
 // when exactly one candidate passes its declared entry-byte check.
 template <typename Resolve>
 [[nodiscard]] inline ProfileSymbolResult ResolveProfileSymbolWith(
     const CabbirdCoreServiceV1* core, const Profile& profile,
-    std::string_view name, Resolve&& resolve) {
+    std::string_view name, Resolve&& resolve, const CabbirdHookServiceV2* hooks = nullptr) {
     if (core == nullptr || core->struct_size < offsetof(CabbirdCoreServiceV1, read_memory) + sizeof(core->read_memory) ||
         core->service_version < CABBIRD_CORE_SERVICE_V1_VERSION || core->read_memory == nullptr)
         return {0, nullptr, "signature or memory service is unavailable"};
@@ -272,7 +289,7 @@ template <typename Resolve>
         }
         if (candidate.call_offset) {
             std::array<std::uint8_t, 5> call{};
-            if (!Succeeded(core->read_memory(core->user, address + *candidate.call_offset,
+            if (!Succeeded(detail::ReadProfileBytes(core, hooks, address + *candidate.call_offset,
                     {call.data(), call.size()})) || call[0] != 0xE8) continue;
             std::int32_t displacement{};
             std::memcpy(&displacement, call.data() + 1, sizeof(displacement));
@@ -283,7 +300,7 @@ template <typename Resolve>
             continue;
         }
         std::vector<std::uint8_t> actual(candidate.entry.size());
-        if (!Succeeded(core->read_memory(core->user, address, {actual.data(), actual.size()}))) {
+        if (!Succeeded(detail::ReadProfileBytes(core, hooks, address, {actual.data(), actual.size()}))) {
             last_candidate_error = "candidate entry bytes could not be read";
             continue;
         }
@@ -303,7 +320,7 @@ template <typename Resolve>
 
 [[nodiscard]] inline ProfileSymbolResult ResolveProfileSymbol(
     const CabbirdSignatureServiceV1* signatures, const CabbirdCoreServiceV1* core,
-    const Profile& profile, std::string_view name) {
+    const Profile& profile, std::string_view name, const CabbirdHookServiceV2* hooks = nullptr) {
     if (signatures == nullptr || signatures->struct_size < sizeof(CabbirdSignatureServiceV1) ||
         signatures->service_version < CABBIRD_SIGNATURE_SERVICE_V1_VERSION || signatures->resolve == nullptr)
         return {0, nullptr, "signature or memory service is unavailable"};
@@ -313,29 +330,31 @@ template <typename Resolve>
                 return detail::ResolveProfileRva(core, profile, candidate, address);
             return signatures->resolve(signatures->user, StringView(profile.module),
                 StringView(profile.section), StringView(candidate.pattern), address);
-        });
+        }, hooks);
 }
 
 // Known RVAs use the module's actual base and the same entry-byte/unique-candidate
 // checks as scans. Short prologues do not become global scan signatures.
 [[nodiscard]] inline ProfileSymbolResult ResolveProfileSymbolRva(
-    const CabbirdCoreServiceV1* core, const Profile& profile, std::string_view name) {
+    const CabbirdCoreServiceV1* core, const Profile& profile, std::string_view name, const CabbirdHookServiceV2* hooks = nullptr) {
     return ResolveProfileSymbolWith(core, profile, name,
         [&](const ProfileCandidate& candidate, std::uintptr_t* address) {
             return detail::ResolveProfileRva(core, profile, candidate, address);
-        });
+        }, hooks);
 }
 
 [[nodiscard]] inline bool MatchesProfileEntry(const CabbirdCoreServiceV1* core, const Profile& profile, std::string_view symbol,
-                                std::uintptr_t address) noexcept {
+                                std::uintptr_t address, bool observer_detour = false, const CabbirdHookServiceV2* hooks = nullptr) noexcept {
     try {
         if (!core || core->struct_size < offsetof(CabbirdCoreServiceV1, read_memory) + sizeof(core->read_memory) ||
             core->service_version < CABBIRD_CORE_SERVICE_V1_VERSION || !core->read_memory || !address) return false;
         for (const auto& candidate : profile.symbol(symbol).candidates) {
             std::vector<std::uint8_t> actual(candidate.entry.size());
-            if (actual.empty() || !Succeeded(core->read_memory(core->user, address,
+            if (actual.empty() || !Succeeded(detail::ReadProfileBytes(core, hooks, address,
                     {actual.data(), actual.size()}))) continue;
             if (actual == candidate.entry) return true;
+            if (observer_detour && actual.size() > 5 && actual[0] == 0xE9 &&
+                std::equal(actual.begin() + 5, actual.end(), candidate.entry.begin() + 5)) return true;
         }
     } catch (...) {}
     return false;
@@ -355,7 +374,7 @@ public:
             for (const auto& candidate : symbol.candidates)
                 if (!candidate.pattern.empty()) results_.try_emplace(candidate.pattern);
         }
-        const auto v3 = prefer_batch
+        const auto v3 = (prefer_batch && results_.size() > 1)
             ? host.Query<CabbirdSignatureServiceV3>(CABBIRD_SIGNATURE_SERVICE_V3_ID,
                 CABBIRD_SIGNATURE_SERVICE_V3_VERSION)
             : ServiceRef<CabbirdSignatureServiceV3>{};
@@ -394,7 +413,7 @@ public:
     }
 
     ProfileSymbolResult Resolve(const CabbirdCoreServiceV1* core,
-            const Profile& profile, std::string_view name) const {
+            const Profile& profile, std::string_view name, const CabbirdHookServiceV2* hooks = nullptr) const {
         return ResolveProfileSymbolWith(core, profile, name,
             [&](const ProfileCandidate& candidate, std::uintptr_t* address) -> CabbirdStatusV1 {
                 if (candidate.pattern.empty())
@@ -403,7 +422,7 @@ public:
                 if (found == results_.end()) return {CABBIRD_STATUS_V1_NOT_FOUND, 0, {}};
                 *address = found->second.address;
                 return {found->second.status, 0, {}};
-            });
+            }, hooks);
     }
     bool batched() const noexcept { return batch_; }
     std::size_t size() const noexcept { return results_.size(); }
@@ -454,10 +473,11 @@ public:
             ProfileScanCache scans;
             scans.Prepare(host, parsed, scanned_symbols, batch_signatures);
             const auto core = host.Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID);
+            const auto hooks = host.Query<CabbirdHookServiceV2>(CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION);
             std::map<std::string, std::uintptr_t, std::less<>> addresses;
             std::map<std::string, std::size_t, std::less<>> selections;
             for (const auto name : scanned_symbols) {
-                const auto resolved = scans.Resolve(core.get(), parsed, name);
+                const auto resolved = scans.Resolve(core.get(), parsed, name, hooks.get());
                 if (name == layout_symbol && !resolved && require_layout_symbol) {
                     std::string message = "required profile layout symbol did not resolve: ";
                     message.append(name);
@@ -473,6 +493,7 @@ public:
                     for (const auto& [key, value] : resolved.candidate->values)
                         parsed.layout.insert_or_assign(key, value);
             }
+            hooks_ = hooks.get();
             profile_ = std::move(parsed);
             addresses_ = std::move(addresses);
             selections_ = std::move(selections);
@@ -505,14 +526,15 @@ public:
         return candidates.size() == 1 ? std::string_view(candidates.front().pattern) : std::string_view{};
     }
     [[nodiscard]] bool MatchesEntry(const CabbirdCoreServiceV1* core, std::string_view symbol,
-                                    std::uintptr_t address) const noexcept {
-        return MatchesProfileEntry(core, profile_, symbol, address);
+                                    std::uintptr_t address, bool observer_detour = false) const noexcept {
+        return MatchesProfileEntry(core, profile_, symbol, address, observer_detour, hooks_);
     }
     [[nodiscard]] std::uint32_t Value(std::string_view key, std::uint32_t maximum,
                                      std::uint32_t alignment = 1) const {
         return profile_.Value(key, maximum, alignment);
     }
 private:
+    const CabbirdHookServiceV2* hooks_{};
     Profile profile_;
     std::map<std::string, std::uintptr_t, std::less<>> addresses_;
     std::map<std::string, std::size_t, std::less<>> selections_;

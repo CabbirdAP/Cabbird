@@ -1,3 +1,4 @@
+#include "cabbird/hook_manager.hpp"
 #pragma once
 
 #include <cstddef>
@@ -10,7 +11,7 @@
 #include <chrono>
 #include "cabbird/sdk/services/player_motion.h"
 
-namespace cabbird { class UnityBuildProfile; }
+namespace cabbird { class UnityBuildProfile;  }
 
 namespace cabbird::azur {
 
@@ -19,6 +20,7 @@ struct PlayerMotionState;
 // host-owned values; releasing one never invokes Unity or plugin code.
 class PlayerMotionCoordinator final {
 public:
+    explicit PlayerMotionCoordinator(std::shared_ptr<HookManager> hooks = {});
     bool Acquire(const UnityBuildProfile& profile, std::uint64_t generation,
         const CabbirdUnityPlayerMotionRequestV1& request, CabbirdGenerationHandleV1& handle,
         std::string& reason);
@@ -30,6 +32,7 @@ public:
     bool BeginRecovery(const UnityBuildProfile& profile, std::uint64_t generation,
         std::uint64_t entity_id, CabbirdGenerationHandleV1& handle, std::string& reason);
 private:
+    std::shared_ptr<HookManager> hooks_;
     std::atomic<std::shared_ptr<PlayerMotionState>> state_;
 };
 

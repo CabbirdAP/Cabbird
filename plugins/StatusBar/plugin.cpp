@@ -433,8 +433,9 @@ Settings ParseSettings(const std::string_view document) {
         const std::string_view key = line.substr(0, equals);
         const std::string_view text = line.substr(equals + 1);
         if (key == "spacing") {
+            if (text.empty() || text.size() > 3) continue;
             int spacing = 0;
-            bool digits = !text.empty() && text.size() <= 3;
+            bool digits = true;
             for (const char digit : text) {
                 if (digit < '0' || digit > '9') digits = false;
                 spacing = spacing * 10 + (digit - '0');

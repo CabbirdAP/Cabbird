@@ -19,7 +19,6 @@
     "log.camera_enabled": "角色模型放大：相机跟随已启用，相机后退 {0} 米",
     "log.camera_idle": "角色模型放大：LateUpdate 后钩子已安装，但未在游戏线程上运行任何一次",
     "log.camera_not_installed": "角色模型放大：LateUpdate 后钩子未能安装，相机跟随无法运行",
-    "status.camera_conflict": "相机跟随已停用：另一个插件占用了 LateUpdate 后的钩子",
     "hotkey.toggle": "窗口快捷键：{0}",
     "hotkey.clear": "清除快捷键",
     "hotkey.none": "未绑定",

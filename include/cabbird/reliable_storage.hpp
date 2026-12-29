@@ -1,63 +1,35 @@
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <span>
-#include <string_view>
-#include <vector>
+#include <abc/reliable_storage.hpp>
 
 namespace cabbird {
 
-enum class StorageError : std::uint8_t {
-    None,
-    InvalidRoot,
-    InvalidPath,
-    PathOutsideRoot,
-    ReparsePoint,
-    SizeLimitExceeded,
-    IoFailure,
-    OutOfMemory,
-    InternalFailure,
-};
+using abc::StorageError;
+using abc::StorageResult;
+using abc::StorageReadResult;
+using abc::StorageWriteMode;
 
-struct StorageResult {
-    StorageError error{StorageError::None};
-    std::uint32_t win32_error{};
-    std::size_t bytes_processed{};
-
-    [[nodiscard]] bool ok() const noexcept { return error == StorageError::None; }
-    [[nodiscard]] explicit operator bool() const noexcept { return ok(); }
-};
-
-struct StorageReadResult {
-    StorageResult result;
-    std::vector<std::byte> bytes;
-
-    [[nodiscard]] bool ok() const noexcept { return result.ok(); }
-    [[nodiscard]] explicit operator bool() const noexcept { return ok(); }
-};
-
+// Keep the two-argument member used by existing Cabbird storage callbacks.
 class ReliableStorage final {
 public:
-    explicit ReliableStorage(std::wstring_view root_directory) noexcept;
-    ~ReliableStorage();
+    explicit ReliableStorage(std::wstring_view root_directory) noexcept : storage_(root_directory) {}
 
-    ReliableStorage(const ReliableStorage&) = delete;
-    ReliableStorage& operator=(const ReliableStorage&) = delete;
-    ReliableStorage(ReliableStorage&&) = delete;
-    ReliableStorage& operator=(ReliableStorage&&) = delete;
-
-    [[nodiscard]] StorageResult InitializationResult() const noexcept;
-    [[nodiscard]] StorageReadResult Read(
-        std::wstring_view relative_path, std::size_t max_bytes) noexcept;
+    [[nodiscard]] StorageResult InitializationResult() const noexcept {
+        return storage_.InitializationResult();
+    }
+    [[nodiscard]] StorageReadResult Read(std::wstring_view path, std::size_t max_bytes) noexcept {
+        return storage_.Read(path, max_bytes);
+    }
     [[nodiscard]] StorageResult WriteAtomic(
-        std::wstring_view relative_path, std::span<const std::byte> bytes) noexcept;
-    [[nodiscard]] StorageResult Delete(std::wstring_view relative_path) noexcept;
+        std::wstring_view path, std::span<const std::byte> bytes) noexcept {
+        return storage_.WriteAtomic(path, bytes);
+    }
+    [[nodiscard]] StorageResult Delete(std::wstring_view path) noexcept {
+        return storage_.Delete(path);
+    }
 
 private:
-    class Impl;
-    std::unique_ptr<Impl> impl_;
+    abc::ReliableStorage storage_;
 };
 
 }  // namespace cabbird

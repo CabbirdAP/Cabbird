@@ -1,3 +1,4 @@
+/* AUTO-GENERATED from ABCFramework/sdk/templates/cpp.hpp.in - DO NOT EDIT DIRECTLY */
 #pragma once
 #include "cabbird/sdk/cabbird_sdk.h"
 #include <cstddef>
@@ -35,6 +36,14 @@ public:
             offsetof(Service, user) + sizeof(decltype(Service::user));
         if (service->struct_size < service_prefix_size || service->service_version < version) return {};
         return ServiceRef<Service>(service);
+    }
+    // Check the whole table by default. Older hosts may provide just the
+    // prefix ending at the last field the plugin actually uses.
+    template <typename Service>
+    [[nodiscard]] const Service* QuerySized(std::string_view id, std::size_t minimum = sizeof(Service),
+                                            std::uint32_t version = 1) const noexcept {
+        const auto* table = Query<Service>(id, version).get();
+        return table && table->struct_size >= minimum ? table : nullptr;
     }
 private: const CabbirdHostApiV1* host_{};
 };
