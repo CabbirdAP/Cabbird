@@ -102,7 +102,7 @@ struct Context final {
     Settings settings;
     std::vector<Shop> catalog;
     bool buying{};
-    bool login_handled{};
+    std::array<bool, 3> login_handled{};
     Clock::time_point next_login_check{};
     Counters counters;
     std::array<std::string, 3> currency_names;          // per Tab, from TDCurrencyTable
@@ -114,6 +114,9 @@ struct Context final {
     Clock::time_point settle_until{};
     bool start_deferred_logged{};
     std::string last_diagnostic;
+
+    bool LoginPending(Tab tab) const { return settings.login_shops[tab] && !login_handled[tab]; }
+    bool LoginPending() const { return LoginPending(Home) || LoginPending(Uni) || LoginPending(Treasure); }
 };
 
 void Log(Context& c, std::string_view detail, CabbirdCoreLogLevelV1 level = CABBIRD_CORE_LOG_LEVEL_V1_WARNING) noexcept {
@@ -334,10 +337,10 @@ PlayerState ReadPlayerState(xlua::Values& values) {
 bool ShouldStartOnLogin(Context& c, PlayerState state) {
     std::scoped_lock lock(c.mutex);
     // Missing scene objects, a Lua error or a shop refresh alone never rearm purchases.
-    if (state == PlayerState::Offline) c.login_handled = false;
+    if (state == PlayerState::Offline) c.login_handled.fill(false);
     if (state != PlayerState::Ready) return false;
-    if (c.settings.goods.empty()) c.login_handled = true;
-    return c.settings.BuyOnLogin() && !c.login_handled && !c.catalog.empty();
+    if (c.settings.goods.empty()) c.login_handled.fill(true);
+    return c.LoginPending() && !c.catalog.empty();
 }
 
 void BeginRun(Context& c, bool automatic = false) {
@@ -345,13 +348,15 @@ void BeginRun(Context& c, bool automatic = false) {
     {
         std::scoped_lock lock(c.mutex);
         // Render may have disabled automation or requested a manual start during the game reads.
-        if (automatic && (!c.settings.BuyOnLogin() || c.login_handled || c.start.load())) return;
-        c.login_handled = true;
+        if (automatic && (!c.LoginPending() || c.start.load())) return;
         const std::set<std::int32_t> selected(c.settings.goods.begin(), c.settings.goods.end());
-        for (const auto& shop : c.catalog)
+        for (const auto& shop : c.catalog) {
+            if (automatic && !c.LoginPending(shop.tab)) continue;
             for (const auto& goods : shop.goods)
-                if ((!automatic || c.settings.login_shops[shop.tab]) && selected.contains(goods.id))
+                if (selected.contains(goods.id))
                     jobs.push_back({shop.id, goods.id, goods.price, goods.currency, goods.limit, shop.tab});
+        }
+        c.login_handled.fill(true);
         c.counters = {0, static_cast<std::uint32_t>(jobs.size()), 0};
         c.buying = !jobs.empty();
     }
@@ -450,9 +455,10 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
         {
             std::scoped_lock lock(c.mutex);
             check_login = LoginCheckDue(c, now);
-            retry_catalog = check_login && !c.login_handled && c.catalog.empty();
+            const bool pending = check_login && c.LoginPending();
+            retry_catalog = pending && c.catalog.empty();
             if (check_login)
-                c.next_login_check = now + std::chrono::seconds(c.login_handled ? 1 : 5);
+                c.next_login_check = now + std::chrono::seconds(pending ? 5 : 1);
         }
         const bool scan_pending = c.scan.load() || retry_catalog;
         if (scan_pending) {
@@ -483,7 +489,7 @@ CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) 
         if (c.stop.exchange(false)) {
             {
                 std::scoped_lock lock(c.mutex);
-                c.login_handled = true;
+                c.login_handled.fill(true);
             }
             Finish(c, "stopped");
         }
@@ -589,7 +595,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1*) noexcept {
         int buy_on_login = c.settings.login_shops[c.settings.tab];
         if (ui->checkbox(ui->user, StringView(c.text.Text("settings.buy_on_login", "Buy this shop on login")), &buy_on_login)) {
             c.settings.login_shops[c.settings.tab] = buy_on_login != 0;
-            c.login_handled = true;  // Changes take effect on the next login.
+            c.login_handled[c.settings.tab] = true;  // Only this shop waits for the next login.
             SaveSettings(c);
         }
         // Currency reserve of the active tab.
@@ -678,12 +684,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (!Succeeded(config_status)) return config_status;
         // The host validates on write only; an unreadable stored document falls back to defaults.
         try {
-            if (const auto value = c->config.Read()) {
-                auto config = *value;
-                if (!config.contains("login_shops") && config.contains("buy_on_login"))
-                    config["login_shops"] = std::array<bool, 3>{config.at("buy_on_login").get<bool>(),
-                        config.at("buy_on_login").get<bool>(), config.at("buy_on_login").get<bool>()};
-                auto saved = config.get<Settings>();
+            if (const auto value = c->config.Read(); value && value->is_object()) {
+                auto saved = value->get<Settings>();
+                if (const auto legacy = value->find("buy_on_login");
+                    legacy != value->end() && legacy->is_boolean() && !value->contains("login_shops"))
+                    saved.login_shops.fill(legacy->get<bool>());
                 std::erase_if(saved.goods, [](std::int32_t id) { return id <= 0; });
                 std::sort(saved.goods.begin(), saved.goods.end());
                 saved.goods.erase(std::unique(saved.goods.begin(), saved.goods.end()), saved.goods.end());
