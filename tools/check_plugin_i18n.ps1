@@ -66,6 +66,14 @@ foreach ($name in $Plugin) {
     }
     $sourceFiles = @(Get-ChildItem $dir -Recurse -File -Include *.c,*.h,*.cpp,*.hpp |
         Where-Object { $_.Name -notmatch '_tests?\.cpp$|^tests?\.cpp$' })
+    if ($name -in 'GachaTracker','SpecialKiboDaily') {
+        $sourceFiles += Get-Item (Join-Path $root 'common/include/cabbird/gacha/tracker.hpp')
+        $sourceFiles += Get-Item (Join-Path (Split-Path $root -Parent) 'include/cabbird/plugin_support/page_controls.hpp')
+    }
+    if ($name -eq 'SpecialKiboDaily') {
+        $sourceFiles += Get-ChildItem (Join-Path $root 'SpecialKiboMarkers') -File |
+            Where-Object { $_.Extension -in '.cpp','.hpp' -and $_.Name -ne 'plugin.cpp' }
+    }
     # Header-only shared UI contributes keys to each package that uses it.
     if ($sourceFiles | Select-String -Pattern '#\s*include\s*[<"]cabbird/plugin_support/feature_hotkeys\.hpp[>"]' -List) {
         $sourceFiles += Get-Item (Join-Path (Split-Path $root -Parent) 'include/cabbird/plugin_support/feature_hotkeys.hpp')

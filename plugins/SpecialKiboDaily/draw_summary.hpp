@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../GachaTracker/gacha_data.hpp"
+#include "cabbird/gacha/gacha_data.hpp"
 #include "community.hpp"
 
 namespace skd_share {

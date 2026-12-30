@@ -9,13 +9,11 @@
 
 namespace skd_share {
 
-// HTTP deflate is a zlib stream. Keep the original intact until compression
-// succeeds. Early close always needs deflate, even for a very small day.
-inline bool CompressBody(std::string& body, bool required = false) {
-    constexpr auto overhead = std::string_view("Content-Encoding: deflate\r\n").size();
-    if (body.empty() || body.size() > 256u * 1024u || (!required && body.size() <= overhead)) return false;
-    mz_ulong size = required ? (std::min)(mz_compressBound(static_cast<mz_ulong>(body.size())), 256ul * 1024ul)
-                             : static_cast<mz_ulong>(body.size() - overhead - 1);
+// The daily, early, draw and opening queues all use the same zlib stream.
+// A failed compression never downgrades a POST to raw JSON or acknowledges it.
+inline bool CompressBody(std::string& body) {
+    if (body.empty() || body.size() > 256u * 1024u) return false;
+    mz_ulong size = (std::min)(mz_compressBound(static_cast<mz_ulong>(body.size())), 256ul * 1024ul);
     std::string packed(size, '\0');
     if (mz_compress2(reinterpret_cast<unsigned char*>(packed.data()), &size,
             reinterpret_cast<const unsigned char*>(body.data()), static_cast<mz_ulong>(body.size()), 9) != MZ_OK)
@@ -34,7 +32,8 @@ class Exchange final {
     ULONGLONG started_{};
     std::atomic<DWORD> signal_{};
     std::string body_;
-    static constexpr DWORD maxReply = 2048;
+    bool notice_{};
+    static constexpr DWORD maxReply = 64 * 1024;
     std::array<char, maxReply + 1> reply_{};
     DWORD used_{};
     std::atomic<DWORD> received_{};
@@ -103,6 +102,15 @@ public:
         } else return false;
     }
 
+    bool BeginNotice(std::string body,const std::atomic<std::uint64_t>& active) {
+        if constexpr (Configured) {
+            if (body.empty()) return false;
+            body_=std::move(body);
+            notice_=true;
+            return BeginRequest(L"/v2/notices",active);
+        } else return false;
+    }
+
     bool Fetch(const std::wstring& path, const std::atomic<std::uint64_t>& active) {
         if constexpr (Configured) {
             reading_ = true;
@@ -115,8 +123,7 @@ public:
 private:
     bool BeginRequest(const wchar_t* path, const std::atomic<std::uint64_t>& active) {
         if (epoch != active.load()) return false;
-        const bool deflated = !reading_ && CompressBody(body_, !earlyId.empty());
-        if (!earlyId.empty() && !deflated) return false;
+        if (!reading_ && !CompressBody(body_)) return false;
         const std::wstring host(Origin.begin() + 8, Origin.end());
         started_ = GetTickCount64();
         session_ = WinHttpOpen(L"KiboDaily/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -141,12 +148,13 @@ private:
                 (reading_ ? WINHTTP_CALLBACK_FLAG_READ_COMPLETE : 0),
                 0) == WINHTTP_INVALID_STATUS_CALLBACK) return false;
         if (reading_) {
+            DWORD compression = WINHTTP_DECOMPRESSION_FLAG_GZIP;
+            const bool compressed=WinHttpSetOption(request_,WINHTTP_OPTION_DECOMPRESSION,&compression,sizeof(compression))!=0;
             return epoch == active.load() && WinHttpSendRequest(request_,
-                L"Accept: application/json\r\nAccept-Encoding: identity\r\n", DWORD(-1),
+                compressed ? L"Accept: application/json\r\n" : L"Accept: application/json\r\nAccept-Encoding: identity\r\n", DWORD(-1),
                 WINHTTP_NO_REQUEST_DATA, 0, 0, reinterpret_cast<DWORD_PTR>(this));
         }
-        const auto* type = deflated ? L"Content-Type: application/json\r\nContent-Encoding: deflate\r\n" :
-                                     L"Content-Type: application/json\r\n";
+        constexpr auto* type = L"Content-Type: application/json\r\nContent-Encoding: deflate\r\n";
         const auto bytes = static_cast<DWORD>(body_.size());
         return epoch == active.load() && WinHttpSendRequest(request_, type, DWORD(-1), body_.data(),
             bytes, bytes, reinterpret_cast<DWORD_PTR>(this));
@@ -166,6 +174,12 @@ public:
                 if (!WinHttpQueryHeaders(request_, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &bytes, WINHTTP_NO_HEADER_INDEX)) return 0;
                 if (status == 429) retryAfter = RetryAfterSeconds();
+                if (notice_ && status==204) {
+                    wchar_t receipt[16]{};
+                    bytes=sizeof(receipt);
+                    if (!WinHttpQueryHeaders(request_,WINHTTP_QUERY_CUSTOM,L"X-Kibo-Receipt",receipt,&bytes,
+                            WINHTTP_NO_HEADER_INDEX) || std::wstring_view(receipt)!=L"stored") return 0;
+                }
                 if (!reading_ || status != 200) return status;
                 DWORD length{};
                 bytes = sizeof(length);

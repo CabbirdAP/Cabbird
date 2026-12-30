@@ -3,6 +3,11 @@
 // Never include the active account, inventory, encounters or object identifiers
 // in a closed-day detail file. Row numbers are local to this one list.
 void RememberNames(DailyRecords& day, const CaptureEntry& entry) {
+    if (entry.talentNames.size() == entry.talentIds.size()) {
+        for (std::size_t i{}; i < entry.talentIds.size(); ++i)
+            if (skd_share::TalentId(entry.talentIds[i]) && !entry.talentNames[i].empty())
+                day.talentLabels.try_emplace(entry.talentIds[i], entry.talentNames[i]);
+    }
     if (entry.configId > 0 && !entry.speciesName.empty())
         day.speciesNames[entry.configId] = entry.speciesName;
     if (entry.initialFactor && *entry.initialFactor && !entry.initialFactorName.empty())
@@ -173,7 +178,11 @@ bool DeleteHistory(Context& c, const std::string& player, const std::set<std::st
 // All following operations run in Worker, or Lifecycle after it has drained.
 // A little-endian length before the zlib stream bounds allocations even when
 // a partial file or an unrelated payload is placed in plugin-state.
-constexpr std::size_t kHistoryLimit = 256u * 1024u * 1024u;
+// Limit allocation even for a truncated payload claiming a plausible length.
+bool ValidArchiveSize(std::size_t expanded, std::size_t packed) {
+    return expanded && expanded <= kHistoryLimit && packed &&
+        expanded <= 64u * 1024u + 512ull * packed;
+}
 
 std::string ArchiveBytes(std::string plain, int level = 9) {
     if (plain.empty() || plain.size() > kHistoryLimit) throw std::length_error("Daily history size");
@@ -185,6 +194,7 @@ std::string ArchiveBytes(std::string plain, int level = 9) {
     if (mz_compress2(reinterpret_cast<unsigned char*>(bytes.data() + 8), &size,
                     reinterpret_cast<const unsigned char*>(plain.data()),
                     static_cast<mz_ulong>(plain.size()), level) != MZ_OK) return plain;
+    if (!ValidArchiveSize(plain.size(), size)) return plain;
     bytes.resize(size + 8);
     return bytes;
 }
@@ -195,7 +205,7 @@ nlohmann::json ArchiveDocument(std::string_view bytes) {
     mz_ulong size{};
     for (unsigned i = 0; i < 4; ++i)
         size |= static_cast<mz_ulong>(static_cast<unsigned char>(bytes[i + 4])) << (8 * i);
-    if (!size || size > kHistoryLimit) throw std::length_error("Daily history content");
+    if (!ValidArchiveSize(size, bytes.size() - 8)) throw std::length_error("Daily history content");
     std::string plain(size, '\0');
     if (mz_uncompress(reinterpret_cast<unsigned char*>(plain.data()), &size,
                       reinterpret_cast<const unsigned char*>(bytes.data() + 8),

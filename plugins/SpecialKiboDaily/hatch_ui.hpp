@@ -42,18 +42,15 @@ std::string EggTitle(Context& c, int id, const std::string& name) {
     return c.text.Format("egg.title", "{0} #{1}", args);
 }
 
-void DrawEntryOrigin(const CabbirdUiServiceV1* ui, Context& c, const CaptureEntry& entry) {
-    skd_share::Egg egg;
-    skd_share::Place place{};
-    std::string name;
-    {
-        std::scoped_lock lock(c.mutex);
-        auto it = c.community.observations.find(entry.guid);
-        if (it == c.community.observations.end()) return;
-        place = it->second.place;
-        egg = it->second.group.egg;
-        if (auto text = c.eggNames.find(egg.id); text != c.eggNames.end()) name = text->second;
+void DrawEntryOrigin(const CabbirdUiServiceV1* ui, Context& c, const CaptureEntry& entry,
+                     const EntryOrigin& origin) {
+    if (!origin.known) {
+        DailyLine(ui, StringView(c.text.Text("peer.no_origin", "No source details in this record.")));
+        return;
     }
+    const auto& egg = origin.egg;
+    const auto place = origin.place;
+    const auto& name = origin.eggName;
     const auto source = CaptureSource(entry);
     if (source == AcquisitionSource::ConfirmedHatch) {
         DailyLine(ui, StringView(EggTitle(c, egg.id, name)));
@@ -82,7 +79,7 @@ struct HatchView {
     };
     std::map<int, Row> eggs, species;
     std::map<int, std::string> factors;
-    std::map<int, int> combinations;
+    std::map<int, int> combinations, local;
     std::string selected;
     Row sample;
     int matched{}, missing{}, likely{};
@@ -110,6 +107,7 @@ struct HatchView {
             combinations[group.egg.mask] += counts.amount;
             if (id > 0 && c.hatchMask != -2 && c.hatchMask != group.egg.mask) continue;
             sample.Add(group, counts, c.hatchSpecial);
+            local[group.species] += counts.amount;
             auto name = c.speciesNames.find(group.species);
             const auto title = name == c.speciesNames.end() ? std::string_view{} : std::string_view{name->second};
             if (!MatchSpecies(c.hatchQuery.data(), title, group.species)) continue;
@@ -222,7 +220,14 @@ void DrawHatchStudy(const CabbirdUiServiceV1* ui, Context& c) {
     }
     if (!view.sample.count) return line(c.text.Text("egg.no_match", "No matches. Clear the search or change the filter."));
     variants(view.sample);
+    if (view.sample.count < 10) {
+        const auto n = std::to_string(view.sample.count);
+        const std::string_view args[]{n};
+        line(c.text.Format("egg.small_sample",
+            "Only {0} hatches recorded; these percentages are not stable yet", args));
+    }
     line(c.text.Text("egg.sample", "Species and variant shares use all hatches in this group. They are observed results, not game odds."));
+    if (c.hatchEgg > 0) DrawEggPeers(ui, c, c.hatchEgg, c.hatchMask, 0, &view.local, view.sample.count);
     if (JournalVariant(ui, c, c.hatchSpecial, c.text.Text("egg.all", "All types"))) return changed();
     search(c.hatchQuery, c.text.Text("factor.search", "Name or ID") + "###skd-hatch-query");
     if (view.species.empty()) return line(c.text.Text("egg.no_match", "No matches. Clear the search or change the filter."));
@@ -244,4 +249,76 @@ void DrawHatchStudy(const CabbirdUiServiceV1* ui, Context& c) {
             DrawFactorBins(ui, c, row.factors, view.factors);
         }
     }
+}
+
+// Count each carrier once per talent. A missing read contributes to neither
+// the talent denominator nor the six-axis result. Older journals retain their
+// verified name and level even when the numeric ID was not stored.
+struct TalentStudy {
+    std::map<std::string,int> names, initialNames;
+    int read{};
+    CaptureStats stats;
+    explicit TalentStudy(const DailyRecords& day) {
+        const auto add=[&](const CaptureEntry& entry) {
+            skd_share::Counts values;
+            const auto rank=std::ranges::find(skd_share::Letters,entry.initialGrade);
+            values.Add(rank==skd_share::Letters.end() ? 0 : int(rank-skd_share::Letters.begin())+1,1,{},entry.initialAptitude);
+            if (entry.initialSnapshot) {
+                for (int id : skd_share::TalentSet(entry.talentIds)) ++values.talents[id];
+                for (const auto& grade : skd_share::LaborSet(entry.laborGrades)) ++values.labor[grade];
+                values.talentReads = !values.talents.empty();
+                values.laborReads = !values.labor.empty();
+            }
+            stats.Add(values,CaptureSource(entry)==AcquisitionSource::ConfirmedHatch);
+            if (!values.talentReads) {
+                std::set<std::string_view> observed;
+                for (const auto& label : entry.talentNames)
+                    if (!label.empty() && observed.insert(label).second) ++names[label];
+                if (!observed.empty()) ++read;
+            } else for (const auto& [id, n] : values.talents) {
+                const auto index = std::ranges::find(entry.talentIds, id) - entry.talentIds.begin();
+                const auto i = static_cast<std::size_t>(index);
+                const auto name = i < entry.talentNames.size() && !entry.talentNames[i].empty() ?
+                    entry.talentNames[i] + " " : std::string{};
+                initialNames[name + "#" + std::to_string(id)] += n;
+            }
+        };
+        for (const auto& entry:day.eggCaptures) add(entry);
+        for (const auto& entry:day.ledger.captures) if (Hatch(CaptureSource(entry))) add(entry);
+    }
+};
+
+bool DrawHatchTalents(const CabbirdUiServiceV1* ui,Context& c,const DailyRecords* archived) {
+    const auto label=c.talentOpen ? c.text.Text("egg.return","Back to hatches") :
+        c.text.Text("egg.talents","Talents and initial aptitudes");
+    if (DailyButton(ui,label+"##hatch-study",c.talentOpen)) {
+        c.talentOpen=!c.talentOpen;
+        c.talentPage=0;
+    }
+    if (!c.talentOpen) return false;
+    const auto study=[&] {
+        if (archived) return TalentStudy(*archived);
+        std::scoped_lock lock(c.mutex);
+        return TalentStudy(c);
+    }();
+    const auto known=std::to_string(study.stats.talentReads),all=std::to_string(study.stats.total);
+    const std::string_view args[]{known,all};
+    DailyLine(ui,StringView(c.text.Format("egg.carriers","Talents read · {0}/{1} hatches. Multiple talents per Kibo.",args)));
+    std::vector<std::pair<std::string,int>> rows(study.initialNames.begin(),study.initialNames.end());
+    std::stable_sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+    const auto initial = rows.size();
+    rows.insert(rows.end(), study.names.begin(), study.names.end());
+    constexpr std::size_t size=6;
+    if (cabbird::plugins::DrawPageControls(ui,c.text,rows.size(),size,c.talentPage,"skd-hatch-talents")) return true;
+    for (auto i=c.talentPage*size;i<(std::min)(rows.size(),(c.talentPage+1)*size);++i) {
+        if (i < initial)
+            DailyLine(ui,StringView(rows[i].first+"   "+SourceShare(c,rows[i].second,study.stats.talentReads)));
+        else {
+            if (study.read && (i == initial || i == c.talentPage * size))
+                DailyLine(ui, StringView(c.text.Text("home.legacy", "Saved home details · acquisition time unverified")));
+            DailyLine(ui, StringView(rows[i].first + " × " + std::to_string(rows[i].second)));
+        }
+    }
+    DrawDistributions(ui,c,study.stats,false);
+    return true;
 }

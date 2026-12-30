@@ -80,18 +80,12 @@ inline Object* CurrentReply(Runtime& r, Object* manager) {
 }
 inline void Clear(Runtime& r, Object* manager) { inventory::Call(r, manager, "ClearGachaHistory", "System.Void"); }
 
-inline void RequestPage(Runtime& r, Object* manager, std::uint32_t type, std::uint64_t cursor) {
+inline void Request(Runtime& r, Object* manager, std::uint32_t type, std::uint64_t cursor) {
     auto gachaType = static_cast<std::int32_t>(type);
     auto at = static_cast<std::int64_t>(cursor);
     auto size = kPageSize;
     inventory::Call(r, manager, "ReqGachaHistory", "System.Void", {"System.Int32", "System.Int64", "System.Int32"},
         {&gachaType, &at, &size});
-}
-
-// Preserve the standalone tracker's original reset-before-request contract.
-inline void Request(Runtime& r, Object* manager, std::uint32_t type, std::uint64_t cursor) {
-    Clear(r, manager);
-    RequestPage(r, manager, type, cursor);
 }
 
 struct Page {
@@ -117,11 +111,6 @@ inline Page ReadPage(Runtime& r, Object* reply, std::uint32_t type) {
         page.records.push_back(std::move(record));
     }
     return page;
-}
-
-inline std::optional<Page> Reply(Runtime& r, Object* manager, std::uint32_t type) {
-    if (auto* reply = CurrentReply(r, manager)) return ReadPage(r, reply, type);
-    return std::nullopt;
 }
 
 // Table rows by id. These tables are global (the gacha and reward pages read them anywhere), so

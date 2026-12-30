@@ -16,9 +16,11 @@ bool RefreshHistory(Context& c, HistoryView& v, bool memoryOnly) {
             v.kind = c.historyKind;
         }
         days = memoryOnly ? c.memoryDays : c.historyDays;
-        const bool rolled = v.today != c.ledger.date;
+        const auto civil=memoryOnly && c.clock.Synced() ? c.clock.CivilDay() : c.ledger.date;
+        const bool rolled = v.today != c.ledger.date || v.civilDay!=civil;
+        v.civilDay=civil;
         const bool changed = rolled || v.revision != c.history.revision;
-        const bool live = changed || (days == -1 && (v.lastDays != days || v.liveRevision != c.todayRevision));
+        const bool live = changed || ((days == -1 || memoryOnly) && (v.lastDays != days || v.liveRevision != c.todayRevision));
         if (!live && v.lastDays == days) return true;
         if (changed) {
             if (v.remove.open && (!v.remove.dates.empty() || v.remove.confirming)) {
@@ -133,6 +135,20 @@ struct HistoryPanel {
     }
     void Dates() const {
         constexpr std::size_t size = 8;
+        if (memoryOnly) {
+            if (v.boxesByDay.empty()) return Line(c.text.Text("memory.empty","No confirmed memory openings"));
+            if (cabbird::plugins::DrawPageControls(ui,c.text,v.boxesByDay.size(),size,v.datePage,"skd-mem-calendar")) return;
+            std::size_t index{};
+            for (const auto& [date,items]:v.boxesByDay) {
+                if (index++/size!=v.datePage) continue;
+                if (Button(date,"memory-"+date,v.range.end==date)) {
+                    if (date==v.civilDay) Browse(-1);
+                    else Browse(1,date);
+                    return;
+                }
+            }
+            return;
+        }
         if (cabbird::plugins::DrawPageControls(ui, c.text, v.dates.size(), size, v.datePage, "skd-log-calendar")) return;
         for (auto i = v.datePage * size; i < (std::min)(v.dates.size(), (v.datePage + 1) * size); ++i) {
             const auto& date = v.dates[i];
@@ -144,7 +160,6 @@ struct HistoryPanel {
                 else Browse(-1);
                 return;
             }
-            if (memoryOnly) continue;
             if (row.Fits(label, false) && HAS_UI_FIELD(ui, same_line)) ui->same_line(ui->user, 0, -1);
             Line(label);
         }
@@ -183,6 +198,19 @@ struct HistoryPanel {
             Line(c.text.Format("history.kind", "{0} · seen {1} · caught {2} · died {3} · hatched {4}", items));
         }
         Line(c.text.Text("history.denominator", "Each share uses only special Kibos in that category."));
+        if (v.range.trend.size() > 1) {
+            Rule();
+            Line(c.text.Text("history.trend_title", "Special catches and hatches by day"));
+            const auto shown = (std::min)(v.range.trend.size(), std::size_t{10});
+            for (std::size_t i = 0; i < shown; ++i) {
+                const auto& [index, volume] = v.range.trend[i];
+                const auto catches = Volume::Special(volume.caught), hatches = Volume::Special(volume.hatched);
+                const auto caughtText = std::to_string(catches), hatchedText = std::to_string(hatches);
+                const auto totalText = std::to_string(catches + hatches);
+                const std::string_view trendArgs[]{v.dates[index].day, caughtText, hatchedText, totalText};
+                Line(c.text.Format("history.trend_row", "{0} · caught {1} · hatched {2} · total {3}", trendArgs));
+            }
+        }
         if (stats.other) {
             const auto other = std::to_string(stats.other);
             const std::string_view values[]{other};
@@ -415,11 +443,12 @@ struct HistoryPanel {
         const std::array labels{
             c.text.Text("memory.common", "Common memory"), c.text.Text("memory.special", "Special memory"),
             c.text.Text("memory.precious", "Precious memory")};
-        std::array<std::uint64_t, 3> totals{};
-        for (const auto& [key, n] : rows)
-            if (key[0] >= 1810001 && key[0] <= 1810003) totals[key[0] - 1810001] += n;
-        for (std::size_t i = 0; i < totals.size(); ++i)
-            if (totals[i]) Line(labels[i] + " × " + std::to_string(totals[i]));
+        const auto boxTitle=[&](int id) {
+            return id>=1810001 && id<=1810003 ? labels[id-1810001] : "#"+std::to_string(id);
+        };
+        std::map<int,std::uint64_t> totals;
+        for (const auto& [key,n]:rows) totals[key[0]]+=n;
+        for (const auto& [id,count]:totals) Line(boxTitle(id)+" × "+std::to_string(count));
         const auto size = TimedPageSize();
         if (cabbird::plugins::DrawPageControls(ui, c.text, rows.size(), size, v.page, "skd-log-boxes")) return;
         const auto draws = skd_draw::Snapshot(c.draws.get(), v.account);
@@ -430,7 +459,6 @@ struct HistoryPanel {
             if (index++ < v.page * size) continue;
             if (index > (v.page + 1) * size) break;
             const auto [box, soul, rank, hour] = key;
-            if (box < 1810001 || box > 1810003) continue;
             std::string name;
             if (language > 0) {
                 const auto& names = tracker->books[language].sections[gachatracker::NameBook::Soul];
@@ -450,7 +478,7 @@ struct HistoryPanel {
                 name = c.text.Format("memory.soul", "Soul {0}", args);
             }
             Line(ClockLabel(hour * 60) + "–" + ClockLabel((hour + 1) * 60 % 1440) + " · " +
-                 labels[box - 1810001] + " · " + (rank ? std::to_string(rank + 1) + "★ " : "") +
+                 boxTitle(box) + " · " + (rank ? std::to_string(rank + 1) + "★ " : "") +
                  name + " × " + std::to_string(count));
         }
     }
@@ -830,13 +858,13 @@ struct HistoryPanel {
             const std::string_view args[]{n};
             Line(c.text.Format("history.bad_dates", "Skipped {0} unreadable days", args));
         }
+        if (memoryOnly) return Memories();
         if (data.trend.empty()) {
             if (data.unreadable) return;
             Line(c.text.Text("history.missing", "No local report in this range. Choose another date or view today."));
             return;
         }
         Rule();
-        if (memoryOnly) return Memories();
         const int section = c.historySection;
         if (Tabs(section)) return;
         switch (section) {

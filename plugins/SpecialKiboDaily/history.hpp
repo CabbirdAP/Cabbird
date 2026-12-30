@@ -70,6 +70,7 @@ inline std::string SerializeDay(std::string_view date, const DaySummary& day) {
     auto snapshot = Receipt(report);
     snapshot["rows"] = Rows(report.totals);
     report.timing.Write(snapshot);
+    WriteAcquisitionDetails(snapshot, report.totals);
     if (!report.draws.empty()) snapshot["draws"] = report.draws;
     if (report.drawsOnly) snapshot["drawsOnly"] = true;
     if (report.field) snapshot["field"] = *report.field;

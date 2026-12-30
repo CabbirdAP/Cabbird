@@ -94,6 +94,10 @@ struct HistoryView {
             to.classified += from.classified;
             to.colored += from.colored;
             for (const auto& [id, n] : from.factors) to.factors[id] += n;
+            to.talentReads += from.talentReads;
+            for (const auto& [id, n] : from.talents) to.talents[id] += n;
+            to.laborReads += from.laborReads;
+            for (const auto& [grade, n] : from.labor) to.labor[grade] += n;
             for (std::size_t i = 0; i < to.grades.size(); ++i) {
                 to.grades[i] += from.grades[i];
                 for (std::size_t axis = 0; axis < to.axes.size(); ++axis) to.axes[axis][i] += from.axes[axis][i];
@@ -139,7 +143,8 @@ struct HistoryView {
             }
         }
     };
-    std::string account, client, today, until;
+    std::string account, client, today, until, civilDay;
+    std::map<std::string,skd_share::Memories,std::greater<>> boxesByDay;
     std::uint64_t revision{}, liveRevision{};
     std::vector<Daily> dates;
     std::map<int, std::string> species, eggs, factors, souls;
@@ -162,15 +167,37 @@ struct HistoryView {
     void Select(int days, bool memoryOnly = false) {
         range = {};
         lastDays = days;
-        const auto current = skd_share::Date(today);
+        // No change to stored 04:00 delivery keys. An opening at 01:00 is
+        // part of the next calendar date in the memory view.
+        const auto& anchor=memoryOnly && !civilDay.empty() ? civilDay : today;
+        const auto current = skd_share::Date(anchor);
         if (!current) return;
-        if (days == -1) range.start = range.end = today;
+        if (days == -1) range.start = range.end = anchor;
         else {
             range.end = until.empty() ? Iso(*current - std::chrono::days{1}) : until;
             auto last = skd_share::Date(range.end);
             if (!last || *last >= *current) return;
             range.start = days ? Iso(*last - std::chrono::days{days - 1}) :
                 (dates.empty() ? range.end : (std::min)(dates.back().day, range.end));
+        }
+        if (memoryOnly) {
+            boxesByDay.clear();
+            for (const auto& item:dates) {
+                const auto stamp=skd_share::Date(item.day);
+                if (!stamp) continue;
+                if (item.status==Receipt::Unreadable) {
+                    if (item.day<=range.end && Iso(*stamp+std::chrono::days(1))>=range.start) ++range.unreadable;
+                    continue;
+                }
+                const auto next=Iso(*stamp+std::chrono::days(1));
+                for (const auto& [key,count]:item.closed ? item.closed->memories : liveMemories)
+                    if (count>0) boxesByDay[key[3]<4 ? next : item.day][key]+=count;
+            }
+            for (const auto& [date,rows]:boxesByDay) if (date>=range.start && date<=range.end) {
+                range.trend.emplace_back(range.trend.size(),Volume{});
+                for (const auto& [key,count]:rows) range.memories[key]+=count;
+            }
+            return;
         }
         // Newest first, in game-day order. Do not widen a seven-day range
         // to seven records, or treat days without observations as zero.
@@ -181,15 +208,12 @@ struct HistoryView {
             if (entry.status == Receipt::Unreadable) { ++range.unreadable; continue; }
             if (entry.status == Receipt::Sent) ++range.sent;
             if (entry.status == Receipt::Blocked || entry.status == Receipt::Pending) ++range.pending;
-            if (memoryOnly) range.trend.emplace_back(i, Volume{});
-            else {
+            {
                 range.Add(i, entry.closed ? entry.closed->report : live);
                 const auto& excluded = entry.closed ? entry.closed->excluded : liveExcluded;
                 range.excluded[0] += excluded[0];
                 range.excluded[1] += excluded[1];
             }
-            for (const auto& [key, count] : entry.closed ? entry.closed->memories : liveMemories)
-                if (count > 0) range.memories[key] += count;
         }
     }
 };

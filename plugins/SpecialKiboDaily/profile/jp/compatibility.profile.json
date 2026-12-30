@@ -5,7 +5,16 @@
   "section": ".text",
   "contract": "kibo-daily-region-v1",
   "layout": {
-    "client": 3
+    "client": 3,
+    "objectClass": 0,
+    "listCount": 24,
+    "listItems": 16,
+    "arrayLength": 24,
+    "optionalHas": 0,
+    "optionalValue": 4,
+    "optionalWideValue": 8,
+    "coverageRadiusMeters": 96,
+    "collisionMask": 2101249
   },
   "symbols": []
 }

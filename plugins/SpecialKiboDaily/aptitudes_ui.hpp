@@ -14,26 +14,21 @@ std::string CrownName(const cabbird::sdk::Localizer& text, int id) {
 
 void DrawInitialAptitudes(const CabbirdUiServiceV1* ui, Context& c, const CaptureEntry& entry) {
     const auto& first = entry.initialAptitude;
-    if (first.Empty() && entry.initialGrade.empty() && !entry.currentCrown) return;
     const auto grade = entry.initialGrade.empty() ? c.text.Text("apt.unread", "Unverified") : entry.initialGrade;
     const auto crown = CrownName(c.text, first.crown);
     const std::string_view status[]{grade, crown};
     DailyLine(ui, StringView(c.text.Format("apt.first", "At entry · grade {0} · crown {1}", status)));
     if (first.Complete()) {
         const auto names = StatNames(c.text);
-        std::string line;
+        std::string line = c.text.Text("home.axes", "Initial aptitudes") + " · ";
         for (std::size_t i{}; i < names.size(); ++i) {
-            if (!line.empty()) line += " · ";
+            if (i) line += " · ";
             const std::string_view args[]{names[i], skd_share::Letters[first.levels[i] - 1]};
             line += c.text.Format("apt.pair", "{0} {1}", args);
         }
         DailyLine(ui, StringView(line));
     }
-    if (entry.currentCrown && first.crown != entry.currentCrown) {
-        const auto current = CrownName(c.text, entry.currentCrown);
-        const std::string_view args[]{current};
-        DailyLine(ui, StringView(c.text.Format("apt.latest", "Latest crown · {0}", args)));
-    }
+    else DailyLine(ui, StringView(c.text.Text("apt.missing_axes", "Complete initial aptitudes unavailable.")));
 }
 
 struct CaptureStats {
@@ -42,9 +37,16 @@ struct CaptureStats {
     std::array<int, 9> grades{};
     std::array<int, 6> crowns{};
     std::array<std::array<int, 9>, 6> axes{};
+    int talentReads{}, laborReads{};
+    std::map<int, int> talents;
+    skd_share::LaborSummary labor;
     void Add(const skd_share::Counts& counts, bool exact) {
         total += counts.amount;
         if (exact) confirmed += counts.amount;
+        talentReads += counts.talentReads;
+        laborReads += counts.laborReads;
+        for (const auto& [id, n] : counts.talents) talents[id] += n;
+        for (const auto& [grade, n] : counts.labor) labor[grade.first].Add(grade.second, n);
         for (std::size_t g{}; g < grades.size(); ++g) grades[g] += counts.grades[g];
         for (std::size_t i{}; i < axes.size(); ++i) {
             crowns[i] += counts.crowns[i];
@@ -74,7 +76,7 @@ std::string FrequentGrades(Context& c, const auto& values) {
                                              c.text.Format("apt.tie", "Joint most common {0}", args);
 }
 
-void DrawDistributions(const CabbirdUiServiceV1* ui, Context& c, const CaptureStats& stats) {
+void DrawDistributions(const CabbirdUiServiceV1* ui, Context& c, const CaptureStats& stats, bool withNames = true) {
     const auto names = StatNames(c.text);
     const auto count = std::to_string(stats.total);
     const auto line = [&](const std::string& value) { DailyLine(ui, StringView(value)); };
@@ -104,6 +106,30 @@ void DrawDistributions(const CabbirdUiServiceV1* ui, Context& c, const CaptureSt
     if (skd_share::Counts::Present(stats.axes.front())) {
         for (std::size_t i{}; i < names.size(); ++i) bins(names[i], stats.axes[i], false);
     } else line(c.text.Text("apt.missing_axes", "No complete set of initial aptitudes yet."));
+    if (!stats.total) return;
+    const auto talents = std::to_string(stats.talentReads), jobs = std::to_string(stats.laborReads);
+    const std::string_view coverage[]{talents, jobs, count};
+    line(c.text.Format("home.coverage", "At entry · talent IDs {0}/{2} · job scores {1}/{2}", coverage));
+    if (withNames && !stats.talents.empty()) {
+        std::vector<std::pair<int, std::string>> labels;
+        {
+            std::scoped_lock lock(c.mutex);
+            for (const auto& [id, n] : stats.talents) {
+                const auto it = c.talentLabels.find(id);
+                labels.emplace_back(n, (it == c.talentLabels.end() ? "" : it->second + " ") +
+                    "#" + std::to_string(id));
+            }
+        }
+        std::stable_sort(labels.begin(), labels.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string joined;
+        for (const auto& [n, label] : labels) {
+            if (!joined.empty()) joined += " · ";
+            joined += label + " " + std::to_string(n) + "/" + talents;
+            if (joined.size() > 65) { line(joined); joined.clear(); }
+        }
+        if (!joined.empty()) line(joined);
+    }
+    DrawLaborNumbers(ui, c, stats.labor);
 }
 
 void DrawAptitudes(const CabbirdUiServiceV1* ui, Context& c) {
@@ -250,6 +276,21 @@ void DrawStudySamples(const CabbirdUiServiceV1* ui, const Context& c, const auto
         const std::string_view cells[]{name, labels[band], count, own, other};
         line(c.text.Format("field.focus", "{0} · {1} defeats · {2} samples · same-species respawns {3} · comparison {4}", cells));
     }
+    const std::array<int, 6>* best{};
+    for (const auto& item : focus) {
+        const auto [id, band, n, following, same, seen] = item;
+        if (!n || !following || !same) continue;
+        if (!best || 1LL * same * (*best)[3] > 1LL * (*best)[4] * following) best = &item;
+    }
+    if (best) {
+        const auto [id, band, n, following, same, seen] = *best;
+        const auto name = species(id), count = std::to_string(following);
+        const auto pct = CarrierShare(same, following);
+        const std::string_view cells[]{name, count, pct};
+        line(c.text.Format("field.predict",
+            "Watch {0} · same species in {2} of {1} observed respawns", cells));
+    }
+
     line(c.text.Text("field.caution", "Includes witnessed overworld deaths regardless of attacker. Timing alone cannot establish a cause."));
 }
 
@@ -259,14 +300,7 @@ std::string ClockLabel(int minute) {
     return buf;
 }
 
-std::string WorldLabel(Context& c, int map) {
-    switch (map) {
-    case 100: return c.text.Text("hour.valley", "Verdant Valley");
-    case 101: return c.text.Text("hour.city", "Flis City");
-    case 200: return c.text.Text("hour.village", "Xialulu Village");
-    default: return c.text.Text("hour.world", "Overworld · map unconfirmed");
-    }
-}
+std::string WorldLabel(Context& c, int map) { return special_kibo::MapTitle(c.text, map, false); }
 
 std::string MomentLabel(Context& c, int source, int basis) {
     switch (source) {
@@ -350,6 +384,48 @@ std::string EncounterText(Context& c, const EncounterStats::Row& row, const std:
 
 void DrawEncounterRows(const CabbirdUiServiceV1* ui, Context& c, const EncounterStats& stats) {
     if (stats.species.empty()) return;
+    const auto changed = [&] {
+        c.summaryPage = 0;
+        c.focusedSpecies = 0;
+        std::scoped_lock lock(c.mutex);
+        QueueSettings(c);
+    };
+    if (HAS_UI_FIELD(ui, input_text) && ui->input_text(ui->user,
+        StringView(c.text.Text("summary.search", "Search species or ID") + "###skd-summary-search"),
+        c.summaryQuery.data(), c.summaryQuery.size(), 0)) changed();
+    JournalRow tools(ui);
+    auto action = c.text.Text("summary.sort_count", "Sort by count");
+    tools.Next(action, true);
+    if (DailyButton(ui, action + "##skd-summary-sort", c.summarySort)) {
+        c.summarySort = !c.summarySort;
+        changed();
+    }
+    if (c.summaryQuery[0]) {
+        action = c.text.Text("factor.clear", "Clear search");
+        tools.Next(action, false);
+        if (DailyButton(ui, action + "##skd-summary-clear", false)) {
+            c.summaryQuery.fill(0);
+            changed();
+        }
+    }
+    // Preserve the responsive paginator and the original row drill-down.
+    using Item = decltype(stats.species)::value_type;
+    std::vector<const Item*> list;
+    list.reserve(stats.species.size());
+    for (const auto& item : stats.species) {
+        if (!c.summaryQuery[0] || MatchSpecies(c.summaryQuery.data(), item.second.name, item.first))
+            list.push_back(&item);
+    }
+    if (list.empty())
+        return DailyLine(ui, StringView(c.text.Text("summary.no_match", "No matching species")));
+    if (c.summarySort) {
+        const auto count = [](const auto& row) {
+            return row.amounts[0] + row.amounts[1] + row.amounts[2] + row.ordinaryDefeats;
+        };
+        std::stable_sort(list.begin(), list.end(), [&](const Item* a, const Item* b) {
+            return count(a->second) > count(b->second);
+        });
+    }
     float width{}, height{}, unused{}, em{};
     if (HAS_UI_FIELD(ui, get_window_size)) ui->get_window_size(ui->user, &width, &height);
     if (HAS_UI_FIELD(ui, overlay_measure_text))
@@ -360,19 +436,19 @@ void DrawEncounterRows(const CabbirdUiServiceV1* ui, Context& c, const Encounter
         HAS_UI_FIELD(ui, table_next_column) && HAS_UI_FIELD(ui, end_table);
     const auto rows = em > 0 && width >= 32 * em ?
         static_cast<std::size_t>((std::max)(6.f, (height / em - 14.f) / 2.8f)) : 6u;
-    const auto pageSize = columns ? 2 * rows : rows;
+    const auto pageSize = (std::max)(std::size_t{12}, columns ? 2 * rows : rows);
     if (c.summaryCapacity && c.summaryCapacity != pageSize)
         c.summaryPage = c.summaryPage * c.summaryCapacity / pageSize;
     c.summaryCapacity = pageSize;
-    if (cabbird::plugins::DrawPageControls(ui, c.text, stats.species.size(), pageSize, c.summaryPage)) return;
+    if (cabbird::plugins::DrawPageControls(ui, c.text, list.size(), pageSize, c.summaryPage)) return;
     const bool grid = columns && ui->begin_table(ui->user, StringView("##skd-species"), 2, 0, 0, 0);
     struct EndSpecies {
         const CabbirdUiServiceV1* ui;
         ~EndSpecies() { if (ui) ui->end_table(ui->user); }
     } end{grid ? ui : nullptr};
-    std::size_t index{};
-    for (const auto& [id, row] : stats.species) {
-        if (index++ / pageSize != c.summaryPage) continue;
+    const auto first = pageSize * c.summaryPage;
+    for (auto index=first; index < (std::min)(first+pageSize, list.size()); ++index) {
+        const auto& [id, row] = *list[index];
         if (grid) ui->table_next_column(ui->user);
         const auto title = id ? SpeciesTitle(c, id, row.name) :
             c.text.Text("apt.unidentified", "Species not yet identified");

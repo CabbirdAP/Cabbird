@@ -1,385 +1,200 @@
+// Map markers from z1364525045 / Stars426 (#352), adapted to the JP native runtime.
 #pragma once
 
-#include "cabbird/sdk/il2cpp.hpp"
-#include "cabbird/sdk/localization.hpp"
-#include "cabbird/sdk/services/core.h"
-
+#include "cabbird/plugin_support/world_hud_data.hpp"
+#include "cabbird/map/map_runtime.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdint>
-#include <string>
-#include <string_view>
 #include <vector>
 
 namespace special_kibo_map {
-using Runtime = cabbird::sdk::il2cpp::Context;
-using Object = CabbirdIl2CppObjectV1;
-using Method = CabbirdMethodInfoV1;
+namespace hud = cabbird::plugins::world_hud;
+namespace native = cabbird::plugins::native;
+using native::Object;
+using native::Runtime;
+using hud::Get;
+using hud::Ref;
+using hud::Static;
+using hud::kInt;
+using hud::kBool;
+using hud::kString;
+using hud::kVector;
+using hud::Point;
+using player_teleport::Vec2;
+constexpr auto kUnity = "UnityEngine.Object";
+constexpr auto kRect = "UnityEngine.RectTransform";
+constexpr auto kVector2 = "UnityEngine.Vector2";
+constexpr auto kVoid = "System.Void";
+constexpr auto kHud = "Lens.Gameplay.Modules.Azur.WorldHud.SpecialMonsterHudManager";
+constexpr auto kTargets = "System.Collections.Generic.Dictionary<System.Int32,Lens.Gameplay.Modules.Azur.WorldHud.SpecialMonsterHudManager.MainScreenTipsTarget>";
+constexpr auto kMapData = "Lens.Gameplay.UI.Map.MapBuilderData";
 
-struct Vec3 { float x, y, z; };
-struct Vec2 { float x, y; };
+struct Target { std::int32_t id; Point point; };
+
+// HUD positions are live. Fill in map-only nodes without drawing a second
+// copy of a target when the two sources report the same world-map ID.
+inline void AddTarget(std::vector<Target>& targets, std::int32_t id, Point p) {
+    if (!hud::Valid(p) || std::ranges::any_of(targets, [=](const Target& item) {
+            return (id > 0 && item.id == id) || (item.point.x == p.x && item.point.z == p.z);
+        })) return;
+    targets.push_back({id, p});
+}
+
+inline constexpr std::int32_t kMaxOverlayTargets = 4096;
+inline float IconSize(float scale) {
+    return scale > 0.f && std::isfinite(scale) ? std::clamp(60.f / scale, 4.f, 256.f) : 0.f;
+}
+inline std::vector<Target> Targets(Runtime& r, std::int32_t scene, bool& limited) {
+    limited = false;
+    std::vector<Target> result;
+    auto* manager = Static(r, hud::kWorld, "get_SpecialMonsterHudManager", kHud);
+    auto* dictionary = manager ? r.Ref(manager, "m_MainScreenTipsTargets", kTargets) : nullptr;
+    if (dictionary) {
+        auto ids = hud::CopyIds(r, Ref(r, dictionary, "get_Keys", "@ref"));
+        if (ids.size() > kMaxOverlayTargets) {
+            limited = true;
+            ids.resize(kMaxOverlayTargets);
+        }
+        const auto* lookup = r.Method(kHud, "TryGetMainScreenTipsTarget", kBool, {kInt, "UnityEngine.Vector3&",
+            "System.Int32&", "Lens.Gameplay.Modules.Azur.WorldHud.SpecialMonsterHudManager.EMainScreenTipsState&"});
+        const auto& api = r.Api();
+        auto* stateClass = api.il2cpp_class_from_type(api.v1.il2cpp_method_get_param(lookup, 3));
+        std::uint32_t alignment{};
+        native::Require(stateClass && api.il2cpp_class_is_enum(stateClass) &&
+            api.il2cpp_class_value_size(stateClass, &alignment) == sizeof(std::int32_t), "Special Kibo state layout mismatch");
+        for (auto id : ids) {
+            Point point{};
+            std::int32_t entity{}, state{};
+            if (r.Value<bool>(r.Invoke(lookup, manager, {&id, &point, &entity, &state})))
+                AddTarget(result, id, point);
+        }
+    }
+    auto* maps = Static(r, hud::kWorld, "get_MapMgr", "Azur.Gameplay.MapManager.MapManager");
+    bool big = true;
+    auto* nodes = maps ? Ref(r, maps, "GetAllSpecialPetNode", "System.Collections.Generic.List<Lens.Gameplay.UI.MapNodeBase>",
+                            {kInt, kBool}, {&scene, &big}) : nullptr;
+    if (nodes) {
+        const auto count = Get<std::int32_t>(r, nodes, "get_Count");
+        native::Require(count >= 0 && count <= 30000, "Special Kibo node count is invalid");
+        if (count > kMaxOverlayTargets) limited = true;
+        const auto bound = std::min(count, kMaxOverlayTargets);
+        for (std::int32_t i{}; i < bound; ++i) {
+            auto* node = Ref(r, nodes, "get_Item", "Lens.Gameplay.UI.MapNodeBase", {kInt}, {&i});
+            if (!node) continue;
+            const auto world = r.Read<std::int32_t>(node, "sceneId", kInt);
+            if (world > 0 && world != scene) continue;
+            AddTarget(result, r.Read<std::int32_t>(node, "worldMapId", kInt), r.Read<Point>(node, "configPos", kVector));
+        }
+    }
+    return result;
+}
+
+inline bool Alive(Runtime& r, Object* object) {
+    return object && r.Value<bool>(Static(r, kUnity, "op_Implicit", kBool, {kUnity}, {object}));
+}
+
+struct Icon {
+    CabbirdIl2CppGCHandleV1 handle{};
+    Vec2 previous{};
+    float size{};
+
+    Object* Target(Runtime& r) const { return handle ? r.Api().v1.il2cpp_gchandle_get_target(handle) : nullptr; }
+    void Destroy(Runtime& r) {
+        if (!handle) return;
+        auto* gameObject = Target(r);
+        if (Alive(r, gameObject)) Static(r, kUnity, "Destroy", kVoid, {kUnity}, {gameObject});
+        r.Api().v1.il2cpp_gchandle_free(handle);
+        *this = {};
+    }
+
+    Object* Create(Runtime& r, Object* layer) {
+        constexpr auto game = "UnityEngine.GameObject";
+        constexpr auto image = "Lens.Framework.UI.LImage";
+        constexpr auto loadType = "Azur.Gameplay.UI.ELImageLoadType";
+        auto* object = r.New(game, false);
+        handle = r.Api().v1.il2cpp_gchandle_new(object, false);
+        native::Require(handle != nullptr, "Special Kibo icon GC handle is unavailable");
+        r.Invoke(r.Method(game, ".ctor", kVoid, {kString}), object, {r.String("Cabbird.SpecialKiboMapIcon")});
+        auto* component = Ref(r, object, "AddComponent", "UnityEngine.Component", {"System.Type"}, {r.SystemType(image)});
+        native::Require(r.Is(component, r.Class(image)), "Special Kibo map image unavailable");
+        auto* rect = Ref(r, component, "get_rectTransform", kRect);
+        bool no{}, yes = true;
+        Ref(r, rect, "SetParent", kVoid, {"UnityEngine.Transform", kBool}, {layer, &no});
+        Ref(r, component, "set_raycastTarget", kVoid, {kBool}, {&no});
+        Ref(r, component, "set_preserveAspect", kVoid, {kBool}, {&yes});
+        auto mode = r.Enum(loadType, "None");
+        // JP world_filter_mark records 9901..9905 use this native sprite.
+        auto* path = r.String("Assets/Arts/UI/Icon/MapNode/tex_icon_mapnode_specialqibo.png");
+        Ref(r, component, "LoadSprite", kVoid, {kString, kBool, loadType, "System.Action"}, {path, &no, &mode, nullptr});
+        return rect;
+    }
+
+    void Place(Runtime& r, Object* layer, Vec2 point, float nextSize) {
+        auto* object = Target(r);
+        if (!Alive(r, object)) {
+            if (handle) r.Api().v1.il2cpp_gchandle_free(handle);
+            *this = {};
+            object = nullptr;
+        }
+        if (object && !Get<bool>(r, object, "get_activeSelf")) {
+            bool active = true;
+            Ref(r, object, "SetActive", kVoid, {kBool}, {&active});
+            size = 0;
+        }
+        if (object && size == nextSize && previous.x == point.x && previous.y == point.y) return;
+        auto* rect = object ? Ref(r, object, "get_transform", "UnityEngine.Transform") : Create(r, layer);
+        if (size != nextSize) {
+            Vec2 dimensions{nextSize, nextSize};
+            Ref(r, rect, "set_sizeDelta", kVoid, {kVector2}, {&dimensions});
+        }
+        Ref(r, rect, "set_anchoredPosition", kVoid, {kVector2}, {&point});
+        previous = point;
+        size = nextSize;
+    }
+};
 
 struct OverlayState {
-    // Both objects survive across with_runtime callbacks only through GC handles.
-    CabbirdIl2CppGCHandleV1 pageHandle{};
-    CabbirdIl2CppGCHandleV1 rootHandle{};
-    std::size_t iconCount{};
-    std::uint64_t nextRefresh{};
+    native::Cache cache;
+    std::vector<Icon> icons;
+    std::int32_t layerId{}, scene{};
+    bool limited{};
+    std::chrono::steady_clock::time_point nextRefresh{};
+
+    void Trim(Runtime& r, std::size_t count) {
+        while (icons.size() > count) {
+            icons.back().Destroy(r);
+            icons.pop_back();
+        }
+    }
+    void Clear(Runtime& r) {
+        Trim(r, 0);
+        layerId = scene = 0;
+        limited = false;
+    }
+    void Update(Runtime& r, player_teleport::MapRuntime& map, const player_teleport::Managed& m) {
+        // Dialogs block map input, but do not invalidate the map's icon layer.
+        auto* page = map.ShownMap(m);
+        const auto world = map.OpenWorld(m, page);
+        auto* layer = world ? r.Ref(page, "m_entityNode", kRect) : nullptr;
+        if (!Alive(r, layer)) return Clear(r);
+        const auto currentLayer = Get<std::int32_t>(r, layer, "GetInstanceID");
+        if (world != scene || currentLayer != layerId) {
+            Clear(r);
+            layerId = currentLayer;
+            scene = world;
+        }
+        auto* data = r.Ref(page, "mapData", kMapData);
+        const float size = IconSize(Get<float>(r, data, "get_imgScale"));
+        if (!size) return Clear(r);
+        std::size_t count{};
+        for (auto target : Targets(r, world, limited)) {
+            const auto local = Get<Point>(r, data, "WorldToLocal", kVector, {kVector}, {&target.point});
+            if (!std::isfinite(local.x) || !std::isfinite(local.y)) continue;
+            if (count == icons.size()) icons.emplace_back();
+            icons[count++].Place(r, layer, {local.x, local.y}, size);
+        }
+        Trim(r, count);
+    }
 };
-
-inline bool HasOverlay(const OverlayState& state) noexcept {
-    return state.pageHandle != nullptr || state.rootHandle != nullptr;
-}
-
-// Bounded work for the big-map node and HUD fallback lists.
-constexpr int kMaxOverlayTargets = 4096;
-// 60 px at imgScale=1; clamped so a tiny or bogus scale cannot create gigantic map icons.
-constexpr float kIconBaseSize = 60.0f;
-constexpr float kMinIconSize = 4.0f;
-constexpr float kMaxIconSize = 256.0f;
-
-inline void LogOverlay(const CabbirdCoreServiceV1* core, const cabbird::sdk::Localizer* text,
-                       std::string_view key, std::string_view fallback,
-                       std::initializer_list<std::string_view> args = {}) noexcept {
-    if (!core || !core->log || !text) return;
-    try {
-        const std::string message = args.size()
-            ? text->Format(key, fallback, std::span<const std::string_view>(args.begin(), args.size()))
-            : text->Text(key, fallback);
-        core->log(core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                  CabbirdStringViewV1{message.data(), message.size()});
-    } catch (...) {}
-}
-
-inline Object* Call(const Runtime& r, const Method* method, Object* self = nullptr, void** args = nullptr) noexcept {
-    if (!method) return nullptr;
-    Object* result{};
-    return r.Invoke(method, self, args, &result) ? result : nullptr;
-}
-
-inline bool CallVoid(const Runtime& r, const Method* method, Object* self = nullptr, void** args = nullptr) noexcept {
-    Object* result{};
-    return method && r.Invoke(method, self, args, &result);
-}
-
-inline Object* FieldObject(const Runtime& r, Object* object, const char* name) noexcept {
-    if (!object) return nullptr;
-    const auto& api = r.Functions();
-    auto* field = r.FindField(api.il2cpp_object_get_class(object), name);
-    if (!field) return nullptr;
-    Object* value{};
-    api.il2cpp_field_get_value(object, field, &value);
-    return value;
-}
-
-template<class T>
-inline bool FieldValue(const Runtime& r, Object* object, const char* name, T& value) noexcept {
-    if (!object) return false;
-    const auto& api = r.Functions();
-    auto* field = r.FindField(api.il2cpp_object_get_class(object), name);
-    if (!field) return false;
-    api.il2cpp_field_get_value(object, field, &value);
-    return true;
-}
-
-inline int UnboxInt(const Runtime& r, Object* boxed) noexcept {
-    if (!boxed) return 0;
-    const auto* value = static_cast<const int*>(r.Functions().il2cpp_object_unbox(boxed));
-    return value ? *value : 0;
-}
-inline float UnboxFloat(const Runtime& r, Object* boxed) noexcept {
-    if (!boxed) return 0.0f;
-    const auto* value = static_cast<const float*>(r.Functions().il2cpp_object_unbox(boxed));
-    return value ? *value : 0.0f;
-}
-
-inline Object* FindOpenBigMap(const Runtime& r) noexcept {
-    auto* uiManager = r.FindClassAnyImage("Azur.Gameplay.UI", "UIManager");
-    auto* bigMapClass = r.FindClassAnyImage("Lens.Gameplay.UI", "PageBigMap");
-    if (!uiManager || !bigMapClass) return nullptr;
-    const auto* top = r.FindMethodBySignature(uiManager, "GetShowedTopPage", {"Azur.Gameplay.EUIGroup"});
-    if (!top) return nullptr;
-    for (int group = 0; group < 4; ++group) {
-        void* args[]{&group};
-        Object* page = Call(r, top, nullptr, args);
-        if (page && r.Functions().il2cpp_object_get_class(page) == bigMapClass) return page;
-    }
-    return nullptr;
-}
-
-inline void DestroyObject(const Runtime& r, Object* object) noexcept {
-    if (!object) return;
-    if (auto* objectClass = r.FindClassAnyImage("UnityEngine", "Object")) {
-        if (auto* destroy = r.FindMethodBySignature(objectClass, "Destroy", {"UnityEngine.Object"})) {
-            void* args[]{object};
-            CallVoid(r, destroy, nullptr, args);
-        }
-    }
-}
-
-struct DestroyGuard {
-    const Runtime& runtime;
-    Object* object{};
-    bool keep{};
-    ~DestroyGuard() noexcept { if (!keep) DestroyObject(runtime, object); }
-};
-
-inline void DestroyRoot(const Runtime& r, OverlayState& state) noexcept {
-    const auto& api = r.Functions();
-    if (state.rootHandle) {
-        Object* root = api.il2cpp_gchandle_get_target(state.rootHandle);
-        if (root) DestroyObject(r, root);
-        api.il2cpp_gchandle_free(state.rootHandle);
-    }
-    if (state.pageHandle) api.il2cpp_gchandle_free(state.pageHandle);
-    state.rootHandle = nullptr;
-    state.pageHandle = nullptr;
-    state.iconCount = 0;
-}
-
-inline Object* MakeGameObject(const Runtime& r, const CabbirdIl2CppApiV2* api2, const char* name) noexcept {
-    const auto& api = r.Functions();
-    auto* goClass = r.FindClassAnyImage("UnityEngine", "GameObject");
-    auto* ctor = goClass ? r.FindMethodBySignature(goClass, ".ctor", {"System.String"}) : nullptr;
-    if (!ctor) return nullptr;
-    auto* object = api2 ? api2->il2cpp_object_new(goClass) : nullptr;
-    if (!object) return nullptr;
-    auto* text = api.il2cpp_string_new(name);
-    void* args[]{text};
-    if (!CallVoid(r, ctor, object, args)) return nullptr;
-    return object;
-}
-
-inline Object* AddImage(const Runtime& r, Object* gameObject) noexcept {
-    const auto& api = r.Functions();
-    auto* imageClass = r.FindClassAnyImage("Lens.Framework.UI", "LImage");
-    auto* add = r.FindMethodBySignature(api.il2cpp_object_get_class(gameObject), "AddComponent", {"System.Type"});
-    if (!imageClass || !add) return nullptr;
-    auto* typeObject = api.il2cpp_type_get_object(api.il2cpp_class_get_type(imageClass));
-    if (!typeObject) return nullptr;
-    void* args[]{typeObject};
-    return Call(r, add, gameObject, args);
-}
-
-inline bool BuildIcons(const Runtime& r, const CabbirdIl2CppApiV2* api2, OverlayState& state, Object* page,
-                       const CabbirdCoreServiceV1* core, const cabbird::sdk::Localizer* text) noexcept {
-    const auto& api = r.Functions();
-    Object* data = FieldObject(r, page, "mapData");
-    Object* layer = FieldObject(r, page, "m_entityNode");
-    if (!data || !layer) return false;
-    int mapId{};
-    if (!FieldValue(r, data, "sceneId", mapId)) {
-        auto* get = r.FindMethodBySignature(api.il2cpp_object_get_class(data), "get_sceneId", {});
-        mapId = UnboxInt(r, Call(r, get, data));
-    }
-    auto* scaleMethod = r.FindMethodBySignature(api.il2cpp_object_get_class(data), "get_imgScale", {});
-    float imgScale = UnboxFloat(r, Call(r, scaleMethod, data));
-    if (!(imgScale > 0.0f) || !std::isfinite(imgScale)) return false;
-
-    std::vector<Vec3> positions;
-    auto* worldClass = r.FindClassAnyImage("Lens.Gameplay.Modules.Azur", "AzurWorld");
-    auto* getMapMgr = worldClass ? r.FindMethodBySignature(worldClass, "get_MapMgr", {}) : nullptr;
-    Object* mapManager = Call(r, getMapMgr);
-    if (mapManager) {
-        auto* getNodes = r.FindMethodBySignature(api.il2cpp_object_get_class(mapManager),
-            "GetAllSpecialPetNode", {"System.Int32", "System.Boolean"});
-        bool all = true;
-        void* nodeArgs[]{&mapId, &all};
-        Object* list = getNodes ? Call(r, getNodes, mapManager, nodeArgs) : nullptr;
-        if (list) {
-            auto* getCount = r.FindMethodBySignature(api.il2cpp_object_get_class(list), "get_Count", {});
-            auto* getItem = r.FindMethodBySignature(api.il2cpp_object_get_class(list), "get_Item", {"System.Int32"});
-            int count = getCount ? UnboxInt(r, Call(r, getCount, list)) : 0;
-            if (count < 0) count = 0;
-            if (count > kMaxOverlayTargets) {
-                const std::string seen = std::to_string(count);
-                const std::string cap = std::to_string(kMaxOverlayTargets);
-                LogOverlay(core, text, "log.map-overlay-node-limit",
-                    "Special Kibo Markers: big map returned {0} special nodes; capped at {1}", {seen, cap});
-                count = kMaxOverlayTargets;
-            }
-            for (int i = 0; getItem && i < count; ++i) {
-                void* indexArgs[]{&i};
-                Object* node = Call(r, getItem, list, indexArgs);
-                Vec3 world{};
-                if (node && FieldValue(r, node, "configPos", world)) positions.push_back(world);
-            }
-        }
-    }
-    if (positions.empty()) {
-        try {
-            auto* getHud = worldClass ? r.FindMethodBySignature(worldClass, "get_SpecialMonsterHudManager", {}) : nullptr;
-            Object* hud = Call(r, getHud);
-            Object* dict = FieldObject(r, hud, "m_MainScreenTipsTargets");
-            if (dict) {
-                auto* dcls = api.il2cpp_object_get_class(dict);
-                auto* getKeys = r.FindMethodBySignature(dcls, "get_Keys", {});
-                Object* keys = Call(r, getKeys, dict);
-                if (keys) {
-                    auto* kcc = api.il2cpp_object_get_class(keys);
-                    auto* getKC = r.FindMethodBySignature(kcc, "get_Count", {});
-                    int kc = getKC ? UnboxInt(r, Call(r, getKC, keys)) : 0;
-                    if (kc < 0) kc = 0;
-                    if (kc > kMaxOverlayTargets) {
-                        const std::string seen = std::to_string(kc);
-                        const std::string cap = std::to_string(kMaxOverlayTargets);
-                        LogOverlay(core, text, "log.map-overlay-hud-limit",
-                            "Special Kibo Markers: HUD fallback returned {0} targets; capped at {1}", {seen, cap});
-                        kc = kMaxOverlayTargets;
-                    }
-                    if (kc > 0) {
-                        auto* intCls = r.FindClassAnyImage("System", "Int32");
-                        auto* arr = (api2 && intCls) ? api2->il2cpp_array_new(intCls, static_cast<size_t>(kc)) : nullptr;
-                        auto* copy = r.FindMethodBySignature(kcc, "CopyTo", {"System.Int32[]", "System.Int32"});
-                        std::int32_t start{};
-                        if (arr && copy) {
-                            void* ca[]{arr, &start};
-                            if (!CallVoid(r, copy, keys, ca)) {
-                                LogOverlay(core, text, "log.map-overlay-copy-failed",
-                                    "Special Kibo Markers: HUD fallback copy failed ({0}); skipped", {"CopyTo"});
-                            } else {
-                                int len = kc;
-                                std::vector<int> ids(static_cast<size_t>(kc), 0);
-                                auto* marshalCls = r.FindClassAnyImage("System.Runtime.InteropServices", "Marshal");
-                                auto* marshalCopy = marshalCls ? r.FindMethodBySignature(marshalCls, "Copy",
-                                    {"System.Int32[]", "System.Int32", "System.IntPtr", "System.Int32"}) : nullptr;
-                                auto dest = reinterpret_cast<std::uintptr_t>(ids.data());
-                                void* ma[]{arr, &start, &dest, &len};
-                                if (!marshalCopy || !CallVoid(r, marshalCopy, nullptr, ma)) {
-                                    LogOverlay(core, text, "log.map-overlay-copy-failed",
-                                        "Special Kibo Markers: HUD fallback copy failed ({0}); skipped", {"Marshal.Copy"});
-                                } else {
-                                    auto* hudClass = api.il2cpp_object_get_class(hud);
-                                    auto* getTarget = r.FindMethodBySignature(hudClass, "TryGetMainScreenTipsTarget",
-                                        {"System.Int32", "UnityEngine.Vector3&", "System.Int32&",
-                                         "Lens.Gameplay.Modules.Azur.WorldHud.SpecialMonsterHudManager.EMainScreenTipsState&"});
-                                    for (int id : ids) {
-                                        Vec3 pos{};
-                                        std::int32_t typeValue{};
-                                        std::int32_t stateValue{};
-                                        void* ha[]{&id, &pos, &typeValue, &stateValue};
-                                        Object* ok{};
-                                        bool got = getTarget && r.Invoke(getTarget, hud, ha, &ok) && ok;
-                                        if (got && std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z)) {
-                                            positions.push_back(pos);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (...) {}
-    }
-    if (positions.empty()) return true;
-
-    auto* root = MakeGameObject(r, api2, "Cabbird.SpecialKiboMapIcons");
-    if (!root) return false;
-    DestroyGuard root_guard{r, root};
-    auto* getTransform = r.FindMethodBySignature(api.il2cpp_object_get_class(root), "get_transform", {});
-    Object* rootTransform = Call(r, getTransform, root);
-    if (!rootTransform) return false;
-    auto* setRootParent = r.FindMethodBySignature(api.il2cpp_object_get_class(rootTransform),
-        "SetParent", {"UnityEngine.Transform", "System.Boolean"});
-    bool worldPositionStays = false;
-    void* parentArgs[]{layer, &worldPositionStays};
-    if (!CallVoid(r, setRootParent, rootTransform, parentArgs)) return false;
-
-    auto* worldToLocal = r.FindMethodBySignature(api.il2cpp_object_get_class(data),
-        "WorldToLocal", {"UnityEngine.Vector3"});
-    if (!worldToLocal) return false;
-    auto* setSize = r.FindMethodBySignature(
-        r.FindClassAnyImage("UnityEngine", "RectTransform"), "set_sizeDelta", {"UnityEngine.Vector2"});
-    auto* setPos = r.FindMethodBySignature(
-        r.FindClassAnyImage("UnityEngine", "RectTransform"), "set_anchoredPosition", {"UnityEngine.Vector2"});
-    auto* setPreserve = r.FindMethodBySignature(
-        r.FindClassAnyImage("Lens.Framework.UI", "LImage"), "set_preserveAspect", {"System.Boolean"});
-    auto* loadSprite = r.FindMethodBySignature(
-        r.FindClassAnyImage("Lens.Framework.UI", "LImage"), "LoadSprite",
-        {"System.String", "System.Boolean", "Azur.Gameplay.UI.ELImageLoadType", "System.Action"});
-    if (!setSize || !setPos || !setPreserve || !loadSprite) return false;
-
-    const std::string spritePath = "Assets/Arts/UI/Icon/MapNode/tex_icon_mapnode_specialqibo.png";
-    const float size = std::clamp(kIconBaseSize / imgScale, kMinIconSize, kMaxIconSize);
-    Vec2 iconSize{size, size};
-    bool preserve = true;
-    std::int32_t loadMode{};
-    int made{};
-    for (const Vec3& world : positions) {
-        void* worldArgs[]{const_cast<Vec3*>(&world)};
-        Object* localBoxed = Call(r, worldToLocal, data, worldArgs);
-        if (!localBoxed) continue;
-        auto* local = static_cast<const Vec3*>(api.il2cpp_object_unbox(localBoxed));
-        if (!local || !std::isfinite(local->x) || !std::isfinite(local->y)) continue;
-        auto* icon = MakeGameObject(r, api2, "Cabbird.SpecialKiboMapIcon");
-        if (!icon) continue;
-        DestroyGuard icon_guard{r, icon};
-        auto* image = AddImage(r, icon);
-        auto* getRect = image ? r.FindMethodBySignature(api.il2cpp_object_get_class(image),
-            "get_rectTransform", {}) : nullptr;
-        auto* rect = Call(r, getRect, image);
-        if (!rect) continue;
-        auto* setParent = r.FindMethodBySignature(api.il2cpp_object_get_class(rect),
-            "SetParent", {"UnityEngine.Transform", "System.Boolean"});
-        void* pArgs[]{rootTransform, &worldPositionStays};
-        if (!CallVoid(r, setParent, rect, pArgs)) continue;
-        bool raycast = false;
-        if (auto* setRay = r.FindMethodBySignature(api.il2cpp_object_get_class(image),
-                "set_raycastTarget", {"System.Boolean"})) {
-            void* a[]{&raycast};
-            CallVoid(r, setRay, image, a);
-        }
-        void* sizeArgs[]{&iconSize};
-        CallVoid(r, setSize, rect, sizeArgs);
-        Vec2 anchored{local->x, local->y};
-        void* anchoredArgs[]{&anchored};
-        CallVoid(r, setPos, rect, anchoredArgs);
-        void* preserveArgs[]{&preserve};
-        CallVoid(r, setPreserve, image, preserveArgs);
-        auto* spriteString = api.il2cpp_string_new(spritePath.c_str());
-        bool atlas{};
-        void* loadArgs[]{spriteString, &atlas, &loadMode, nullptr};
-        if (!CallVoid(r, loadSprite, image, loadArgs)) continue;
-        icon_guard.keep = true;
-        ++made;
-    }
-    if (made <= 0) return false;
-    const auto rootHandle = api.il2cpp_gchandle_new(root, false);
-    if (!rootHandle) return false;
-    state.rootHandle = rootHandle;
-    state.iconCount = static_cast<std::size_t>(made);
-    root_guard.keep = true;
-    return true;
-}
-
-inline void Update(const Runtime& r, const CabbirdIl2CppApiV2* api2, OverlayState& state,
-                   const CabbirdCoreServiceV1* core, const cabbird::sdk::Localizer* text) noexcept {
-    const auto now = GetTickCount64();
-    const auto& api = r.Functions();
-    Object* page = FindOpenBigMap(r);
-    if (!page) {
-        if (HasOverlay(state)) DestroyRoot(r, state);
-        return;
-    }
-    if (state.pageHandle) {
-        Object* heldPage = api.il2cpp_gchandle_get_target(state.pageHandle);
-        if (heldPage == page) {
-            if (state.rootHandle && api.il2cpp_gchandle_get_target(state.rootHandle)) return;
-            if (now < state.nextRefresh) return;
-        }
-        DestroyRoot(r, state);
-    } else if (state.rootHandle) {
-        DestroyRoot(r, state);
-    }
-
-    const auto pageHandle = api.il2cpp_gchandle_new(page, false);
-    if (!pageHandle) return;
-    state.pageHandle = pageHandle;
-    bool built = false;
-    try { built = BuildIcons(r, api2, state, page, core, text); }
-    catch (...) {}
-    state.nextRefresh = now + (built ? 5000 : 2000);
-}
-}  // namespace special_kibo_map
+} // namespace special_kibo_map

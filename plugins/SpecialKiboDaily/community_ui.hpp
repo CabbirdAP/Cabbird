@@ -8,7 +8,7 @@ struct CommunityView {
     bool early{}, earlySent{}, earlyCleared{}, earlyConflict{}, earlyLimit{}, earlySiteChanged{};
     bool earlyBusy{}, earlyBlocked{}, localOnly{};
     unsigned earlyStatus{};
-    std::string today;
+    std::string today, character;
     std::int64_t earlyAt{}, earlyRetry{};
     int pending{}, zone{}, matchedCaptures{};
     std::int64_t now{}, next{};
@@ -33,6 +33,11 @@ CommunityView ReadCommunity(Context& c) {
     view.zone = c.clock.zone;
     view.now = c.clock.Now();
     view.today = c.ledger.date;
+    if (view.ready) {
+        const auto pos=c.account.find_last_of('-');
+        const auto uid=c.account.substr(pos==std::string::npos ? 0 : pos+1);
+        view.character="UID ···"+uid.substr(uid.size()>4 ? uid.size()-4 : 0);
+    }
     if (!view.ready) return view;
     const auto& book = c.community;
     view.damaged = book.unreadable.has_value();
@@ -109,6 +114,7 @@ void ChangeSharing(Context& c, const CommunityView& view, bool join) {
         } else {
             c.grants.erase(key);
             c.declined.insert(key);
+            CancelNotices(c,key);
             c.community.Leave(c.ledger.date);
             QueueSettings(c);
         }
@@ -123,6 +129,7 @@ std::string ClientCaption(Context& c) {
 }
 
 #include "community_summary.hpp"
+#include "notice_ui.hpp"
 
 std::string ShareTime(std::int64_t seconds, int zone) {
     const std::time_t time = seconds + zone * 3600;
@@ -142,7 +149,7 @@ void ShareFields(const CabbirdUiServiceV1* ui, Context& c, const CommunityView& 
     if (!early) DailyLine(ui, StringView(c.text.Text("share.scope", "Kibo reports are grouped at 04:00 server time. Only days with new records are sent.")));
     DailyLine(ui, StringView(c.text.Text("share.fields", "Daily codes are derived locally from the region, character, game day and category. Only grouped counts and times are shared, without character numbers, names or coordinates.")));
     DailyLine(ui, StringView(c.text.Text("share.overworld", "Overworld totals include special sightings, respawns, all Kibo defeats seen and observation intervals.")));
-    DailyLine(ui, StringView(c.text.Text("share.measurements", "Captures and hatches include initial grades, crowns, six aptitudes and rainbow factors. Hatches can include egg type and modifiers.")));
+    DailyLine(ui, StringView(c.text.Text("share.measurements", "Shares initial grades, crowns, six aptitudes, rainbow factors, home talent IDs, job score distributions and verified egg details. Training changes and old journal lookups are excluded.")));
 }
 
 // A separate confirmation never changes the user's automatic sharing choice.
@@ -200,7 +207,7 @@ void DrawEarly(const CabbirdUiServiceV1* ui, Context& c, const CommunityView& vi
         const auto time = ShareTime(view.earlyAt, view.zone);
         const std::string_view args[]{view.today, time};
         line(c.text.Format("early.received", "Kibo totals for {0} confirmed at {1}. Counting continues.", args));
-        line(c.text.Text("early.public", "Only totals from at least 5 reports can be made public."));
+        line(c.text.Text("early.public", "One report is enough to publish aggregate counts. Identifiers and personal logs stay private."));
         if (DailyButton(ui, c.text.Text("early.result", "View my results") + "##skd-early-result", false))
             c.skdPage = 0;
         return;
@@ -331,7 +338,8 @@ void DrawCommunity(const CabbirdUiServiceV1* ui, Context& c) {
     const auto view = ReadCommunity(c);
     const auto line = [&](const std::string& message) { DailyLine(ui, StringView(message)); };
     if constexpr (skd_share::Configured) {
-        const auto url = std::string(skd_share::Origin) + (c.client.empty() ? "/" : "/?region=" + c.client);
+        auto url = std::string(skd_share::Origin) + "/?lang=" + SiteLocale(c.text.Locale());
+        if (skd_share::KnownClient(c.client)) url += "&region=" + c.client;
         if (HAS_UI_FIELD(ui, text_link)) {
             ui->text_link(ui->user, StringView(c.text.Text("share.open", "Open community statistics")), StringView(url));
         } else line(url);
@@ -360,7 +368,7 @@ void DrawCommunity(const CabbirdUiServiceV1* ui, Context& c) {
         if constexpr (skd_share::Configured)
             line(c.text.Text("share.no_client", "Sharing is off. The game client could not be verified."));
     } else if constexpr (skd_share::Configured) {
-        const auto client = ClientCaption(c);
+        const auto client = ClientCaption(c)+"  "+view.character;
         const std::string_view clientArgs[]{client};
         if (!view.synced)
             line(c.text.Text("share.unsynced", "Server time is unavailable. Uploads are paused."));
@@ -374,6 +382,7 @@ void DrawCommunity(const CabbirdUiServiceV1* ui, Context& c) {
         line(view.joined ? c.text.Format("share.on", "{0} · sharing for this character", clientArgs) :
                            c.text.Format("share.off", "{0} · sharing off for this character", clientArgs));
         if (leave()) return;
+        if (DrawNoticeSettings(ui,c,view)) return;
         DrawEarly(ui, c, view);
         ui->separator(ui->user);
         DrawSharingToggle(ui, c);

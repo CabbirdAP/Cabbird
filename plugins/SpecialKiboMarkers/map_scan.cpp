@@ -27,6 +27,7 @@ struct MapScan::Impl {
     const CabbirdHookServiceV1* hooks{};
     detail::PacketLayout packet;
     std::uint32_t radius{};
+    std::int32_t collisionMask{};
     bool available{}, bound{}, scanning{}, collecting{}, suspended{}, sent{}, needsRestore{};
     std::string initializationError, bindingError, cleanupError;
     Clock::time_point nextBindAttempt{};
@@ -52,6 +53,8 @@ struct MapScan::Impl {
     Position origin;
     std::size_t cursor{}, index{}, unresolved{};
     ScanSnapshot outcome{};
+    std::int32_t visibleMap{};
+    bool mapReady{}; // Game only, for the published display state
     ScanPhase pendingPhase{};
     Clock::time_point pausedAt{};
     std::array<std::int32_t, 3> encoded{};
@@ -78,7 +81,7 @@ struct MapScan::Impl {
         const auto service = host.Query<T>(id);
         return service && service->struct_size >= sizeof(T) ? service.get() : nullptr;
     }
-    Impl(const Host& host, const Localizer& localizer) : text(localizer) {
+    Impl(const Host& host, const Localizer& localizer, const Profile& p) : text(localizer) {
         core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
         metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         hooks = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
@@ -87,10 +90,6 @@ struct MapScan::Impl {
                 !metadata || !metadata->resolve_method || !metadata->resolve_instance_field ||
                 !hooks || !hooks->create || !hooks->release || !hooks->begin_callback || !hooks->end_callback)
                 throw std::runtime_error("cabbird.interop.hook");
-            auto profile = LoadProfile(host, "compatibility.profile.json",
-                {"ap", "GameAssembly.dll", "il2cpp", "special-kibo-map-scan-v1"});
-            if (!profile) throw std::runtime_error(profile.error());
-            const auto& p = profile.value();
             packet.objectClass = p.Value("objectClass", 64, alignof(void*));
             packet.listCount = p.Value("listCount", 256, alignof(std::int32_t));
             packet.listItems = p.Value("listItems", 256, alignof(void*));
@@ -101,6 +100,9 @@ struct MapScan::Impl {
             radius = p.Value("coverageRadiusMeters", 1000);
             if (!radius) throw std::runtime_error("coverageRadiusMeters");
             available = true;
+            // Missing ground data disables only the optional map teleport.
+            try { collisionMask = static_cast<std::int32_t>(p.Value("collisionMask", INT32_MAX)); }
+            catch (const std::exception&) { collisionMask = 0; }
         } catch (const std::exception& error) { initializationError = error.what(); LogFailure(initializationError); }
         catch (...) { initializationError = "CABBIRD_STATUS_V1_FAILED"; LogFailure(initializationError); }
     }
@@ -123,8 +125,8 @@ struct MapScan::Impl {
     void LogSummary(bool finished) const {
         const auto scene = std::to_string(mapId);
         const auto count = std::to_string(finished ? outcome.total : centers.size());
-        if (finished && outcome.unresolved) {
-            const auto missing = std::to_string(outcome.unresolved);
+        if (finished && outcome.missing) {
+            const auto missing = std::to_string(outcome.missing);
             const std::array<std::string_view, 3> partial{scene, count, missing};
             core->log(core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(text.Format(
                 "log.scan-partial", "Map {0}: {1} areas scanned, {2} points without coordinates", partial)));
@@ -302,7 +304,6 @@ struct MapScan::Impl {
     struct Scene { std::int32_t id{}; Object* map{}; Object* control{}; bool prepared{}; Object* entity{}; };
     Object* Control(const Runtime& r, Object** selectedEntity = nullptr) const {
         const auto& api = r.Functions();
-        // The generic controlling entity becomes a mount while riding. Resolve its rider instead.
         auto* handle = Invoke(r, getHeroControl);
         if (!handle) return nullptr;
         auto* entity = Invoke(r, getEntity, handle);
@@ -341,20 +342,16 @@ struct MapScan::Impl {
         if (!Succeeded(core->read_memory(core->user, reinterpret_cast<std::uintptr_t>(array) + packet.arrayHeader,
             {reinterpret_cast<std::uint8_t*>(ids.data() + begin), count * sizeof(std::int32_t)}))) throw std::runtime_error("List<Int32>._items");
     }
-    void LogEntity(const Runtime& r, Object* entity) const {
-        const auto& api = r.Functions();
-        const auto type = r.TypeName(api.il2cpp_class_get_type(api.il2cpp_object_get_class(entity)));
-        const std::array<std::string_view, 1> args{type};
-        core->log(core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(text.Format(
-            "log.scan-entity", "Special Kibo scan entity: {0}", args)));
-    }
     void Begin(const Runtime& r, const Scene& scene) {
         mapId = lastMap = scene.id;
         scanning = collecting = true;
         const auto& api = r.Functions();
         network = api.il2cpp_gchandle_new(scene.control, false);
         uuid = Value<std::uint64_t>(r, Invoke(r, getUuid, scene.control));
-        LogEntity(r, scene.entity);
+        const auto entityType = r.TypeName(r.Functions().il2cpp_class_get_type(r.Functions().il2cpp_object_get_class(scene.entity)));
+        const std::array<std::string_view, 1> entityArgs{entityType};
+        core->log(core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(text.Format(
+            "log.scan-entity", "Special Kibo scan entity: {0}", entityArgs)));
         worldMap = api.il2cpp_gchandle_new(Invoke(r, getWorldMap), false);
         auto* proxy = Invoke(r, getServiceProxy);
         auto* services = Field<Object*>(r, proxy, "m_ServiceData", "System.Collections.Generic.Dictionary<System.Type,IService>");
@@ -374,8 +371,8 @@ struct MapScan::Impl {
         if (!root) throw std::runtime_error("il2cpp_gchandle_new MoveInfo");
         struct Root { const CabbirdIl2CppApiV1& api; CabbirdIl2CppGCHandleV1 handle;
             ~Root() { api.il2cpp_gchandle_free(handle); } } guard{api, root};
-        void* args[]{info};
-        Invoke(r, fillMoveInfo, scene.control, args);
+        void* moveInfoArgs[]{info};
+        Invoke(r, fillMoveInfo, scene.control, moveInfoArgs);
         auto* position = Field<Object*>(r, info, "<pos>k__BackingField", "Protocal.Cs.Position");
         const auto* toClient = Resolve(r, "", "ProtoHelper", "ToClientPos", "UnityEngine.Vector3", true, {"Protocal.Cs.Position"});
         void* positionArgs[]{position};
@@ -528,6 +525,9 @@ struct MapScan::Impl {
         Bind(r);
         bindingError.clear();
         const auto currentMap = CurrentMap(r);
+        visibleMap = currentMap;
+        if (!scanning && outcome.map && outcome.map != currentMap) outcome = {};
+        mapReady = currentMap != 0;
         if (!currentMap) {
             if (scanning) End(r, ScanPhase::MapChanged, true);
             else if (manual) outcome = {ScanPhase::RequestFailed};
@@ -538,11 +538,12 @@ struct MapScan::Impl {
         if (scanning && currentMap != mapId) {
             if (!End(r, ScanPhase::MapChanged, true)) return;
         }
+        const auto scene = Ready(r, currentMap);
+        mapReady = scene.id && scene.prepared && scene.control;
         if (!scanning && !manual) {
             if (!automatic) { lastMap = currentMap; return; }
             if (currentMap == lastMap || !markersReady) { autoScanMap = 0; return; }
         }
-        const auto scene = Ready(r, currentMap);
         // Temporary preparation/control gaps are not map visits. Keep a finished
         // map latched, and resume an unfinished route when control returns.
         if (!markersReady || !scene.prepared || !scene.control) {
@@ -566,7 +567,10 @@ struct MapScan::Impl {
                 if (!replacement) throw std::runtime_error("MoveNetwork.UUID");
                 api.il2cpp_gchandle_free(network);
                 network = replacement; uuid = controlUuid;
-                LogEntity(r, scene.entity);
+                const auto type = r.TypeName(api.il2cpp_class_get_type(api.il2cpp_object_get_class(scene.entity)));
+                const std::array<std::string_view, 1> args{type};
+                core->log(core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(text.Format(
+                    "log.scan-entity", "Special Kibo scan entity: {0}", args)));
                 suspended = true;
             }
         }
@@ -603,11 +607,13 @@ struct MapScan::Impl {
 };
 
 std::atomic<MapScan::Impl*> MapScan::Impl::active{};
-MapScan::MapScan(const Host& host, const Localizer& text) : impl_(std::make_unique<Impl>(host, text)) {}
+MapScan::MapScan(const Host& host, const Localizer& text, const Profile& profile)
+    : impl_(std::make_unique<Impl>(host, text, profile)) {}
 MapScan::~MapScan() = default;
 void MapScan::Tick(const Runtime& r, bool automatic, bool manual, bool markersReady) noexcept {
     try { impl_->Tick(r, automatic, manual, markersReady); }
     catch (const std::exception& error) {
+        ResetAutomaticDelay();
         try {
             if (impl_->bound || manual || impl_->bindingError != error.what()) impl_->LogFailure(error.what());
             if (!impl_->bound) {
@@ -617,6 +623,7 @@ void MapScan::Tick(const Runtime& r, bool automatic, bool manual, bool markersRe
         } catch (...) {}
         if (impl_->scanning || manual) impl_->End(r, ScanPhase::Failed, true);
     } catch (...) {
+        ResetAutomaticDelay();
         try {
             if (impl_->bound || manual || impl_->bindingError != "CABBIRD_STATUS_V1_FAILED") impl_->LogFailure("CABBIRD_STATUS_V1_FAILED");
             if (!impl_->bound) {
@@ -627,11 +634,14 @@ void MapScan::Tick(const Runtime& r, bool automatic, bool manual, bool markersRe
         if (impl_->scanning || manual) impl_->End(r, ScanPhase::Failed, true);
     }
 }
+void MapScan::ResetAutomaticDelay() noexcept { impl_->autoScanMap = 0; }
+std::int32_t MapScan::CollisionMask() const noexcept { return impl_->collisionMask; }
 void MapScan::Cancel(const Runtime& r) noexcept {
     if (impl_->scanning || impl_->outcome.phase == ScanPhase::CleanupPending)
         impl_->End(r, ScanPhase::Cancelled, true);
 }
 ScanSnapshot MapScan::Snapshot() const noexcept {
+    if (!impl_->available) return {ScanPhase::Unavailable};
     if (!impl_->scanning) return impl_->outcome;
     return impl_->Progress(impl_->suspended ? ScanPhase::Suspended :
         impl_->collecting ? ScanPhase::Preparing : ScanPhase::Scanning);
@@ -640,8 +650,11 @@ CabbirdStatusV1 MapScan::Cleanup(const Runtime& r) noexcept {
     try { impl_->Finish(r, true); impl_->lastMap = 0; impl_->outcome = {}; return Ok(); }
     catch (const std::exception& error) { impl_->LogCleanupFailure(error.what()); }
     catch (...) { impl_->LogCleanupFailure("unknown exception"); }
+    impl_->outcome.phase = ScanPhase::CleanupPending;
     return {CABBIRD_STATUS_V1_FAILED, 0, StringView(impl_->cleanupError)};
 }
 bool MapScan::Stopped() const noexcept { return !impl_->hook.id && !impl_->network && !impl_->worldMap && !impl_->stateService; }
 bool MapScan::InProgress() const noexcept { return impl_->scanning; }
+std::int32_t MapScan::Map() const noexcept { return impl_->mapReady ? impl_->visibleMap : 0; }
+bool MapScan::MapReady() const noexcept { return impl_->mapReady; }
 } // namespace special_kibo

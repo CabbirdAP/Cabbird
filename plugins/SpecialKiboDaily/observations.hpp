@@ -171,28 +171,6 @@ inline bool ConfirmedDead(Runtime& r, Object* data) {
 
 // Called only from the Game-domain death observer. Damage type and killer
 // are irrelevant. A disappearance or an inactive group never calls this.
-inline Seen Defeat(Runtime& r, Object* data, Object* config, Cursor* cursor) {
-    constexpr auto specialType = "Lens.Gameplay.Modules.BigWorld.EMonsterSpecialType";
-    std::uint64_t world{};
-    if (!config || !IsOverworld(r, &world).value_or(false) || !r.Is(data, r.Class(monsterType))) return {};
-    // Same scene contract as ExplorationTools' live monster list.
-    if (r.Value<std::int32_t>(r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.WorldEntityData",
-            "get_worldId", "System.Int32"), data)) != static_cast<std::int32_t>(world)) return {};
-    const auto id = r.Read<std::uint64_t>(data, "UUID", "System.UInt64");
-    const auto kind = r.Value<std::int32_t>(r.Invoke(r.Method(monsterType, "get_SpecialTypeParam", specialType),
-                                                     data), specialType);
-    if (!id || kind < 0 || kind > 5) return {};
-    // Match GlobalExtermination for ordinary monsters; variants use the base species.
-    auto pet = r.Value<std::int32_t>(r.Invoke(r.Method(enemyType, "get_petId", "System.Int32"), config));
-    if (kind || pet <= 0) pet = r.Value<std::int32_t>(r.Invoke(r.Method(enemyType, "GetBasePetId", "System.Int32"), config));
-    if (pet <= 0) return {};
-    if (!kind) return {world, id, pet, 0, 0, 7};
-    auto seen = SeeActor(r, data, world, id, pet, static_cast<std::uint32_t>(kind), cursor);
-    seen.source = 7;
-    seen.actor = id;
-    return seen;
-}
-
 constexpr auto mapType = "Azur.Gameplay.World.Service.Map.MapService";
 constexpr auto mapStoreType = "Lens.Gameplay.UI.MapStore";
 constexpr auto mapManagerType = "Azur.Gameplay.MapManager.MapManager";
@@ -262,7 +240,7 @@ inline std::int32_t Roll(Runtime& r, Object* sync, std::int32_t scene, std::int3
 struct Slot {
     Object* sync{}; // Game callback only
     std::int32_t index{}, special{};
-    bool inactive{}, completed{};
+    bool inactive{}, completed{}, known{};
 };
 
 // Read the synchronised cache used by the map and RarityScan. Neither getter
@@ -286,7 +264,10 @@ inline Slot ReadSlot(Runtime& r, Object* service, std::int32_t current, std::int
     auto* sync = r.Read<Object*>(row, "_syncData", "Azur.Gameplay.World.Service.Map.SyncData");
     if (!r.Is(sync, r.Class(enemySyncType))) return {};
     slot.special = r.Value<std::int32_t>(r.Invoke(r.Method(enemySyncType, "get_SpecialType", "System.Int32"), sync));
-    if (slot.special < 1 || slot.special > 5) return {};
+    if (slot.special < 0 || slot.special > 5) return {};
+    slot.known = true;
+    // A synchronized ordinary group is evidence too. It is not a missing row.
+    if (!slot.special) return slot;
     slot.index = r.Value<std::int32_t>(r.Invoke(r.Method(enemySyncType, "get_SpecialIndex", "System.Int32"), sync));
     if (slot.index < 0) return {};
     auto* visible = r.Invoke(r.Method(enemySyncType, "get_VisibleEnemies", listInts), sync);
@@ -353,6 +334,56 @@ struct MapScan {
     }
 };
 
+// Stars426, #382: visual variants can change MonsterData locally. Decode the
+// actual monster slot with the game's own helper rather than assuming a UUID
+// layout. Reuse the map observation in this callback, including a known zero.
+inline int SlotKind(const Slot& slot, int index, int local) {
+    if (!slot.known) return local;
+    return slot.index == index ? slot.special : 0;
+}
+
+inline int ActorKind(Runtime& r, MapScan* scan, std::uint64_t world, std::uint64_t uuid, int local) {
+    constexpr auto entities = "Lens.Gameplay.Modules.BigWorld.EntityManager";
+    try {
+        const auto* convert = r.TryMethod(entities, "ConvertUUID2WorldObjInfo", "System.Void",
+            {"System.UInt64", "Protocal.Cs.FightObjType&", "System.Int32&", "System.Int32&"}, true);
+        if (!convert) return local;
+        std::int32_t type{}, objectId{}, index{-1};
+        r.Invoke(convert, nullptr, {&uuid, &type, &objectId, &index});
+        if (type != 3 || objectId <= 0 || index < 0) return local; // FightObjType.FOMonster
+        const auto scene = static_cast<std::int32_t>(world);
+        const auto state = scan ? scan->State(scene, objectId) : ReadSlot(r, MapService(r), scene, scene, objectId);
+        return SlotKind(state, index, local);
+    } catch (...) {
+        if (scan) scan->cursor.partial = true;
+        return local;
+    }
+}
+
+inline Seen Defeat(Runtime& r, Object* data, Object* config, Cursor* cursor) {
+    constexpr auto specialType = "Lens.Gameplay.Modules.BigWorld.EMonsterSpecialType";
+    std::uint64_t world{};
+    if (!config || !IsOverworld(r, &world).value_or(false) || !r.Is(data, r.Class(monsterType))) return {};
+    // Same scene contract as ExplorationTools' live monster list.
+    if (r.Value<std::int32_t>(r.Invoke(r.Method("Lens.Gameplay.Modules.BigWorld.WorldEntityData",
+            "get_worldId", "System.Int32"), data)) != static_cast<std::int32_t>(world)) return {};
+    const auto id = r.Read<std::uint64_t>(data, "UUID", "System.UInt64");
+    const auto local = r.Value<std::int32_t>(r.Invoke(r.Method(monsterType, "get_SpecialTypeParam", specialType),
+                                                     data), specialType);
+    if (!id) return {};
+    const auto kind = ActorKind(r, nullptr, world, id, local);
+    if (kind < 0 || kind > 5) return {};
+    // Match GlobalExtermination for ordinary monsters; variants use the base species.
+    auto pet = r.Value<std::int32_t>(r.Invoke(r.Method(enemyType, "get_petId", "System.Int32"), config));
+    if (kind || pet <= 0) pet = r.Value<std::int32_t>(r.Invoke(r.Method(enemyType, "GetBasePetId", "System.Int32"), config));
+    if (pet <= 0) return {};
+    if (!kind) return {world, id, pet, 0, 0, 7};
+    auto seen = SeeActor(r, data, world, id, pet, static_cast<std::uint32_t>(kind), cursor);
+    seen.source = 7;
+    seen.actor = id;
+    return seen;
+}
+
 inline void MapList(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<Seen>& sightings) {
     auto* manager = r.Invoke(r.Method(worldType, "get_MapMgr", mapManagerType, {}, true));
     if (!manager) return;
@@ -391,7 +422,7 @@ inline void MapList(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<Seen>
         if (scene <= 0 || obj <= 0 || !scan.Allowed(scene)) continue;
         const auto point = Point(scene, obj);
         const auto slot = scan.State(scene, obj);
-        if (slot.inactive || (slot.sync && slot.special != static_cast<std::int32_t>(special))) continue;
+        if (slot.inactive || (slot.known && slot.special != static_cast<std::int32_t>(special))) continue;
         auto pet = static_cast<std::int32_t>(r.Value<std::uint32_t>(r.Invoke(species, marker)));
         if (!pet && slot.sync) pet = SpeciesAt(r, Roll(r, slot.sync, scene, obj), slot.index);
         if (!pet && r.Value<bool>(r.Invoke(r.Method(mapMarkerType, "ShouldSerializeIndex",
@@ -464,7 +495,8 @@ inline void CachedGroups(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<
     }
 }
 
-inline void Nearby(Runtime& r, Cursor& cursor, std::vector<Seen>& sightings, std::vector<Seen>& deaths) {
+inline void Nearby(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<Seen>& sightings,
+                   std::vector<Seen>& deaths) {
     constexpr auto entities = "Lens.Gameplay.Modules.BigWorld.EntityManager";
     constexpr auto handleType = "Lens.Gameplay.Modules.BigWorld.EntityHandle";
     constexpr auto entityType = "Lens.Gameplay.Modules.BigWorld.Entity";
@@ -537,7 +569,10 @@ inline void Nearby(Runtime& r, Cursor& cursor, std::vector<Seen>& sightings, std
         if (!r.Is(row, monster)) continue;
         const auto key = r.Read<std::uint64_t>(row, uuid);
         if (!key) continue;
-        const auto type = r.Value<std::int32_t>(r.Invoke(getSpecial, row), specialType);
+        const auto local = r.Value<std::int32_t>(r.Invoke(getSpecial, row), specialType);
+        // Ordinary actors are the common case. Only verify locally flagged
+        // candidates here; MapList and ReadGroups already cover server-only ones.
+        const auto type = local ? ActorKind(r, &scan, id, key, local) : 0;
         if (type < 0 || type > 5) continue;
         auto index = r.Value<std::int32_t>(r.Invoke(entityId, row));
         if (index <= 0 || (isDead && r.Value<bool>(r.Invoke(isDead, nullptr, {&index})))) continue;
@@ -584,7 +619,7 @@ inline std::vector<Seen> Observe(Runtime& r, Cursor& cursor, std::vector<Seen>& 
         try { CachedGroups(r, cursor, scan, sightings); } catch (...) { cursor.partial = true; }
         scan.CheckCleared();
     }
-    try { Nearby(r, cursor, sightings, deaths); } catch (...) { cursor.partial = true; }
+    try { Nearby(r, cursor, scan, sightings, deaths); } catch (...) { cursor.partial = true; }
     // Each enemy group has one SpecialIndex. A map marker can lag behind
     // the current group, and a nearby entity is the most direct evidence.
     // Keep the last source for each point, leaving UUID-only actors separate.

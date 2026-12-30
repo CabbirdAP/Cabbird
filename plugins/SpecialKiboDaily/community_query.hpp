@@ -1,12 +1,14 @@
 #pragma once
 
+#include "activity_modules.hpp"
 #include "community_http.hpp"
+#include "peer_query.hpp"
 #include <cabbird/sdk/base.h>
 
 namespace skd_share {
 
 inline constexpr std::array<int, 3> Periods{1, 7, 30};
-inline constexpr std::array<int, 9> Sources{3, -2, 10, -5, 8, 9, 11, -6, -7};
+inline constexpr std::array<int, 12> Sources{3, -2, 10, -5, 8, 9, 11, -6, -7, 12, 13, 14};
 
 struct SummaryKey {
     std::string region, today;
@@ -19,14 +21,35 @@ struct SummaryKey {
             std::ranges::find(Sources, source) != Sources.end();
     }
 
-    // Only these three public, whitelisted values leave the client. This
+    // Only the public region leaves the client. This
     // request never sees the account, local date, outbox or daily token.
-    std::wstring Path() const {
+    std::wstring Path(bool pulse=false) const {
         if (!Valid()) return {};
-        return L"/v2/summary?region=" + std::wstring(region.begin(), region.end()) +
-            L"&period=" + std::to_wstring(period) + L"&source=" + std::to_wstring(source);
+        return (pulse ? L"/v2/pulse?region=" : L"/v2/brief?region=")+std::wstring(region.begin(),region.end());
     }
     bool HasOrdinary() const { return source == 10 || source == -5 || source == -6 || source == -7; }
+};
+
+struct LaborSample {
+    std::uint64_t count{}, sum{};
+    int minimum{}, maximum{};
+    void Add(int score, int carriers) {
+        if (!count || score < minimum) minimum = score;
+        if (score > maximum) maximum = score;
+        count += carriers;
+        sum += static_cast<std::uint64_t>(score) * carriers;
+    }
+};
+using LaborSummary = std::map<int, LaborSample>;
+
+struct TalentShare {
+    struct Entry {
+        int id{};
+        std::uint64_t count{};
+        std::array<std::string, 3> names;
+    };
+    std::uint64_t read{};
+    std::vector<Entry> top;
 };
 
 struct Summary {
@@ -35,6 +58,26 @@ struct Summary {
     std::array<std::uint64_t, 6> counts{};
     bool published{};
     std::uint64_t expires{};
+    std::array<std::optional<std::uint64_t>,30> trend{};
+    struct Week {
+        std::uint64_t reports{}, results{};
+        unsigned days{};
+        bool estimated{};
+    };
+    std::array<Week, 2> weeks{};
+    bool lowerBound{};
+    std::array<std::uint64_t,12> terms{};
+    std::array<std::uint64_t,6> reasons{};
+    std::array<std::uint64_t,8> enabled{}, used{}, received{};
+    std::array<std::uint64_t,3> contexts{};
+    std::array<std::uint64_t,9> starts{};
+    std::uint64_t participation{};
+    TalentShare talents, unmarked;
+    LaborSummary labor, unmarkedLabor;
+    std::map<int, std::uint64_t> weekly;
+    std::uint64_t named{};
+    std::vector<std::array<std::uint64_t,3>> features;
+    bool moreFeatures{};
 };
 
 inline std::optional<Summary> ParseSummary(const SummaryKey& key, std::string_view body) noexcept {
@@ -76,9 +119,218 @@ inline std::optional<Summary> ParseSummary(const SummaryKey& key, std::string_vi
     } catch (...) { return {}; }
 }
 
+inline std::optional<std::int64_t> ParsePulse(const SummaryKey& key,unsigned status,
+                                              std::string_view bytes,std::int64_t now) noexcept {
+    try {
+        if (!key.Valid()) return {};
+        if (status==204 && bytes.empty()) return 0;
+        if (status!=200 || bytes.empty() || bytes.size()>64) return {};
+        auto row=nlohmann::json::parse(bytes);
+        if (!row.is_array() || row.size()!=3 || !row[0].is_number_unsigned() ||
+            row[0]!=1 || row[1]!=key.region || !row[2].is_number_unsigned()) return {};
+        const auto until=row[2].get<std::int64_t>();
+        if (until<=now || until>now+1800) return {};
+        return until;
+    } catch (...) { return {}; }
+}
+
+struct Bulletin {
+    std::map<SummaryKey,Summary> cache;
+    std::int64_t advisoryUntil{};
+};
+
+inline std::optional<Bulletin> ParseBrief(const SummaryKey& key,std::string_view body) noexcept {
+    using namespace std::chrono;
+    try {
+        if (body.empty() || body.size()>65536 || !key.Valid()) return {};
+        const auto j=nlohmann::json::parse(body,[](int depth,auto,const auto&){
+            if (depth>5) throw std::invalid_argument("Invalid public digest");
+            return true;
+        });
+        if (j.at("v")!=1 || j.at("region")!=key.region) return {};
+        const auto game=j.at("game").get<std::string>(), civil=j.at("civil").get<std::string>();
+        const auto today=j.at("today").get<std::string>();
+        if (!Date(game) || !Date(civil) || !Date(today) || *Date(today)-*Date(civil)!=days(1) ||
+            *Date(civil)<*Date(game) || *Date(civil)-*Date(game)>days(1) ||
+            std::abs((*Date(key.today)-*Date(game)).count()-1)>1) return {};
+        const auto& rows=j.at("days");
+        if (!rows.is_array() || rows.size()>330 || j.at("notices").size()>30 || j.at("detail").size()>3) return {};
+        Bulletin result;
+        result.advisoryUntil=j.at("until").get<std::int64_t>();
+        const auto expires=GetTickCount64()+600000;
+        for (auto p:Periods) for (auto s:Sources) {
+            auto& item=result.cache[{key.region,key.today,p,s}];
+            item.through=s==14 ? today : s>=12 ? civil : game;
+            item.expires=expires;
+        }
+        auto number=[](const auto& v) {
+            if (!v.is_number_unsigned() || v.template get<std::uint64_t>()>100000000000000ULL)
+                throw std::invalid_argument("Invalid public count");
+            return v.template get<std::uint64_t>();
+        };
+        for (const auto& r:rows) {
+            if (!r.is_array() || r.size()!=6 || !r.at(4).is_array() || r.at(4).size()!=6) return {};
+            const int source=r.at(0).get<int>(), age=r.at(1).get<int>();
+            const auto reports=number(r.at(2)), active=number(r.at(3));
+            if (age<0 || age>=30 || !reports || reports<active || source==14) return {};
+            for (int p:Periods) if (age<p) {
+                auto& a=result.cache.at({key.region,key.today,p,source});
+                if (a.trend[age]) return {};
+                a.reports+=reports;
+                a.active+=active;
+                a.published=true;
+                a.lowerBound|=r.at(5).get<bool>();
+                std::uint64_t sum{};
+                for (std::size_t k=0;k<6;++k) {
+                    const auto n=number(r.at(4).at(k));
+                    if (!k && source<12 && !SummaryKey{key.region,key.today,p,source}.HasOrdinary()) continue;
+                    sum+=n; a.counts[k]+=n;
+                }
+                a.trend[age]=sum;
+                if (p == 30 && age < 14) {
+                    auto& week = a.weeks[age / 7];
+                    week.reports += reports;
+                    week.results += sum;
+                    week.estimated |= r.at(5).get<bool>();
+                    ++week.days;
+                }
+            }
+        }
+        // Optional sections are also understood by older servers' clients.
+        // Never treat public text as a format string or an interactive label.
+        std::map<int, std::array<std::string, 3>> labels;
+        if (j.contains("talentNames")) {
+            const auto& names = j.at("talentNames");
+            if (!names.is_array() || names.size() > 45) return {};
+            for (const auto& row : names) {
+                if (!row.is_array() || row.size() != 4 || number(row.at(0)) > 99999999) return {};
+                const int id = row.at(0).get<int>();
+                if (!TalentId(id) || labels.contains(id)) return {};
+                for (int i = 0; i < 3; ++i) {
+                    auto text = row.at(i + 1).get<std::string>();
+                    if (text.empty() || text.size() > 144 || text.find_first_of("<>{}%#") != text.npos ||
+                        std::ranges::any_of(text, [](unsigned char ch) { return ch < 32 || ch == 127; })) return {};
+                    labels[id][i] = std::move(text);
+                }
+            }
+        }
+        if (j.contains("talents")) {
+            const auto& groups = j.at("talents");
+            if (!groups.is_array() || groups.size() > 60) return {};
+            for (const auto& row : groups) {
+                if (!row.is_array() || row.size() != 4 || !row.at(0).is_number_integer() ||
+                    row.at(0) < -7 || row.at(0) > -2 || row.at(0) == -3 ||
+                    number(row.at(1)) > 30 || number(row.at(2)) > 99999999) return {};
+                const int s = row.at(0).get<int>(), p = row.at(1).get<int>(), id = row.at(2).get<int>();
+                auto& summary = result.cache.at({key.region, key.today, p, s == -4 ? -2 : s});
+                auto& top = s == -4 ? summary.unmarked : summary.talents;
+                const auto n = number(row.at(3));
+                if (!n) return {};
+                if (!id) {
+                    if (top.read) return {};
+                    top.read = n;
+                } else {
+                    if (!TalentId(id) || n > top.read || top.top.size() >= 3 ||
+                        std::ranges::any_of(top.top, [id](const auto& item) { return item.id == id; })) return {};
+                    top.top.push_back({id, n, labels[id]});
+                }
+            }
+        }
+        if (j.contains("labor")) {
+            const auto& groups = j.at("labor");
+            if (!groups.is_array() || groups.size() > 5 * Periods.size() * LaborJobs.size()) return {};
+            for (const auto& row : groups) {
+                if (!row.is_array() || row.size() != 7 || !row.at(0).is_number_integer() ||
+                    row.at(0) < -7 || row.at(0) > -2 || row.at(0) == -3 ||
+                    number(row.at(1)) > 30 || number(row.at(2)) > 11 ||
+                    number(row.at(5)) > 10000 || number(row.at(6)) > 10000 ||
+                    !row.at(4).is_number_unsigned()) return {};
+                const int s = row.at(0).get<int>(), days = row.at(1).get<int>(), job = row.at(2).get<int>();
+                const auto n = number(row.at(3)), sum = row.at(4).get<std::uint64_t>();
+                const int lo = row.at(5).get<int>(), hi = row.at(6).get<int>();
+                // Both extrema must actually occur. The count limit keeps
+                // all products within uint64_t even at score 10000.
+                if (!LaborJob(job) || !n || !LaborScore(lo) || hi < lo ||
+                    sum < (n - 1) * lo + hi || sum > (n - 1) * hi + lo) return {};
+                auto& summary = result.cache.at({key.region, key.today, days, s == -4 ? -2 : s});
+                auto& work = s == -4 ? summary.unmarkedLabor : summary.labor;
+                if (!work.emplace(job, LaborSample{n, sum, lo, hi}).second) return {};
+            }
+        }
+        if (j.contains("weekly")) {
+            const auto& groups = j.at("weekly");
+            if (!groups.is_array() || groups.size() > 96) return {};
+            for (const auto& row : groups) {
+                if (!row.is_array() || row.size() != 3 || number(row.at(0)) > 30 ||
+                    number(row.at(1)) > 999999 || !number(row.at(2))) return {};
+                auto& summary = result.cache.at({key.region, key.today, row.at(0).get<int>(), -2});
+                const int id = row.at(1).get<int>();
+                if (id < 1 || !summary.weekly.emplace(id, number(row.at(2))).second) return {};
+            }
+        }
+        for (const auto& r:j.at("notices")) {
+            const auto date=Date(r.at(0).get<std::string>());
+            if (!date) return {};
+            const auto age=(*Date(today)-*date).count();
+            if (age<0 || age>=30) return {};
+            for (int p:Periods) if (age<p) {
+                auto& a=result.cache.at({key.region,key.today,p,14});
+                if (a.trend[age]) return {};
+                const auto n=number(r.at(1));
+                a.trend[age]=n;
+                a.reports+=n;
+                a.published=true;
+            }
+        }
+        for (const auto& r:j.at("detail")) {
+            auto& a=result.cache.at({key.region,key.today,r.at(0).get<int>(),14});
+            if (r.size()!=10 || number(r.at(1))!=a.reports) return {};
+            auto read=[&](int pos,auto& values) {
+                if (r.at(pos).size()!=values.size()) throw std::invalid_argument("Invalid summary length");
+                for (std::size_t k=0;k<values.size();++k) values[k]=number(r.at(pos).at(k));
+            };
+            read(2,a.terms); read(3,a.reasons); read(4,a.contexts); read(5,a.received); read(6,a.starts);
+            a.participation=number(r.at(7)); read(8,a.enabled); read(9,a.used);
+            if (a.participation>a.reports) return {};
+        }
+        if (j.contains("moduleHighlights")) {
+            const auto& groups=j.at("moduleHighlights");
+            if (!groups.is_array() || groups.size()>3) return {};
+            for (const auto& r:groups) {
+                if (!r.is_array() || r.size()!=4 || !r.at(3).is_array() || r.at(3).size()>10) return {};
+                auto& a=result.cache.at({key.region,key.today,r.at(0).get<int>(),14});
+                if (a.named) return {};
+                a.named=number(r.at(1));
+                if (!a.named || a.named>a.participation || number(r.at(2))<r.at(3).size()) return {};
+                a.moreFeatures=number(r.at(2))>r.at(3).size();
+                std::set<int> codes;
+                for (const auto& row:r.at(3)) {
+                    if (!row.is_array() || row.size()!=3) return {};
+                    const auto code=number(row[0]), on=number(row[1]), used=number(row[2]);
+                    if (code>4096 || on>a.named || used>a.named || !(on||used)) return {};
+                    const auto id=static_cast<int>(code);
+                    if (!codes.insert(id).second) return {};
+                    // A newer service may know additional feature codes.
+                    if (skd_notice::KnownSignal(id)) a.features.push_back({code,on,used});
+                    else a.moreFeatures=true;
+                }
+            }
+        }
+        return result;
+    } catch (...) { return {}; }
+}
+
 struct SummaryQuery {
+    std::string civilDay;
+    std::int64_t advisoryUntil{};
     std::map<SummaryKey, Summary> cache;
-    std::optional<SummaryKey> pending, failed;
+    std::optional<SummaryKey> pending, failed, afterPulse;
+    bool pulse{};
+    // One HTTP slot for both the regional bulletin and a player-initiated
+    // comparison. Only the worker reads the response or advances the timer.
+    std::optional<PeerKey> peer, peerFailed;
+    std::map<PeerKey, std::shared_ptr<const Comparison>> comparisons;
+    std::uint64_t peerRetry{};
     std::atomic<std::uint64_t> epoch{1};
     std::uint64_t armed{}, retry{};
     CabbirdGenerationHandleV1 task{};

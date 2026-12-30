@@ -83,13 +83,21 @@ void CheckInventoryEvent(rt::Runtime& r, Context& c, const ReceiptEvent& event, 
             if (guid) candidates[guid] = info;
         }
     }
+    std::set<std::uint64_t> eligible, received, recorded;
     {
         std::scoped_lock lock(c.mutex);
         std::erase_if(candidates, [&](const auto& item) {
             const auto id = item.first;
+            if (!event.beforeRemoval && !c.community.observations.contains(id) &&
+                c.pendingSources.contains(id) && RecentAcquisition(c, id)) received.insert(id);
+            if (!event.beforeRemoval && item.second && batch.added.contains(id) &&
+                ((!c.community.observations.contains(id) && !c.pendingSources.contains(id)) ||
+                 RecentAcquisition(c, id))) eligible.insert(id);
             if (!InventoryKnown(c)) return !c.pendingSources.contains(id);
-            if (const auto it = c.community.observations.find(id); it != c.community.observations.end())
+            if (const auto it = c.community.observations.find(id); it != c.community.observations.end()) {
+                recorded.insert(id);
                 return !batch.added.contains(id) && (event.beforeRemoval || it->second.group.source != 0);
+            }
             return c.normalSeen.contains(id) || c.ledger.seen.contains(id);
         });
     }
@@ -109,7 +117,8 @@ void CheckInventoryEvent(rt::Runtime& r, Context& c, const ReceiptEvent& event, 
                 if (r.PropertyValue<std::uint32_t>(info, "mutationTimes")) batch.mutated.insert(guid);
             }
             auto entry = ReadCapture(r, {guid, static_cast<std::uint32_t>(special), pet}, true,
-                info && batch.added.contains(guid) && !batch.mutated.contains(guid));
+                eligible.contains(guid) && !batch.mutated.contains(guid),
+                received.contains(guid) && !batch.mutated.contains(guid), recorded.contains(guid));
             if (entry.configId > 0) captures.emplace(guid, std::move(entry));
         } catch (...) {}
     }

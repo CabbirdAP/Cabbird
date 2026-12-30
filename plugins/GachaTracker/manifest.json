@@ -3,9 +3,9 @@
   "id": "sakuya.gacha-tracker",
   "name": "Gacha Tracker",
   "description": "Keeps the gacha history on disk and shows pity counters, pulls since the last SSR, SSR rate, off-banner SSR and every pull without opening the gacha pages. Syncs through the game's own history request one page at a time at a configurable pace, stops at the first record already kept, records new pulls automatically and exports JSON and CSV. Files are named by a hash of the account.",
-  "author": "Sakuya",
+  "author": "Sakuya / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

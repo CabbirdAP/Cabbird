@@ -313,33 +313,41 @@ target_compile_options(NoCameraFade PRIVATE /utf-8)
 
 cabbird_add_plugin(SpecialKiboMarkers
     SOURCES plugins/SpecialKiboMarkers/plugin.cpp plugins/SpecialKiboMarkers/map_scan.cpp
+        plugins/SpecialKiboMarkers/marker_module.cpp
     MANIFEST plugins/SpecialKiboMarkers/manifest.json
     PACKAGE_NAME SpecialKiboMarkers)
 target_link_libraries(SpecialKiboMarkers PRIVATE nlohmann_json::nlohmann_json)
-target_sources(SpecialKiboMarkers PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/src/managed.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/src/teleport.cpp")
-target_include_directories(SpecialKiboMarkers PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include")
+target_include_directories(SpecialKiboMarkers PRIVATE plugins/common/include)
+target_compile_definitions(SpecialKiboMarkers PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 cabbird_add_plugin(SpecialKiboDaily
     SOURCES plugins/SpecialKiboDaily/plugin.cpp plugins/SpecialKiboDaily/calendar_data.hpp
-        plugins/SpecialKiboDaily/page_controls.hpp plugins/SpecialKiboDaily/responsive_list.hpp
-        plugins/SpecialKiboDaily/tracker.hpp plugins/GachaTracker/gacha_data.hpp plugins/GachaTracker/gacha_native.hpp
-        plugins/SpecialKiboDaily/draw_tracker.hpp plugins/SpecialKiboDaily/draw_summary.hpp
-        plugins/SpecialKiboDaily/reward_upload.hpp plugins/SpecialKiboDaily/memory_receipts.hpp
+        plugins/SpecialKiboDaily/map_page.hpp plugins/SpecialKiboMarkers/marker_module.cpp
+        plugins/SpecialKiboMarkers/marker_module.hpp plugins/SpecialKiboMarkers/marker_controls.hpp
+        plugins/SpecialKiboMarkers/map_scan.cpp plugins/SpecialKiboMarkers/map_scan.hpp
+        plugins/SpecialKiboMarkers/map_teleport.hpp plugins/SpecialKiboMarkers/map_overlay.hpp
         plugins/SpecialKiboDaily/observations.hpp plugins/SpecialKiboDaily/wild_identity.hpp
         plugins/SpecialKiboDaily/wild_survey.hpp plugins/SpecialKiboDaily/community.hpp
         plugins/SpecialKiboDaily/hatch_receipts.hpp plugins/SpecialKiboDaily/hatch_ui.hpp
+        plugins/common/include/cabbird/gacha/tracker.hpp plugins/common/include/cabbird/gacha/gacha_data.hpp
+        plugins/common/include/cabbird/gacha/gacha_native.hpp plugins/common/include/cabbird/process_slot.hpp
+        plugins/SpecialKiboDaily/draw_tracker.hpp plugins/SpecialKiboDaily/draw_summary.hpp
+        plugins/SpecialKiboDaily/reward_upload.hpp plugins/SpecialKiboDaily/memory_receipts.hpp
         plugins/SpecialKiboDaily/history.hpp plugins/SpecialKiboDaily/history_store.hpp
         plugins/SpecialKiboDaily/history_view.hpp plugins/SpecialKiboDaily/history_ui.hpp
         plugins/SpecialKiboDaily/community_http.hpp plugins/SpecialKiboDaily/community_worker.hpp
         plugins/SpecialKiboDaily/community_query.hpp plugins/SpecialKiboDaily/community_summary.hpp
+        plugins/SpecialKiboDaily/peer_query.hpp plugins/SpecialKiboDaily/peer_ui.hpp
         plugins/SpecialKiboDaily/community_ui.hpp plugins/SpecialKiboDaily/receipts.hpp
         plugins/SpecialKiboDaily/rainbow_ui.hpp plugins/SpecialKiboDaily/aptitudes_ui.hpp
+        plugins/SpecialKiboDaily/notice.hpp plugins/SpecialKiboDaily/notice_ui.hpp plugins/SpecialKiboDaily/notice_worker.hpp
+        plugins/SpecialKiboDaily/journal_backup.cpp plugins/SpecialKiboDaily/journal_backup.hpp
+        plugins/SpecialKiboDaily/journal_card.cpp plugins/SpecialKiboDaily/journal_card.hpp
+        plugins/SpecialKiboDaily/journal_tools.hpp plugins/SpecialKiboDaily/journal_files.hpp plugins/SpecialKiboDaily/export_data.hpp
     MANIFEST plugins/SpecialKiboDaily/manifest.json
     PACKAGE_NAME SpecialKiboDaily)
-target_link_libraries(SpecialKiboDaily PRIVATE nlohmann_json::nlohmann_json cabbird_miniz winhttp bcrypt)
+target_include_directories(SpecialKiboDaily PRIVATE plugins/common/include plugins/SpecialKiboMarkers)
+target_link_libraries(SpecialKiboDaily PRIVATE nlohmann_json::nlohmann_json cabbird_miniz winhttp bcrypt gdiplus user32)
 # Public site only. Sharing defaults on for new profiles and can be disabled in Community.
 # Distributors may explicitly set the cache entry to "" for an offline build.
 set(CABBIRD_KIBO_STATS_ORIGIN "https://kibo-daily-production.up.railway.app" CACHE STRING "Community Kibo Daily HTTPS origin, empty for offline only")
@@ -350,21 +358,6 @@ endif()
 target_compile_definitions(SpecialKiboDaily PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
     CABBIRD_KIBO_STATS_ORIGIN="${CABBIRD_KIBO_STATS_ORIGIN}")
 target_compile_options(SpecialKiboDaily PRIVATE /utf-8 /bigobj)
-
-# Only the bundled package gets an initial preference. A manifest in a
-# downloaded plugin cannot opt itself in. Derive both names from this target.
-get_target_property(_daily_manifest SpecialKiboDaily CABBIRD_PACKAGE_MANIFEST)
-get_target_property(_daily_package SpecialKiboDaily CABBIRD_PACKAGE_NAME)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_daily_manifest}")
-file(READ "${_daily_manifest}" _daily_json)
-string(JSON _daily_id GET "${_daily_json}" id)
-set_property(SOURCE src/plugin/plugin_enablement.cpp APPEND PROPERTY COMPILE_DEFINITIONS
-    "CABBIRD_DEFAULT_PLUGIN_ID=\"${_daily_id}\""
-    "CABBIRD_DEFAULT_PLUGIN_PACKAGE=\"${_daily_package}\"")
-unset(_daily_id)
-unset(_daily_json)
-unset(_daily_manifest)
-unset(_daily_package)
 
 cabbird_add_plugin(Radar
     SOURCES plugins/Radar/plugin.cpp
@@ -522,16 +515,13 @@ cabbird_add_plugin(EquipHelper
     MANIFEST plugins/EquipHelper/manifest.json
     PACKAGE_NAME EquipHelper)
 target_link_libraries(EquipHelper PRIVATE nlohmann_json::nlohmann_json)
-# The game exposes a single draw-history reply slot. Azur Daily includes
-# the tracker. An existing standalone installation takes precedence.
-option(CABBIRD_BUILD_STANDALONE_GACHA_TRACKER "Also package the original GachaTracker instead of syncing draws in Azur Daily" OFF)
-if(CABBIRD_BUILD_STANDALONE_GACHA_TRACKER)
-    cabbird_add_plugin(GachaTracker
-        SOURCES plugins/GachaTracker/plugin.cpp
-        MANIFEST plugins/GachaTracker/manifest.json
-        PACKAGE_NAME GachaTracker)
-    target_link_libraries(GachaTracker PRIVATE nlohmann_json::nlohmann_json bcrypt)
-endif()
+cabbird_add_plugin(GachaTracker
+    SOURCES plugins/GachaTracker/plugin.cpp
+    MANIFEST plugins/GachaTracker/manifest.json
+    PACKAGE_NAME GachaTracker)
+target_link_libraries(GachaTracker PRIVATE nlohmann_json::nlohmann_json bcrypt)
+target_include_directories(GachaTracker PRIVATE plugins/common/include)
+target_compile_definitions(GachaTracker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 cabbird_add_plugin(KiboSkillAuto
     SOURCES plugins/KiboSkillAuto/plugin.cpp
