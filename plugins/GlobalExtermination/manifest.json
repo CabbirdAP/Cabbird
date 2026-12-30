@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "yandifei.global-extermination",
   "name": "Global Extermination",
-  "description": "Cycles Kibo spawn groups across Newbud Valley and Ferris City-State, clears loaded ordinary Kibo through the game's damage pipeline, never kills special Kibo (Nebula Eo, Fluffy Brini, shiny, color variant, astral), and leaves bosses off by default. Routes: whole map or butterfly/bat.",
+  "description": "Cycles Kibo spawn groups across Newbud Valley and Ferris City-State, clears loaded ordinary Kibo through the game's damage pipeline, and never kills special Kibo (protected species, shiny, color variant, astral, shiny astral, shiny color). Each Kibo is watched briefly after it appears so a server-side rarity roll cannot be missed; bosses are off by default. Routes: whole map or butterfly/bat.",
   "author": "yandifei",
   "license": "AGPL-3.0-only",
-  "version": "0.41.5",
+  "version": "0.42.9",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

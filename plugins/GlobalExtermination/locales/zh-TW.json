@@ -55,6 +55,8 @@
     "hint.no_weekly": "所選地圖沒有每週boss",
     "hint.no_targets": "所選地圖沒有可清掃的目標",
     "settings.aoi_scan": "AOI 中心掃描 不傳送",
+    "settings.rarity_settle_label": "等待奇波載入 秒",
+    "settings.rarity_settle_hint": "每個奇波實體首次出現後，等這麼久才開始攻擊。預設 1.0 秒；若發現特殊奇波被誤殺，可調高到 1.5 - 3 秒",
     "settings.create_entities": "按地圖快照建立實體 採樣",
     "settings.aoi_scale": "AOI 載入倍率 整數",
     "settings.plan_a": "方案A 快照直接建立奇波",

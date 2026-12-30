@@ -91,6 +91,12 @@ constexpr int kBossBits = (1 << static_cast<int>(Category::Elite)) |
     (1 << static_cast<int>(Category::Boss)) | (1 << static_cast<int>(Category::Weekly));
 constexpr int kEncounterBits = (1 << static_cast<int>(Category::Boss)) |
     (1 << static_cast<int>(Category::Weekly));
+// A freshly instantiated entity is watched before it may be hit: the special
+// roll of a spawn group arrives from the server, so an entity struck on its
+// first frame can die before its flags land. 1.0 s is about three kill ticks
+// (killInterval 0.35 s); the settings slider covers slower servers.
+constexpr float kDefaultRaritySettle = 1.0f;
+constexpr float kMaxRaritySettle = 5.0f;
 
 struct Settings {
     int ordinary{1};
@@ -107,7 +113,10 @@ struct Settings {
     float respawnWait{610.f};
     float rescanInterval{10.f};
     float aoiScale{6.f};
-    int aoiScan{0};
+    // AOI centres without moving the player is the ordinary-stage path.
+    int aoiScan{1};
+    // Seconds a freshly instantiated entity is watched before it may be hit.
+    float raritySettle{kDefaultRaritySettle};
     int createEntities{0};
     int aoiBenchmark{0};
     int planACreate{0};
@@ -132,7 +141,7 @@ float OrdinaryAoiScale(const Settings& s) {
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Settings, ordinary, elite, boss, weekly, verify,
     map100, map101, routeMode, clusterRadius, killInterval, maxHits, respawnWait, rescanInterval,
-    aoiScale, aoiScan, createEntities, aoiBenchmark, planACreate, planATestOnly,
+    aoiScale, aoiScan, raritySettle, createEntities, aoiBenchmark, planACreate, planATestOnly,
     instantKill, humanize)
 
 Json Toggle() { return {{"type", "integer"}, {"minimum", 0}, {"maximum", 1}}; }
@@ -159,6 +168,7 @@ Json Schema() {
         {"rescanInterval", Number(5, 120)},
         {"aoiScale", Number(1, 18)},
         {"aoiScan", Toggle()},
+        {"raritySettle", Number(0, kMaxRaritySettle)},
         {"createEntities", Toggle()},
         {"aoiBenchmark", Toggle()},
         {"planACreate", Toggle()},
@@ -166,7 +176,12 @@ Json Schema() {
         {"instantKill", Toggle()},
         {"humanize", Toggle()}};
     Json required = Json::array();
-    for (const auto& item : properties.items()) required.push_back(item.key());
+    for (const auto& item : properties.items()) {
+        // Settings added after schema v6 stay optional, so a stored
+        // configuration still validates and keeps the user's other values.
+        if (item.key() == "raritySettle") continue;
+        required.push_back(item.key());
+    }
     return {{"type", "object"},
             {"properties", std::move(properties)},
             {"required", std::move(required)},
@@ -182,6 +197,8 @@ bool Valid(const Settings& s) {
         s.respawnWait >= 60.f && s.respawnWait <= 900.f && std::isfinite(s.rescanInterval) &&
         s.rescanInterval >= 5.f && s.rescanInterval <= 120.f && std::isfinite(s.aoiScale) &&
         s.aoiScale >= 1.f && s.aoiScale <= 18.f && toggle(s.aoiScan) && toggle(s.createEntities) &&
+        std::isfinite(s.raritySettle) && s.raritySettle >= 0.f &&
+        s.raritySettle <= kMaxRaritySettle &&
         toggle(s.aoiBenchmark) && toggle(s.planACreate) && toggle(s.planATestOnly) &&
         toggle(s.instantKill) && toggle(s.humanize);
 }
@@ -231,6 +248,9 @@ private:
 
 struct ProfileIds {
     std::uint32_t element{}, formula{};
+    // Species rarity (TDPet.petrare) at or above this value is protected.
+    // 0 disables the check; the packaged profile sets it.
+    std::uint32_t rarePetRarity{};
     std::vector<std::uint32_t> protectedPets;
 };
 
@@ -278,6 +298,7 @@ std::optional<ProfileIds> LoadProfileIds(const CabbirdHostApiV1* host) {
         return true;
     };
     if (!number("elementId", &ids.element) || !number("formulaId", &ids.formula)) return {};
+    number("rarePetRarity", &ids.rarePetRarity, true);
     for (int index = 1; index <= 8; ++index) {
         char key[24]{};
         std::snprintf(key, sizeof(key), "protectedPet%d", index);
@@ -294,6 +315,12 @@ std::optional<ProfileIds> LoadProfileIds(const CabbirdHostApiV1* host) {
 struct BossTable {
     std::set<std::int32_t> boss, elite, weekly, protectedPets, knownPets;
     std::set<std::string> bossNames;
+    // Protection by species rarity (TDPet.petrare). 0 disables it. The pet-id
+    // list can only name species somebody already knew about; the rarity number
+    // also covers a species a data update adds.
+    std::uint32_t rarePetRarity{};
+    // petId -> petrare, filled lazily and kept for the session.
+    mutable std::map<std::int32_t, std::int32_t> speciesRarity;
 
     Category Of(std::int32_t petId) const {
         if (petId <= 0 || protectedPets.count(petId) != 0) return Category::Protected;
@@ -308,8 +335,10 @@ struct BossTable {
     }
 };
 
-BossTable LoadBossTable(const std::filesystem::path& file, const std::vector<std::uint32_t>& protectedPets) {
+BossTable LoadBossTable(const std::filesystem::path& file, const std::vector<std::uint32_t>& protectedPets,
+                        std::uint32_t rarePetRarity) {
     BossTable table;
+    table.rarePetRarity = rarePetRarity;
     for (const auto pet : protectedPets) table.protectedPets.insert(static_cast<std::int32_t>(pet));
     // These two never enter a damage pipeline even when the profile misses them.
     table.protectedPets.insert(500220);
@@ -570,11 +599,18 @@ struct EntityInfo {
     std::int32_t petId{};
     std::int32_t entityType{}, camp{};
     std::int32_t special{};
+    std::int32_t specialParam{};
     bool flash{};
     std::int32_t colorful{};
     std::int32_t aliveState{};
     double x{}, y{}, z{};
     bool variant{};
+    // False when a rarity member could not be read on this entity. Such an
+    // entity is never a damage target: a protection check that cannot read the
+    // rarity must not silently pass.
+    bool rarityReadable{true};
+    // Species rarity (TDPet.petrare) reached the protected threshold.
+    bool rareSpecies{};
     std::int32_t monsterType{};
     Category category{Category::Ordinary};
 };
@@ -617,6 +653,39 @@ public:
     bool HostileCamp(std::int32_t camp) const {
         return std::find(camps_.begin(), camps_.end(), camp) != camps_.end();
     }
+    // Species rarity from the game's own pet table (TDPet.petrare). -1 means it
+    // could not be read. The ecosystem convention (RouteCapture, WorkKibo,
+    // native_aura) is "petrare >= 8 is a rare species".
+    std::int32_t SpeciesRarity(std::int32_t petId) {
+        if (petId <= 0) return -1;
+        if (const auto found = table_.speciesRarity.find(petId); found != table_.speciesRarity.end())
+            return found->second;
+        std::int32_t rarity = -1;
+        try {
+            auto* table = r_.Class("Azur.Gameplay.Table.TDPetTable");
+            if (table != nullptr) {
+                if (const auto* get = r_.TryMethod(table, "GetData",
+                        "Azur.Gameplay.Table.TDPet", {"System.Int32", "System.Boolean"}, true)) {
+                    bool errors{};
+                    auto id = petId;
+                    auto* row = r_.Invoke(get, nullptr, {&id, &errors});
+                    if (row != nullptr) {
+                        // The table exposes rarity as a property, not a field.
+                        if (auto* getter = r_.TryMethod(ClassOf(row), "get_petrare", "System.Int32"))
+                            rarity = r_.Value<std::int32_t>(r_.Invoke(getter, row));
+                        else if (auto* field = r_.TryField(ClassOf(row), "petrare", "System.Int32"))
+                            rarity = r_.Read<std::int32_t>(row, field);
+                    }
+                }
+            }
+        } catch (...) {
+            rarity = -1;
+        }
+        // Kept for the session: the table cannot change while the game runs.
+        table_.speciesRarity[petId] = rarity;
+        return rarity;
+    }
+    std::uint32_t RarePetRarity() const { return table_.rarePetRarity; }
     std::int32_t EliteMonster() const { return eliteMonster_; }
     std::int32_t BossMonster() const { return bossMonster_; }
 
@@ -641,12 +710,26 @@ private:
         out.camp = Value<std::int32_t>(data, "campType", kCampType);
         out.aliveState = Value<std::int32_t>(data, "aliveState", kAliveState);
         out.petId = PetId(data);
-        out.special = OptionalInt(data, "SpecialTypeParam");
-        out.flash = OptionalBool(data, "IsFlash");
-        out.colorful = OptionalInt(data, "ColorfulId");
-        out.variant = out.flash || out.colorful > 0 ||
-            std::any_of(rare_.begin(), rare_.end(),
-                [&](std::int32_t value) { return value == out.special; });
+        // Rarity is read as a set: a value that could not be read is reported
+        // instead of being treated as "normal" (see EntityInfo::rarityReadable).
+        out.special = 0;
+        out.flash = false;
+        out.colorful = 0;
+        out.specialParam = 0;
+        out.rarityReadable = ReadIntChecked(data, "SpecialTypeParam", out.special);
+        out.rarityReadable = ReadBoolChecked(data, "IsFlash", out.flash) && out.rarityReadable;
+        out.rarityReadable = ReadIntChecked(data, "ColorfulId", out.colorful) && out.rarityReadable;
+        // SpecialParam (the special colour) has no getter on every build; it is
+        // optional, but a non-zero value is a variant the same way ColorfulId is.
+        std::int32_t specialParam = 0;
+        if (ReadIntChecked(data, "SpecialParam", specialParam)) out.specialParam = specialParam;
+        // EMonsterSpecialType is 0 Normal plus five variant values (1..5). Match
+        // the value range so a renamed or newly added member cannot slip
+        // through, and keep the name match as a second check.
+        const bool byRange = out.special >= 1 && out.special <= 5;
+        const bool byName = std::any_of(rare_.begin(), rare_.end(),
+            [&](std::int32_t value) { return value == out.special; });
+        out.variant = out.flash || out.colorful > 0 || out.specialParam > 0 || byRange || byName;
         out.monsterType = OptionalInt(data, "monsterType");
         if (out.monsterType == 0) {
             if (const Method* getType = r_.TryMethod(ClassOf(data), "get_monsterType",
@@ -674,6 +757,12 @@ private:
                 out.category = Category::Boss;
             }
         }
+        // Species-level rarity protection: 星云伊欧 / 绒心布里尼 and any other
+        // species the pet table marks rare. They carry no shiny/variant flag, so
+        // this is the only mark they have.
+        if (table_.rarePetRarity > 0 && out.petId > 0)
+            out.rareSpecies = SpeciesRarity(out.petId) >=
+                static_cast<std::int32_t>(table_.rarePetRarity);
         const auto point = Position(data);
         out.x = point[0];
         out.y = point[1];
@@ -761,6 +850,38 @@ private:
         const auto* method = OptionalGetter(object, name, type);
         if (method == nullptr || type != "System.Boolean") return false;
         return r_.Value<bool>(r_.Invoke(method, object));
+    }
+    // Same reads as OptionalInt/OptionalBool, but the caller learns whether the
+    // value could be read at all. The ungated variants return 0/false on a
+    // missing shape, which is indistinguishable from "this entity is normal";
+    // after a game data update that silently disables protection.
+    bool ReadIntChecked(Object* object, const char* name, std::int32_t& out) {
+        std::string type;
+        if (const auto* method = OptionalGetter(object, name, type)) {
+            if (type != "System.Int32" && type != kSpecialType) return false;
+            out = r_.Value<std::int32_t>(r_.Invoke(method, object), type);
+            return true;
+        }
+        for (const char* fieldType : {"System.Int32", kSpecialType}) {
+            if (auto* field = r_.TryField(ClassOf(object), name, fieldType)) {
+                out = r_.Read<std::int32_t>(object, field);
+                return true;
+            }
+        }
+        return false;
+    }
+    bool ReadBoolChecked(Object* object, const char* name, bool& out) {
+        std::string type;
+        if (const auto* method = OptionalGetter(object, name, type)) {
+            if (type != "System.Boolean") return false;
+            out = r_.Value<bool>(r_.Invoke(method, object));
+            return true;
+        }
+        if (auto* field = r_.TryField(ClassOf(object), name, "System.Boolean")) {
+            out = r_.Read<bool>(object, field);
+            return true;
+        }
+        return false;
     }
 
     Runtime& r_;
@@ -1048,6 +1169,21 @@ struct Context {
     std::uint64_t visitKillsStart{};
     std::uint64_t visitBossKillsStart{};
     std::map<std::int32_t, StruckEntity> struck;
+    // Rarity settle. The special roll for a spawn group arrives from the server
+    // after the entity exists, so an entity is not a damage target during its
+    // first seconds: otherwise a special can be killed before its flags land.
+    std::map<std::int32_t, Clock::time_point> firstSeen;
+    std::map<std::int32_t, bool> seenVariant;
+    std::set<std::int32_t> variantSkippedIds;
+    int lateFlipLogs{};
+    int settleSkipped{};
+    // Whole-sweep variety: distinct entities observed and how many were variants.
+    std::set<std::int32_t> sweepSeen;
+    std::set<std::int32_t> sweepVariants;
+    std::atomic<int> filterVariant{0};
+    std::atomic<int> filterProtected{0};
+    std::atomic<int> filterUnreadable{0};
+    std::atomic<int> filterSwitch{0};
     std::set<std::int32_t> killedIds;
     std::set<std::uint64_t> killedUuids;
     int teleportFailures{};
@@ -2514,6 +2650,15 @@ bool Wanted(const Context& c, Access& access, const EntityInfo& info, const Sett
     if (info.category == Category::Protected) return false;
     if (info.petId <= 0 && info.category == Category::Ordinary) return false;
     if (info.variant) return false;
+    // A wild Kibo whose rarity could not be read must not be hit: the protection
+    // check failed, it did not pass. Boss entities carry a different data shape,
+    // so they are not gated here.
+    if (!info.rarityReadable &&
+        (info.category == Category::Ordinary || info.category == Category::Elite))
+        return false;
+    // A rare species is a special Kibo even without a variant flag. Boss/elite
+    // routes are explicit user choices and are not gated here.
+    if (info.rareSpecies && info.category == Category::Ordinary) return false;
     // The quick route only passes butterfly/bat spawns, so nothing but ordinary
     // Kibo can be there; it always kills them and exposes no boss switches.
     if (s.routeMode == 1) return info.category == Category::Ordinary;
@@ -2544,6 +2689,9 @@ bool BossPetMatch(const Context& c, const EntityInfo& info) {
     // boss, elite or weekly targets. The ordinary route filters them in Wanted;
     // this shared boss path must apply the same rule.
     if (info.variant) return false;
+    if (!info.rarityReadable &&
+        (info.category == Category::Ordinary || info.category == Category::Elite))
+        return false;
     const Visit& visit = c.route[c.cursor];
     if (visit.anyBoss) return info.category == Category::Boss;
     const int routePet = visit.petId;
@@ -3073,6 +3221,10 @@ bool StartCurrent(Context& c, const Settings& s, const CabbirdUnityPlayerSnapsho
         // still teleport because their server presence and challenge trigger
         // need the controlled character at the boss point.
         if (s.aoiScan != 0 && !c.route[c.cursor].boss) {
+            // An AOI scan never starts or carries a player teleport. Drop a
+            // stale hold/travel state left by the previous point or mode.
+            c.travel.active = false;
+            ReleaseHold(c);
             c.aoiPending = true;
             c.phase = Phase::Travel;
             return true;
@@ -3183,6 +3335,31 @@ void NextVisit(Context& c, Runtime& runtime, const Settings& s,
             "spot end still-alive=" + std::to_string(stillAlive) + " gone=" +
                 std::to_string(gone));
     }
+    {
+        // Filter reasons for this spot, so a protection skip is readable without
+        // a debugger.
+        const auto variant = c.filterVariant.load(std::memory_order_relaxed);
+        const auto protectedPets = c.filterProtected.load(std::memory_order_relaxed);
+        const auto unreadable = c.filterUnreadable.load(std::memory_order_relaxed);
+        const auto switched = c.filterSwitch.load(std::memory_order_relaxed);
+        if (variant > 0 || protectedPets > 0 || unreadable > 0 || switched > 0) {
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                "spot filtered variant=" + std::to_string(c.variantSkippedIds.size()) +
+                    " rounds=" + std::to_string(variant) +
+                    " protected=" + std::to_string(protectedPets) +
+                    " unreadable=" + std::to_string(unreadable) +
+                    " switch=" + std::to_string(switched) +
+                    " settle=" + std::to_string(c.settleSkipped));
+        }
+        c.filterVariant.store(0, std::memory_order_relaxed);
+        c.filterProtected.store(0, std::memory_order_relaxed);
+        c.filterUnreadable.store(0, std::memory_order_relaxed);
+        c.filterSwitch.store(0, std::memory_order_relaxed);
+        c.variantSkippedIds.clear();
+        c.settleSkipped = 0;
+        c.firstSeen.clear();
+        c.seenVariant.clear();
+    }
     c.struck.clear();
     c.killedIds.clear();
     c.killedUuids.clear();
@@ -3290,7 +3467,13 @@ void NextVisit(Context& c, Runtime& runtime, const Settings& s,
         Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
             "legacy ordinary sweep done scene=" + std::to_string(c.routeScene) +
                 " points=" + std::to_string(c.route.size()) +
-                " kills=" + std::to_string(c.kills.load(std::memory_order_relaxed)));
+                " kills=" + std::to_string(c.kills.load(std::memory_order_relaxed)) +
+                " variety seen=" + std::to_string(c.sweepSeen.size()) +
+                " variants=" + std::to_string(c.sweepVariants.size()) +
+                " lateFlips=" + std::to_string(c.lateFlipLogs));
+        c.sweepSeen.clear();
+        c.sweepVariants.clear();
+        c.lateFlipLogs = 0;
     }
     if (StartCurrent(c, s, player, now)) return;
     RouteExhausted(c, runtime, s, player, now);
@@ -5144,6 +5327,14 @@ void StartStage(Context& c, Runtime& runtime, const Settings& s,
     c.mapStage = stage;
     c.stageOrdinary = stage == 0;
     if (stage == 0) {
+        // A fresh ordinary sweep starts with a fresh variety census.
+        c.sweepSeen.clear();
+        c.sweepVariants.clear();
+        c.lateFlipLogs = 0;
+        c.firstSeen.clear();
+        c.seenVariant.clear();
+        c.variantSkippedIds.clear();
+        c.settleSkipped = 0;
         c.ordinarySnapshotValid = PlayerValid(player);
         if (c.ordinarySnapshotValid) {
             c.ordinarySnapshotPos[0] = player.position[0];
@@ -5716,8 +5907,31 @@ void TickTravel(Context& c, Runtime& runtime, const Settings& s,
         c.phase = Phase::Travel;
         return;
     }
+    // Make the AOI-scan checkbox apply to an in-flight visit too: turning it on
+    // stops a player teleport that has not started AOI work yet, and turning it
+    // off turns the pending AOI visit into a normal teleport.
+    if (!c.aoiPending && c.travel.active && s.aoiScan != 0 &&
+        c.cursor < c.route.size() && !c.route[c.cursor].boss) {
+        c.travel.active = false;
+        ReleaseHold(c);
+        c.aoiPending = true;
+        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+            "AOI mode enabled mid-travel; switching to AOI scan at the current spot");
+    }
+    if (c.aoiPending && s.aoiScan == 0 && c.cursor < c.route.size() &&
+        !c.route[c.cursor].boss) {
+        c.aoiPending = false;
+        StartTravel(c, c.route[c.cursor], player, now);
+        if (c.travel.active) {
+            c.phase = Phase::Travel;
+            return;
+        }
+    }
     if (c.aoiPending) {
         c.aoiPending = false;
+        // Single source of truth: AOI mode does not teleport the player.
+        c.travel.active = false;
+        ReleaseHold(c);
         if (c.cursor < c.route.size()) {
             const auto& visit = c.route[c.cursor];
             constexpr bool kPresenceEnabled = false;
@@ -7056,12 +7270,71 @@ void TickKill(Context& c, Runtime& runtime, const CabbirdIl2CppApiV2& api, const
     };
     std::vector<Target> targets;
     targets.reserve(infos.size());
+    // Wanted entities still inside their rarity watch window. They keep the
+    // current spot alive; otherwise an all-young spot is left after two empty
+    // passes and the wait never finishes.
+    int settleHeld = 0;
+    Clock::time_point heldReady{};
+    const auto settleMs = static_cast<long long>(std::llround(s.raritySettle * 1000.0f));
     for (const auto& info : infos) {
-        if (!TargetWanted(c, access, info, s)) continue;
+        // Observe every entity first, wanted or not: the settle clock and the
+        // late-flag detector are what distinguish "no special spawned" from
+        // "a special was hit before its roll arrived".
+        {
+            auto& seenAt = c.firstSeen[info.id];
+            if (seenAt == Clock::time_point{}) seenAt = now;
+            const auto known = c.seenVariant.find(info.id);
+            if (known == c.seenVariant.end()) {
+                c.seenVariant[info.id] = info.variant;
+            } else if (!known->second && info.variant) {
+                known->second = true;
+                if (c.lateFlipLogs < 8) {
+                    ++c.lateFlipLogs;
+                    const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now - seenAt).count();
+                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
+                        "rarity late-flip pet=" + std::to_string(info.petId) +
+                            " id=" + std::to_string(info.id) +
+                            " ageMs=" + std::to_string(ageMs) +
+                            " s=" + std::to_string(info.special) +
+                            " sp=" + std::to_string(info.specialParam) +
+                            " c=" + std::to_string(info.colorful) +
+                            " f=" + std::to_string(info.flash ? 1 : 0));
+                }
+            }
+            c.sweepSeen.insert(info.id);
+            if (info.variant) c.sweepVariants.insert(info.id);
+        }
+        if (!TargetWanted(c, access, info, s)) {
+            // Record why the entity was not a damage target: this tells a
+            // protection skip apart from a species/switch skip.
+            if (info.variant) {
+                c.filterVariant.fetch_add(1, std::memory_order_relaxed);
+                c.variantSkippedIds.insert(info.id);
+            } else if (info.category == Category::Protected) {
+                c.filterProtected.fetch_add(1, std::memory_order_relaxed);
+            } else if (!info.rarityReadable) {
+                c.filterUnreadable.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                c.filterSwitch.fetch_add(1, std::memory_order_relaxed);
+            }
+            continue;
+        }
         // A dead entity can stay in the monster list for a few frames; never
         // strike or count the same identity twice.
         if (c.killedIds.count(info.id) != 0) continue;
         if (info.uuid != 0 && c.killedUuids.count(info.uuid) != 0) continue;
+        {
+            const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - c.firstSeen[info.id]).count();
+            if (ageMs < settleMs) {
+                ++c.settleSkipped;
+                ++settleHeld;
+                const auto ready = c.firstSeen[info.id] + std::chrono::milliseconds(settleMs);
+                if (ready > heldReady) heldReady = ready;
+                continue;
+            }
+        }
         const double dx = player.position[0] - info.x;
         const double dy = player.position[1] - info.y;
         const double dz = player.position[2] - info.z;
@@ -7079,6 +7352,19 @@ void TickKill(Context& c, Runtime& runtime, const CabbirdIl2CppApiV2& api, const
         const auto struck = c.struck.find(info.id);
         const int hits = struck != c.struck.end() ? struck->second.hits : 0;
         targets.push_back(Target{squared, info.id, info.uuid, info.aliveState, info.petId, hits});
+    }
+    // Drop settle bookkeeping for entities that are no longer loaded.
+    if (c.firstSeen.size() > infos.size()) {
+        std::set<std::int32_t> live;
+        for (const auto& info : infos) live.insert(info.id);
+        for (auto it = c.firstSeen.begin(); it != c.firstSeen.end();) {
+            if (live.count(it->first) == 0) {
+                c.seenVariant.erase(it->first);
+                it = c.firstSeen.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     c.lastEntities = static_cast<int>(infos.size());
     c.lastTargets = static_cast<int>(targets.size());
@@ -7124,6 +7410,11 @@ void TickKill(Context& c, Runtime& runtime, const CabbirdIl2CppApiV2& api, const
                 NextVisit(c, runtime, s, player, now);
             return;
         }
+        // Stay while wanted entities wait out their rarity window. The cap keeps
+        // a continuously streaming spot from holding forever.
+        if (settleHeld > 0 && now < heldReady &&
+            now < c.aoiVisitStart + std::chrono::seconds(20))
+            return;
         if (++c.emptyRounds >= 2) {
             if (c.kills.load(std::memory_order_relaxed) == c.visitKillsStart && c.lastEntities > 0) {
                 Log(c, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
@@ -8388,6 +8679,15 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             ui->slider_float(ui->user,
                 StringView(c.text.Text("settings.rescan_interval", "Rescan interval (s)")),
                 &settings.rescanInterval, 5.f, 120.f);
+            // Under the rescan interval, label on the left of the slider.
+            ui->text(ui->user, StringView(c.text.Text("settings.rarity_settle_label",
+                "Kibo load wait (s)")));
+            ui->same_line(ui->user, 0.f, -1.f);
+            ui->set_next_item_width(ui->user, 190.f);
+            ui->slider_float(ui->user, StringView("##rarity-settle"),
+                &settings.raritySettle, 0.f, kMaxRaritySettle);
+            ui->text_wrapped(ui->user, StringView(c.text.Text("settings.rarity_settle_hint",
+                "Each Kibo is watched this long after it first appears before it may be hit. Default 1.0 s; if a special Kibo is still killed, raise it to 1.5 - 3 s.")));
             ui->end_table(ui->user);
         }
         ui->separator(ui->user);
@@ -8453,6 +8753,14 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             }
         }
         if (before == settings) return;
+        if (before.aoiScan != settings.aoiScan)
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                std::string("setting aoiScan=") + (settings.aoiScan ? "1" : "0") +
+                    (settings.aoiScan ? " (AOI centre scan, player stays)"
+                                      : " (player teleport)"));
+        if (before.raritySettle != settings.raritySettle)
+            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                "setting raritySettle=" + std::to_string(settings.raritySettle));
         {
             std::scoped_lock guard(c.lock);
             c.settings = settings;
@@ -8599,6 +8907,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
         }
         std::vector<std::uint32_t> protectedPets;
         if (ids) protectedPets = ids->protectedPets;
+        // The profile decides the rarity threshold; without a profile the
+        // pet-id list is still the protection, so 0 (disabled) is the default.
+        const auto rarePetRarity = ids ? ids->rarePetRarity : 0u;
         CabbirdStatusV1 directoryStatus{};
         const auto directory = PluginDirectory(*context, directoryStatus);
         if (directory.empty()) return directoryStatus;
@@ -8606,7 +8917,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
         std::error_code tempError;
         const auto tempRoot = std::filesystem::temp_directory_path(tempError);
         if (!tempError) context->probeDirectory = tempRoot;
-        context->bossTable = LoadBossTable(directory / kBossAsset, protectedPets);
+        context->bossTable = LoadBossTable(directory / kBossAsset, protectedPets, rarePetRarity);
         context->points = LoadSpawnPoints(directory / kPointsAsset, context->bossTable);
         if (context->points.empty())
             Log(*context, CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
@@ -8676,6 +8987,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(
         return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView("yandifei.global-extermination"), StringView("Global Extermination"),
-        StringView("yandifei"), StringView("0.41.5"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("yandifei"), StringView("0.42.9"), Load, Start, Stop, Unload, Update, Draw};
     return {CABBIRD_STATUS_V1_OK, 0, {}};
 }

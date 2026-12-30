@@ -58,7 +58,7 @@
 | 首领巡回（Boss Kibo） | `sakuya.boss-kibo` | Sakuya | 两张大地图的首领点轮流传送，捕捉勾选的特殊个体首领，击杀其余首领，按轮数重复 |
 | 装备助手（Equip Helper） | `sakuya.equip-helper` | Sakuya | 按规则批量锁定饰品与灵子，二次确认后熔炼或分解其余物品；支持绿装批量强化、存钱罐熔炼，以及随身做绿装的一键防溢出（可后台自动） |
 | 抽卡记录（Gacha Tracker） | `sakuya.gacha-tracker` | Sakuya | 抽卡历史、保底计数、出率与歪卡统计，自动补记与 JSON/CSV 导出 |
-| 全图灭绝计划（Global Extermination） | `yandifei.global-extermination` | yandifei | 两张大地图奇波刷新组巡回，AOI 加载窗口清场，特殊奇波不杀，首领默认关闭，路线可选全图或蝴蝶/蝙蝠 |
+| 全图灭绝计划（Global Extermination） | `yandifei.global-extermination` | yandifei | 两张大地图奇波刷新组巡回，AOI 加载窗口清场，特殊奇波不杀（保护物种 + 闪光/异色/星彩/闪光星彩/闪光异色），每个奇波出现后先观察再击杀以避免漏读服务端稀有度，首领默认关闭，路线可选全图或蝴蝶/蝙蝠 |
 | 蝴蝶/蝙蝠灭杀计划（Butterfly/Bat Extermination Plan） | `research.butterfly-loop` | yandifei | 遍历蝴蝶与蝙蝠固定刷新点，传送到点清理已加载普通奇波，特殊奇波不杀 |
 | 地图标记（Map Markers） | `carolbicsi.map-markers` | CarolBicsi | 探索点、奇波蛋和每日宝箱筛选、传送与交互 |
 | 探索雷达（Radar） | `carolbicsi.radar` | CarolBicsi | 小地图、探索目标、观察名单、本地快照与 `.capture` 录像回放 |
