@@ -1111,13 +1111,24 @@ DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token s
             const cabbird::PlatformSettingsApplyRequest& request) {
             const auto settings = weak.lock();
             if (settings == nullptr) return cabbird::PlatformSettingsApplyResult{};
+            const auto previous = settings->Snapshot().values;
             auto result = settings->Apply(request);
             if (!result.Applied()) return result;
-            if (const auto active_logger = logger.lock()) {
-                static_cast<void>(active_logger->Reconfigure(
-                    static_cast<cabbird::LogLevel>(
-                        result.snapshot.values.diagnostics_log_level),
-                    result.snapshot.values.diagnostics_ring_capacity));
+            const auto& values = result.snapshot.values;
+            if (const auto active_logger = logger.lock(); active_logger &&
+                (previous.diagnostics_log_level != values.diagnostics_log_level ||
+                 previous.diagnostics_ring_capacity != values.diagnostics_ring_capacity)) {
+                const auto level = static_cast<cabbird::LogLevel>(values.diagnostics_log_level);
+                const auto capacity = values.diagnostics_ring_capacity;
+                const bool applied = active_logger->Reconfigure(level, capacity);
+                cabbird::LogDetails details;
+                details.event_id = applied ? "logging.configured" : "logging.reconfigure_failed";
+                details.fields = {{"minimum_level", std::string(cabbird::LogLevelName(level))},
+                                  {"ring_capacity", std::to_string(capacity)}};
+                static_cast<void>(active_logger->Log(
+                    applied ? cabbird::LogLevel::Info : cabbird::LogLevel::Error, "runtime",
+                    applied ? "Log settings applied" : "Failed to apply log settings",
+                    std::move(details)));
             }
             if (const auto active_repository = repository.lock()) {
                 static_cast<void>(active_repository->Refresh());
