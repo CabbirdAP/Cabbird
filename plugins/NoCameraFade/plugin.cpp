@@ -271,7 +271,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host,void** output) no
     try {
         auto c=std::make_unique<PluginState>(host);
         c->core=Query<CabbirdCoreServiceV1>(host,CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui=Query<CabbirdUiServiceV1>(host,CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui_view = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto required_ui = offsetof(CabbirdUiServiceV1, same_line)
+            + sizeof(decltype(CabbirdUiServiceV1::same_line));
+        c->ui = ui_view && ui_view->struct_size >= required_ui ? ui_view.get() : nullptr;
         c->windows=Query<CabbirdWindowServiceV1>(host,CABBIRD_WINDOW_SERVICE_V1_ID);
         c->metadata=Query<CabbirdUnityMetadataServiceV1>(host,CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->lifecycle=Query<CabbirdGameLifecycleServiceV1>(host,CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);

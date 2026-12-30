@@ -19,7 +19,7 @@ struct Status {
     char original_uid[32]{};
     char original_text[1153]{};
 };
-void Bind(const CabbirdIl2CppServiceV1*, const CabbirdUnityMetadataServiceV1*, const CabbirdHookServiceV1*, std::uintptr_t verified_refresh = 0, std::uintptr_t verified_identity = 0);
+void Bind(const CabbirdIl2CppServiceV1*, const CabbirdUnityMetadataServiceV1*, const CabbirdHookServiceV2*, std::uintptr_t verified_refresh = 0, std::uintptr_t verified_identity = 0);
 // Validation is safe on Render. Only the Game owner publishes effective requests.
 bool ValidateSettings(const Settings& settings, std::string& error);
 bool Configure(const Settings& settings, std::string& error);

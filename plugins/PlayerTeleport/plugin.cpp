@@ -2512,7 +2512,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui_view = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto required_ui = offsetof(CabbirdUiServiceV1, end_tab_bar)
+            + sizeof(decltype(CabbirdUiServiceV1::end_tab_bar));
+        c->ui = ui_view && ui_view->struct_size >= required_ui ? ui_view.get() : nullptr;
         if (!UiAvailable(c->ui))
             return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         const auto status = c->config.Bind(host, "player-teleport-settings", Schema());

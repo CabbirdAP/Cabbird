@@ -149,7 +149,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
-        if (!ui || ui->struct_size < sizeof(*ui) || !ui->input_text || !ui->button_enabled || !ui->text) return;
+        if (!ui || ui->struct_size < (offsetof(CabbirdUiServiceV1, button_enabled) + sizeof(decltype(CabbirdUiServiceV1::button_enabled))) || !ui->input_text || !ui->button_enabled || !ui->text) return;
         const WindowFrame frame(c.windows, c.window);
         if (!frame) return;
         if (ui->input_text(ui->user, StringView(c.text.Text("script.file", "Script file")), c.file.data(), c.file.size(), 0)) {

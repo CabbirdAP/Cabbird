@@ -1,3 +1,4 @@
+#include "cabbird/plugin_support/platform.hpp"
 #include "cabbird/sdk/il2cpp.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
@@ -10,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -33,7 +35,7 @@ constexpr const char* kDamageType = "Lens.Gameplay.Modules.BigWorld.DamageElemen
 
 const CabbirdCoreServiceV1* g_core{};
 const CabbirdUiServiceV1* g_ui{};
-const CabbirdHookServiceV1* g_hook{};
+const CabbirdHookServiceV2* g_hook{};
 const CabbirdConfigServiceV1* g_config{};
 const CabbirdJsonServiceV1* g_json{};
 const CabbirdIl2CppServiceV1* g_il2cpp{};
@@ -98,7 +100,7 @@ std::array<const CabbirdMethodInfoV1*, NativeCount> g_native_identity{};
 CabbirdIl2CppClassV1* g_damage_class{};
 CabbirdIl2CppObjectV1* g_damage_runtime_type{};
 CabbirdIl2CppGCHandleV1 g_type_handle{};
-std::atomic<DWORD> g_game_thread{};
+std::atomic<cabbird::plugins::platform::ThreadId> g_game_thread{};
 bool g_applying{}; // Only the admitted Game thread reads/writes this flag.
 struct HookSlot {
     std::uintptr_t original{};
@@ -379,7 +381,7 @@ bool ValidateLiveMetadata() {
     g_damage_class = identity.damage_class;
     g_damage_runtime_type = identity.runtime_type;
     g_type_handle = identity.handle;
-    g_game_thread.store(GetCurrentThreadId());
+    g_game_thread.store(cabbird::plugins::platform::CurrentThreadId());
     return true;
 }
 
@@ -585,7 +587,7 @@ void CABBIRD_CALL DamageDetour(std::uintptr_t receiver, std::uintptr_t element, 
         const auto original = reinterpret_cast<DamageFunction>(g_hook_slot.original);
         if (!original) return;
         const auto settings = g_effective_settings.load();
-        if (!g_running.load() || !Enabled(settings) || GetCurrentThreadId() != g_game_thread.load() ||
+        if (!g_running.load() || !Enabled(settings) || cabbird::plugins::platform::CurrentThreadId() != g_game_thread.load() ||
             method_info != reinterpret_cast<std::uintptr_t>(g_method_identity) || g_applying || Count(settings) == 1) {
             original(receiver, element, method_info); return;
         }
@@ -685,15 +687,17 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
     try {
         const Host services(host);
         g_core = services.Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID).get();
-        g_ui = services.Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID).get();
-        g_hook = services.Query<CabbirdHookServiceV1>(CABBIRD_HOOK_SERVICE_V1_ID).get();
+        const auto ui = services.Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto uiSize = offsetof(CabbirdUiServiceV1, input_uint32) + sizeof(ui->input_uint32);
+        g_ui = ui && ui->struct_size >= uiSize ? ui.get() : nullptr;
+        g_hook = services.Query<CabbirdHookServiceV2>(CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION).get();
         g_config = services.Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
         g_json = services.Query<CabbirdJsonServiceV1>(CABBIRD_JSON_SERVICE_V1_ID).get();
         g_il2cpp = services.Query<CabbirdIl2CppServiceV1>(CABBIRD_IL2CPP_SERVICE_V1_ID).get();
         g_metadata = services.Query<CabbirdUnityMetadataServiceV1>(CABBIRD_UNITY_METADATA_SERVICE_V1_ID).get();
         g_player = services.Query<CabbirdUnityPlayerServiceV1>(CABBIRD_UNITY_PLAYER_SERVICE_V1_ID).get();
         if (!g_core || g_core->struct_size < sizeof(*g_core) || !g_core->log || !g_core->read_memory || !g_core->module_base ||
-            !g_ui || g_ui->struct_size < sizeof(*g_ui) || !g_ui->begin_window || !g_ui->end_window ||
+            !g_ui || !g_ui->begin_window || !g_ui->end_window ||
             !g_ui->checkbox || !g_ui->input_uint32 ||
             !g_hook || g_hook->struct_size < sizeof(*g_hook) || !g_hook->create || !g_hook->release ||
             !g_hook->begin_callback || !g_hook->end_callback ||

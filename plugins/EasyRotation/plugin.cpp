@@ -21,6 +21,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -49,6 +50,8 @@ constexpr int kMinimumDodgeLead = 0, kMaximumDodgeLead = 15, kDefaultDodgeLead =
 constexpr int kMinimumReach = 5, kMaximumReach = 40, kDefaultReach = 10;
 constexpr int kMinimumMarkerFill = 50, kMaximumMarkerFill = 99, kDefaultMarkerFill = 95;
 constexpr float kSubOptionIndent = 28.0f;
+constexpr auto kRequiredUiSize = offsetof(CabbirdUiServiceV1, developer_mode_enabled)
+    + sizeof(decltype(CabbirdUiServiceV1::developer_mode_enabled));
 
 // Game data IDs, matched against the hero config ID and skill IDs the game reports at runtime.
 // Faranta (hero 111001): her follow-up skill 11100105 has three hits, indexes 0 to 2.
@@ -335,7 +338,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
-        if (!ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->text) return;
+        if (!ui || ui->struct_size < kRequiredUiSize || !ui->checkbox || !ui->text) return;
         const bool developer = ui->developer_mode_enabled && ui->developer_mode_enabled(ui->user) != 0;
         const WindowFrame frame(c.windows, c.window);
         if (!frame) return;
@@ -343,7 +346,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         std::shared_ptr<const ChargeHeroes> chargeHeroes;
         { std::scoped_lock lock(c.mutex); settings = c.settings; chargeHeroes = c.chargeHeroes; }
         bool changed = false;
-        const auto indent = [&] { if (ui->set_cursor_pos_x) ui->set_cursor_pos_x(ui->user, kSubOptionIndent); };
+        const auto indent = [&] {
+            if (ui->struct_size >= offsetof(CabbirdUiServiceV1, set_cursor_pos_x) + sizeof(ui->set_cursor_pos_x)
+                && ui->set_cursor_pos_x) ui->set_cursor_pos_x(ui->user, kSubOptionIndent);
+        };
         int faranta = settings.faranta ? 1 : 0, chiyo = settings.chiyo ? 1 : 0, chiyoSkill = settings.chiyoSkill ? 1 : 0;
         int autoParry = settings.autoParry ? 1 : 0;
         int quickCharge = settings.quickCharge ? 1 : 0;
@@ -443,11 +449,12 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
         c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        c->ui = Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID).get();
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c->core || !c->core->log || !c->core->plugin_directory || !c->il2cpp || !c->il2cpp->with_runtime ||
             !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->begin ||
-            !c->windows->end || !c->ui || !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
+            !c->windows->end || !c->ui || c->ui->struct_size < kRequiredUiSize ||
+            !c->lifecycle || !c->lifecycle->register_stop_cleanup ||
             !c->lifecycle->unregister_stop_cleanup) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         std::size_t size{};
         auto status = c->core->plugin_directory(c->core->user, nullptr, &size);

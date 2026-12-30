@@ -504,7 +504,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         const auto il2cpp = Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
         g_il2cpp = il2cpp && il2cpp->struct_size >= sizeof(CabbirdIl2CppServiceV2) ? il2cpp.get() : nullptr;
         if (!g_core || g_core->struct_size < sizeof(*g_core) || !g_core->log ||
-            !g_ui || g_ui->struct_size < sizeof(*g_ui) || !g_ui->begin_window || !g_ui->end_window ||
+            !g_ui || g_ui->struct_size < (offsetof(CabbirdUiServiceV1, input_uint32) + sizeof(decltype(CabbirdUiServiceV1::input_uint32))) || !g_ui->begin_window || !g_ui->end_window ||
             !g_ui->checkbox || !g_ui->text || !g_ui->input_uint32 ||
             !g_config || g_config->struct_size < sizeof(*g_config) || !g_config->register_schema ||
             !g_config->read || !g_config->write_atomic ||

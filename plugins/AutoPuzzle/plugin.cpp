@@ -1,3 +1,4 @@
+#include "cabbird/plugin_support/platform.hpp"
 #include "cabbird/plugin_support/automation.hpp"
 #include "playable_units.hpp"
 #include "cabbird/plugin_support/exploration_status.hpp"
@@ -80,7 +81,7 @@ struct Context {
     const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdUnityMetadataServiceV1* metadata{};
     const CabbirdUnityPlayerServiceV1* player{};
-    const CabbirdUnityMethodHookServiceV1* hooks{};
+    const CabbirdUnityMethodHookServiceV2* hooks{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
     CabbirdGenerationHandleV1 cleanup{};
@@ -108,7 +109,7 @@ struct Context {
     const Method* boxUpdateMethod{};
     cabbird::plugins::native::Cache boxCache;
     std::int32_t boxStarted{};
-    std::atomic<DWORD> gameThread{};
+    std::atomic<cabbird::plugins::platform::ThreadId> gameThread{};
     std::atomic<bool> running{}, boxFault{};
     std::atomic<std::uint32_t> boxesCompleted{};
     std::vector<Triggered> triggered;
@@ -229,7 +230,7 @@ void CABBIRD_CALL PushBoxUpdate(Object* self, float delta, const Method* method)
         if (!Succeeded(c->hooks->begin_callback(c->hooks->user, c->pushBox.handle, &lease))) {
             if (original) original(self, delta, method); return;
         }
-        struct End { const CabbirdUnityMethodHookServiceV1* service; CabbirdGenerationHandleV1 lease;
+        struct End { const CabbirdUnityMethodHookServiceV2* service; CabbirdGenerationHandleV1 lease;
             ~End() { static_cast<void>(service->end_callback(service->user, lease)); } } end{c->hooks, lease};
         if (original) original(self, delta, method);
         if (!self || !c->running.load() ||
@@ -555,7 +556,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->il2cpp = sdk::Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2).get();
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
-        c->hooks = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
+        c->hooks = Query<CabbirdUnityMethodHookServiceV2>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION);
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c->core || !c->core->log || !c->il2cpp || !c->il2cpp->with_runtime || !c->il2cpp->with_runtime_v2 || !c->il2cpp->release_handles ||
@@ -647,7 +648,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (!c.running.load()) return;
         if (const auto desired = c.options.load()) c.effective = *desired;
         if (!c.hotkeys.Update()) Failure(c, 7, "Puzzle feature hotkeys could not be applied");
-        c.gameThread.store(GetCurrentThreadId(), std::memory_order_release);
+        c.gameThread.store(cabbird::plugins::platform::CurrentThreadId(), std::memory_order_release);
         if (GetTickCount64() < c.next) return;
         c.next = GetTickCount64() + 350;
         const auto status = c.il2cpp->with_runtime_v2(c.il2cpp->user, TickV2, &c);
@@ -713,7 +714,7 @@ void DrawUnits(Context& c, const CabbirdUiServiceV1* ui) {
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (!ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->slider_float || !c.window.id) return;
+        if (!ui || ui->struct_size < (offsetof(CabbirdUiServiceV1, input_uint32) + sizeof(decltype(CabbirdUiServiceV1::input_uint32))) || !ui->checkbox || !ui->slider_float || !c.window.id) return;
         std::unique_lock settingsLock(c.settingsMutex);
         const auto before = c.settings;
         const WindowFrame window(c.windows, c.window);

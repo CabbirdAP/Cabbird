@@ -118,7 +118,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui_view = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto required_ui = offsetof(CabbirdUiServiceV1, button_enabled)
+            + sizeof(decltype(CabbirdUiServiceV1::button_enabled));
+        c->ui = ui_view && ui_view->struct_size >= required_ui ? ui_view.get() : nullptr;
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         if (!c->ui || !c->ui->text || !c->ui->checkbox || !c->ui->button_enabled ||
             !c->windows || !c->windows->register_window || !c->windows->release_window ||

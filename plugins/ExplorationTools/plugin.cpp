@@ -582,7 +582,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto uiView = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        c->ui = uiView && uiView->struct_size >= (offsetof(CabbirdUiServiceV1, button_selected) + sizeof(decltype(CabbirdUiServiceV1::button_selected))) ? uiView.get() : nullptr;
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         const auto extended = sdk::Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
         c->il2cpp2 = extended && extended->struct_size >= sizeof(*extended.get()) ? extended.get() : nullptr;
@@ -604,7 +605,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         status = c->core->plugin_directory(c->core->user, directory.data(), &size);
         if (!Succeeded(status)) return status;
         while (!directory.empty() && directory.back() == '\0') directory.pop_back();
-        const auto assets = std::filesystem::u8path(directory) / "assets";
+        const auto assets = std::filesystem::path(std::u8string(directory.begin(), directory.end())) / "assets";
         c->farm.Load(host,assets,c->text);
         c->targets.Load(assets/"farm-egg-points.json");c->report.Bind(c->text);
         if(c->farm.Configured())c->explorer.Bind(host,c->text,c->farm.AuraCompatibility(),c->farm.TipCodes(),c->farm.StateMessage());
@@ -769,7 +770,7 @@ void DrawGuide(Context& c, const CabbirdUiServiceV1* ui, const Model& model) {
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (!ui || ui->struct_size < sizeof(*ui)) return;
+        if (!ui || ui->struct_size < (offsetof(CabbirdUiServiceV1, button_selected) + sizeof(decltype(CabbirdUiServiceV1::button_selected)))) return;
         std::unique_lock settingsLock(c.settingsMutex);
         const auto model = c.model.load();
         const auto before = c.settings;

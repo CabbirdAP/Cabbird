@@ -1,5 +1,6 @@
 // Feature base by 1pineappleduck; Sakuya's combat/aura port from
 // https://github.com/LA-Sakuya/Cabbird/tree/5b90939/AzurPlugins
+#include "cabbird/plugin_support/platform.hpp"
 #include "runtime.hpp"
 #include "cabbird/plugin_support/native_aura.hpp"
 #include "ring.hpp"
@@ -72,7 +73,7 @@ struct Context {
     const CabbirdUnityMetadataServiceV1* metadata{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
     const CabbirdUnityPlayerServiceV1* player{};
-    const CabbirdUnityMethodHookServiceV1* hooks{};
+    const CabbirdUnityMethodHookServiceV2* hooks{};
     CabbirdGenerationHandleV1 window{}, cleanup{};
     std::mutex lock;
     Settings settings, effective;
@@ -92,7 +93,7 @@ struct Context {
     std::map<std::string, std::string, std::less<>> errors;
     std::array<MethodHook, 3> methodHooks;
     std::atomic_bool sprintEnabled{};
-    std::atomic<DWORD> gameThread{};
+    std::atomic<cabbird::plugins::platform::ThreadId> gameThread{};
     Root controlledOwner{};
     std::atomic<std::uintptr_t> controlledData{};
     std::atomic<float> maximumStamina{};
@@ -357,7 +358,7 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
     try {
         if (!api || api->struct_size < sizeof(*api) || api->api_version != 2) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
         Runtime r(*api, *c.core, *c.metadata, c.cache);
-        c.gameThread.store(GetCurrentThreadId(), std::memory_order_release);
+        c.gameThread.store(cabbird::plugins::platform::CurrentThreadId(), std::memory_order_release);
         Settings settings;
         { std::scoped_lock guard(c.lock); settings = c.effective; }
         if (!c.running.load()) settings = {};
@@ -471,14 +472,17 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui_view = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto required_ui = offsetof(CabbirdUiServiceV1, end_tab_bar)
+            + sizeof(decltype(CabbirdUiServiceV1::end_tab_bar));
+        c->ui = ui_view && ui_view->struct_size >= required_ui ? ui_view.get() : nullptr;
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         const auto il2cpp = Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
         c->il2cpp = il2cpp && il2cpp->struct_size >= sizeof(CabbirdIl2CppServiceV2) ? il2cpp.get() : nullptr;
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
-        c->hooks = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
+        c->hooks = Query<CabbirdUnityMethodHookServiceV2>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION);
         if (!c->core || !c->core->log || !c->core->read_memory || !UiAvailable(c->ui) ||
             !c->ui->button || !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->begin || !c->windows->end || !c->windows->state ||
             !c->il2cpp || !c->il2cpp->with_runtime_v2 || !c->metadata || !c->metadata->resolve_instance_field ||

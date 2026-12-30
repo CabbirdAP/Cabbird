@@ -37,7 +37,7 @@ struct State {
     Status published;
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdUnityMetadataServiceV1* metadata{};
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
     Binding binding;
     CabbirdGenerationHandleV1 hook{};
     std::uintptr_t original{}, verified_refresh{}, verified_identity{};
@@ -335,7 +335,7 @@ void TickBound(const Context& runtime) {
 }
 } // namespace
 
-void Bind(const CabbirdIl2CppServiceV1* il2cpp, const CabbirdUnityMetadataServiceV1* metadata, const CabbirdHookServiceV1* hooks, std::uintptr_t verified_refresh, std::uintptr_t verified_identity) {
+void Bind(const CabbirdIl2CppServiceV1* il2cpp, const CabbirdUnityMetadataServiceV1* metadata, const CabbirdHookServiceV2* hooks, std::uintptr_t verified_refresh, std::uintptr_t verified_identity) {
     g_state.il2cpp = il2cpp; g_state.metadata = metadata; g_state.hooks = hooks;
     g_state.verified_refresh = verified_refresh; g_state.verified_identity = verified_identity;
 }

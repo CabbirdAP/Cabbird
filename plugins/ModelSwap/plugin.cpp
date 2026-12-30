@@ -70,7 +70,7 @@ class ModelHook final {
     using Original = Object*(CABBIRD_CALL*)(void*, const CabbirdMethodInfoV1*);
 
 public:
-    void Bind(const CabbirdUnityMethodHookServiceV1* service) noexcept { service_ = service; }
+    void Bind(const CabbirdUnityMethodHookServiceV2* service) noexcept { service_ = service; }
     void Install(native::Runtime& r, Object* row) {
         if (info_.handle.id) {
             native::Require(cabbird::sdk::Succeeded(service_->refresh(service_->user, info_.handle)), "Model hook changed");
@@ -119,7 +119,7 @@ private:
             if (!cabbird::sdk::Succeeded(owner->service_->begin_callback(owner->service_->user, owner->info_.handle, &lease)))
                 return original ? original(self, method) : nullptr;
             struct End {
-                const CabbirdUnityMethodHookServiceV1* service; CabbirdGenerationHandleV1 lease;
+                const CabbirdUnityMethodHookServiceV2* service; CabbirdGenerationHandleV1 lease;
                 ~End() { try { static_cast<void>(service->end_callback(service->user, lease)); } catch (...) {} }
             } end{owner->service_, lease};
             if (self && !((owner->info_.flags & CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED) && method != owner->method_)) {
@@ -136,7 +136,7 @@ private:
     }
     inline static std::atomic<ModelHook*> active_{};
     inline static std::uintptr_t passthrough_{};
-    const CabbirdUnityMethodHookServiceV1* service_{};
+    const CabbirdUnityMethodHookServiceV2* service_{};
     CabbirdUnityMethodHookInfoV1 info_{sizeof(info_)};
     const CabbirdMethodInfoV1* method_{};
     std::size_t rowOffset_{};
@@ -315,8 +315,8 @@ std::vector<ModelRow> ReadModels(native::Runtime& r, std::string_view select_lab
         if (name.empty() && category == ModelCategory::Kibo) name = kibo->second;
         if (name.empty() && category == ModelCategory::Npc) name = npc->second;
         if (name.empty()) {
-            auto* models = Call(r, row, "get_model", "System.String[]");
-            const auto paths = models ? r.Items(models, 1) : std::vector<Object*>{};
+            auto* modelPaths = Call(r, row, "get_model", "System.String[]");
+            const auto paths = modelPaths ? r.Items(modelPaths, 1) : std::vector<Object*>{};
             if (!paths.empty()) name = r.View().ReadString(paths.front()).value_or(std::string{});
         }
         if (name.empty()) name = std::string(unnamed_label) + " #" + std::to_string(unit);
@@ -646,7 +646,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
-        const auto* hooks = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
+        const auto* hooks = Query<CabbirdUnityMethodHookServiceV2>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION);
         if (!c->core || !c->core->log || !c->il2cpp || !c->il2cpp->with_runtime_v2 || !c->il2cpp->release_handles ||
             !c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->begin || !c->windows->end ||
             !c->player || !c->player->snapshot ||

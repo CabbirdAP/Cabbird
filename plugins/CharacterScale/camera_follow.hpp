@@ -36,6 +36,7 @@
 // The hook callback takes a `begin_callback` lease for its whole duration. Without one the host
 // cannot know this code is still on the stack and will report a drained unload while it runs.
 #pragma once
+#include "cabbird/plugin_support/platform.hpp"
 
 #include "cabbird/sdk/cpp.hpp"
 #include "cabbird/sdk/hook.hpp"
@@ -49,7 +50,6 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <Windows.h>
 
 #include <atomic>
 #include <cmath>
@@ -215,7 +215,7 @@ struct State {
     cabbird::sdk::Hook<void(const Method*)> hook;
     // The thread that ran the install. LateUpdate is a game-thread callback; anything else
     // calling the same entry would make the direct native calls unsafe.
-    std::atomic<std::uint32_t> game_thread{0};
+    std::atomic<cabbird::plugins::platform::ThreadId> game_thread{};
     std::atomic<bool> running{false};
     // Published diagnostics; position tracking below is Game-thread-only.
     std::atomic<std::uint64_t> applied_frames{0};
@@ -291,8 +291,8 @@ inline void CABBIRD_CALL Detour(const Method* method, State* state) noexcept {
     if (original) original(method);
 
     if (!guard || !state->running.load(std::memory_order_acquire)) return;
-    const std::uint32_t game_thread = state->game_thread.load(std::memory_order_relaxed);
-    if (game_thread != 0 && GetCurrentThreadId() != game_thread) return;
+    const auto game_thread = state->game_thread.load(std::memory_order_relaxed);
+    if (game_thread != 0 && cabbird::plugins::platform::CurrentThreadId() != game_thread) return;
 
     const double offset = state->offset.load(std::memory_order_relaxed);
     Object* camera = state->camera.load(std::memory_order_relaxed);
@@ -527,7 +527,7 @@ struct Controller {
         if (!after_late_update.valid()) return Status(CABBIRD_STATUS_V1_NOT_FOUND);
         if (!abi_verified) return Status(CABBIRD_STATUS_V1_FAILED);
         attempted = true;
-        state.game_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        state.game_thread.store(cabbird::plugins::platform::CurrentThreadId(), std::memory_order_relaxed);
         auto status = cabbird::sdk::HookProvider(hooks).FromAddress(state.hook,after_late_update.address,
             &DetourEntry,"cabbird.character-scale.after-late");
         if (!Succeeded(status)) return last_status = status;

@@ -1,4 +1,5 @@
 #pragma once
+#include "cabbird/plugin_support/platform.hpp"
 
 // Embedded from the Kibo Care plugin (io.github.yufermion.kibo-care 1.0.0,
 // AGPL-3.0-only, author YuFermion) so HomeAutomation can offer the care UI in its
@@ -19,7 +20,6 @@
 #include <cabbird/sdk/services/game_lifecycle.h>
 #include <cabbird/sdk/services/unity_method_hook.h>
 
-#include <windows.h>
 
 #include <algorithm>
 #include <array>
@@ -57,10 +57,10 @@ struct MethodHookSlot {
 };
 
 struct MethodHookLease final {
-    const CabbirdUnityMethodHookServiceV1* service{};
+    const CabbirdUnityMethodHookServiceV2* service{};
     CabbirdGenerationHandleV1 lease{};
 
-    MethodHookLease(const CabbirdUnityMethodHookServiceV1* hooks, CabbirdGenerationHandleV1 hookHandle) noexcept
+    MethodHookLease(const CabbirdUnityMethodHookServiceV2* hooks, CabbirdGenerationHandleV1 hookHandle) noexcept
         : service(hooks) {
         if (service && service->begin_callback && hookHandle.id != 0u) {
             if (!Succeeded(service->begin_callback(service->user, hookHandle, &lease))) {
@@ -93,7 +93,7 @@ struct Context {
     const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdUnityPlayerServiceV1* player{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
-    const CabbirdUnityMethodHookServiceV1* methodHooks{};
+    const CabbirdUnityMethodHookServiceV2* methodHooks{};
 
     CabbirdGenerationHandleV1 window{};
     CabbirdGenerationHandleV1 stopCleanup{};
@@ -105,7 +105,7 @@ struct Context {
 
     std::atomic<bool> running{};
     std::atomic<bool> capturingKey{};
-    std::atomic<DWORD> gameThreadId{};
+    std::atomic<cabbird::plugins::platform::ThreadId> gameThreadId{};
 
     std::atomic<std::uint32_t> pendingHotkeyPresses{};
     std::atomic<bool> pendingManualTrigger{};
@@ -302,7 +302,7 @@ void CABBIRD_CALL StartCaressDetour(rt::Object* self, rt::Object* heroEntity, rt
         (c->caressHook.info.flags & CABBIRD_UNITY_METHOD_HOOK_V1_INTERPRETED) == 0u ||
         (method != nullptr && method == c->caressHook.method);
     if (!matchesMethod || !c->running.load(std::memory_order_acquire) ||
-        GetCurrentThreadId() != c->gameThreadId.load(std::memory_order_acquire)) {
+        cabbird::plugins::platform::CurrentThreadId() != c->gameThreadId.load(std::memory_order_acquire)) {
         original(self, heroEntity, kiboAliveEntity, method);
         return;
     }
@@ -543,7 +543,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->player = services.Query<CabbirdUnityPlayerServiceV1>(CABBIRD_UNITY_PLAYER_SERVICE_V1_ID).get();
         c->lifecycle = services.Query<CabbirdGameLifecycleServiceV1>(CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
         c->methodHooks =
-            services.Query<CabbirdUnityMethodHookServiceV1>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID).get();
+            services.Query<CabbirdUnityMethodHookServiceV2>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION).get();
 
         if (!c->core || !c->ui || !c->windows || !c->windows->register_window || !c->windows->release_window ||
             !c->windows->state || !c->windows->begin || !c->windows->end || !c->input || !c->input->snapshot ||
@@ -626,7 +626,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
         if (!c.running.load(std::memory_order_acquire)) return;
-        c.gameThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+        c.gameThreadId.store(cabbird::plugins::platform::CurrentThreadId(), std::memory_order_release);
 
         Settings settings{};
         {

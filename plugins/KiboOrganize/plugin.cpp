@@ -983,13 +983,14 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         auto c = std::make_unique<Context>();
         c->text = cabbird::sdk::Localizer(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        const auto* ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto uiView = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        const auto* ui = uiView && uiView->struct_size >= (offsetof(CabbirdUiServiceV1, checkbox_square) + sizeof(decltype(CabbirdUiServiceV1::checkbox_square))) ? uiView.get() : nullptr;
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         const auto extended = sdk::Host(host).Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2);
         c->il2cpp2 = extended && extended->struct_size >= sizeof(*extended.get()) ? extended.get() : nullptr;
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c->core || c->core->struct_size < sizeof(*c->core) || !c->core->log ||
-            !ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->slider_float ||
+            !ui || !ui->checkbox || !ui->slider_float ||
             !c->windows || c->windows->struct_size < sizeof(*c->windows) || !c->windows->register_window ||
             !c->windows->release_window || !c->windows->begin || !c->windows->end ||
             !c->il2cpp2 || !c->il2cpp2->with_runtime_v2 ||

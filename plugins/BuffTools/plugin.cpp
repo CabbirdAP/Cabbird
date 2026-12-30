@@ -11,7 +11,9 @@
 #include <climits>
 #include <cstdio>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
+#include <utility>
 
 namespace {
 using namespace cabbird::sdk;
@@ -254,8 +256,8 @@ bool RecordSizes(Context& c, const Runtime& runtime, const CabbirdIl2CppApiV2& a
     std::uint32_t alignment{};
     if (!api.il2cpp_class_value_size || !api.il2cpp_class_is_valuetype || !addClass || !verifyClass ||
         !api.il2cpp_class_is_valuetype(addClass) || !api.il2cpp_class_is_valuetype(verifyClass) ||
-        api.il2cpp_class_value_size(addClass, &alignment) != c.addSize ||
-        api.il2cpp_class_value_size(verifyClass, &alignment) != c.verifySize) {
+        !std::cmp_equal(api.il2cpp_class_value_size(addClass, &alignment), c.addSize) ||
+        !std::cmp_equal(api.il2cpp_class_value_size(verifyClass, &alignment), c.verifySize)) {
         c.bindStatus = CABBIRD_STATUS_V1_CONFLICT;
         return false;
     }
@@ -1439,7 +1441,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
-        const auto* ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto uiRef = Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto uiSize = offsetof(CabbirdUiServiceV1, button_selected) + sizeof(uiRef->button_selected);
+        const auto* ui = uiRef && uiRef->struct_size >= uiSize ? uiRef.get() : nullptr;
         if (!c->core || !c->core->read_memory || !c->core->module_base || !c->core->log ||
             !c->player || !c->player->snapshot || !c->il2cpp || !c->il2cpp->with_runtime || !c->il2cpp->with_runtime_v2 ||
             !c->metadata || !c->metadata->resolve_method || !c->metadata->resolve_instance_field ||

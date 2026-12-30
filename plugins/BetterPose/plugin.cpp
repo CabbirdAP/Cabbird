@@ -1,3 +1,4 @@
+#include "cabbird/plugin_support/platform.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
 #include "cabbird/sdk/services/interop.h"
@@ -468,7 +469,7 @@ struct Context {
     std::atomic_bool running{};
     std::atomic_bool stopping{};
     std::atomic_bool inDetour{};
-    std::atomic<DWORD> gameThreadId{};
+    std::atomic<cabbird::plugins::platform::ThreadId> gameThreadId{};
     std::atomic<uint32_t> reportedLogMask{};
 
     std::mutex settingsMutex;
@@ -2375,7 +2376,7 @@ void CABBIRD_CALL DetourAfterLateUpdate(const CabbirdMethodInfoV1* methodInfo) {
     if (orig) orig(methodInfo);
 
     if (!c->running.load(std::memory_order_acquire) || c->stopping.load(std::memory_order_acquire)) return;
-    if (GetCurrentThreadId() != c->gameThreadId.load(std::memory_order_relaxed)) return;
+    if (cabbird::plugins::platform::CurrentThreadId() != c->gameThreadId.load(std::memory_order_relaxed)) return;
     if (c->inDetour.exchange(true, std::memory_order_acq_rel)) return;
     struct ReentryGuard {
         std::atomic_bool& flag;
@@ -2455,6 +2456,13 @@ void CABBIRD_CALL DetourAfterLateUpdate(const CabbirdMethodInfoV1* methodInfo) {
     }
 }
 
+CabbirdStatusV1 RemoveAfterLateHook(Context& c) noexcept {
+    const auto status = c.afterLateHook.Release();
+    if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
+    g_activeDetourContext.store(nullptr, std::memory_order_release);
+    return Ok();
+}
+
 void TryInstallAfterLateHook(Context& c) {
     if (c.postLateHookAttempted || c.afterLateHook.IsCreated() || !c.hook || !c.hook->create_v2 ||
         !c.unity.afterLateUpdateAddress || !c.unity.nativeDirectVerified) {
@@ -2462,23 +2470,18 @@ void TryInstallAfterLateHook(Context& c) {
     }
     c.postLateHookAttempted = true;
     auto st = cabbird::sdk::HookProvider(c.hook).FromAddress(c.afterLateHook,c.unity.afterLateUpdateAddress,
-        &DetourAfterLateUpdate,"cabbird.better-pose.after-late");
+        &DetourAfterLateUpdate,"cabbird.better-pose.after-late",
+        {CABBIRD_HOOK_PRIORITY_V2_HIGH}); // Apply pose after the camera callback, regardless of load order.
     if (Succeeded(st)) {
         g_activeDetourContext.store(&c, std::memory_order_release);
         g_after_late_original.store(c.afterLateHook.OriginalDisposeSafe(),std::memory_order_release);
         st = c.afterLateHook.Enable();
     }
     if (!Succeeded(st)) {
-        static_cast<void>(c.afterLateHook.Release());
+        static_cast<void>(RemoveAfterLateHook(c));
         LogOnceText(c, 1U << 4U, c.text.Text("log.hook-fallback",
                     "BetterPose: post-LateUpdate hook unavailable; falling back to game tick."));
     }
-}
-
-void RemoveAfterLateHook(Context& c) noexcept {
-    const auto status = c.afterLateHook.Release();
-    if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return;
-    g_activeDetourContext.store(nullptr, std::memory_order_release);
 }
 
 bool ComputeCharacterOrbitCenter(const Context& c, const Runtime& rt, Vec3& outCenter) {
@@ -2640,7 +2643,7 @@ CabbirdStatusV1 CABBIRD_CALL GameUpdateCallback(void* raw, const CabbirdIl2CppAp
         auto& c = *static_cast<Context*>(raw);
         if (!c.running.load(std::memory_order_acquire)) return Ok();
 
-        c.gameThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        c.gameThreadId.store(cabbird::plugins::platform::CurrentThreadId(), std::memory_order_relaxed);
         Runtime rt(*api);
 
         if (!c.unity.bound) {
@@ -3174,7 +3177,8 @@ CabbirdStatusV1 CABBIRD_CALL StopCleanup(void* raw) noexcept {
     auto& c = *static_cast<Context*>(raw);
     c.stopping.store(true, std::memory_order_release);
     c.running.store(false, std::memory_order_release);
-    RemoveAfterLateHook(c);
+    const auto released = RemoveAfterLateHook(c);
+    if (!Succeeded(released)) return released;
     if (c.il2cpp && c.il2cpp->with_runtime) {
         static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, CleanupWithRuntime, &c));
     }
@@ -5486,7 +5490,8 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, uint32_t) noexcept {
     try {
         c.stopping.store(true, std::memory_order_release);
         c.running.store(false, std::memory_order_release);
-        RemoveAfterLateHook(c);
+        const auto hookReleased = RemoveAfterLateHook(c);
+        if (!Succeeded(hookReleased)) return hookReleased;
 
         if (c.il2cpp && c.il2cpp->release_handles) {
             std::vector<CabbirdIl2CppGCHandleV1> handles;
@@ -5545,7 +5550,7 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
     descriptor->id = StringView("cabbird.better-pose");
     descriptor->name = StringView("Better Pose");
     descriptor->author = StringView("Cabbird / CarolBicsi");
-    descriptor->version = StringView("1.0.0");
+    descriptor->version = StringView("1.0.1");
     descriptor->on_load = Load;
     descriptor->on_start = Start;
     descriptor->on_stop = Stop;

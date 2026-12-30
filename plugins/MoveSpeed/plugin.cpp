@@ -1,6 +1,7 @@
 /* Scale verified per-frame locomotion inputs, before the game adds skill,
  * impulse and gravity velocity. Never alter cached attributes or global time.
  */
+#include "cabbird/plugin_support/platform.hpp"
 #include "cabbird/sdk/cpp.hpp"
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "cabbird/sdk/services/game_lifecycle.h"
@@ -20,7 +21,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#include <windows.h>
+
 
 using cabbird::sdk::Host;
 using cabbird::sdk::Ok;
@@ -82,7 +83,7 @@ struct HookSlot final {
 struct Owner final { std::uintptr_t state{}, entity{}, data{}; float factor{1}; bool flight{}; };
 struct Context final {
     const CabbirdCoreServiceV1* core{};
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
     const CabbirdConfigServiceV1* config{};
     const CabbirdJsonServiceV1* json{};
     const CabbirdUnityPlayerServiceV1* player{};
@@ -96,7 +97,7 @@ struct Context final {
     std::mutex settings_mutex;
     std::array<HookSlot,NativeCount> methods;
     std::uint32_t state_entity{}, steering_entity{}, handle_entity{}, entity_data{};
-    std::atomic<DWORD> game_thread{};
+    std::atomic<cabbird::plugins::platform::ThreadId> game_thread{};
     std::atomic_bool requested_enabled{}, effective_enabled{}, player_only{true};
     std::uint32_t state_data{}, state_type{};
     std::array<std::uint32_t,5> move_states{};
@@ -145,7 +146,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* api, void** output) no
         c->localizer = cabbird::sdk::Localizer(api);
         const Host host(api);
         c->core = host.Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID).get();
-        c->hooks = host.Query<CabbirdHookServiceV1>(CABBIRD_HOOK_SERVICE_V1_ID).get();
+        c->hooks = host.Query<CabbirdHookServiceV2>(CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION).get();
         c->config = host.Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
         c->json = host.Query<CabbirdJsonServiceV1>(CABBIRD_JSON_SERVICE_V1_ID).get();
         c->player = host.Query<CabbirdUnityPlayerServiceV1>(CABBIRD_UNITY_PLAYER_SERVICE_V1_ID).get();
@@ -227,7 +228,7 @@ void CABBIRD_CALL Update(void* user,double delta) noexcept {
     try {
         c.effective_enabled.store(c.requested_enabled.load());
         static_cast<void>(c.hotkeys.Update());
-        c.game_thread.store(GetCurrentThreadId(),std::memory_order_release);
+        c.game_thread.store(cabbird::plugins::platform::CurrentThreadId(),std::memory_order_release);
         // Always renew player demand. An early NOT_FOUND is normal before the
         // world's next sample and must not prevent this generation from starting.
         CabbirdUnityPlayerSnapshotV1 player{};player.struct_size=sizeof(player);

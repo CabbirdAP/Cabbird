@@ -303,7 +303,7 @@ std::vector<cabbird::plugins::home::SellEntry> ReadSellEntries(cabbird::plugins:
             } catch (...) { e.price = 0; }
         }
         if (auto* name = home_names::Shared().Find(home_names::Item, e.itemId)) e.name = *name;
-        else if (auto* name = home_names::Shared().Find(home_names::Item, e.id)) e.name = *name;
+        else if (auto* fallbackName = home_names::Shared().Find(home_names::Item, e.id)) e.name = *fallbackName;
         if (e.name.empty()) e.name = std::string(c.text.Text("sell.item_fallback_prefix", "Goods #")) + std::to_string(e.id);
         result.push_back(std::move(e));
     }
@@ -394,7 +394,6 @@ void ProcessSell(cabbird::plugins::native::Runtime& r, Context& c, const Setting
             for (auto* item : r.Items(all, 500)) {
                 auto id = r.Read<int>(item, "id", "System.Int32");
                 auto guid = r.Read<int>(item, "guid", "System.Int32");
-                auto change = r.Read<int>(item, "finalPriceChangePercent", "System.Int32");
                 auto have = r.Read<int>(item, "num", "System.Int32");
                 if (have <= 0) continue;
                 if (std::find(settings.sellGoods.begin(), settings.sellGoods.end(), id) == settings.sellGoods.end()) continue;
@@ -1008,7 +1007,7 @@ void DrawHomeTabs(Context& c, const CabbirdUiServiceV1* ui, Features&& features,
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
-        if (!ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->button_enabled || !ui->text) return;
+        if (!ui || ui->struct_size < (offsetof(CabbirdUiServiceV1, button_selected) + sizeof(decltype(CabbirdUiServiceV1::button_selected))) || !ui->checkbox || !ui->button_enabled || !ui->text) return;
         const WindowFrame frame(c.windows, c.window);
         c.visible.store(static_cast<bool>(frame));
         if (!frame) {
@@ -1276,7 +1275,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         configured = c->voiceConfig.Bind(host, "home-automation-harvest-voice", ObjectSchema({{"mute", boolean}}));
         if (!Succeeded(configured)) return configured;
         try { if (const auto saved = c->voiceConfig.Read()) c->voiceSetting.store(saved->at("mute").get<bool>()); } catch (...) {}
-        const auto hookService = Query<CabbirdUnityMethodHookServiceV1>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID);
+        const auto hookService = Query<CabbirdUnityMethodHookServiceV2>(host, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION);
         c->mute.Bind(hookService);
         c->voiceMute.Bind(hookService);
         std::size_t size{};

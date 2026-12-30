@@ -51,7 +51,7 @@ class UiOpenMute final {
         "System.String", "Azur.Gameplay.UI.UIOptions", "System.Action<System.Boolean>", "System.Boolean"};
     static constexpr const char* kLabel = "sakuya.equip-helper.craft-ui-open";
 public:
-    const CabbirdUnityMethodHookServiceV1* service{};
+    const CabbirdUnityMethodHookServiceV2* service{};
     ~UiOpenMute() noexcept {
         // A failed release can leave this instance published after Stop().
         auto* expected = this;
@@ -122,7 +122,7 @@ private:
         const auto original = reinterpret_cast<Original>(
             std::atomic_ref<std::uintptr_t>(passthrough_).load(std::memory_order_acquire));
         struct Lease {
-            const CabbirdUnityMethodHookServiceV1* service{};
+            const CabbirdUnityMethodHookServiceV2* service{};
             CabbirdGenerationHandleV1 handle{};
             ~Lease() {
                 if (service) try { static_cast<void>(service->end_callback(service->user, handle)); } catch (...) {}

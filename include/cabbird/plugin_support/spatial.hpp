@@ -28,8 +28,9 @@ inline CabbirdStatusV1 Status(std::uint32_t code) noexcept {
 }
 
 template <class Service>
-const Service* Query(const CabbirdHostApiV1* host, std::string_view id) noexcept {
-    const auto service = sdk::Host(host).Query<Service>(id);
+const Service* Query(const CabbirdHostApiV1* host, std::string_view id,
+                     std::uint32_t version = 1) noexcept {
+    const auto service = sdk::Host(host).Query<Service>(id, version);
     return service && service->struct_size >= sizeof(Service) ? service.get() : nullptr;
 }
 

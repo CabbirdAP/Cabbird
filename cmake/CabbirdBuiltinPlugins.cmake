@@ -13,7 +13,7 @@ add_library(cabbird_route_common STATIC
 target_link_libraries(cabbird_route_common PUBLIC Cabbird::sdk)
 target_include_directories(cabbird_route_common PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include")
-target_compile_options(cabbird_route_common PRIVATE /utf-8)
+target_compile_options(cabbird_route_common PRIVATE /utf-8 /EHsc)
 if(MSVC)
     # Same manual-mapping constraint as the plugin targets that link it.
     target_compile_options(cabbird_route_common PRIVATE

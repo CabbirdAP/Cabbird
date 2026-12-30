@@ -1,4 +1,5 @@
 #pragma once
+#include "cabbird/plugin_support/platform.hpp"
 
 struct Vector3 final { float x{},y{},z{}; };
 static_assert(sizeof(Vector3)==12 && alignof(Vector3)==alignof(float));
@@ -22,12 +23,12 @@ public:
     CallbackLease(const CallbackLease&)=delete;
     CallbackLease& operator=(const CallbackLease&)=delete;
 private:
-    const CabbirdHookServiceV1* hooks_{};
+    const CabbirdHookServiceV2* hooks_{};
     CabbirdGenerationHandleV1 lease_{};
     bool held_{};
 };
 bool OnGame(const Context& c) noexcept {
-    return c.game_thread.load(std::memory_order_acquire)==GetCurrentThreadId();
+    return c.game_thread.load(std::memory_order_acquire)==cabbird::plugins::platform::CurrentThreadId();
 }
 template<class T>
 bool ReadValue(Context& c,std::uintptr_t object,std::uint32_t offset,T& value) noexcept {

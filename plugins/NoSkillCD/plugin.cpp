@@ -752,7 +752,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         auto c = std::make_unique<Ctx>(host);
         c->core = controls::Query<CabbirdCoreServiceV1>(host,CABBIRD_CORE_SERVICE_V1_ID);
         c->il2cpp = controls::Query<CabbirdIl2CppServiceV1>(host,CABBIRD_IL2CPP_SERVICE_V1_ID);
-        c->ui = controls::Query<CabbirdUiServiceV1>(host,CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui_view = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto required_ui = offsetof(CabbirdUiServiceV1, same_line)
+            + sizeof(decltype(CabbirdUiServiceV1::same_line));
+        c->ui = ui_view && ui_view->struct_size >= required_ui ? ui_view.get() : nullptr;
         c->lifecycle = controls::Query<CabbirdGameLifecycleServiceV1>(host,CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c->core || !c->core->log || !c->il2cpp || !c->il2cpp->with_runtime ||
             !c->lifecycle || !c->lifecycle->register_stop_cleanup || !c->lifecycle->unregister_stop_cleanup ||

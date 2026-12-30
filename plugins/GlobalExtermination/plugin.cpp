@@ -863,7 +863,7 @@ struct Context {
     const CabbirdUnityPlayerServiceV1* player{};
     const CabbirdUnityPlayerTeleportServiceV1* teleport{};
     const CabbirdUnityPlayerMotionServiceV1* motion{};
-    const CabbirdUnityMethodHookServiceV1* hooks{};
+    const CabbirdUnityMethodHookServiceV2* hooks{};
     const CabbirdUnityDumpServiceV1* dump{};
     std::filesystem::path directory;
     std::filesystem::path probeDirectory;
@@ -3191,96 +3191,98 @@ void NextVisit(Context& c, Runtime& runtime, const Settings& s,
         c.groupsDone += c.route[c.cursor].groups;
         ++c.cursor;
     }
-    if (!kLegacyOrdinarySweep && c.stageOrdinary && s.aoiScan != 0 && s.routeMode == 0 &&
-        !c.route.empty() &&
-        c.cursor >= c.route.size()) {
-        constexpr int kMaxSupplementCenters = 45;
-        constexpr int kMaxZeroProgress = 3;
-        if (c.aoiSupplementActive) {
-            const Visit last = c.route.front();
-            c.aoiSupplementActive = false;
-            if (visitKills == 0) {
-                ++c.aoiSupplementZero;
-                c.aoiSupplementSkipped.push_back({last.x, last.z});
-            } else {
-                c.aoiSupplementZero = 0;
-            }
-            const int remaining = CountRemainingCandidateGroups(c, runtime);
-            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                "AOI supplement visit center=" + std::to_string(last.x) + "," +
-                    std::to_string(last.z) + " kills=" + std::to_string(visitKills) +
-                    " remainingCandidateGroups=" + std::to_string(remaining) +
-                    " zero=" + std::to_string(c.aoiSupplementZero) +
-                    " centers=" + std::to_string(c.aoiSupplementCenters));
-            const bool stop = remaining == 0 ||
-                c.aoiSupplementZero >= kMaxZeroProgress ||
-                c.aoiSupplementCenters >= kMaxSupplementCenters;
-            if (!stop) {
-                Visit next;
-                int aliveGroups = 0;
-                int aliveUnits = 0;
-                if (BuildAoiSupplementCenter(c, runtime, next, aliveGroups, aliveUnits)) {
-                    c.route.assign(1, next);
-                    c.cursor = 0;
-                    c.aoiSupplementActive = true;
-                    ++c.aoiSupplementCenters;
-                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                        "AOI supplement center=" + std::to_string(c.aoiSupplementCenters) +
-                            " scene=" + std::to_string(c.routeScene) +
-                            " x=" + std::to_string(next.x) +
-                            " z=" + std::to_string(next.z) +
-                            " aliveGroups=" + std::to_string(aliveGroups) +
-                            " aliveUnits=" + std::to_string(aliveUnits));
+    if constexpr (!kLegacyOrdinarySweep) {
+        if (c.stageOrdinary && s.aoiScan != 0 && s.routeMode == 0 &&
+            !c.route.empty() &&
+            c.cursor >= c.route.size()) {
+            constexpr int kMaxSupplementCenters = 45;
+            constexpr int kMaxZeroProgress = 3;
+            if (c.aoiSupplementActive) {
+                const Visit last = c.route.front();
+                c.aoiSupplementActive = false;
+                if (visitKills == 0) {
+                    ++c.aoiSupplementZero;
+                    c.aoiSupplementSkipped.push_back({last.x, last.z});
                 } else {
-                    c.route.clear();
-                    c.cursor = 0;
-                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                        "AOI supplement finished scene=" + std::to_string(c.routeScene) +
-                            " centers=" + std::to_string(c.aoiSupplementCenters) +
-                            " remainingCandidateGroups=" + std::to_string(remaining));
-                }
-            } else {
-                c.route.clear();
-                c.cursor = 0;
-                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                    "AOI supplement " + std::string(remaining == 0 ? "complete" : "incomplete") +
-                        " scene=" + std::to_string(c.routeScene) +
-                        " centers=" + std::to_string(c.aoiSupplementCenters) +
-                        " remainingCandidateGroups=" + std::to_string(remaining) +
-                        " zero=" + std::to_string(c.aoiSupplementZero));
-            }
-        } else if (!c.aoiMainSweepDone) {
-            c.aoiMainSweepDone = true;
-            const std::uint64_t mainKills =
-                c.kills.load(std::memory_order_relaxed) - c.aoiStaticPassKillsStart;
-            const int remaining = CountRemainingCandidateGroups(c, runtime);
-            Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                "AOI static sweep pass=1 scene=" + std::to_string(c.routeScene) +
-                    " points=" + std::to_string(c.route.size()) +
-                    " kills=" + std::to_string(mainKills) +
-                    " remainingCandidateGroups=" + std::to_string(remaining));
-            if (remaining != 0) {
-                Visit next;
-                int aliveGroups = 0;
-                int aliveUnits = 0;
-                if (BuildAoiSupplementCenter(c, runtime, next, aliveGroups, aliveUnits)) {
-                    c.route.assign(1, next);
-                    c.cursor = 0;
-                    c.aoiSupplementActive = true;
-                    c.aoiSupplementCenters = 1;
                     c.aoiSupplementZero = 0;
-                    Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                        "AOI supplement center=1 scene=" + std::to_string(c.routeScene) +
-                            " x=" + std::to_string(next.x) +
-                            " z=" + std::to_string(next.z) +
-                            " aliveGroups=" + std::to_string(aliveGroups) +
-                            " aliveUnits=" + std::to_string(aliveUnits));
+                }
+                const int remaining = CountRemainingCandidateGroups(c, runtime);
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                    "AOI supplement visit center=" + std::to_string(last.x) + "," +
+                        std::to_string(last.z) + " kills=" + std::to_string(visitKills) +
+                        " remainingCandidateGroups=" + std::to_string(remaining) +
+                        " zero=" + std::to_string(c.aoiSupplementZero) +
+                        " centers=" + std::to_string(c.aoiSupplementCenters));
+                const bool stop = remaining == 0 ||
+                    c.aoiSupplementZero >= kMaxZeroProgress ||
+                    c.aoiSupplementCenters >= kMaxSupplementCenters;
+                if (!stop) {
+                    Visit next;
+                    int aliveGroups = 0;
+                    int aliveUnits = 0;
+                    if (BuildAoiSupplementCenter(c, runtime, next, aliveGroups, aliveUnits)) {
+                        c.route.assign(1, next);
+                        c.cursor = 0;
+                        c.aoiSupplementActive = true;
+                        ++c.aoiSupplementCenters;
+                        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                            "AOI supplement center=" + std::to_string(c.aoiSupplementCenters) +
+                                " scene=" + std::to_string(c.routeScene) +
+                                " x=" + std::to_string(next.x) +
+                                " z=" + std::to_string(next.z) +
+                                " aliveGroups=" + std::to_string(aliveGroups) +
+                                " aliveUnits=" + std::to_string(aliveUnits));
+                    } else {
+                        c.route.clear();
+                        c.cursor = 0;
+                        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                            "AOI supplement finished scene=" + std::to_string(c.routeScene) +
+                                " centers=" + std::to_string(c.aoiSupplementCenters) +
+                                " remainingCandidateGroups=" + std::to_string(remaining));
+                    }
                 } else {
                     c.route.clear();
                     c.cursor = 0;
                     Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                        "AOI supplement unavailable scene=" + std::to_string(c.routeScene) +
-                            " remainingCandidateGroups=" + std::to_string(remaining));
+                        "AOI supplement " + std::string(remaining == 0 ? "complete" : "incomplete") +
+                            " scene=" + std::to_string(c.routeScene) +
+                            " centers=" + std::to_string(c.aoiSupplementCenters) +
+                            " remainingCandidateGroups=" + std::to_string(remaining) +
+                            " zero=" + std::to_string(c.aoiSupplementZero));
+                }
+            } else if (!c.aoiMainSweepDone) {
+                c.aoiMainSweepDone = true;
+                const std::uint64_t mainKills =
+                    c.kills.load(std::memory_order_relaxed) - c.aoiStaticPassKillsStart;
+                const int remaining = CountRemainingCandidateGroups(c, runtime);
+                Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                    "AOI static sweep pass=1 scene=" + std::to_string(c.routeScene) +
+                        " points=" + std::to_string(c.route.size()) +
+                        " kills=" + std::to_string(mainKills) +
+                        " remainingCandidateGroups=" + std::to_string(remaining));
+                if (remaining != 0) {
+                    Visit next;
+                    int aliveGroups = 0;
+                    int aliveUnits = 0;
+                    if (BuildAoiSupplementCenter(c, runtime, next, aliveGroups, aliveUnits)) {
+                        c.route.assign(1, next);
+                        c.cursor = 0;
+                        c.aoiSupplementActive = true;
+                        c.aoiSupplementCenters = 1;
+                        c.aoiSupplementZero = 0;
+                        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                            "AOI supplement center=1 scene=" + std::to_string(c.routeScene) +
+                                " x=" + std::to_string(next.x) +
+                                " z=" + std::to_string(next.z) +
+                                " aliveGroups=" + std::to_string(aliveGroups) +
+                                " aliveUnits=" + std::to_string(aliveUnits));
+                    } else {
+                        c.route.clear();
+                        c.cursor = 0;
+                        Log(c, CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                            "AOI supplement unavailable scene=" + std::to_string(c.routeScene) +
+                                " remainingCandidateGroups=" + std::to_string(remaining));
+                    }
                 }
             }
         }
@@ -5721,9 +5723,11 @@ void TickTravel(Context& c, Runtime& runtime, const Settings& s,
         if (c.cursor < c.route.size()) {
             const auto& visit = c.route[c.cursor];
             constexpr bool kPresenceEnabled = false;
-            if (kPresenceEnabled && visit.boss && !c.presenceDone) {
-                StartPresence(c, player, visit, now);
-                return;
+            if constexpr (kPresenceEnabled) {
+                if (visit.boss && !c.presenceDone) {
+                    StartPresence(c, player, visit, now);
+                    return;
+                }
             }
             c.presenceDone = false;
     c.bossRefined = false;
@@ -8552,8 +8556,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
             CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID).get();
         context->motion = Host(host).Query<CabbirdUnityPlayerMotionServiceV1>(
             CABBIRD_UNITY_PLAYER_MOTION_SERVICE_V1_ID).get();
-        context->hooks = Host(host).Query<CabbirdUnityMethodHookServiceV1>(
-            CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID).get();
+        context->hooks = Host(host).Query<CabbirdUnityMethodHookServiceV2>(
+            CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION).get();
         context->dump = Host(host).Query<CabbirdUnityDumpServiceV1>(
             CABBIRD_UNITY_DUMP_SERVICE_V1_ID).get();
         if (context->core == nullptr || context->core->log == nullptr ||

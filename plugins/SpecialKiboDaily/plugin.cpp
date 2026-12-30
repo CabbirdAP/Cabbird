@@ -195,7 +195,7 @@ struct Context {
     const CabbirdUiServiceV1* ui{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdIl2CppServiceV2* il2cpp{};
-    const CabbirdUnityMethodHookServiceV1* hooks{};
+    const CabbirdUnityMethodHookServiceV2* hooks{};
     CabbirdUnityMethodHookInfoV1 deathHookInfo{sizeof(CabbirdUnityMethodHookInfoV1)};
     std::uintptr_t deathPassthrough{};
     CabbirdUnityMethodHookInfoV1 dyingHookInfo{sizeof(CabbirdUnityMethodHookInfoV1)};
@@ -969,7 +969,7 @@ std::string StageName(const cabbird::sdk::Localizer& text, std::int32_t stage) {
         default: return text.Text("stage.unknown", "Unknown");
     }
 }
-std::string BodyName(const cabbird::sdk::Localizer& text, float height) {
+std::string BodyName(const cabbird::sdk::Localizer& text, std::int32_t height) {
     if (height < 1000000) return text.Text("body.small", "Small");
     if (height < 2000000) return text.Text("body.medium", "Medium");
     if (height < 3000000) return text.Text("body.large", "Large");
@@ -1171,10 +1171,10 @@ void RunScan(Context& c, const CabbirdIl2CppApiV2* api) noexcept {
 }
 
 struct MethodHookLease {
-    const CabbirdUnityMethodHookServiceV1* service{};
+    const CabbirdUnityMethodHookServiceV2* service{};
     CabbirdGenerationHandleV1 lease{};
 
-    MethodHookLease(const CabbirdUnityMethodHookServiceV1* hooks, CabbirdGenerationHandleV1 handle) noexcept
+    MethodHookLease(const CabbirdUnityMethodHookServiceV2* hooks, CabbirdGenerationHandleV1 handle) noexcept
         : service(hooks) {
         if (service && service->begin_callback && handle.id != 0u &&
             Succeeded(service->begin_callback(service->user, handle, &lease))) {}
@@ -1263,7 +1263,7 @@ using DeathOriginal = void(CABBIRD_CALL*)(void*, void*, const CabbirdMethodInfoV
 
 std::atomic<std::uintptr_t> g_deathPassthrough{};
 std::atomic<std::uintptr_t> g_dyingPassthrough{};
-std::atomic<const CabbirdUnityMethodHookServiceV1*> g_hookService{};
+std::atomic<const CabbirdUnityMethodHookServiceV2*> g_hookService{};
 std::atomic<CabbirdGenerationHandleV1> g_deathHookHandle{};
 std::atomic<CabbirdGenerationHandleV1> g_dyingHookHandle{};
 
@@ -1383,7 +1383,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->ui = services.Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID).get();
         c->windows = services.Query<CabbirdWindowServiceV1>(CABBIRD_WINDOW_SERVICE_V1_ID).get();
         c->il2cpp = services.Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2u).get();
-        c->hooks = services.Query<CabbirdUnityMethodHookServiceV1>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID).get();
+        c->hooks = services.Query<CabbirdUnityMethodHookServiceV2>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION).get();
         if (!c->core || !c->core->log || !c->core->plugin_directory || !c->ui || !c->windows ||
             !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
             !c->windows->begin || !c->windows->end || !c->il2cpp ||
@@ -1474,8 +1474,8 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             !HAS_UI_FIELD(ui, button) || c.window.id == 0u) return;
         CabbirdWindowStateV1 state{sizeof(state)};
         if (!Succeeded(c.windows->state(c.windows->user, c.window, &state)) || state.open == 0) return;
-        std::int32_t visible{};
-        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0u, &visible))) return;
+        std::int32_t windowVisible{};
+        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0u, &windowVisible))) return;
         struct EndWin {
             const CabbirdWindowServiceV1* windows;
             CabbirdGenerationHandleV1 handle;
@@ -1483,7 +1483,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         } endWin{c.windows, c.window};
         // begin_window may return success with a collapsed/hidden window. Its
         // matching end_window must still run or Cabbird marks the UI stack unbalanced.
-        if (visible == 0) return;
+        if (windowVisible == 0) return;
 
         Ledger snapshot;
         bool waiting{};
@@ -1619,8 +1619,8 @@ if (chosen->hasSix) {
     for (std::size_t i = 0; i < chosen->six.size(); ++i) {
         static constexpr std::array<const char*, 9> letters{
             "F", "E", "D", "C", "B", "A", "S", "SS", "SSS"};
-        const auto level = chosen->gradeLevels[i];
-        const char* letter = level >= 1 && level <= 9 ? letters[level - 1] : "";
+        const auto statLevel = chosen->gradeLevels[i];
+        const char* letter = statLevel >= 1 && statLevel <= 9 ? letters[statLevel - 1] : "";
         char line[128]{};
         if (i == 3)
             std::snprintf(line, sizeof(line), "%s %s: %.1f%% + %.1f%%", letter, names[i].c_str(),
@@ -1686,8 +1686,8 @@ if (!chosen->factorNames.empty()) {
 DrawTalentLines(ui, c, *chosen);
 if (!chosen->laborGrades.empty()) {
     std::string lab = c.text.Text("detail.labor", "Homestead work grades: ");
-    for (const auto& [id, grade] : chosen->laborGrades)
-        lab += std::string(laborName(id)) + " " + std::to_string(grade) + "  ";
+    for (const auto& [id, laborGrade] : chosen->laborGrades)
+        lab += std::string(laborName(id)) + " " + std::to_string(laborGrade) + "  ";
     ui->text(ui->user, StringView(lab));
 }
 ui->separator(ui->user);
@@ -1869,7 +1869,6 @@ if (!chosen2->elementNames.empty()) {
    }
    DrawTalentLines(ui, c, *chosen2);
 if (!chosen2->laborGrades.empty()) {
-    auto laborName = [&](std::int32_t id) { return LaborName(c.text, id); };
     std::string lab = c.text.Text("detail.labor", "Homestead work grades: ");
     for (const auto& [id, grade] : chosen2->laborGrades)
      lab += std::string(laborName(id)) + " " + std::to_string(grade) + "  ";

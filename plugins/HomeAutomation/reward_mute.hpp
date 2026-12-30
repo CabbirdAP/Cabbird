@@ -46,7 +46,7 @@ template<class Spec, class... Args>
 class StaticMute final {
     using Original = void(CABBIRD_CALL*)(Args..., const CabbirdMethodInfoV1*);
 public:
-    void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV1* service) {
+    void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV2* service) {
         native::Require(service && service->create && service->refresh && service->release &&
             service->begin_callback && service->end_callback, "The method hook service is unavailable");
         service_ = service;
@@ -107,7 +107,7 @@ private:
                 return;
             }
             struct End {
-                const CabbirdUnityMethodHookServiceV1* service;
+                const CabbirdUnityMethodHookServiceV2* service;
                 CabbirdGenerationHandleV1 lease;
                 ~End() { try { static_cast<void>(service->end_callback(service->user, lease)); } catch (...) {} }
             } end{owner->service_, lease};
@@ -121,7 +121,7 @@ private:
     }
     inline static std::atomic<StaticMute*> active_{};
     alignas(std::atomic_ref<std::uintptr_t>::required_alignment) inline static std::uintptr_t passthrough_{};
-    const CabbirdUnityMethodHookServiceV1* service_{};
+    const CabbirdUnityMethodHookServiceV2* service_{};
     CabbirdUnityMethodHookInfoV1 info_{sizeof(info_)};
     const CabbirdMethodInfoV1* method_{};
 };
@@ -133,7 +133,7 @@ class HomeExperienceMute final {
     using Original = void(CABBIRD_CALL*)(void*, std::uint32_t, std::uint32_t, std::uint32_t,
                                         std::uint32_t, std::uint32_t, const CabbirdMethodInfoV1*);
 public:
-    void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV1* service) {
+    void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV2* service) {
         native::Require(service && service->create && service->refresh && service->release &&
             service->begin_callback && service->end_callback, "The method hook service is unavailable");
         service_ = service;
@@ -195,7 +195,7 @@ private:
                 return;
             }
             struct End {
-                const CabbirdUnityMethodHookServiceV1* service;
+                const CabbirdUnityMethodHookServiceV2* service;
                 CabbirdGenerationHandleV1 lease;
                 ~End() { try { static_cast<void>(service->end_callback(service->user, lease)); } catch (...) {} }
             } end{owner->service_, lease};
@@ -211,7 +211,7 @@ private:
     }
     inline static std::atomic<HomeExperienceMute*> active_{};
     alignas(std::atomic_ref<std::uintptr_t>::required_alignment) inline static std::uintptr_t passthrough_{};
-    const CabbirdUnityMethodHookServiceV1* service_{};
+    const CabbirdUnityMethodHookServiceV2* service_{};
     CabbirdUnityMethodHookInfoV1 info_{sizeof(info_)};
     const CabbirdMethodInfoV1* method_{};
 };
@@ -238,7 +238,7 @@ struct PlainWindow {
 
 class RewardMute final {
 public:
-    void Bind(const CabbirdUnityMethodHookServiceV1* service) noexcept { service_ = service; }
+    void Bind(const CabbirdUnityMethodHookServiceV2* service) noexcept { service_ = service; }
     // Call it in the game callback, before any claim is sent. MuteWindow::Claim() opens the window.
     void Install(native::Runtime& r) {
         // One missing method does not keep the others from being muted.
@@ -260,7 +260,7 @@ public:
         return reap && typed && plain && experience;
     }
 private:
-    const CabbirdUnityMethodHookServiceV1* service_{};
+    const CabbirdUnityMethodHookServiceV2* service_{};
     StaticMute<ReapWindow, std::uint32_t, std::uint32_t, CabbirdIl2CppObjectV1*, std::int32_t> reap_;
     StaticMute<TypedWindow, std::int32_t, CabbirdIl2CppObjectV1*, std::int32_t, CabbirdIl2CppObjectV1*, bool> typed_;
     StaticMute<PlainWindow, std::int32_t, CabbirdIl2CppObjectV1*> plain_;

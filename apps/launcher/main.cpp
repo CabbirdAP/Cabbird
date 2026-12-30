@@ -558,7 +558,7 @@ std::string LauncherHttpGetRequest(const std::wstring& host, const std::wstring&
                 DWORD size = sizeof(status);
                 WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
-                LauncherUpdateLog("get " + std::string(path.begin(), path.end()) +
+                LauncherUpdateLog("get " + WideUtf8(path) +
                     " empty; status=" + std::to_string(status) +
                     " error=" + std::to_string(GetLastError()));
             }
@@ -657,7 +657,7 @@ bool LauncherDownloadUrl(const std::string& url, const std::filesystem::path& de
     HINTERNET connection = WinHttpConnect(session, host.c_str(), port, 0);
     if (connection == nullptr) {
         LauncherUpdateLog("url dl: connect failed " + std::to_string(GetLastError()) +
-            " host=" + std::string(host.begin(), host.end()));
+            " host=" + WideUtf8(host));
     }
     if (connection != nullptr) {
         HINTERNET request = WinHttpOpenRequest(connection, L"GET", path.c_str(), nullptr,

@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -40,6 +41,8 @@ constexpr auto kPluginId = "mayuzumi.kibo-skill-auto";
 constexpr auto kPluginName = "Kibo Skill Auto";
 constexpr auto kPluginAuthor = "mayuzumi";
 constexpr auto kPluginVersion = "1.0.6";
+constexpr auto kRequiredUiSize = offsetof(CabbirdUiServiceV1, button_selected)
+    + sizeof(decltype(CabbirdUiServiceV1::button_selected));
 constexpr auto kConfigId = "kibo-skill-auto-settings";
 constexpr std::uint32_t kConfigVersion = 1;
 constexpr auto kOverrideScriptPath = "override.lua";
@@ -1974,7 +1977,7 @@ void DrawCardsTab(Context& c, const CabbirdUiServiceV1* ui, const DisplaySnapsho
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
-        if (!ui || ui->struct_size < sizeof(*ui) || !c.windows || !c.window.id) return;
+        if (!ui || ui->struct_size < kRequiredUiSize || !c.windows || !c.window.id) return;
         CabbirdWindowStateV1 wst{sizeof(wst)};
         if (!Succeeded(c.windows->state(c.windows->user, c.window, &wst)) || wst.open == 0) return;
 
@@ -2046,7 +2049,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->lifecycle = Host(host).Query<CabbirdGameLifecycleServiceV1>(
             CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_VERSION).get();
 
-        if (!c->ui || !c->ui->checkbox || !c->ui->button_enabled || !c->ui->text || !c->ui->text_wrapped ||
+        if (!c->ui || c->ui->struct_size < kRequiredUiSize ||
+            !c->ui->checkbox || !c->ui->button_enabled || !c->ui->text || !c->ui->text_wrapped ||
             !c->ui->separator || !c->windows || !c->windows->register_window || !c->windows->release_window ||
             !c->windows->state || !c->windows->begin || !c->windows->end ||
             !c->config || !c->config->register_schema || !c->config->read || !c->config->write_atomic ||

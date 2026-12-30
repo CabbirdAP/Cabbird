@@ -1,5 +1,15 @@
 # Host libraries. The runtime kernel is independent of the renderer and Unity adapter.
 
+# Dependencies have already been configured. Let Cabbird targets select their
+# exception model without Ninja also passing the toolchain's default /EHsc.
+string(REGEX REPLACE "(^| )/EHsc( |$)" " " CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+# Keep the toolchain's /Ob1 except for ImGui, which requests /Ob2 below.
+if(CMAKE_CXX_FLAGS_RELWITHDEBINFO MATCHES "(^| )/Ob1( |$)")
+    string(REGEX REPLACE "(^| )/Ob1( |$)" " " CMAKE_CXX_FLAGS_RELWITHDEBINFO
+        "${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
+    add_compile_options("$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:RelWithDebInfo>,$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,cabbird_imgui>>>:/Ob1>")
+endif()
+
 if(NOT CABBIRD_LITERAL_KEY)
     string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef cabbird_literal_key_hex)
     set(CABBIRD_LITERAL_KEY "0x${cabbird_literal_key_hex}ULL" CACHE STRING "Per-build literal key")
@@ -61,6 +71,7 @@ target_link_libraries(cabbird_core PUBLIC abc_render_common abc_render_dx11
 add_library(cabbird_plugin STATIC src/plugin/plugin_load_policy.cpp)
 target_link_libraries(cabbird_plugin PUBLIC abc_plugin_host PRIVATE abc_tls_free_compile_options)
 target_include_directories(cabbird_plugin PUBLIC include)
+target_compile_options(cabbird_plugin PRIVATE /EHsc)
 target_compile_definitions(cabbird_plugin PUBLIC ${CABBIRD_DEFS})
 
 add_library(cabbird_manual_map INTERFACE)

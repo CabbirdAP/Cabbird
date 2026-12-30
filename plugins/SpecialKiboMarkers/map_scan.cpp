@@ -1,8 +1,9 @@
+#include "cabbird/plugin_support/platform.hpp"
 #include "map_scan.hpp"
 #include "map_scan_geometry.hpp"
 #include "map_scan_packet.hpp"
 #include "cabbird/sdk/profile.hpp"
-#include "cabbird/sdk/services/interop.h"
+#include "shared_hook.hpp"
 #include "cabbird/sdk/services/unity_metadata.h"
 #include <atomic>
 #include <chrono>
@@ -20,11 +21,10 @@ using Clock = std::chrono::steady_clock;
 using Position = detail::Position;
 
 struct MapScan::Impl {
-    static std::atomic<Impl*> active;
     const Localizer& text;
     const CabbirdCoreServiceV1* core{};
     const CabbirdUnityMetadataServiceV1* metadata{};
-    const CabbirdHookServiceV1* hooks{};
+    MapScanSendHook sendHook;
     detail::PacketLayout packet;
     std::uint32_t radius{};
     bool available{}, bound{}, scanning{}, collecting{}, suspended{}, sent{}, needsRestore{};
@@ -35,17 +35,14 @@ struct MapScan::Impl {
     std::int32_t autoScanMap{};
     Clock::time_point autoScanAt{};
     std::uint64_t uuid{};
-    DWORD gameThread{};
+    cabbird::plugins::platform::ThreadId gameThread{};
     std::uint16_t opcode{};
-    CabbirdGenerationHandleV1 hook{};
-    std::uintptr_t original{};
     CabbirdIl2CppGCHandleV1 network{}, worldMap{}, stateService{};
     CabbirdIl2CppClassV1* aliveClass{};
     const Method *worldCreated{}, *getWorld{}, *worldStarted{}, *getMap{}, *getScene{}, *scenePrepared{},
         *getHeroControl{}, *getEntity{}, *getNetwork{}, *getUuid{}, *getWorldMap{}, *getIds{}, *getDynamicIds{},
         *getPosition{}, *fillMoveInfo{}, *markDirty{}, *getServiceProxy{}, *requestUpdate{},
         *toServerPosition{}, *factory{}, *positionX{}, *positionY{}, *positionZ{};
-    std::uintptr_t sendAddress{};
     std::vector<std::int32_t> ids;
     std::vector<Position> points, centers;
     std::optional<detail::CoveragePlanner> planner;
@@ -81,12 +78,11 @@ struct MapScan::Impl {
     Impl(const Host& host, const Localizer& localizer) : text(localizer) {
         core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
         metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
-        hooks = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
         try {
             if (!core || !core->read_memory || !core->write_memory || !core->log ||
                 !metadata || !metadata->resolve_method || !metadata->resolve_instance_field ||
-                !hooks || !hooks->create || !hooks->release || !hooks->begin_callback || !hooks->end_callback)
-                throw std::runtime_error("cabbird.interop.hook");
+                !sendHook.Bind(host))
+                throw std::runtime_error("cabbird.unity.method-hook");
             auto profile = LoadProfile(host, "compatibility.profile.json",
                 {"ap", "GameAssembly.dll", "il2cpp", "special-kibo-map-scan-v1"});
             if (!profile) throw std::runtime_error(profile.error());
@@ -230,8 +226,6 @@ struct MapScan::Impl {
         positionX = Resolve(r, "Protocal.Cs", "Position", "get_x", "System.Int32", false);
         positionY = Resolve(r, "Protocal.Cs", "Position", "get_y", "System.Int32", false);
         positionZ = Resolve(r, "Protocal.Cs", "Position", "get_z", "System.Int32", false);
-        Resolve(r, "Azur.Gameplay.Core.Net", "NetManager", "SendMsg", "System.Void", true,
-            {"NetMsgData", "Lens.Framework.Managers.NetChannel"}, &sendAddress);
         markDirty = Resolve(r, "Lens.Gameplay.Modules.BigWorld.Service", "MoveNetwork", "MarkDirty", "System.Void", false);
         getServiceProxy = Resolve(r, "", "ServiceProxy", "get_Instance", "ServiceProxy", true);
         requestUpdate = Resolve(r, "", "ServiceProxy", "RequestUpdate", "System.Void", false, {"IServiceUpdate"});
@@ -444,59 +438,31 @@ struct MapScan::Impl {
             End(r, ScanPhase::NoPoints, false);
             return;
         }
-        gameThread = GetCurrentThreadId();
-        active.store(this, std::memory_order_release);
-        const CabbirdHookRequestV1 request{sizeof(request), CABBIRD_HOOK_V1_FUNCTION, sendAddress,
-            reinterpret_cast<void*>(&Send), StringView("special-kibo.map-scan")};
-        if (const auto hs = hooks->create(hooks->user, &request, &original, &hook); !Succeeded(hs)) {
-            active.store(nullptr, std::memory_order_release);
-            std::string detail = "cabbird.interop.hook.create code=" + std::to_string(hs.code);
-            if (hs.message.data && hs.message.size) detail += " " + std::string(hs.message.data, hs.message.size);
-            throw std::runtime_error(detail);
-        }
+        gameThread = cabbird::plugins::platform::CurrentThreadId();
+        sendHook.Install(this,
+            [](void* raw, Object* report) { return static_cast<Impl*>(raw)->BeforeReport(report); },
+            [](void* raw, detail::PacketResult result) { static_cast<Impl*>(raw)->ReportForwarded(result); },
+            [](void* raw) noexcept { static_cast<Impl*>(raw)->packetFailed.store(true); });
         LogSummary(false);
         collecting = false;
         Arm(r);
     }
-    using SendFunction = void(CABBIRD_CALL*)(Object*, std::int32_t, const Method*);
-    static void CABBIRD_CALL Send(Object* message, std::int32_t channel, const Method* method) noexcept {
-        auto* self = active.load(std::memory_order_acquire);
-        if (!self) return;
-        CabbirdGenerationHandleV1 lease{};
-        if (!Succeeded(self->hooks->begin_callback(self->hooks->user, self->hook, &lease))) return;
-        struct Lease { Impl& self; CabbirdGenerationHandleV1 handle;
-            ~Lease() { static_cast<void>(self.hooks->end_callback(self.hooks->user, handle)); } } guard{*self, lease};
-        try {
-            // Hooks access prepared packet memory only. IL2CPP invocation stays
-            // inside the synchronous Game callback supplied to Tick/Cleanup.
-            if (GetCurrentThreadId() == self->gameThread && self->scanning && !self->collecting &&
-                !self->suspended && !self->packetFailed.load()) {
-                const auto result = detail::ProcessReport(*self->core, self->packet,
-                    reinterpret_cast<std::uintptr_t>(message), self->opcode, self->mapId, self->uuid,
-                    self->index < self->centers.size(), self->encoded);
-                if (result == detail::PacketResult::Replaced) {
-                    if (!self->sent) self->reportedAt = Clock::now();
-                    self->sent = true; self->needsRestore = true;
-                }
-                if (result == detail::PacketResult::Observed) self->needsRestore = false;
-                if (result == detail::PacketResult::Failed) self->packetFailed.store(true);
-            }
-        } catch (...) { self->packetFailed.store(true); }
-        try { reinterpret_cast<SendFunction>(self->original)(message, channel, method); }
-        catch (...) { self->packetFailed.store(true); }
+    detail::PacketResult BeforeReport(Object* report) {
+        if (cabbird::plugins::platform::CurrentThreadId() != gameThread || !scanning || collecting || suspended || packetFailed.load())
+            return detail::PacketResult::Ignored;
+        return detail::ProcessReport(*core, packet, reinterpret_cast<std::uintptr_t>(report), opcode, mapId, uuid,
+            index < centers.size(), encoded);
+    }
+    void ReportForwarded(detail::PacketResult result) {
+        if (result == detail::PacketResult::Replaced) {
+            if (!sent) reportedAt = Clock::now();
+            sent = true; needsRestore = true;
+        }
+        if (result == detail::PacketResult::Observed) needsRestore = false;
     }
     void Finish(const Runtime& r, bool refresh) {
         scanning = false;
-        if (hook.id) {
-            const auto status = hooks->release(hooks->user, hook);
-            if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) {
-                auto detail = "cabbird.interop.hook.release code=" + std::to_string(status.code);
-                if (status.message.data && status.message.size) detail += " " + std::string(status.message.data, status.message.size);
-                throw std::runtime_error(detail);
-            }
-            hook = {};
-            active.store(nullptr, std::memory_order_release);
-        }
+        sendHook.Release();
         if (refresh && needsRestore) {
             try {
                 const auto current = Ready(r, CurrentMap(r));
@@ -527,6 +493,7 @@ struct MapScan::Impl {
         if (!bound && !manual && Clock::now() < nextBindAttempt) return;
         Bind(r);
         bindingError.clear();
+        sendHook.Refresh();
         const auto currentMap = CurrentMap(r);
         if (!currentMap) {
             if (scanning) End(r, ScanPhase::MapChanged, true);
@@ -602,7 +569,6 @@ struct MapScan::Impl {
     }
 };
 
-std::atomic<MapScan::Impl*> MapScan::Impl::active{};
 MapScan::MapScan(const Host& host, const Localizer& text) : impl_(std::make_unique<Impl>(host, text)) {}
 MapScan::~MapScan() = default;
 void MapScan::Tick(const Runtime& r, bool automatic, bool manual, bool markersReady) noexcept {
@@ -642,6 +608,6 @@ CabbirdStatusV1 MapScan::Cleanup(const Runtime& r) noexcept {
     catch (...) { impl_->LogCleanupFailure("unknown exception"); }
     return {CABBIRD_STATUS_V1_FAILED, 0, StringView(impl_->cleanupError)};
 }
-bool MapScan::Stopped() const noexcept { return !impl_->hook.id && !impl_->network && !impl_->worldMap && !impl_->stateService; }
+bool MapScan::Stopped() const noexcept { return !impl_->sendHook.Installed() && !impl_->network && !impl_->worldMap && !impl_->stateService; }
 bool MapScan::InProgress() const noexcept { return impl_->scanning; }
 } // namespace special_kibo

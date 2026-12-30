@@ -5,7 +5,7 @@
   "description": "Adjusts character animation rate and pause state, applies joint poses and body offsets, and plays MMD motion, expression, camera, and music tracks.",
   "author": "Cabbird / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

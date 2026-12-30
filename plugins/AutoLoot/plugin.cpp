@@ -365,7 +365,7 @@ struct Context {
     const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdUnityMetadataServiceV1* metadata{};
     const CabbirdUnityPlayerServiceV1* player{};
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
     CabbirdGenerationHandleV1 cleanup{};
@@ -501,7 +501,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->il2cpp = il2cpp && il2cpp->struct_size >= sizeof(CabbirdIl2CppServiceV2) ? il2cpp.get() : nullptr;
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
-        c->hooks = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
+        c->hooks = Query<CabbirdHookServiceV2>(host, CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION);
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
         if (!c->core || !c->core->log || !c->il2cpp || !c->il2cpp->with_runtime_v2 ||
@@ -599,7 +599,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (!ui || ui->struct_size < sizeof(*ui) || !ui->checkbox || !ui->slider_float || !c.window.id) return;
+        if (!ui || ui->struct_size < (offsetof(CabbirdUiServiceV1, input_uint32) + sizeof(decltype(CabbirdUiServiceV1::input_uint32))) || !ui->checkbox || !ui->slider_float || !c.window.id) return;
         std::unique_lock settingsLock(c.settingsMutex);
         const auto before = c.settings;
         const WindowFrame window(c.windows, c.window);

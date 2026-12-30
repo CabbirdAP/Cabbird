@@ -1,4 +1,5 @@
 #pragma once
+#include "cabbird/plugin_support/platform.hpp"
 #include "cabbird/sdk/profile.hpp"
 #include "cabbird/sdk/services/interop.h"
 #include <atomic>
@@ -6,7 +7,7 @@
 #include <string>
 #include <cstring>
 #include <sstream>
-#include <windows.h>
+
 namespace collectibles {
 // Observes only POD fields of the game's own response while its native callback
 // owns the objects. No IL2CPP API or borrowed response survives that callback.
@@ -14,7 +15,7 @@ class RewardReceipt final {
 public:
     bool Bind(const cabbird::sdk::Host& host, const cabbird::sdk::Profile& profile, const CabbirdCoreServiceV1* core, std::string& failure) {
         core_ = core;
-        const auto hooks = host.Query<CabbirdHookServiceV1>(CABBIRD_HOOK_SERVICE_V1_ID);
+        const auto hooks = host.Query<CabbirdHookServiceV2>(CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION);
         if (!hooks || hooks->struct_size < sizeof(*hooks.get()) || !hooks->create || !hooks->release || !hooks->begin_callback || !hooks->end_callback) {
             failure = "cabbird.hook service unavailable";
             return false;
@@ -57,7 +58,7 @@ public:
         return runtime.ArrayElementBase()==offsets_[11];
     }
     bool Install(std::uintptr_t verified) {
-        gameThread_.store(GetCurrentThreadId(),std::memory_order_release);
+        gameThread_.store(cabbird::plugins::platform::CurrentThreadId(),std::memory_order_release);
         if(handle_.id)return true;
         if(verified!=entry_)return false;
         active_.store(this,std::memory_order_release);
@@ -186,7 +187,7 @@ private:
             const auto token=state->armed_.load(std::memory_order_acquire);
             std::uint32_t items{};bool complete{},matched{};
             Inspection inspection;
-            const bool gameThread=GetCurrentThreadId()==state->gameThread_.load(std::memory_order_acquire);
+            const bool gameThread=cabbird::plugins::platform::CurrentThreadId()==state->gameThread_.load(std::memory_order_acquire);
             if(held&&token){
                 state->callbackCount_.fetch_add(1,std::memory_order_relaxed);
                 state->lastResponseCode_.store(code,std::memory_order_relaxed);
@@ -199,10 +200,10 @@ private:
             if(observe&&matched&&state->armed_.load(std::memory_order_acquire)==token&&!(state->seen_.load(std::memory_order_acquire)==token&&static_cast<std::uint32_t>(state->payload_)&&state->responseComplete_)){state->payload_=(static_cast<std::uint64_t>(static_cast<std::uint32_t>(code))<<32)|items;state->responseComplete_=complete;state->seen_.store(token,std::memory_order_release);}
         } catch(...) {if(!called&&state->original_)try{reinterpret_cast<Original>(state->original_)(self,code,response,method);}catch(...){} }
     }
-    const CabbirdCoreServiceV1* core_{};const CabbirdHookServiceV1* hooks_{};
+    const CabbirdCoreServiceV1* core_{};const CabbirdHookServiceV2* hooks_{};
     std::array<std::uint32_t,13> offsets_{};std::uintptr_t entry_{},original_{};CabbirdGenerationHandleV1 handle_{};
     std::uint32_t nullableIntSize_{},nullableBoolSize_{};
-    std::atomic<DWORD> gameThread_{};
+    std::atomic<cabbird::plugins::platform::ThreadId> gameThread_{};
     mutable std::atomic<std::uint64_t> armed_{},seen_{};
     mutable std::atomic<std::uint32_t> callbackCount_{},foreignThreadCallbacks_{};
     mutable std::atomic<std::int32_t> lastResponseCode_{};

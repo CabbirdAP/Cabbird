@@ -2,6 +2,7 @@
 
 add_library(cabbird_core_main_probe OBJECT EXCLUDE_FROM_ALL src/app/core_main.cpp)
 target_link_libraries(cabbird_core_main_probe PRIVATE cabbird_core)
+target_compile_options(cabbird_core_main_probe PRIVATE /EHsc)
 
 add_library(cabbird_core_image SHARED
     src/app/core_main.cpp

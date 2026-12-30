@@ -184,7 +184,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
     g_save.Bind(host, g_config, kSchemaId, 1);
     if (!g_config) return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {}};
     const auto metadata = services.Query<CabbirdUnityMetadataServiceV1>(CABBIRD_UNITY_METADATA_SERVICE_V1_ID, 1);
-    const auto hooks = services.Query<CabbirdHookServiceV1>(CABBIRD_HOOK_SERVICE_V1_ID, 1);
+    const auto hooks = services.Query<CabbirdHookServiceV2>(CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION);
     auto profile = cabbird::sdk::LoadProfile(services, "compatibility.profile.json", {"ap", "GameAssembly.dll", "il2cpp", "watermark-uid-v1"});
     const auto core = services.Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID, 1);
     std::uintptr_t refresh{}, identity{};

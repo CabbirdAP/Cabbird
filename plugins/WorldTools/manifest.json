@@ -20,7 +20,7 @@
     { "id": "cabbird.scheduler", "minVersion": 1 },
     { "id": "cabbird.input", "minVersion": 1 },
     { "id": "cabbird.unity.il2cpp", "minVersion": 2 },
-    { "id": "cabbird.unity.method-hook", "minVersion": 1 },
+    { "id": "cabbird.unity.method-hook", "minVersion": 2 },
     { "id": "cabbird.game-lifecycle", "minVersion": 1 }
   ],
   "capabilities": ["ui", "ui-window", "configuration", "scheduler", "input", "unity-il2cpp", "interop-hook"]
