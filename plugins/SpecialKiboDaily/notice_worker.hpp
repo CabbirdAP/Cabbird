@@ -7,6 +7,23 @@ void ReadNoticeStore(Context& c) noexcept {
     auto& service=c.notices;
     try {
         std::string bytes;
+        // A short-lived, explicit one-shot local test. Never ship this file.
+        // It cannot contain a message, URL, player ID or a report.
+        if (c.storage->remove) {
+            const auto name="advisory-preview-"+c.client+".txt";
+            std::array<std::uint8_t,10> digits{};
+            std::size_t length=digits.size();
+            if (Succeeded(c.storage->read(c.storage->user,StringView(name),{digits.data(),digits.size()},&length)) &&
+                length==digits.size()) {
+                const auto* first=reinterpret_cast<const char*>(digits.data());
+                std::int64_t until{};
+                const auto parsed=std::from_chars(first,first+length,until);
+                const auto now=skd_share::Now();
+                if (parsed.ec==std::errc{} && parsed.ptr==first+length && until>now && until<=now+900 &&
+                    Succeeded(c.storage->remove(c.storage->user,StringView(name))))
+                    service.localTestUntil=GetTickCount64()+static_cast<std::uint64_t>(until-now)*1000u;
+            }
+        }
         const auto path=NoticeFile(c);
         switch (ReadState(c.storage,path,bytes)) {
             case StateRead::Missing: return;
@@ -34,6 +51,7 @@ void ReadNoticeStore(Context& c) noexcept {
                                          "reason","context","attempts","categories","include","pending","sent"})
                     if (!item.contains(name)) throw std::invalid_argument("Incomplete notice");
         }
+        if (!local.contains("lastAlert")) throw std::invalid_argument("Incomplete alert state");
         auto verified=local.get<skd_notice::Store>();
         for (const auto& [owner,p] : verified.profiles) {
             if (owner.empty() || !owner.starts_with(c.client+"-")) throw std::invalid_argument("Invalid profile scope");
@@ -48,7 +66,7 @@ void ReadNoticeStore(Context& c) noexcept {
             }
             for (const auto& item : p.cases) {
                 if (!skd_share::Date(item.day) || item.deadline.empty() || item.slot<0 || item.slot>7 ||
-                    item.start < -1 || item.start>7 || item.reason<0 || item.reason>5 || item.term<0 || item.term>11 ||
+                    item.band<0 || item.band>4 || item.start < -1 || item.start>7 || item.reason<0 || item.reason>5 || item.term<0 || item.term>11 ||
                     item.context<0 || item.context>2 || (item.sent && item.pending))
                     throw std::invalid_argument("Invalid notice");
                 std::set<int> seen;
@@ -169,6 +187,7 @@ void ResumeNotices(Context& c,const std::string& owner) {
 }
 
 #include "activity_worker.hpp"
+#include "advisory_worker.hpp"
 
 // Called with the journal locked, or after all callbacks have drained.
 // Use the last verified minute, never the next account's clock or day.
@@ -187,6 +206,62 @@ void EndActivity(Context& c) {
     s.modulesLive = {};
 }
 
+// New observations have their own transport. A delayed HTTP response from
+// an older receipt cannot hold the fresh item behind it. If a five-minute
+// window expires in flight the other lane must still skip that receipt.
+void AdvanceNotice(Context& c,bool urgent,bool saved,std::int64_t now) {
+    auto& s=c.notices;
+    auto& lane=urgent ? s.urgent : s.history;
+    const auto& other=urgent ? s.history : s.urgent;
+    std::string body;
+    {
+        std::scoped_lock lock(c.mutex);
+        if (saved && s.saved==s.version && !lane.post && c.running && (urgent || !s.urgent.post)) {
+            for (const auto& [owner,p]:s.data.profiles) {
+                if (!CaseAllowed(c,owner,p)) continue;
+                for (const auto& item:p.cases) {
+                    if (!item.pending || item.sent || item.retry>now || item.Recent(now)!=urgent ||
+                        (other.post && other.receipt==item.receipt)) continue;
+                    body=item.Body(c.client,now);
+                    lane.posting=owner;
+                    lane.receipt=item.receipt;
+                    lane.post=std::make_unique<skd_share::Exchange>(s.epoch.load());
+                    break;
+                }
+                if (lane.post) break;
+            }
+        }
+    }
+    if (lane.post) {
+        if (lane.post->epoch!=s.epoch) lane.response=0;
+        else if (!body.empty()) {
+            if (!c.settings.Flush() || !lane.post->BeginNotice(std::move(body),s.epoch)) lane.response=0;
+        } else if (!lane.response) lane.response=lane.post->Poll();
+        if (lane.response && lane.post->Close(0)) {
+            std::scoped_lock lock(c.mutex);
+            const auto status=*lane.response;
+            auto it=s.data.profiles.find(lane.posting);
+            if (it!=s.data.profiles.end()) {
+                for (auto& item:it->second.cases) if (item.receipt==lane.receipt && item.pending) {
+                    item.sent=status==204;
+                    item.pending=!item.sent && status!=400 && status!=422 && status!=413 &&
+                        now-item.seen<29*86400 && CaseAllowed(c,lane.posting,it->second);
+                    if (!item.pending) item.deferred=false;
+                    if (item.pending) {
+                        ++item.attempts;
+                        const auto backoff=(std::min)(3600u,5u << std::clamp(item.attempts,0,10));
+                        item.retry=now+(status==429 ? std::clamp(lane.post->retryAfter,30u,86400u) : backoff);
+                    }
+                    ++s.version;
+                    break;
+                }
+            }
+            lane.post.reset();
+            lane.response.reset();
+        }
+    }
+}
+
 void CABBIRD_CALL NoticeTask(void* raw,CabbirdGenerationHandleV1 task) noexcept {
     auto& c=*static_cast<Context*>(raw);
     std::scoped_lock transport(c.noticeTransportMutex);
@@ -196,58 +271,14 @@ void CABBIRD_CALL NoticeTask(void* raw,CabbirdGenerationHandleV1 task) noexcept 
             std::scoped_lock lock(c.mutex);
             if (task.id!=s.task.id || task.generation!=s.task.generation || !c.running) return;
         }
-        PollActivity(c);
         const bool saved=SaveNotices(c);
         const auto now=skd_share::Now();
-        std::string body;
-        {
-            std::scoped_lock lock(c.mutex);
-            if (saved && s.saved==s.version && !s.post && c.running) {
-                for (const auto& [owner,p]:s.data.profiles) {
-                    if (!CaseAllowed(c,owner,p)) continue;
-                    for (const auto& item:p.cases) {
-                        if (!item.pending || item.sent || item.retry>now) continue;
-                        body=item.Body(c.client,now);
-                        s.posting=owner;
-                        s.receipt=item.receipt;
-                        s.post=std::make_unique<skd_share::Exchange>(s.epoch.load());
-                        break;
-                    }
-                    if (s.post) break;
-                }
-            }
-        }
-        if (s.post) {
-            if (s.post->epoch!=s.epoch) s.response=0;
-            else if (!body.empty()) {
-                if (!c.settings.Flush() || !s.post->BeginNotice(std::move(body),s.epoch)) s.response=0;
-            } else if (!s.response) s.response=s.post->Poll();
-            if (s.response && s.post->Close(0)) {
-                std::scoped_lock lock(c.mutex);
-                const auto status=*s.response;
-                auto it=s.data.profiles.find(s.posting);
-                if (it!=s.data.profiles.end()) {
-                    for (auto& item:it->second.cases) if (item.receipt==s.receipt && item.pending) {
-                        item.sent=status==204;
-                        item.pending=!item.sent && status!=400 && status!=422 && status!=413 &&
-                            now-item.seen<29*86400 && CaseAllowed(c,s.posting,it->second);
-                        if (!item.pending) item.deferred=false;
-                        if (item.pending) {
-                            ++item.attempts;
-                            const auto backoff=(std::min)(3600u,5u << std::clamp(item.attempts,0,10));
-                            item.retry=now+(status==429 ? std::clamp(s.post->retryAfter,30u,86400u) : backoff);
-                        }
-                        ++s.version;
-                        break;
-                    }
-                }
-                s.post.reset();
-                s.response.reset();
-            }
-        }
+        AdvanceNotice(c,true,saved,now);
+        AdvanceNotice(c,false,saved,now);
+        if (!s.urgent.post) PollActivity(c);
         std::scoped_lock lock(c.mutex);
         s.task={};
-        if (s.post) WakeNotices(c,75);
+        if (s.urgent.post || s.history.post) WakeNotices(c,50);
         else if (s.saved!=s.version) WakeNotices(c,saved ? 0u : 5000u);
         // Long backoffs are checked by the normal Game poll. Keeping the
         // scheduler slot free lets a different incident go out immediately.
@@ -255,7 +286,8 @@ void CABBIRD_CALL NoticeTask(void* raw,CabbirdGenerationHandleV1 task) noexcept 
         std::scoped_lock lock(c.mutex);
         s.task={};
         s.failed=true;
-        if (s.post) s.response=0;
+        if (s.urgent.post) s.urgent.response=0;
+        if (s.history.post) s.history.response=0;
         WakeNotices(c,5000);
     }
 }
@@ -267,14 +299,18 @@ bool StopNotices(Context& c) {
     ++s.epoch;
     auto task=std::exchange(s.task,{});
     if (task.id) c.scheduler->cancel(c.scheduler->user,task);
-    if (s.post && !s.post->Close(200)) return false;
-    s.post.reset();
-    s.response.reset();
-    bool released=true;
+    bool released=StopAdvisory(c);
+    for (auto* lane:{&s.urgent,&s.history}) {
+        if (lane->post && !lane->post->Close(200)) released=false;
+        else {
+            lane->post.reset();
+            lane->response.reset();
+        }
+    }
     if (s.ipc && s.endpoint.id) {
         auto status=s.ipc->unregister_endpoint(s.ipc->user,s.endpoint);
-        released=Succeeded(status) || status.code==CABBIRD_STATUS_V1_NOT_FOUND;
-        if (released) s.endpoint={};
+        if (Succeeded(status) || status.code==CABBIRD_STATUS_V1_NOT_FOUND) s.endpoint={};
+        else released=false;
     }
     return SaveNotices(c) && released;
 }
@@ -319,6 +355,7 @@ void NoticeSession(Context& c,bool swept) {
     if (!skd_share::KnownClient(c.client)) return;
     skd_share::SummaryKey summary;
     std::uint64_t epoch{};
+    bool preview{};
     {
         std::scoped_lock lock(c.mutex);
         auto& s=c.notices;
@@ -363,14 +400,24 @@ void NoticeSession(Context& c,bool swept) {
             WakeNotices(c,0);
         }
         const auto tick=GetTickCount64();
-        if (p.alerts && p.informed && Sharing(c) && tick>=s.nextRead && SummaryAllowed(c)) {
+        if (s.localTestUntil>tick && PulseAllowed(c)) {
+            s.localTestUntil=0;
+            s.testState=1;
+            s.testDeadline=tick+60000;
+            s.testCooldown=tick+10000;
+        }
+        if (s.testState==1 && s.testDeadline<=tick) s.testState=-1;
+        preview=s.testState==1;
+        if (!PulseAllowed(c) || !SummaryAllowed(c)) return;
+        const bool fallback=NeedAdvisoryPoll(c,tick);
+        if (preview || (fallback && tick>=s.nextRead)) {
             if (c.query.pending || c.query.retry>tick) return;
-            s.nextRead=tick+PulseDelay(s.session);
+            if (!preview) s.nextRead=tick+PulseDelay(s.session);
             summary={c.client,c.ledger.date,7,14};
             epoch=c.query.epoch.load();
         }
     }
-    if (epoch) RequestSummary(c,summary,epoch,true);
+    if (epoch) RequestSummary(c,summary,epoch,true,preview);
 }
 
 std::optional<skd_notice::Signal> NoticeFromPage(rt::Runtime& r) {
@@ -417,6 +464,7 @@ bool RegisterNotice(Context& c,const skd_notice::Signal& signal,const std::strin
     item.seen=clock.Now();
     item.receipt=skd_share::NewId();
     item.term=signal.term;
+    item.band=signal.band;
     item.reason=signal.reason;
     item.start=signal.start;
     item.pending=!item.receipt.empty() && CaseAllowed(c,owner,p);

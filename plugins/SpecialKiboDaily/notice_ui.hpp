@@ -1,36 +1,94 @@
 #pragma once
 
-// Independent, non-modal community window. It neither invokes nor imitates
-// an official game dialog. Expiration and acknowledgement survive reloads.
+// Foreground draw primitives remain active when the host hides tool windows.
+// Never move the cursor or capture input. Wrap on UTF-8 boundaries.
 void DrawAdvisory(const CabbirdUiServiceV1* ui,Context& c) {
-    if (!HAS_UI_FIELD(ui,begin_window) || !HAS_UI_FIELD(ui,end_window)) return;
+    if (!HAS_UI_FIELD(ui,overlay_viewport_size) || !HAS_UI_FIELD(ui,overlay_measure_text) ||
+        !HAS_UI_FIELD(ui,overlay_text) || !HAS_UI_FIELD(ui,overlay_rect_filled)) return;
     auto& s=c.notices;
+    AdvisoryMessage msg;
+    std::uint64_t serial{};
     {
         std::scoped_lock lock(c.mutex);
-        const auto until=c.query.advisoryUntil, now=c.clock.Now();
-        const auto profile=s.data.profiles.find(s.live);
-        if (!SessionReady(c) || !Sharing(c) || profile==s.data.profiles.end() ||
-            !profile->second.alerts || !profile->second.informed || until<=now || until>now+1800) {
-            s.showing=0;
-            return;
+        if (!s.overlay) return;
+        serial=s.overlaySerial;
+        if (!SessionReady(c)) return;
+        if (!PulseAllowed(c)) {
+            s.overlay.reset();return;
         }
-        if (until>s.data.lastAlert) {
-            s.data.lastAlert=s.showing=until;
-            NoticeChanged(c);
+        msg=*s.overlay;
+    }
+    float vw{},vh{};
+    ui->overlay_viewport_size(ui->user,&vw,&vh);
+    if (!(vw>120 && vh>90)) return;
+    const float unit=std::clamp((std::min)(vw/1600.f,vh/900.f),.62f,2.5f);
+    const float width=(std::min)(vw*.90f,824.f*unit);
+    const float room=width-72*unit;
+    const unsigned accent=msg.test ? 0xffe6d184u : msg.level>=3 ? 0xff98a3ffu : 0xff91d8ffu;
+    struct Line {std::string text;float size,w,h;unsigned color;};
+    std::vector<Line> lines;
+    float height{};
+    const auto wrap=[&](const std::string& text,float size,unsigned color) {
+        std::size_t at{};
+        while (at<text.size()) {
+            std::size_t end=at;
+            float widthSoFar{},high{};
+            while (end<text.size()) {
+                std::size_t to=end+1;
+                while (to<text.size() && (static_cast<unsigned char>(text[to])&0xc0)==0x80) ++to;
+                float w{},h{};
+                ui->overlay_measure_text(ui->user,StringView(std::string_view(text).substr(at,to-at)),size,&w,&h);
+                if (w>room && end>at) break;
+                widthSoFar=w;high=h;end=to;
+            }
+            lines.push_back({text.substr(at,end-at),size,widthSoFar,(std::max)(size,high)+5*unit,color});
+            height+=lines.back().h;
+            at=end;
         }
-        if (!s.showing) return;
+        if (!text.empty()) {height+=8*unit;lines.back().h+=8*unit;}
+    };
+    for (float factor:{1.f,.80f,.62f,.45f}) {
+        height=91*unit;lines.clear();
+        wrap(msg.title,32*unit*factor,accent);
+        wrap(msg.region,25*unit*factor,0xffffffffu);
+        wrap(msg.body,24*unit*factor,0xfff4f7fbu);
+        wrap(msg.note,19*unit*factor,0xffc7d5e5u);
+        if (height<vh*.90f) break;
     }
-    int open=1;
-    if (HAS_UI_FIELD(ui,set_next_window_size)) ui->set_next_window_size(ui->user,368,156,4u);
-    const auto title=c.text.Text("case.alert_title","Azur Daily · Community alert")+"###skd-advisory";
-    const bool visible=ui->begin_window(ui->user,StringView(title),&open,0)!=0;
-    if (visible) {
-        DailyLine(ui,StringView(c.text.Text("case.burst",
-            "This region received several independent restriction reports in 30 minutes. Community data only. Check official notices.")));
-        if (DailyButton(ui,c.text.Text("case.close","Dismiss"),false)) open=0;
+    const float x=(vw-width)*.5f,y=(vh-height)*.5f;
+    ui->overlay_rect_filled(ui->user,x,y+6*unit,width,height,0x48110c09u,18*unit);
+    ui->overlay_rect_filled(ui->user,x,y,width,height,0xf236281du,18*unit);
+    ui->overlay_rect_filled(ui->user,x+width*.37f,y,width*.26f,3*unit,accent,1*unit);
+    float top=y+22*unit;
+    for (const auto& l:lines) {
+        ui->overlay_text(ui->user,(vw-l.w)*.5f,top,StringView(l.text),l.color,l.size);
+        top+=l.h;
     }
-    ui->end_window(ui->user);
-    if (!open) s.showing=0;
+    const float bw=260*unit,bh=40*unit;
+    const float bx=(vw-bw)*.5f,by=y+height-56*unit;
+    CabbirdInputSnapshotV1 keys{sizeof(keys)};
+    const auto* input=c.advisoryInput;
+    const bool available=input && input->struct_size>=sizeof(*input) && input->snapshot &&
+        Succeeded(input->snapshot(input->user,&keys));
+    const bool hover=available && keys.mouse_x>=bx && keys.mouse_x<bx+bw && keys.mouse_y>=by && keys.mouse_y<by+bh;
+    const bool down=available && (keys.mouse_buttons&1u);
+    const bool hot=available && (keys.modifiers&CABBIRD_INPUT_MODIFIER_V1_CONTROL) &&
+        (keys.keys[13/8] & (1u<<(13%8)));
+    const auto label=c.text.Text("case.preview_ok","Got it")+(available ? "   Ctrl + Enter" : "");
+    float w{},h{};
+    ui->overlay_measure_text(ui->user,StringView(label),18*unit,&w,&h);
+    ui->overlay_rect_filled(ui->user,bx,by,bw,bh,hover ? 0xffffffffu : accent,bh*.5f);
+    ui->overlay_text(ui->user,(vw-w)*.5f,by+(bh-h)*.5f,StringView(label),0xff36281du,18*unit);
+    {
+        std::scoped_lock lock(c.mutex);
+        if (!s.overlay || s.overlaySerial!=serial) return;
+        if (available && !down && !hot) s.released=true;
+        if (s.released && (hot || (hover && down && !s.wasDown))) {
+            s.overlay.reset();
+            s.released=false;
+        }
+        s.wasDown=down;
+    }
 }
 
 void DrawNoticeDisclosure(const CabbirdUiServiceV1* ui,Context& c,int page) {
@@ -186,6 +244,12 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
         service.showSettings=!service.showSettings;
     if (!service.showSettings) return false;
     const auto line=[&](const std::string& msg){DailyLine(ui,StringView(msg));};
+    bool alertVisible{};
+    { std::scoped_lock lock(c.mutex);alertVisible=service.overlay.has_value(); }
+    if (alertVisible && DailyButton(ui,c.text.Text("case.close","Dismiss")+"##close-advisory",false)) {
+        std::scoped_lock lock(c.mutex);
+        service.overlay.reset();
+    }
     skd_notice::Profile snapshot;
     std::size_t cases{};
     std::string owner;
@@ -221,6 +285,31 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
             for (const auto& item : source.activity) snapshot.activity.try_emplace(item.first);
         }
     }
+    if (view.joined && snapshot.alerts && !service.unreadable && !service.showActivity) {
+        const auto label=c.text.Text("case.check","Test notification here");
+        const bool pressed=DailyButton(ui,label+"##check-alert",false);
+        int status{};
+        bool connected{},fallback{};
+        {
+            std::scoped_lock lock(c.mutex);
+            const auto now=GetTickCount64();
+            connected=service.watch.online && owner==service.live;
+            fallback=!connected && service.watch.failures && service.watch.retry>now;
+            if (pressed && c.shareEpoch==view.epoch && service.testCooldown<=now &&
+                owner==service.live && PulseAllowed(c) && service.testState!=1) {
+                service.testState=1;
+                service.testDeadline=now+60000;
+                service.testCooldown=now+10000;
+            }
+            status=service.testState;
+        }
+        line(connected ? c.text.Text("case.live_on","Regional alerts connected") :
+            fallback ? c.text.Text("case.live_fallback","Reconnecting · Periodic checks may delay alerts") :
+                       c.text.Text("case.live_wait","Connecting to regional alerts…"));
+        if (status==1) line(c.text.Text("case.wait","Waiting for the test response…"));
+        if (status==2) line(c.text.Text("case.test_received","Test received. Only this device displays it."));
+        if (status<0) line(c.text.Text("case.recheck","The test did not arrive. Try again shortly."));
+    }
     if (error) line(c.text.Text("case.io","Local history error. Upload paused."));
     if (service.unreadable) return true;
     if (snapshot.activity.empty()) service.showActivity=false;
@@ -251,7 +340,8 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
         p.reviewed=true;
         if (member==&Profile::alerts) {
             service.nextRead=0;
-            if (!p.alerts) service.showing=0;
+            ++service.watch.epoch;
+            if (!p.alerts) { service.showing=0; service.testState=0; service.overlay.reset(); service.previewUntil=0; }
         }
         if (member==&Profile::notices) {
             if (p.notices) ResumeNotices(c,owner);
@@ -292,6 +382,8 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
             option("case.groups","Include anonymous usage categories",&Profile::categories);
         if (snapshot.log && view.joined && snapshot.notices && snapshot.categories)
             option("case.named","Include anonymous module and feature counts",&Profile::named);
+        if (view.joined && snapshot.notices) line(c.text.Text("case.priority",
+            "Verified notices go first. Daily totals wait for settlement. Backfills do not send alerts."));
         line(c.text.Text("case.scope",
             "Reports contain a time range, duration, reason group and login status. Category sharing adds enabled/used flags. No UID, text or action log."));
         if (!snapshot.cases.empty()) {

@@ -52,7 +52,7 @@
 
 内建插件默认关闭，在 **插件 > 已安装** 中按需启用。主要插件如下，详细说明见[内建插件](docs/user-guide/built-in-plugins.md)。
 
-启用蓝源日报前请留意，**新角色默认开启社区分享**。它会向 CarolBicsi 维护的[社区站](https://kibo-daily-production.up.railway.app/)分享分类汇总，包括奇波、抽卡、记忆拆封以及核实的封禁和关联功能状态。在「社区」可按类别或整体关闭，已有选择会保留。详见[联网范围与留存](docs/user-guide/built-in-plugins.md#社区统计与分享)。
+启用蓝源日报前请留意，**新角色默认开启社区分享**。它会向 CarolBicsi 维护的[社区站](https://kibo-daily-production.up.railway.app/)分享分类汇总，包括奇波、抽卡、记忆拆封以及核实的封禁和关联功能状态。在「社区」可按类别或整体关闭，已有选择会保留。开启分享和社区提醒时，插件通过加密长连接接收同一服区的社区报告。详见[联网范围与留存](docs/user-guide/built-in-plugins.md#社区统计与分享)。
 
 | 插件 | 作用 |
 | --- | --- |

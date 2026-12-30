@@ -77,8 +77,8 @@ bool ScheduleSummary(Context& c, std::uint32_t delay) {
     return true;
 }
 
-// The idle path asks for one public timestamp, never for a full bulletin.
-// An explicit request shares this slot but is not lost if it coincides with a check.
+// Only a failed subscription needs this low-frequency fallback. Manual
+// queries retain their own requested selection during a fallback check.
 constexpr std::uint64_t PulseDelay(std::uint64_t session) {
     return 900000u - session % 60001u;
 }
@@ -90,7 +90,17 @@ bool PulseAllowed(const Context& c) {
         p->second.informed && Sharing(c) && PlayerKey(c,c.account)==service.live;
 }
 
-void RequestSummary(Context& c, const skd_share::SummaryKey& selected, std::uint64_t epoch, bool pulse=false) {
+// An older HTTP reply must not erase a newer notification, even when the
+// player was already reading a bulletin when the server pushed the event.
+void RememberAdvisory(Context& c,const skd_share::ReportWindow& fresh,std::int64_t legacy=0) {
+    auto& q=c.query;
+    if (q.window.total && q.window.until>c.clock.Now() && (fresh.id<q.window.id ||
+        (fresh.id==q.window.id && (fresh.level<q.window.level || fresh.total<q.window.total)))) return;
+    q.window=fresh;
+    q.advisoryUntil=fresh.concentrated ? fresh.until : legacy;
+}
+
+void RequestSummary(Context& c, const skd_share::SummaryKey& selected, std::uint64_t epoch, bool pulse=false,bool preview=false) {
     std::scoped_lock lock(c.mutex);
     auto& query = c.query;
     const auto now = GetTickCount64();
@@ -105,10 +115,11 @@ void RequestSummary(Context& c, const skd_share::SummaryKey& selected, std::uint
         return item.second.expires <= now || item.first.today != selected.today;
     });
     if (query.civilDay!=c.clock.CivilDay()) query.cache.clear();
-    if (query.cache.contains(selected) || now < query.retry) return;
+    if ((!pulse && query.cache.contains(selected)) || now < query.retry) return;
     query.armed = epoch;
     query.pending = selected;
     query.pulse = pulse;
+    query.preview = pulse && preview;
     if (!pulse) {
         query.failed.reset();
         query.retry = now + 3000;
@@ -161,7 +172,8 @@ void CABBIRD_CALL SummaryTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
         }
         if (!query.completed) {
             if (start) {
-                const auto path = query.peer ? query.peer->Path() : query.pending->Path(query.pulse);
+                const auto path = query.peer ? query.peer->Path() : query.pulse ?
+                    query.pending->AdvisoryPath(query.preview) : query.pending->Path();
                 if (path.empty() || !query.request->Fetch(path, query.epoch)) query.completed = 0;
             } else query.completed = query.request->Poll();
         }
@@ -182,9 +194,16 @@ void CABBIRD_CALL SummaryTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
             if (query.pulse) {
                 if (PulseAllowed(c)) {
                     const auto reply=query.request ? query.request->Reply() : std::string_view{};
-                    if (const auto until=skd_share::ParsePulse(*query.pending,*query.completed,reply,c.clock.Now()))
-                        query.advisoryUntil=*until;
-                    else if (*query.completed==429 && query.request) {
+                    auto alert=skd_share::ParseAdvisory(*query.pending,*query.completed,reply,c.clock.Now(),query.preview);
+                    if (query.preview) {
+                        auto& s=c.notices;
+                        const bool accepted=alert && s.testState==1 && s.testDeadline>=GetTickCount64();
+                        s.testState=accepted ? 2 : -1;
+                        if (accepted) s.previewUntil=GetTickCount64()+90000;
+                    } else if (alert) {
+                        RememberAdvisory(c,*alert);
+                    }
+                    if (*query.completed==429 && query.request) {
                         const auto wait=GetTickCount64()+1000ull*std::clamp(query.request->retryAfter,10u,86400u);
                         c.notices.nextRead=(std::max)(c.notices.nextRead,wait);
                         query.peerRetry=query.retry=wait;
@@ -199,7 +218,7 @@ void CABBIRD_CALL SummaryTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
             } else if (result) {
                 query.civilDay=c.clock.CivilDay();
                 query.cache=std::move(result->cache);
-                query.advisoryUntil=result->advisoryUntil;
+                RememberAdvisory(c,result->window,result->advisoryUntil);
                 c.notices.nextRead=GetTickCount64()+PulseDelay(c.notices.session);
             }
             else {
@@ -233,6 +252,11 @@ void PauseSharing(Context& c) {
     ++c.shareEpoch;
     ++c.query.epoch;
     c.readyUntil = {};
+    ++c.notices.watch.epoch;
+    // A date rollover or a momentary loss of clock sync must not dismiss
+    // the confirmation. Only clear it on a different player or opt-out.
+    c.notices.previewUntil=0;
+    c.notices.testState=0;
     c.manual = false;
     c.rewardRequest.reset();
     c.earlyRequested = false;

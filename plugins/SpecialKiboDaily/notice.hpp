@@ -7,7 +7,7 @@
 namespace skd_notice {
 struct Signal {
     std::string uid, deadline;
-    int reason{}, term{}, start{-1};
+    int reason{}, term{}, start{-1}, band{};
 };
 
 inline std::string_view Trim(std::string_view text) {
@@ -27,17 +27,22 @@ inline int Classify(std::string_view reason) {
 
 // Do not turn a remaining time, a login time or a displayed end into a
 // duration. Only an explicit duration or a permanent restriction qualifies.
-inline int Term(std::string_view text) {
+inline int Term(std::string_view text,int* band=nullptr) {
     if (text=="\u6C38\u4E45" || text=="\u6C38\u4E45\u5C01\u7981" || text=="\u6C38\u4E45\u5C01\u505C") return 11;
     int value{};
     const auto [end,ec]=std::from_chars(text.data(),text.data()+text.size(),value);
     if (ec!=std::errc{} || value<1 || value>100000000) return 0;
     const auto unit=Trim(text.substr(end-text.data()));
+    if (band) {
+        if (unit=="\u6708" || unit=="\u4E2A\u6708") *band=value>=120 ? 4 : value>=12 ? 3 : 2;
+        else if (unit=="\u5E74") *band=value>=10 ? 4 : 3;
+    }
     if (unit=="\u6708" || unit=="\u4E2A\u6708") return value==1 ? 6 : value<=12 ? 7 : value<120 ? 8 : value<240 ? 9 : 10;
     if (unit=="\u5E74") return value==1 ? 7 : value<10 ? 8 : value<20 ? 9 : 10;
     const int scale=unit=="\u5206\u949F" ? 1 : unit=="\u5C0F\u65F6" ? 60 : unit=="\u5929" ? 1440 : unit=="\u5468" ? 10080 : 0;
     if (!scale) return 0;
     const auto minutes=static_cast<std::int64_t>(value)*scale;
+    if (band) *band=minutes>=5256000 ? 4 : minutes>=525600 ? 3 : minutes>=43200 ? 2 : 1;
     return minutes<=5 ? 1 : minutes<=60 ? 2 : minutes<=1440 ? 3 : minutes<=4320 ? 4 :
         minutes<=10080 ? 5 : minutes<=44640 ? 6 : minutes<=527040 ? 7 :
         minutes<5256000 ? 8 : minutes<10512000 ? 9 : 10;
@@ -72,7 +77,7 @@ inline std::optional<Signal> Parse(std::string_view text) {
     while (!text.empty()) {
         const auto extra=line();
         constexpr std::string_view duration="\u5C01\u7981\u65F6\u957F\uFF1A", start="\u5C01\u7981\u5F00\u59CB\u65F6\u95F4\uFF1A";
-        if (!s.term && extra.starts_with(duration)) s.term=Term(Trim(extra.substr(duration.size())));
+        if (!s.term && extra.starts_with(duration)) s.term=Term(Trim(extra.substr(duration.size())),&s.band);
         if (extra.starts_with(start)) {
             const auto time=Trim(extra.substr(start.size()));
             const auto mark=time.find(':');
@@ -96,13 +101,18 @@ struct Incident {
     // Only an explicit resumption may queue a deferred event. Its original
     // receipt and snapshot survive, but it must never raise a live alert.
     bool deferred{};
+    int band{};
     std::vector<std::array<int, 2>> signals;
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Incident,deadline,receipt,day,seen,retry,slot,start,term,reason,
-        context,attempts,categories,include,pending,sent,signals,deferred)
+        context,attempts,categories,include,pending,sent,signals,deferred,band)
+    bool Recent(std::int64_t now) const noexcept {
+        return !deferred && (context==1 || context==2) && now>=seen && now-seen<=300;
+    }
     std::string Body(const std::string& region,std::int64_t now) const {
         nlohmann::json payload{{"v",1},{"region",region},{"receipt",receipt},{"day",day},{"slot",slot},
             {"start",start},{"term",term},{"reason",reason},{"context",context},
-            {"recent",!deferred && context==1 && now>=seen && now-seen<=300},{"activity",nullptr}};
+            {"recent",Recent(now)},{"activity",nullptr}};
+        if (band && (term==6 || term==7)) payload["band"]=band;
         if (include) payload["activity"]=categories;
         if (include && !signals.empty()) payload["signals"]=signals;
         return payload.dump();
@@ -137,7 +147,9 @@ struct Profile {
 struct Store {
     std::map<std::string,Profile> profiles;
     std::int64_t lastAlert{};
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE(Store,profiles,lastAlert)
+    std::int64_t windowId{};
+    int level{};
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Store,profiles,lastAlert,windowId,level)
 };
 
 struct Service {
@@ -148,12 +160,23 @@ struct Service {
     std::string reminder;
     bool unreadable{}, failed{};
     unsigned version{}, saved{};
-    std::string live, liveDay, posting, receipt;
+    std::string live, liveDay;
     int lastMinute{-1}, lastPage{-1};
     std::uint64_t nextRead{};
+    struct Watch {
+        std::atomic<std::uint64_t> epoch{1};
+        std::uint64_t session{},retry{},started{};
+        unsigned failures{};
+        bool online{},closing{};
+        CabbirdGenerationHandleV1 task{};
+        std::unique_ptr<skd_share::Exchange> stream;
+    } watch;
     std::atomic<std::uint64_t> epoch{1};
-    std::optional<unsigned> response;
-    std::unique_ptr<skd_share::Exchange> post;
+    struct Upload {
+        std::string posting,receipt;
+        std::optional<unsigned> response;
+        std::unique_ptr<skd_share::Exchange> post;
+    } urgent,history;
     CabbirdGenerationHandleV1 task{};
     struct Live {
         bool present{};
@@ -166,5 +189,17 @@ struct Service {
     std::size_t activityPage{}, eventPage{}, modulePage{}, casePage{};
     int selectedModule{};
     std::int64_t showing{};
+    std::uint64_t previewUntil{}, testDeadline{}, testCooldown{};
+    int testState{};
+    struct Message {
+        std::string title, region, body, note;
+        int level{};
+        bool test{};
+    };
+    std::optional<Message> overlay;
+    std::uint64_t overlaySerial{};
+    bool wasDown{}, released{};
+    std::uint64_t nextTip{};
+    std::uint64_t localTestUntil{};
 };
 } // namespace skd_notice

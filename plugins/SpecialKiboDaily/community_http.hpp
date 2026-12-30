@@ -26,7 +26,7 @@ inline bool CompressBody(std::string& body) {
 // Only the host's scheduled Worker advances an exchange. No thread, callback
 // into the game or wait for network traffic on Game/Render/Lifecycle.
 class Exchange final {
-    HINTERNET session_{}, connection_{}, request_{};
+    HINTERNET session_{}, connection_{}, request_{}, socket_{};
     HANDLE drained_{};
     bool notify_{};
     ULONGLONG started_{};
@@ -37,13 +37,28 @@ class Exchange final {
     std::array<char, maxReply + 1> reply_{};
     DWORD used_{};
     std::atomic<DWORD> received_{};
-    bool reading_{};
+    bool reading_{},live_{};
+    std::atomic<bool> textFrame_{};
+    static constexpr DWORD frameLimit=192;
 
-    static void CALLBACK OnStatus(HINTERNET, DWORD_PTR user, DWORD status, void*, DWORD length) noexcept {
+    static void CALLBACK OnStatus(HINTERNET, DWORD_PTR user, DWORD status, void* info, DWORD length) noexcept {
         if (!user) return;
         auto* request = reinterpret_cast<Exchange*>(user);
-        if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE)
+        if (status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE) {
+            if (request->live_) {
+                // For WebSockets the byte count belongs to the status structure,
+                // not to the callback's information length. Only accept complete
+                // UTF-8 frames sent by our one-way advisory endpoint.
+                const auto* frame=static_cast<const WINHTTP_WEB_SOCKET_STATUS*>(info);
+                if (!frame || length<sizeof(*frame)) status=WINHTTP_CALLBACK_STATUS_REQUEST_ERROR;
+                else {
+                    length=frame->dwBytesTransferred;
+                    request->textFrame_.store(frame->eBufferType==WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                                               std::memory_order_relaxed);
+                }
+            }
             request->received_.store(length, std::memory_order_relaxed);
+        }
         request->signal_.store(status, std::memory_order_release);
     }
 
@@ -84,6 +99,7 @@ public:
     // Closing the session cancels outstanding I/O. The session unload event
     // covers callbacks already in flight, including their return into WinHTTP.
     bool Close(DWORD timeout) noexcept {
+        if (socket_) WinHttpCloseHandle(std::exchange(socket_,nullptr));
         if (request_) WinHttpCloseHandle(std::exchange(request_, nullptr));
         if (connection_) WinHttpCloseHandle(std::exchange(connection_, nullptr));
         if (session_) WinHttpCloseHandle(std::exchange(session_, nullptr));
@@ -118,6 +134,19 @@ public:
         } else return false;
     }
 
+    bool Subscribe(const std::string& region,const std::atomic<std::uint64_t>& active) {
+        if (!Configured || !KnownClient(region)) return false;
+        live_=reading_=true;
+        const auto path=L"/v2/advisory/live?region="+std::wstring(region.begin(),region.end());
+        return BeginRequest(path.c_str(),active);
+    }
+    bool Connected() const noexcept { return socket_!=nullptr; }
+    bool Receive() noexcept {
+        used_=0;
+        // This session is asynchronous. WinHTTP owns the buffer until the
+        // read callback or until the session unload event has fired.
+        return socket_ && WinHttpWebSocketReceive(socket_,reply_.data(),frameLimit+1,nullptr,nullptr)==NO_ERROR;
+    }
     std::string_view Reply() const noexcept { return {reply_.data(), used_}; }
 
 private:
@@ -147,6 +176,11 @@ private:
                 WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
                 (reading_ ? WINHTTP_CALLBACK_FLAG_READ_COMPLETE : 0),
                 0) == WINHTTP_INVALID_STATUS_CALLBACK) return false;
+        if (live_) {
+            if (!WinHttpSetOption(request_,WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,nullptr,0)) return false;
+            return epoch==active.load() && WinHttpSendRequest(request_,WINHTTP_NO_ADDITIONAL_HEADERS,0,
+                WINHTTP_NO_REQUEST_DATA,0,0,reinterpret_cast<DWORD_PTR>(this));
+        }
         if (reading_) {
             DWORD compression = WINHTTP_DECOMPRESSION_FLAG_GZIP;
             const bool compressed=WinHttpSetOption(request_,WINHTTP_OPTION_DECOMPRESSION,&compression,sizeof(compression))!=0;
@@ -164,7 +198,7 @@ public:
     // nullopt means pending, zero a transport or payload failure. The GET
     // has a fixed extra byte to distinguish a full legal body from overflow.
     std::optional<unsigned> Poll() noexcept {
-        if (GetTickCount64() - started_ >= 20000) return 0;
+        if (GetTickCount64() - started_ >= (socket_ ? 165000u : 20000u)) return 0;
         switch (signal_.exchange(0, std::memory_order_acquire)) {
             case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
                 if (!WinHttpReceiveResponse(request_, nullptr)) return 0;
@@ -173,7 +207,20 @@ public:
                 DWORD status{}, bytes = sizeof(status);
                 if (!WinHttpQueryHeaders(request_, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &bytes, WINHTTP_NO_HEADER_INDEX)) return 0;
-                if (status == 429) retryAfter = RetryAfterSeconds();
+                if (status==429 || status==503) retryAfter=RetryAfterSeconds();
+                if (live_) {
+                    if (status!=101) return status==200 ? 0u : status;
+                    socket_=WinHttpWebSocketCompleteUpgrade(request_,reinterpret_cast<DWORD_PTR>(this));
+                    if (!socket_) return 0;
+                    WinHttpCloseHandle(std::exchange(request_,nullptr));
+                    if (WinHttpSetStatusCallback(socket_,OnStatus,WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
+                            WINHTTP_CALLBACK_FLAG_READ_COMPLETE,0)==WINHTTP_INVALID_STATUS_CALLBACK) return 0;
+                    // Server sends a one-byte keepalive every two minutes.
+                    DWORD pause=240000;
+                    WinHttpSetOption(socket_,WINHTTP_OPTION_WEB_SOCKET_KEEPALIVE_INTERVAL,&pause,sizeof(pause));
+                    if (!Receive()) return 0;
+                    return {};
+                }
                 if (notice_ && status==204) {
                     wchar_t receipt[16]{};
                     bytes=sizeof(receipt);
@@ -191,6 +238,12 @@ public:
             }
             case WINHTTP_CALLBACK_STATUS_READ_COMPLETE: {
                 const DWORD n = received_.load(std::memory_order_relaxed);
+                if (live_) {
+                    if (!socket_ || !n || n>frameLimit || !textFrame_.load(std::memory_order_relaxed)) return 0;
+                    started_=GetTickCount64();
+                    used_=n;
+                    return 200;
+                }
                 if (!reading_ || n > maxReply - used_) return 0;
                 if (!n) return used_ ? 200u : 0u;
                 used_ += n;

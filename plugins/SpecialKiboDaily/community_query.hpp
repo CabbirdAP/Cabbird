@@ -27,6 +27,10 @@ struct SummaryKey {
         if (!Valid()) return {};
         return (pulse ? L"/v2/pulse?region=" : L"/v2/brief?region=")+std::wstring(region.begin(),region.end());
     }
+    std::wstring AdvisoryPath(bool preview) const {
+        if (!Valid()) return {};
+        return (preview ? L"/v2/advisory/preview?region=" : L"/v2/advisory?region=")+std::wstring(region.begin(),region.end());
+    }
     bool HasOrdinary() const { return source == 10 || source == -5 || source == -6 || source == -7; }
 };
 
@@ -134,7 +138,41 @@ inline std::optional<std::int64_t> ParsePulse(const SummaryKey& key,unsigned sta
     } catch (...) { return {}; }
 }
 
+struct ReportWindow {
+    std::int64_t id{},until{},total{},month{},year{},decade{},unclear{},level{},concentrated{};
+};
+inline ReportWindow ReadWindow(const nlohmann::json& value) {
+    if (!value.is_array() || value.size()!=9) throw std::invalid_argument("Invalid report window");
+    for (const auto& n:value) if (!n.is_number_unsigned() || n.get<std::uint64_t>()>100000000000ULL)
+        throw std::invalid_argument("Invalid report count");
+    ReportWindow w{value[0],value[1],value[2],value[3],value[4],value[5],value[6],value[7],value[8]};
+    if (w.level>4 || w.concentrated>1 || w.decade>w.year || w.year>w.month || w.month+w.unclear>w.total ||
+        (w.total ? (!w.level || !w.id || w.until<=w.id || w.until>w.id+3600) :
+                   (w.level || w.id || w.until || w.concentrated)))
+        throw std::invalid_argument("Inconsistent report window");
+    return w;
+}
+inline std::optional<ReportWindow> ParseAdvisory(const SummaryKey& key,unsigned status,std::string_view body,
+                                                std::int64_t now,bool preview) noexcept {
+    try {
+        if (!key.Valid()) return {};
+        if (!preview && status==204 && body.empty()) return ReportWindow{};
+        if (status!=200 || body.empty() || body.size()>192) return {};
+        const auto row=nlohmann::json::parse(body);
+        if (!row.is_array() || row.size()!=3 || !row[0].is_number_unsigned() ||
+            row[0]!=2 || row[1]!=key.region) return {};
+        if (preview) {
+            if (row[2]!="preview") return {};
+            return ReportWindow{};
+        }
+        auto w=ReadWindow(row[2]);
+        if (!w.total || w.until<=now || w.id>now+60 || w.until>now+1860) return {};
+        return w;
+    } catch (...) {return {};}
+}
+
 struct Bulletin {
+    ReportWindow window;
     std::map<SummaryKey,Summary> cache;
     std::int64_t advisoryUntil{};
 };
@@ -156,6 +194,7 @@ inline std::optional<Bulletin> ParseBrief(const SummaryKey& key,std::string_view
         const auto& rows=j.at("days");
         if (!rows.is_array() || rows.size()>330 || j.at("notices").size()>30 || j.at("detail").size()>3) return {};
         Bulletin result;
+        if (j.contains("window")) result.window=ReadWindow(j.at("window"));
         result.advisoryUntil=j.at("until").get<std::int64_t>();
         const auto expires=GetTickCount64()+600000;
         for (auto p:Periods) for (auto s:Sources) {
@@ -321,6 +360,8 @@ inline std::optional<Bulletin> ParseBrief(const SummaryKey& key,std::string_view
 }
 
 struct SummaryQuery {
+    ReportWindow window;
+    bool preview{};
     std::string civilDay;
     std::int64_t advisoryUntil{};
     std::map<SummaryKey, Summary> cache;

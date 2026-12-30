@@ -341,6 +341,7 @@ cabbird_add_plugin(SpecialKiboDaily
         plugins/SpecialKiboDaily/community_ui.hpp plugins/SpecialKiboDaily/receipts.hpp
         plugins/SpecialKiboDaily/rainbow_ui.hpp plugins/SpecialKiboDaily/aptitudes_ui.hpp
         plugins/SpecialKiboDaily/notice.hpp plugins/SpecialKiboDaily/notice_ui.hpp plugins/SpecialKiboDaily/notice_worker.hpp
+        plugins/SpecialKiboDaily/notice_delivery.hpp plugins/SpecialKiboDaily/advisory_worker.hpp
         plugins/SpecialKiboDaily/journal_backup.cpp plugins/SpecialKiboDaily/journal_backup.hpp
         plugins/SpecialKiboDaily/journal_card.cpp plugins/SpecialKiboDaily/journal_card.hpp
         plugins/SpecialKiboDaily/journal_tools.hpp plugins/SpecialKiboDaily/journal_files.hpp plugins/SpecialKiboDaily/export_data.hpp

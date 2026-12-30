@@ -406,6 +406,7 @@ struct Context : AccountRecords {
     const CabbirdCoreServiceV1* core{};
     const CabbirdUiServiceV1* ui{};
     const CabbirdWindowServiceV1* windows{};
+    const CabbirdInputServiceV1* advisoryInput{};
     const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdUnityMethodHookServiceV1* hooks{};
     const CabbirdStorageServiceV1* storage{};
@@ -844,6 +845,7 @@ void SavePlayer(Context& c, std::uint32_t delay = 0) {
 
 #include "community_worker.hpp"
 #include "notice_worker.hpp"
+#include "notice_delivery.hpp"
 
 // A confirmed opening is independent of the banner history and never
 // contributes to the 50-pull threshold.
@@ -1706,6 +1708,7 @@ void ResetHatchSession(Context& c, const std::string& owner) {
 bool SelectPlayer(Context& c, const std::string& key) {
     if (!key.empty() && c.account == key) return true;
     c.acquisitionUntil.clear();
+    if (!key.empty() && key!=c.account) c.notices.overlay.reset();
     PauseSharing(c);
     c.lastInventory.clear();
     c.visible.clear();
@@ -2629,6 +2632,7 @@ void RunScan(Context& c, const CabbirdIl2CppApiV2* api) noexcept {
             }
             c.clock = clock;
         }
+        DeliverAdvisory(c,r,key);
         auto items = PlanScan(c, today, *inventory);
         {
             std::scoped_lock lock(c.mutex);
@@ -3009,6 +3013,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
 
         if (auto result = LoadFilter(*c, host); !Succeeded(result)) return result;
         c->restoreState=skd_backup::Apply(c->stateDirectory);
+        c->advisoryInput=services.Query<CabbirdInputServiceV1>(CABBIRD_INPUT_SERVICE_V1_ID).get();
         ReadNoticeStore(*c);
         const auto ipc=services.Query<CabbirdIpcServiceV1>(CABBIRD_IPC_SERVICE_V1_ID);
         if (ipc && ipc->struct_size>=sizeof(CabbirdIpcServiceV1) && ipc->register_endpoint && ipc->unregister_endpoint && ipc->invoke)
@@ -4077,6 +4082,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi"), StringView("1.7.2"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi"), StringView("1.7.3"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
