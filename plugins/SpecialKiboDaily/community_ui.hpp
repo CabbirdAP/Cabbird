@@ -11,6 +11,7 @@ struct CommunityView {
     std::string today, character;
     std::int64_t earlyAt{}, earlyRetry{};
     int pending{}, zone{}, matchedCaptures{};
+    std::size_t deferredCases{};
     std::int64_t now{}, next{};
     std::array<std::array<int, 2>, 10> counts{};
     std::array<std::uint64_t, 2> excluded{};
@@ -40,6 +41,13 @@ CommunityView ReadCommunity(Context& c) {
     }
     if (!view.ready) return view;
     const auto& book = c.community;
+    if (view.synced && !c.notices.unreadable) {
+        const auto p=c.notices.data.profiles.find(PlayerKey(c,c.account));
+        const auto today=skd_share::Date(c.clock.CivilDay());
+        if (today && p!=c.notices.data.profiles.end() && p->second.informed && (p->second.notices || view.joined))
+            for (const auto& entry:p->second.cases)
+                if (DeferredNotice(entry,*today)) ++view.deferredCases;
+    }
     view.damaged = book.unreadable.has_value();
     view.matchedCaptures = book.matchedCaptures;
     view.excluded = book.excludedCounts;
@@ -109,6 +117,8 @@ void ChangeSharing(Context& c, const CommunityView& view, bool join) {
                 return;
             }
             c.community.Join(c.ledger.date);
+            ResumeSharing(c);
+            ResumeNotices(c,key);
             if (c.clock.Synced() && c.dayZone == c.clock.zone)
                 c.community.Refresh(c.ledger.date, c.clock.Now(), c.dayZone);
         } else {
@@ -144,7 +154,13 @@ void ShareFields(const CabbirdUiServiceV1* ui, Context& c, const CommunityView& 
     if (!early && !view.joined && !view.remaining && view.synced) {
         const auto count = std::to_string(view.pending);
         const std::string_view args[]{count};
-        DailyLine(ui, StringView(c.text.Format("share.backlog", "Confirming sends {0} unsent days.", args)));
+        DailyLine(ui, StringView(c.text.Format("share.backlog", "Resuming includes {0} unsent completed Kibo days. Empty days are skipped.", args)));
+        if (view.deferredCases) {
+            const auto cases=std::to_string(view.deferredCases);
+            const std::string_view totals[]{cases};
+            DailyLine(ui,StringView(c.text.Format("case.resume",
+                "Resuming includes {0} verified restrictions from the last 30 days under your current settings. Backfills never trigger alerts.",totals)));
+        }
     }
     if (!early) DailyLine(ui, StringView(c.text.Text("share.scope", "Kibo reports are grouped at 04:00 server time. Only days with new records are sent.")));
     DailyLine(ui, StringView(c.text.Text("share.fields", "Daily codes are derived locally from the region, character, game day and category. Only grouped counts and times are shared, without character numbers, names or coordinates.")));
@@ -257,7 +273,7 @@ void DrawSharingToggle(const CabbirdUiServiceV1* ui, Context& c) {
     const auto label = c.text.Text("sharing.draw", "Share draws and memory openings for this character");
     const bool changed = ui->checkbox(ui->user, StringView(label), &enabled);
     DailyLine(ui, StringView(c.text.Text("sharing.draw_scope",
-        "First sync sends verified history, then every 50 new pulls. Openings are sent the next day. Includes grouped times, rewards and SSR intervals, without account or pull IDs.")));
+        "First sync and resuming include verified unsent draws, even below 50. Later batches start at 50. Openings settle at midnight. Grouped times, rewards and SSR intervals only.")));
     if (enabled && !joined)
         DailyLine(ui, StringView(c.text.Text("sharing.draw_off", "Automatic uploads are paused in Community.")));
     if (!changed) return;
@@ -271,6 +287,8 @@ void DrawSharingToggle(const CabbirdUiServiceV1* ui, Context& c) {
         c.drawGrants.erase(key);
         return;
     }
+    if (enabled && Sharing(c)) ResumeSharing(c);
+    if (!enabled) ReleaseRestrictedBatch(c);
     c.drawDay.clear();
     ++c.shareEpoch;
     c.earlyRequested = false;
@@ -283,7 +301,7 @@ void DrawRewardUpload(const CabbirdUiServiceV1* ui, Context& c, RewardSource sou
     if constexpr (!skd_share::Configured) return;
     const bool pulls = source == RewardSource::Pulls;
     std::uint64_t waiting{}, epoch{};
-    bool started{}, busy{}, confirmed{}, error{}, sending{}, enabled{};
+    bool started{}, busy{}, confirmed{}, error{}, sending{}, enabled{}, queued{};
     unsigned status{};
     {
         std::scoped_lock lock(c.mutex);
@@ -291,6 +309,10 @@ void DrawRewardUpload(const CabbirdUiServiceV1* ui, Context& c, RewardSource sou
         const auto& queue = c.Queue(source);
         epoch = c.shareEpoch;
         waiting = queue.Waiting();
+        queued = std::ranges::any_of(queue.days, [](const auto& pair) {
+            const auto& entry=pair.second;
+            return entry.Pending() && entry.goal>entry.acknowledged;
+        });
         started = queue.started;
         enabled = Sharing(c) && ShareDraws(c);
         status = queue.lastStatus;
@@ -310,10 +332,11 @@ void DrawRewardUpload(const CabbirdUiServiceV1* ui, Context& c, RewardSource sou
     if (!enabled) line(pulls ?
         c.text.Format("reward.pull_manual", "Draws · {0} pending · automatic uploads off", args) :
         c.text.Format("reward.box_manual", "Memory openings · {0} pending · automatic uploads off", args));
+    else if (pulls && queued) line(c.text.Format("reward.pull_queued", "Draws · {0} pending · upload queued", args));
     else if (pulls) line(started ?
         c.text.Format("reward.pull_count", "Draws · {0} new pulls · automatic batches from 50", args) :
         c.text.Format("reward.pull_first", "Draws · {0} verified pulls ready for the first upload", args));
-    else line(c.text.Format("reward.box_count", "Memory openings · {0} pending · automatic after 04:00", args));
+    else line(c.text.Format("reward.box_count", "Memory openings · {0} pending · automatic after midnight", args));
     if (sending) return line(c.text.Text("share.sending", "Sending summary…"));
     if (error) line(c.text.Text("reward.error", "Some records were rejected and kept locally"));
     if (confirmed) return line(c.text.Text("reward.sent", "All synced results received"));

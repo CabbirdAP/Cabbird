@@ -84,7 +84,7 @@ void DrawNoticeDisclosure(const CabbirdUiServiceV1* ui,Context& c,int page) {
             if (decline) {
                 profile.log = profile.categories = profile.named = false;
                 ++service.epoch;
-                for (auto& item : profile.cases) if (item.pending) {
+                for (auto& item : profile.cases) if (!item.sent && (item.pending || item.deferred)) {
                     item.include = false;
                     item.categories = {};
                     item.signals.clear();
@@ -253,7 +253,10 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
             service.nextRead=0;
             if (!p.alerts) service.showing=0;
         }
-        if (member==&Profile::notices && !p.notices) CancelNotices(c,owner);
+        if (member==&Profile::notices) {
+            if (p.notices) ResumeNotices(c,owner);
+            else CancelNotices(c,owner);
+        }
         if (member==&Profile::log) {
             EndActivity(c);
             if (!p.log) p.categories=false;
@@ -261,11 +264,11 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
         if (!p.categories) p.named=false;
         if (member==&Profile::named && !p.named) {
             ++service.epoch;
-            for (auto& item:p.cases) if (item.pending) item.signals.clear();
+            for (auto& item:p.cases) if (!item.sent && (item.pending || item.deferred)) item.signals.clear();
         }
         if (!p.categories) {
             ++service.epoch;
-            for (auto& item:p.cases) if (item.pending) {
+            for (auto& item:p.cases) if (!item.sent && (item.pending || item.deferred)) {
                 item.include=false;
                 item.categories={};
                 item.signals.clear();
@@ -275,6 +278,12 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
     };
     if (!service.showActivity) {
         if (view.joined) {
+            if (!snapshot.notices && view.deferredCases) {
+                const auto catchUpCount=std::to_string(view.deferredCases);
+                const std::string_view totals[]{catchUpCount};
+                line(c.text.Format("case.resume",
+                    "Resuming includes {0} verified restrictions from the last 30 days under your current settings. Backfills never trigger alerts.",totals));
+            }
             option("case.auto","Report verified restrictions",&Profile::notices);
             option("case.alerts","Community alerts",&Profile::alerts);
         }

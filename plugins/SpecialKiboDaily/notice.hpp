@@ -93,13 +93,16 @@ struct Incident {
     int slot{}, start{-1}, term{}, reason{}, context{}, attempts{};
     std::array<unsigned,8> categories{};
     bool include{}, pending{}, sent{};
+    // Only an explicit resumption may queue a deferred event. Its original
+    // receipt and snapshot survive, but it must never raise a live alert.
+    bool deferred{};
     std::vector<std::array<int, 2>> signals;
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Incident,deadline,receipt,day,seen,retry,slot,start,term,reason,
-        context,attempts,categories,include,pending,sent,signals)
+        context,attempts,categories,include,pending,sent,signals,deferred)
     std::string Body(const std::string& region,std::int64_t now) const {
         nlohmann::json payload{{"v",1},{"region",region},{"receipt",receipt},{"day",day},{"slot",slot},
             {"start",start},{"term",term},{"reason",reason},{"context",context},
-            {"recent",context==1 && now>=seen && now-seen<=300},{"activity",nullptr}};
+            {"recent",!deferred && context==1 && now>=seen && now-seen<=300},{"activity",nullptr}};
         if (include) payload["activity"]=categories;
         if (include && !signals.empty()) payload["signals"]=signals;
         return payload.dump();

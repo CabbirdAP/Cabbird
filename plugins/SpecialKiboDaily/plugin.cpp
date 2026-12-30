@@ -363,6 +363,7 @@ struct AccountRecords : DailyRecords {
     skd_share::History history;
     Segments indexParts{};
     bool missingJournal{};
+    std::int64_t resumedAt{}; // short drain window, scoped to this character
     int deleteStatus{};
     std::map<std::string, std::shared_ptr<const DailyRecords>> closing;
 };
@@ -3144,7 +3145,7 @@ void RefreshDrawDays(Context& c) {
         changed |= c.pulls.Put(date, rows, zone);
     }
     if (changed) RecordDailyUse(c, 5);
-    changed |= c.pulls.Plan(skd_share::RewardSource::Pulls, today);
+    changed |= c.pulls.AfterSync(today, Sharing(c) && ShareDraws(c));
     c.drawAccount = view->account;
     c.drawVersion = view->version;
     c.drawInfos = view->infos;

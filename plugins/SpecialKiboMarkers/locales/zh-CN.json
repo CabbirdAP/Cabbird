@@ -92,6 +92,8 @@
     "hour.valley": "新芽山谷",
     "hour.city": "弗利斯城邦",
     "hour.village": "夏露露村",
-    "hour.world": "大世界 · 地图未确认"
+    "hour.world": "大世界 · 地图未确认",
+    "hotkeys.key-code": "按键 {0}",
+    "hotkeys.mouse": "鼠标 {0}"
   }
 }

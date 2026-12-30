@@ -449,7 +449,7 @@
     "past.back": "Back to {0}",
     "past.error": "This day's details could not be read. Return to the summary to retry.",
     "past.loading": "Loading individual Kibos…",
-    "share.backlog": "Confirming sends {0} unsent days.",
+    "share.backlog": "Resuming includes {0} unsent completed Kibo days. Empty days are skipped.",
     "field.rule": "Study rule · at least 10 defeats in the first half, with one species over 50%. Compare that species with other groups in the same band.",
     "field.no_focus": "No complete sample with a majority species yet.",
     "field.insufficient": "No identified respawns",
@@ -924,7 +924,7 @@
     "draw.import": "To import this character's old history, copy its original JSON file to {0} in the daily report data folder and log in again",
     "page.draw": "Draws",
     "sharing.draw": "Share draws and memory openings for this character",
-    "sharing.draw_scope": "First sync sends verified history, then every 50 new pulls. Openings are sent the next day. Includes grouped times, rewards and SSR intervals, without account or pull IDs.",
+    "sharing.draw_scope": "First sync and resuming include verified unsent draws, even below 50. Later batches start at 50. Openings settle at midnight. Grouped times, rewards and SSR intervals only.",
     "sharing.draw_off": "Automatic uploads are paused in Community.",
     "history.memory": "Memory openings",
     "memory.empty": "No confirmed memory openings in this period",
@@ -935,7 +935,7 @@
     "draw.conflict": "To sync draws, move the standalone GachaTracker folder out of plugins and reload the daily report",
     "reward.pull_count": "Draws · {0} new pulls · automatic batches from 50",
     "reward.pull_first": "Draws · {0} verified pulls ready for the first upload",
-    "reward.box_count": "Memory openings · {0} pending · automatic after 04:00",
+    "reward.box_count": "Memory openings · {0} pending · automatic after midnight",
     "reward.pull_send": "Upload pending draws now",
     "reward.box_send": "Upload pending memory openings now",
     "reward.sent": "All synced results received",
@@ -1175,6 +1175,10 @@
     "backup.preview": "Check latest backup",
     "backup.checked": "Latest snapshot · missing / total  {0}",
     "backup.queued": "Reload to recover missing records from {0}",
-    "backup.done": "Saved to cabbird.special-kibo-daily-backups · {0} files"
+    "backup.done": "Saved to cabbird.special-kibo-daily-backups · {0} files",
+    "case.resume": "Resuming includes {0} verified restrictions from the last 30 days under your current settings. Backfills never trigger alerts.",
+    "reward.pull_queued": "Draws · {0} pending · upload queued",
+    "hotkeys.key-code": "Key {0}",
+    "hotkeys.mouse": "Mouse {0}"
   }
 }

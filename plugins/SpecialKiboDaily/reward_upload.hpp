@@ -29,6 +29,10 @@ struct RewardBatch {
 struct RewardQueue {
     std::map<std::string, RewardDay> days;
     bool started{};
+    // The verified history callback can arrive after the player has resumed
+    // sharing. Include its first complete snapshot, even below the normal
+    // threshold. Persist this intent across a restart during synchronization.
+    bool resumeSync{};
     unsigned limit{MaxDays};
     unsigned lastStatus{};
 
@@ -71,6 +75,10 @@ struct RewardQueue {
             changed = true;
         }
         return changed;
+    }
+    bool AfterSync(const std::string& today, bool enabled) {
+        const bool resume = enabled && std::exchange(resumeSync, false);
+        return Plan(RewardSource::Pulls, today, resume) || resume;
     }
     bool Prepare(std::string_view scope, Channel channel) {
         for (auto& [date, entry] : days) {
@@ -132,8 +140,11 @@ struct RewardQueue {
                 started = true;
                 entry.acknowledged = (std::max)(entry.acknowledged, part.count);
                 // Pulls arriving during a request start a fresh threshold.
-                entry.goal = batch.source == RewardSource::Memories && part.date < today ?
-                    entry.total : entry.acknowledged;
+                // An explicit resume can have raised the target while this
+                // older request was in flight. Acknowledge only that request.
+                if (batch.source == RewardSource::Memories && part.date < today)
+                    entry.goal = entry.total;
+                else entry.goal = (std::max)(entry.goal, entry.acknowledged);
                 if (entry.total == entry.acknowledged) entry.rows.clear();
             }
             r.durable = false;
@@ -147,10 +158,11 @@ struct RewardQueue {
         auto entries = nlohmann::json::object();
         for (const auto& [date, entry] : days)
             entries[date] = {Receipt(entry.receipt), entry.total, entry.acknowledged, entry.goal, entry.rows};
-        return {{"started", started}, {"limit", limit}, {"status", lastStatus}, {"days", std::move(entries)}};
+        return {{"started", started}, {"resumeSync", resumeSync}, {"limit", limit}, {"status", lastStatus}, {"days", std::move(entries)}};
     }
     bool Read(const nlohmann::json& doc, RewardSource source) {
         started = doc.at("started").get<bool>();
+        resumeSync = source == RewardSource::Pulls && doc.value("resumeSync", false);
         limit = doc.at("limit").get<unsigned>();
         lastStatus = doc.value("status", 0u);
         if (!limit || limit > MaxDays || !doc.at("days").is_object()) return false;

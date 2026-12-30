@@ -323,12 +323,21 @@ bool Pending(const Context& c, std::string_view day, const skd_share::Delivery& 
         !report.rejected && !report.tooLarge && skd_share::EligibleDay(day, c.ledger.date);
 }
 
+// While catching up, one confirmed batch can be followed by the next
+// channel without waiting a minute. Errors and Retry-After still win.
+bool DeliveryDue(const Context& c, std::int64_t now) {
+    const auto& book = c.community;
+    const bool catchUp = c.resumedAt > 0 && now >= c.resumedAt && now - c.resumedAt < 300 &&
+        book.lastStatus == 204;
+    return now >= book.lastAt + (catchUp ? 3 : 60);
+}
+
 using DeliveryItem = std::pair<const std::string, skd_share::Delivery>;
 const DeliveryItem* NextReport(const Context& c) {
     if (!Sharing(c) || !ShareReady(c) || c.storageError || c.history.remaining || c.history.saved != c.history.revision) return nullptr;
     const auto& book = c.community;
     const auto now = c.clock.Now();
-    if (now < book.limitedUntil || (!c.manual && now < book.lastAt + 60)) return nullptr;
+    if (now < book.limitedUntil || (!c.manual && !DeliveryDue(c, now))) return nullptr;
     const auto& history = c.history;
     for (const auto& item : history.deliveries) {
         const auto& [day, report] = item;
@@ -361,12 +370,41 @@ std::vector<skd_share::OutgoingDay> PickBatch(const Context& c) {
 
 using RewardSource = skd_share::RewardSource;
 
+void ReleaseRestrictedBatch(Context& c) {
+    // An older archive can still contain a combined Kibo/draw envelope.
+    // A disabled draw grant must not block independent Kibo-only days.
+    auto& history = c.history;
+    if (ShareDraws(c) || history.batch.empty()) return;
+    for (const auto& date : history.batch) {
+        const auto it=history.days.find(date);
+        if (it==history.days.end() || !it->second || it->second->report.draws.empty()) continue;
+        history.batch.clear();
+        history.reserved=false;
+        ++history.revision;
+        break;
+    }
+}
+
+// Called under the journal mutex on an explicit switch back on. Queue a
+// single catch-up round. Deleted or acknowledged days remain closed.
+void ResumeSharing(Context& c) {
+    c.resumedAt = c.clock.Now();
+    ReleaseRestrictedBatch(c);
+    if (!ShareDraws(c)) return;
+    c.pulls.resumeSync = true;
+    c.pulls.Plan(RewardSource::Pulls, c.ledger.date, true);
+    // The stable receipt is a game day. The midnight scan separately
+    // schedules the closed hours inside the still-active 00:00-04:00 day.
+    c.openings.Plan(RewardSource::Memories, c.ledger.date);
+    c.drawDay.clear();
+}
+
 bool RewardAllowed(const Context& c, RewardSource source) {
     if (!ShareReady(c) || !skd_share::KnownClient(c.client) || c.dayZone != c.clock.zone ||
         c.settingsError || c.storageError || c.deleteStatus == 1 || c.community.unreadable || c.history.remaining ||
         c.community.limitedUntil > c.clock.Now()) return false;
     return c.rewardRequest ? *c.rewardRequest == source :
-        Sharing(c) && ShareDraws(c) && c.clock.Now() >= c.community.lastAt + 60;
+        Sharing(c) && ShareDraws(c) && DeliveryDue(c, c.clock.Now());
 }
 
 std::optional<RewardSource> NextRewards(Context& c) {

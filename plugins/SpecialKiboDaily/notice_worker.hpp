@@ -61,9 +61,20 @@ void ReadNoticeStore(Context& c) noexcept {
         for (auto& [owner,p]:service.data.profiles) {
             // Upgrading a profile must never widen its previous sharing scope.
             if (!local.at("profiles").at(owner).contains("named") || !p.categories) p.named=false;
+            // Legacy paused cases carry no resume marker. Only consider
+            // unsent local records from the same destination and owner, and
+            // wait for that player's explicit off -> on action.
+            if (p.informed && (!p.notices || c.declined.contains(owner))) {
+                const auto& source=local.at("profiles").at(owner).at("cases");
+                for (std::size_t i=0;i<p.cases.size();++i) {
+                    auto& item=p.cases[i];
+                    if (!source.at(i).contains("deferred") && !item.pending && !item.sent &&
+                        !item.attempts && skd_share::ValidId(item.receipt)) item.deferred=true;
+                }
+            }
             if (doc.at("destination").get<std::string>()!=skd_share::Origin) {
                 p.informed=false;
-                for (auto& item:p.cases) item.pending=false;
+                for (auto& item:p.cases) item.pending=item.deferred=false;
             }
             for (auto& item:p.cases)
                 if (item.pending && (!skd_share::Date(item.day) || item.receipt.size()!=32 ||
@@ -120,8 +131,41 @@ void CancelNotices(Context& c,const std::string& owner) {
     ++c.notices.epoch;
     auto it=c.notices.data.profiles.find(owner);
     if (it==c.notices.data.profiles.end()) return;
-    for (auto& item:it->second.cases) item.pending=false;
+    for (auto& item:it->second.cases) if (item.pending && !item.sent) {
+        item.pending=false;
+        item.deferred=true;
+    }
     NoticeChanged(c);
+}
+
+// The server accepts the current civil date and 29 earlier dates. Retain
+// older cases locally. Never infer a snapshot from activity recorded later.
+bool DeferredNotice(const skd_notice::Incident& item, std::chrono::sys_days today) {
+    const auto date=skd_share::Date(item.day);
+    return item.deferred && !item.pending && !item.sent && skd_share::ValidId(item.receipt) &&
+        date && *date<=today && *date>=today-std::chrono::days{29};
+}
+
+void ResumeNotices(Context& c,const std::string& owner) {
+    auto& s=c.notices;
+    const auto p=s.data.profiles.find(owner);
+    if (!c.clock.Synced() || c.waiting || c.account.empty() || owner!=PlayerKey(c,c.account) ||
+        p==s.data.profiles.end() || !CaseAllowed(c,owner,p->second)) return;
+    const auto today=skd_share::Date(c.clock.CivilDay());
+    if (!today) return;
+    bool changed=false;
+    auto& profile=p->second;
+    for (auto& item:profile.cases) {
+        if (!DeferredNotice(item,*today)) continue;
+        if (!profile.categories || !profile.log) {
+            item.include=false;
+            item.categories={};
+        }
+        if (!item.include || !profile.named) item.signals.clear();
+        item.pending=true;
+        changed=true;
+    }
+    if (changed) NoticeChanged(c);
 }
 
 #include "activity_worker.hpp"
@@ -187,6 +231,7 @@ void CABBIRD_CALL NoticeTask(void* raw,CabbirdGenerationHandleV1 task) noexcept 
                         item.sent=status==204;
                         item.pending=!item.sent && status!=400 && status!=422 && status!=413 &&
                             now-item.seen<29*86400 && CaseAllowed(c,s.posting,it->second);
+                        if (!item.pending) item.deferred=false;
                         if (item.pending) {
                             ++item.attempts;
                             const auto backoff=(std::min)(3600u,5u << std::clamp(item.attempts,0,10));
@@ -375,7 +420,8 @@ bool RegisterNotice(Context& c,const skd_notice::Signal& signal,const std::strin
     item.reason=signal.reason;
     item.start=signal.start;
     item.pending=!item.receipt.empty() && CaseAllowed(c,owner,p);
-    item.include=item.pending && p.Observing() && p.categories && p.activity.contains(item.day);
+    item.deferred=!item.pending && !item.receipt.empty() && p.informed;
+    item.include=(item.pending || item.deferred) && p.Observing() && p.categories && p.activity.contains(item.day);
     if (item.include) {
         const auto& day = p.activity.at(item.day);
         item.categories = day.flags;

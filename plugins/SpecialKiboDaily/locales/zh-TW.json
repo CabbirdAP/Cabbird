@@ -449,7 +449,7 @@
     "past.back": "返回 {0} 彙總",
     "past.error": "當天的個體明細暫時無法讀取，請返回彙總重試",
     "past.loading": "正在讀取當天明細…",
-    "share.backlog": "確認後會補傳 {0} 個已結算日",
+    "share.backlog": "恢復後會補傳 {0} 份已結算的奇波日報，略過沒有記錄的日期",
     "field.rule": "分析條件為前 15 分鐘目擊遭擊敗至少 10 隻，且某個物種超過一半，對照同一檔中其他物種過半的記錄",
     "field.no_focus": "暫無單一物種過半的完整記錄",
     "field.insufficient": "暫無已知物種再刷",
@@ -924,7 +924,7 @@
     "draw.import": "匯入舊抽卡紀錄時，請將目前角色的原始 JSON 檔案以原檔名放入日報資料目錄下的 {0}，然後重新登入",
     "page.draw": "抽卡",
     "sharing.draw": "自動分享本角色的抽卡和記憶拆封彙總",
-    "sharing.draw_scope": "首次分享已核實歷史，之後每滿 50 抽上傳，拆封次日上傳，依時段、卡池或記憶、獎勵和五星間隔彙總，不含帳號及流水號",
+    "sharing.draw_scope": "首次同步或恢復分享時會補傳已核實的抽卡，未滿 50 抽也會傳送，之後每滿 50 抽再傳 · 拆封按自然日結算 · 僅含時段、獎勵和保底間隔等彙總",
     "sharing.draw_off": "社群統計已暫停自動上傳",
     "history.memory": "記憶拆封",
     "memory.empty": "這段時間沒有確認的記憶拆封結果",
@@ -935,7 +935,7 @@
     "draw.conflict": "要同步抽卡紀錄，請先把獨立版 GachaTracker 資料夾移出 plugins，再重新載入藍源日報",
     "reward.pull_count": "抽卡 · 待傳 {0} 抽，累計 50 抽自動上傳",
     "reward.pull_first": "抽卡 · 已核實 {0} 抽，首次上傳全部紀錄的彙總",
-    "reward.box_count": "記憶拆封 · 待傳 {0} 份，按自然日結算",
+    "reward.box_count": "記憶拆封 · 待傳 {0} 次 · 零時後自動傳送",
     "reward.pull_send": "立即上傳待傳抽卡彙總",
     "reward.box_send": "立即上傳待傳拆封彙總",
     "reward.sent": "網站已收到已同步的全部結果",
@@ -1175,6 +1175,10 @@
     "backup.preview": "檢查最近備份",
     "backup.checked": "最近備份 · 缺失 / 總檔案  {0}",
     "backup.queued": "重新載入日報後按備份 {0} 補齊缺失檔案",
-    "backup.done": "已存入 cabbird.special-kibo-daily-backups · {0} 個檔案"
+    "backup.done": "已存入 cabbird.special-kibo-daily-backups · {0} 個檔案",
+    "case.resume": "按目前設定補傳近 30 天的 {0} 筆已核實停權統計，補傳不會觸發即時提醒",
+    "reward.pull_queued": "抽卡 · 待傳 {0} 抽 · 已排入補傳",
+    "hotkeys.key-code": "按鍵 {0}",
+    "hotkeys.mouse": "滑鼠 {0}"
   }
 }
