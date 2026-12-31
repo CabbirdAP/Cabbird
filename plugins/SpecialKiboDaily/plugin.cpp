@@ -28,6 +28,7 @@
 #include "../shared/daily_activity.hpp"
 #include "../shared/activity_provider.hpp"
 #include "notice.hpp"
+#include "push.hpp"
 
 #include <algorithm>
 #include <array>
@@ -215,6 +216,7 @@ struct CaptureEntry {
     std::uint64_t guid{};
     std::int32_t configId{};
     std::uint32_t special{};
+    bool bossCaptured{}; // Caught from a live boss; never inferred from species.
     std::int32_t lv{};
     std::uint32_t exp{}, rank{}, favorLv{}, favorVal{}, grade{};
     std::string gradeLetter;
@@ -284,7 +286,7 @@ std::string CaptureSourceText(const cabbird::sdk::Localizer& text, const Capture
     if (source == AcquisitionSource::Other) return text.Text("source.initial", "Initial partner");
     if (source == AcquisitionSource::Unknown) return text.Text("source.unknown", "Unknown");
     return source == AcquisitionSource::Hatch ? text.Text("source.egg", "Likely hatched")
-                                               : text.Text("source.wild", "Likely captured");
+        : text.Text("source.wild", "Likely captured");
 }
 
 struct Ledger {
@@ -395,6 +397,7 @@ struct Context : AccountRecords {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
 
     cabbird::sdk::Localizer text;
+    skd_push::Service push;
     std::unique_ptr<skd_draw::Context> draws;
     special_kibo::markers::Module markers;
     bool legacyMarkers{}, markersBound{};
@@ -878,8 +881,9 @@ std::string EncodeCaptureDetails(const CaptureEntry& entry) {
     if (!entry.initialGrade.empty()) details["initialGrade"] = entry.initialGrade;
     if (!entry.initialAptitude.Empty())
         details["initialAptitude"] = {entry.initialAptitude.crown, entry.initialAptitude.levels};
-    if (entry.currentCrown) details["currentCrown"] = entry.currentCrown;
-    if (entry.receipt != AcquisitionSource::Unknown) details["receipt"] = entry.receipt;
+if (entry.currentCrown) details["currentCrown"] = entry.currentCrown;
+if (entry.bossCaptured) details["bossCaptured"] = true;
+if (entry.receipt != AcquisitionSource::Unknown) details["receipt"] = entry.receipt;
     if (entry.hatchObserved || entry.hatchFinish)
         details["hatchTimes"] = {entry.hatchStart, entry.hatchFinish, entry.hatchObserved};
     if (!entry.speciesName.empty()) details["species"] = entry.speciesName;
@@ -900,8 +904,9 @@ void DecodeCaptureDetails(CaptureEntry& entry, std::string_view encoded) {
     details.at("speed").get_to(entry.speed);
     details.at("baseSpeed").get_to(entry.baseSpeed);
     details.at("catchItem").get_to(entry.catchItem);
-    entry.verifiedCard = details.value("verifiedCard", false);
-    entry.suppressMissing = details.value("suppressMissing", false);
+entry.verifiedCard = details.value("verifiedCard", false);
+entry.suppressMissing = details.value("suppressMissing", false);
+entry.bossCaptured = details.value("bossCaptured", false);
     entry.initialGrade = details.value("initialGrade", "");
     entry.currentCrown = details.value("currentCrown", 0);
     if (const auto it = details.find("initialAptitude"); it != details.end()) {
@@ -1829,8 +1834,9 @@ bool RefreshCapture(CaptureEntry& saved, CaptureEntry fresh, bool isAddition = f
     if (!fresh.catchLevel) fresh.catchLevel = saved.catchLevel;
     if (!fresh.catchItem) fresh.catchItem = saved.catchItem;
     if (saved.verifiedCard && fresh.catchItem == saved.catchItem) fresh.verifiedCard = true;
-    fresh.receipt = saved.receipt;
-    fresh.suppressMissing = saved.suppressMissing;
+fresh.receipt = saved.receipt;
+fresh.bossCaptured = saved.bossCaptured;
+fresh.suppressMissing = saved.suppressMissing;
     const bool matchingAxes = !saved.initialAptitude.Complete() ||
         saved.initialAptitude.levels == fresh.initialAptitude.levels;
     if (!supplement || !matchingAxes || !saved.initialGrade.empty()) fresh.initialGrade = saved.initialGrade;
@@ -2039,6 +2045,26 @@ bool RecordSighting(Context& c, skd_wild::Seen& seen, bool polling) {
 
 using skd_share::KillKind;
 
+// Called under c.mutex while a newly recorded special sighting or hatch is applied.
+std::string PushName(const Context& c, int configId, const std::string& preferred = {}) {
+    if (!preferred.empty()) return preferred;
+    if (auto it = c.speciesNames.find(configId); it != c.speciesNames.end() && !it->second.empty())
+        return it->second;
+    return "#" + std::to_string(configId);
+}
+
+void PushDiscovery(Context& c, const skd_wild::Seen& seen) {
+    if (!c.push.ready || seen.configId <= 0 || seen.special < 1u || seen.special > 5u) return;
+    c.push.NotifyDiscovery(PushName(c, seen.configId), SpecialTypeText(c.text, seen.special), seen.boss);
+}
+
+void PushHatch(Context& c, const CaptureEntry& entry, AcquisitionSource source) {
+    if (!c.push.ready || source != AcquisitionSource::ConfirmedHatch ||
+        entry.special < 1u || entry.special > 5u) return;
+    const auto name = PushName(c, entry.configId, entry.speciesName.empty() ? entry.name : entry.speciesName);
+    c.push.NotifyHatch(name, SpecialTypeText(c.text, entry.special));
+}
+
 bool RecordDailyKill(Context& c, std::uint64_t uuid, KillKind kind, const std::string& today,
                      std::string_view account, skd_wild::Seen sighting, bool defeated) {
     if (!uuid || !defeated || !sighting.world || !sighting.uuid || sighting.configId <= 0 || today.empty()) return false;
@@ -2058,6 +2084,7 @@ bool RecordDailyKill(Context& c, std::uint64_t uuid, KillKind kind, const std::s
     if (sighting.special && sighting.spawn > 1 && c.community.initialScanDone && c.clock.Synced())
         sighting.source = 9;
     bool newWild = RecordSighting(c, sighting, false);
+    if (c.community.wild.size() > oldCount) PushDiscovery(c, sighting);
     if (c.clock.Synced() && sighting.source == 9 && c.community.wild.size() > oldCount)
         c.community.survey.Record(9, tick, sighting.configId);
     const auto before = c.community.defeats.size();
@@ -2286,6 +2313,10 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
     if (c.waiting || key.empty() || c.account != key || c.ledger.date != today) return;
     if (c.community.Cleared(today)) return;
     const auto scanTime = std::chrono::steady_clock::now();
+    const bool captureReceiptBoss = batch && batch->sources.size() == 1 && batch->captureTarget &&
+        std::ranges::any_of(c.wildCursor.nextLiving, [&](const auto& item) {
+            return item.second.uuid == batch->captureTarget && item.second.seen.boss;
+        });
     std::erase_if(c.acquisitionUntil, [&](const auto& row) { return row.second <= scanTime; });
     bool changed{}, newSightings{};
     if (batch) {
@@ -2428,6 +2459,7 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
             const auto oldCount = c.community.wild.size();
             if (seen.source == 9 && !synced) seen.source = 3;
             newSightings |= RecordSighting(c, seen, true);
+            if (c.community.wild.size() > oldCount) PushDiscovery(c, seen);
             if (seen.source == 9 && c.community.wild.size() > oldCount)
                 c.community.survey.Record(9, tick, seen.configId);
         }
@@ -2470,6 +2502,12 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
                 }
                 const auto [egg, place] = applyReceipt(*it);
                 const auto source = CaptureSource(*it);
+                if (captureReceiptBoss && batch->sources.contains(it->guid) &&
+                    batch->sources.at(it->guid) == AcquisitionSource::ConfirmedCapture &&
+                    !it->bossCaptured) {
+                    it->bossCaptured = true;
+                    changed = true;
+                }
                 RememberNames(c, *it);
                 // A source or egg correction moves the original measurements
                 // already held by the book. Never backfill it from old inventory.
@@ -2533,6 +2571,9 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
         if (batch) c.lastInventory.emplace_back(guid, entry.special);
         const auto [egg, place] = applyReceipt(entry);
         const auto source = CaptureSource(entry);
+        if (captureReceiptBoss && batch->sources.contains(guid) &&
+            batch->sources.at(guid) == AcquisitionSource::ConfirmedCapture)
+            entry.bossCaptured = true;
         RememberNames(c, entry);
         c.homeCatalog.Queue(entry);
         changed |= c.community.Observe(guid, entry.configId, entry.special, source, entry.initialGrade, true,
@@ -2544,6 +2585,7 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
         changed |= StampHatch(c, entry);
         entry.caughtAt = CaptureTime(c.clock);
         if (entry.special) {
+            PushHatch(c, entry, source);
             c.ledger.seen.insert(guid);
             ++c.ledger.total;
             ++c.ledger.exact.at(entry.special - 1u);
@@ -3012,6 +3054,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE);
 
         if (auto result = LoadFilter(*c, host); !Succeeded(result)) return result;
+        const auto stateDir = skd_push::Utf8Path(c->stateDirectory);
+        const auto cabbirdRoot = stateDir.empty() ? std::filesystem::path{} :
+            stateDir.parent_path().parent_path().parent_path();
+        if (auto pushStatus = c->push.Init(host, cabbirdRoot, stateDir, &c->text, c->core, c->il2cpp, c->ui);
+            !Succeeded(pushStatus)) return pushStatus;
         c->restoreState=skd_backup::Apply(c->stateDirectory);
         c->advisoryInput=services.Query<CabbirdInputServiceV1>(CABBIRD_INPUT_SERVICE_V1_ID).get();
         ReadNoticeStore(*c);
@@ -3067,6 +3114,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
                 c.notices.endpoint={};
         }
         c.running.store(true, std::memory_order_release);
+        c.push.StartWorker();
         {
             std::scoped_lock lock(c.mutex);
             if (!c.notices.data.profiles.empty()) WakeNotices(c,0);
@@ -3088,6 +3136,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.community.lastWall = 0;
         const bool markersStopped = Succeeded(c.markers.Stop());
         const bool drawStopped = Succeeded(skd_draw::Stop(c.draws.get()));
+        const bool pushStopped = c.push.Stop();
         const bool hooksReleased = ReleaseDeathHook(c);
         const bool noticesReleased=StopNotices(c);
         const bool networkReleased = StopCommunity(c) && noticesReleased;
@@ -3107,7 +3156,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         }
         const bool filterSaved = c.settings.Flush();
         const bool persisted = FlushPersist(c) && filterSaved;
-        CabbirdStatusV1 result = markersStopped && drawStopped && hooksReleased && networkReleased && persisted ? Ok() : MakeStatus(CABBIRD_STATUS_V1_FAILED);
+        CabbirdStatusV1 result = markersStopped && drawStopped && pushStopped && hooksReleased && networkReleased && persisted ? Ok() : MakeStatus(CABBIRD_STATUS_V1_FAILED);
         if (c.window.id != 0u) {
             const auto released = c.windows->release_window(c.windows->user, c.window);
             if (Succeeded(released) || released.code == CABBIRD_STATUS_V1_NOT_FOUND) c.window = {};
@@ -3175,6 +3224,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
             if (c.worldCreated && !wasLive) c.nextPoll = {};
         }
+        c.push.Update(c.worldCreated);
         if (!c.worldCreated) return;
         skd_draw::Update(c.draws.get());
         // Keep scan progress independent of the journal's two-second cadence.
@@ -3681,12 +3731,13 @@ bool DrawPreviousDay(const CabbirdUiServiceV1* ui, Context& c) {
 #include "history_ui.hpp"
 #include "map_page.hpp"
 #include "journal_tools.hpp"
+#include "push_ui.hpp"
 
 // These are views of the same journal, not independent tools. Keep only
 // the four destinations at the top and expose Kibo filters in their own view.
 void DrawJournalNavigation(const CabbirdUiServiceV1* ui, Context& c) {
     auto& page = c.skdPage;
-    const auto inKibo = [](int p) { return p != 4 && p != 10 && p != 11; };
+    const auto inKibo = [](int p) { return p != 4 && p != 10 && p != 11 && p != 13; };
     const auto previous = page;
     JournalRow row(ui);
     float em{}, unused{};
@@ -3708,13 +3759,14 @@ void DrawJournalNavigation(const CabbirdUiServiceV1* ui, Context& c) {
             prefix + c.text.Text("nav.map", "Map scan"),
             prefix + c.text.Text("nav.records", "Kibo records"), prefix + c.text.Text("nav.analysis", "Statistics"),
             prefix + c.text.Text("page.history", "History"), c.text.Text("page.draw", "Draws"),
-            c.text.Text("history.memory", "Memory openings"), c.text.Text("nav.full_community", "Community")};
-        const std::array targets{0, 12, c.recordTab, c.analysisTab, 9, 10, 11, 4};
+            c.text.Text("history.memory", "Memory openings"), c.text.Text("nav.full_community", "Community"),
+            c.text.Text("nav.push", "Push")};
+        const std::array targets{0, 12, c.recordTab, c.analysisTab, 9, 10, 11, 4, 13};
         auto index = static_cast<std::size_t>(std::ranges::find(targets, page) - targets.begin());
         if (JournalChoice(ui, "##skd-destination", options, index)) page = targets[index];
     } else {
-        const bool table = grid && ui->begin_table(ui->user, StringView("##journal-main"), 4, 0,
-            em && row.width > 44 * em ? 40 * em : 0, 0);
+        const bool table = grid && ui->begin_table(ui->user, StringView("##journal-main"), 5, 0,
+            em && row.width > 54 * em ? 50 * em : 0, 0);
         struct EndNav {
             const CabbirdUiServiceV1* ui;
             ~EndNav() { if (ui) ui->end_table(ui->user); }
@@ -3735,6 +3787,7 @@ void DrawJournalNavigation(const CabbirdUiServiceV1* ui, Context& c) {
                            c.text.Text("history.memory", "Memory openings"), "memory");
         main(4, compact ? c.text.Text("nav.community", "Share") :
                           c.text.Text("nav.full_community", "Community"), "community");
+        main(13, c.text.Text("nav.push", "Push"), "push");
     }
     if (!single && inKibo(page)) {
         const auto tab = [&](int target, const std::string& label, const char* suffix, bool first = false) {
@@ -3823,6 +3876,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             const auto id = page == 12 && c.mapPage.settings ? "##journal-map-settings" :
                 "##journal-content-" + std::to_string(page);
             if (!ui->begin_child(ui->user, StringView(id), 0, 0, 0)) return;
+        }
+        if (page == 13) {
+            DrawPushPage(ui, c);
+            return;
         }
         if (page == 12) {
             DrawMapPage(ui, c, pinned);
@@ -3920,8 +3977,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
         Ledger snapshot;
         CapturePage rows;
-        std::array<std::uint64_t, 5> wildExact{}, eggExact{};
+        std::array<std::uint64_t, 5> wildExact{}, eggExact{}, quotaExact{};
         std::uint64_t wildSource{}, eggSource{}, unknownSource{}, otherSource{}, confirmedHatched{};
+        std::uint64_t bossCaptured{};
         std::uint64_t baselineCount{}, selected{};
         EncounterStats encounters;
         std::int32_t labor{};
@@ -3960,7 +4018,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         if (entry.special >= 1u && entry.special <= 5u) ++eggExact[entry.special - 1u];
                     } else {
                         ++wildSource;
-                        if (entry.special >= 1u && entry.special <= 5u) ++wildExact[entry.special - 1u];
+                        if (entry.special >= 1u && entry.special <= 5u) {
+                            ++wildExact[entry.special - 1u];
+                            if (entry.bossCaptured) ++bossCaptured;
+                            else ++quotaExact[entry.special - 1u];
+                        }
                     }
                 }
             } else {
@@ -3990,6 +4052,50 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             const std::string_view totalArgs[]{total};
             DailyLine(ui, StringView(c.text.Format("status.date", "Journal for {0}", dateArgs) + "  ·  " +
                 c.text.Format("status.total", "Special Kibos acquired: {0}", totalArgs)));
+            std::uint64_t quotaUsed{};
+            std::array<std::uint64_t, 5> quotaLeft{}, quotaFound{};
+            for (std::size_t i{}; i < quotaExact.size(); ++i) {
+                const auto held = (std::min)(quotaExact[i], std::uint64_t{3});
+                quotaUsed += held;
+                quotaFound[i] = held;
+                quotaLeft[i] = 3 - held;
+            }
+            const std::string quotaUsedText = std::to_string(quotaUsed),
+                quotaLeftText = std::to_string(15 - quotaUsed);
+            const std::string_view quotaTotalArgs[]{quotaUsedText, quotaLeftText};
+            DailyLine(ui, StringView(c.text.Format("status.quota",
+                "Today's special Kibos: {0} of 15 found · {1} left (counted from captures)", quotaTotalArgs)));
+            const std::string quotaFoundFlash = std::to_string(quotaFound[1]),
+                quotaFoundStar = std::to_string(quotaFound[3]),
+                quotaFoundColor = std::to_string(quotaFound[0]),
+                quotaFoundFlashStar = std::to_string(quotaFound[4]),
+                quotaFoundFlashColor = std::to_string(quotaFound[2]);
+            const std::string_view quotaFoundArgs[]{quotaFoundFlash, quotaFoundStar, quotaFoundColor,
+                quotaFoundFlashStar, quotaFoundFlashColor};
+            DailyLine(ui, StringView(c.text.Format("status.quota_found",
+                "Found: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}", quotaFoundArgs)));
+            const std::string quotaFlash = std::to_string(quotaLeft[1]),
+                quotaStar = std::to_string(quotaLeft[3]),
+                quotaColor = std::to_string(quotaLeft[0]),
+                quotaFlashStar = std::to_string(quotaLeft[4]),
+                quotaFlashColor = std::to_string(quotaLeft[2]);
+            const std::string_view quotaLeftArgs[]{quotaFlash, quotaStar, quotaColor, quotaFlashStar,
+                quotaFlashColor};
+            DailyLine(ui, StringView(c.text.Format("status.quota_left",
+                "Left: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}", quotaLeftArgs)));
+            const std::string eggFlash = std::to_string(eggExact[1]),
+                eggStar = std::to_string(eggExact[3]),
+                eggColor = std::to_string(eggExact[0]),
+                eggFlashStar = std::to_string(eggExact[4]),
+                eggFlashColor = std::to_string(eggExact[2]);
+            const std::string_view quotaEggArgs[]{eggFlash, eggStar, eggColor, eggFlashStar,
+                eggFlashColor};
+            DailyLine(ui, StringView(c.text.Format("status.quota_egg",
+                "Hatched: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}", quotaEggArgs)));
+            const std::string quotaBoss = std::to_string(bossCaptured);
+            const std::string_view quotaBossArgs[]{quotaBoss};
+            DailyLine(ui, StringView(c.text.Format("status.quota_boss",
+                "Boss specials counted separately: {0}", quotaBossArgs)));
             DailyLine(ui, StringView(EncounterText(c, encounters.all, c.text.Text("field.special", "Overworld · special"))));
             DrawRoundCounts(ui, c, encounters.all);
             DrawExcludedDeaths(ui, c, encounters.excluded);
@@ -4082,6 +4188,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi"), StringView("1.7.4"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.4"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

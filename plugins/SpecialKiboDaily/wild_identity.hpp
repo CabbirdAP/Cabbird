@@ -13,6 +13,7 @@ struct Seen {
     std::uint64_t spawn{};
     int source{3}; // 3 undated, 7 death, 8 first sweep, 9 verified renewal
     std::uint64_t actor{}; // Actual monster UUID, never sent to the server.
+    bool boss{}; // Live MonsterData reported boss type during this observation.
 };
 
 constexpr std::uint64_t MapObject(std::uint64_t uuid) {
