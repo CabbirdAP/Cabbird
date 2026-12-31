@@ -43,12 +43,20 @@ public:
     }
 
     void OnCall(const CabbirdIl2CppApiV2&, CabbirdIl2CppObjectV1* object, const auto& forward) noexcept {
+        Result result = Result::Failed;
         try {
-            const auto result = before_(context_, object);
-            if (result == Result::Failed) return failed_(context_);
+            result = before_(context_, object);
+        } catch (...) {
+            // Observation errors must not suppress the original call.
+        }
+        if (result == Result::Failed) failed_(context_);
+
+        try {
             forward();
-            forwarded_(context_, result);
-        } catch (...) { failed_(context_); }
+            if (result != Result::Failed) forwarded_(context_, result);
+        } catch (...) {
+            if (result != Result::Failed) failed_(context_);
+        }
     }
 
 private:
