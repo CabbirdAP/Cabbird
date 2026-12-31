@@ -72,6 +72,16 @@ public:
         return found == (*names)[kind].end() ? nullptr : &found->second;
     }
 
+    // The name of a kind in the language, whatever the game wrote for it.
+    // This is for lists that are chosen by the player, where the name of
+    // the table is the only one there is.
+    const std::string* Name(NameLanguage language, Kind kind, int id) const {
+        const auto* names = Of(language);
+        if (!names) return nullptr;
+        const auto found = (*names)[kind].find(id);
+        return found == (*names)[kind].end() ? nullptr : &found->second;
+    }
+
     // The name of a pet in the language: the name of its colour, of its
     // kind, or its own.
     const std::string* PetName(NameLanguage language, int petId, std::string_view game) const {

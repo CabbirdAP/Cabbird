@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <map>
-#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -49,13 +48,6 @@ const std::string* FindName(const std::vector<std::pair<T, std::string>>& table,
     for (const auto& row : table)
         if (row.first == key) return &row.second;
     return nullptr;
-}
-
-// The mark of the work of the pet, by the work it does.
-int LaborGrade(const Pet& pet, int laborId) {
-    for (const auto& row : pet.laborInfo)
-        if (row.first == laborId) return row.second;
-    return 0;
 }
 
 // The words of gold of the pet: the words that are not of the first place,
@@ -204,18 +196,37 @@ std::string Config::to_json() const {
     document["exemptByKeyword"] = exemptByKeyword;
     document["exemptKeywords"] = exemptKeywords;
     document["protectStarters"] = protectStarters;
+    document["protectEggExclusive"] = protectEggExclusive;
+    document["protectMinGrade"] = protectMinGrade;
     document["minGradeRank"] = minGradeRank;
-    document["protectSSDim"] = protectSSDim;
-    document["protectDoubleS"] = protectDoubleS;
+    document["protectSOrAbove"] = protectSOrAbove;
+    document["protectGoldGenes"] = protectGoldGenes;
     document["minNonInnateGoldGenes"] = minNonInnateGoldGenes;
+    document["protectLaborTop"] = protectLaborTop;
     document["laborTopN"] = laborTopN;
+    document["protectLaborScore"] = protectLaborScore;
+    document["minLaborScore"] = minLaborScore;
     document["protectMatchedLv3Talent"] = protectMatchedLv3Talent;
-    document["matchedTalentLaborTopN"] = matchedTalentLaborTopN;
-    document["minMountSpeedCoeff"] = minMountSpeedCoeff;
+    document["protectMountSpeed"] = protectMountSpeed;
+    document["minMountSpeed"] = minMountSpeed;
     document["protectFastestPerMount"] = protectFastestPerMount;
     document["keepOnePerSpecies"] = keepOnePerSpecies;
     document["whitelistSpeciesIds"] = whitelistSpeciesIds;
     document["protectedPetIds"] = protectedPetIds;
+    document["safetyOnly"] = safetyOnly;
+    document["customRules"] = nlohmann::json::array();
+    for (const auto& rule : customRules) {
+        document["customRules"].push_back({
+            {"label", rule.label},
+            {"enabled", rule.enabled},
+            {"speciesIds", rule.speciesIds},
+            {"minAptitudeRank", rule.minAptitudeRank},
+            {"talentIds", rule.talentIds},
+            {"geneIds", rule.geneIds},
+            {"genesAll", rule.genesAll},
+            {"minLaborScore", rule.minLaborScore},
+        });
+    }
     return document.dump();
 }
 
@@ -242,8 +253,16 @@ void Config::from_json(const std::string& text) {
         const auto found = document.find(key);
         if (found == document.end() || !found->is_array()) return;
         out.clear();
-        for (const auto& item : *found)
-            if (item.is_number_integer()) out.push_back(item.get<int>());
+        for (const auto& item : *found) {
+            if (!item.is_number_integer()) continue;
+            if (item.is_number_unsigned()) {
+                const auto value = item.get<std::uint64_t>();
+                if (value > 0 && value <= 0x7fffffffULL) out.push_back(static_cast<int>(value));
+            } else {
+                const auto value = item.get<std::int64_t>();
+                if (value > 0 && value <= 0x7fffffffLL) out.push_back(static_cast<int>(value));
+            }
+        }
     };
     const auto readNumber = [&document](const char* key, int& out, int minimum, int maximum) {
         const auto found = document.find(key);
@@ -264,94 +283,224 @@ void Config::from_json(const std::string& text) {
     readBool("exemptByKeyword", exemptByKeyword);
     readList("exemptKeywords", exemptKeywords);
     readBool("protectStarters", protectStarters);
+    readBool("protectEggExclusive", protectEggExclusive);
+    readBool("protectMinGrade", protectMinGrade);
     readNumber("minGradeRank", minGradeRank, 1, 9);
-    readBool("protectSSDim", protectSSDim);
-    readBool("protectDoubleS", protectDoubleS);
+    // The switch replaces the SS/SSS switch and the two-S switch.  A saved
+    // setting keeps the aptitude rule on when either old switch was on, and
+    // the new name wins when both names are present.
+    bool legacySSDim = protectSOrAbove;
+    bool legacyDoubleS = protectSOrAbove;
+    readBool("protectSSDim", legacySSDim);
+    readBool("protectDoubleS", legacyDoubleS);
+    protectSOrAbove = legacySSDim || legacyDoubleS;
+    readBool("protectSOrAbove", protectSOrAbove);
+    readBool("protectGoldGenes", protectGoldGenes);
     readNumber("minNonInnateGoldGenes", minNonInnateGoldGenes, 1, 50);
+    readBool("protectLaborTop", protectLaborTop);
     readNumber("laborTopN", laborTopN, 1, 50);
+    // Files written before the mark became adjustable used the old switch
+    // name.  Read it first so the new name wins when both are present.
+    readBool("protectLaborScore80", protectLaborScore);
+    readBool("protectLaborScore", protectLaborScore);
+    readNumber("minLaborScore", minLaborScore, 1, 999);
     readBool("protectMatchedLv3Talent", protectMatchedLv3Talent);
-    readNumber("matchedTalentLaborTopN", matchedTalentLaborTopN, 1, 50);
-    readNumber("minMountSpeedCoeff", minMountSpeedCoeff, 100, 20000);
+    readBool("protectMountSpeed", protectMountSpeed);
+    // The old value counted hundredths of a percent rather than the speed
+    // shown for the pet, so it cannot be carried over to the new mark.
+    readNumber("minMountSpeed", minMountSpeed, 1, 20000);
     readBool("protectFastestPerMount", protectFastestPerMount);
     readBool("keepOnePerSpecies", keepOnePerSpecies);
     readNumbers("whitelistSpeciesIds", whitelistSpeciesIds);
     readNumbers("protectedPetIds", protectedPetIds);
+    readBool("safetyOnly", safetyOnly);
+    const auto rulesFound = document.find("customRules");
+    if (rulesFound != document.end() && rulesFound->is_array()) {
+        customRules.clear();
+        const auto readRuleNumbers = [](const nlohmann::json& item, const char* key,
+                                        std::vector<int>& out) {
+            const auto found = item.find(key);
+            if (found == item.end() || !found->is_array()) return;
+            out.clear();
+            for (const auto& value : *found) {
+                if (!value.is_number_integer()) continue;
+                if (value.is_number_unsigned()) {
+                    const auto raw = value.get<std::uint64_t>();
+                    if (raw > 0 && raw <= static_cast<std::uint64_t>(0x7fffffff)) out.push_back(static_cast<int>(raw));
+                } else {
+                    const auto raw = value.get<std::int64_t>();
+                    if (raw > 0 && raw <= 0x7fffffff) out.push_back(static_cast<int>(raw));
+                }
+            }
+            std::sort(out.begin(), out.end());
+            out.erase(std::unique(out.begin(), out.end()), out.end());
+        };
+        for (const auto& item : *rulesFound) {
+            if (customRules.size() >= 32) break;
+            if (!item.is_object()) continue;
+            CustomRule rule;
+            if (const auto found = item.find("label"); found != item.end() && found->is_string()) {
+                rule.label = found->get<std::string>();
+                if (rule.label.size() > 60) {
+                    std::size_t length = 60;
+                    while (length > 0 && (static_cast<unsigned char>(rule.label[length]) & 0xC0) == 0x80) --length;
+                    rule.label.resize(length);
+                }
+            }
+            if (const auto found = item.find("enabled"); found != item.end() && found->is_boolean())
+                rule.enabled = found->get<bool>();
+            if (const auto found = item.find("genesAll"); found != item.end() && found->is_boolean())
+                rule.genesAll = found->get<bool>();
+            if (const auto found = item.find("minAptitudeRank");
+                found != item.end() && found->is_number_integer()) {
+                if (found->is_number_unsigned())
+                    rule.minAptitudeRank = static_cast<int>(std::min<std::uint64_t>(found->get<std::uint64_t>(), 9));
+                else
+                    rule.minAptitudeRank = static_cast<int>(std::clamp<std::int64_t>(found->get<std::int64_t>(), 0, 9));
+            }
+            if (const auto found = item.find("minLaborScore");
+                found != item.end() && found->is_number_integer()) {
+                if (found->is_number_unsigned())
+                    rule.minLaborScore = static_cast<int>(std::min<std::uint64_t>(found->get<std::uint64_t>(), 999));
+                else
+                    rule.minLaborScore = static_cast<int>(std::clamp<std::int64_t>(found->get<std::int64_t>(), 0, 999));
+            }
+            readRuleNumbers(item, "speciesIds", rule.speciesIds);
+            readRuleNumbers(item, "talentIds", rule.talentIds);
+            readRuleNumbers(item, "geneIds", rule.geneIds);
+            customRules.push_back(std::move(rule));
+        }
+    }
 }
 
 namespace {
 
+bool CustomRuleMatches(const CustomRule& rule, const Pet& pet) {
+    if (rule.speciesIds.empty() && rule.talentIds.empty() && rule.geneIds.empty() &&
+        rule.minAptitudeRank <= 0 && rule.minLaborScore <= 0) return false;
+    if (!rule.speciesIds.empty() &&
+        std::find(rule.speciesIds.begin(), rule.speciesIds.end(), pet.petId) == rule.speciesIds.end())
+        return false;
+    // minAptitudeRank is the letter grade F to SSS of the whole pet, the
+    // same rank that minGradeRank and the grade column of the list use,
+    // not one of the six comprehension levels.
+    if (rule.minAptitudeRank > 0 && pet.gradeRank < rule.minAptitudeRank) return false;
+    if (!rule.talentIds.empty()) {
+        bool holds = false;
+        for (const auto id : rule.talentIds)
+            if (std::find(pet.talentIds.begin(), pet.talentIds.end(), id) != pet.talentIds.end()) {
+                holds = true;
+                break;
+            }
+        if (!holds) return false;
+    }
+    if (!rule.geneIds.empty()) {
+        if (rule.genesAll) {
+            for (const auto id : rule.geneIds) {
+                const auto holds = std::any_of(pet.genes.begin(), pet.genes.end(),
+                    [id](const auto& gene) { return gene.first == id; });
+                if (!holds) return false;
+            }
+        } else {
+            const auto holds = std::any_of(rule.geneIds.begin(), rule.geneIds.end(), [&pet](int id) {
+                return std::any_of(pet.genes.begin(), pet.genes.end(),
+                    [id](const auto& gene) { return gene.first == id; });
+            });
+            if (!holds) return false;
+        }
+    }
+    if (rule.minLaborScore > 0 && !HasLaborScore(pet, rule.minLaborScore)) return false;
+    return true;
+}
+
 Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
-                 const std::map<int, int>& topLabor, const std::map<int, int>& topTalent,
-                 const std::map<int, const Pet*>& fastest,
+                 const std::map<int, int>& topLabor, const std::map<int, const Pet*>& fastest,
                  const std::unordered_set<int>& whitelist) {
     Verdict verdict;
     // The lock is not a reason of the worth of a pet.  It is told apart, and
     // the pet is judged as if it were not locked.
     verdict.locked = pet.isLock;
     std::vector<Reason> reasons;
+    bool hard = false;
+    const auto alreadyKept = [&](Reason reason) {
+        reasons.push_back(std::move(reason));
+        hard = true;
+    };
 
-    // The first level: the pet is in use, or the player has put something
-    // into it.
-    if (ExemptHouse(pet.boxName, config)) reasons.push_back({"release.reason.exempt_box", {}});
-    if (pet.ranchBlockId > 0) reasons.push_back({"release.reason.ranch", {}});
-    if (pet.inHomeHub || pet.workBuildId > 0) reasons.push_back({"release.reason.home", {}});
-    if (pet.showBuildGuid > 0) reasons.push_back({"release.reason.show", {}});
-    if (pet.heroId != 0) reasons.push_back({"release.reason.hero", {}});
-    if (pet.mountRoulettePos > 0) reasons.push_back({"release.reason.roulette", {}});
+    // The first level: the pet is already kept by the game state, or a
+    // configurable rule recommends keeping it.
+    if (ExemptHouse(pet.boxName, config)) alreadyKept({"release.reason.exempt_box", {}});
+    if (pet.ranchBlockId > 0) alreadyKept({"release.reason.ranch", {}});
+    if (pet.inHomeHub || pet.workBuildId > 0) alreadyKept({"release.reason.home", {}});
+    if (pet.showBuildGuid > 0) alreadyKept({"release.reason.show", {}});
+    if (pet.heroId != 0) alreadyKept({"release.reason.hero", {}});
+    if (pet.mountRoulettePos > 0) alreadyKept({"release.reason.roulette", {}});
     if (pet.special > 0 || pet.isColor || pet.isFlash || pet.isSpecial)
-        reasons.push_back({"release.reason.special", {}});
+        alreadyKept({"release.reason.special", {}});
     // A pet that was caught in the wild and grew has a rank of its own, and
     // the rank does not prove that the player has put anything into it.
-    if (pet.favorLv >= 2) reasons.push_back({"release.reason.favor", {std::to_string(pet.favorLv)}});
+    if (pet.favorLv >= 2) alreadyKept({"release.reason.favor", {std::to_string(pet.favorLv)}});
     for (const auto fed : pet.comprehensionFed)
-        if (fed) { reasons.push_back({"release.reason.fed", {}}); break; }
+        if (fed) { alreadyKept({"release.reason.fed", {}}); break; }
     if ((pet.catchLv > 0 && pet.lv - pet.catchLv >= 10) || (pet.catchLv == 0 && pet.lv >= 30)) {
-        reasons.push_back({"release.reason.raised", {}});
+        alreadyKept({"release.reason.raised", {}});
     }
     // The game itself says that the pet cannot be given away, and the game
     // is the one who knows.
-    if (pet.canNotRelease) reasons.push_back({"release.reason.game_says_no", {}});
+    if (pet.canNotRelease) alreadyKept({"release.reason.game_says_no", {}});
     // Something about the pet could not be read.  A pet that may be in use
     // or may be of a rare kind is not given away, for the game is the one
     // that lets a rare kind go and nothing brings it back.
-    if (pet.uncertain) reasons.push_back({"release.reason.uncertain", {}});
-    // The forms the player has said to keep.  The number of the form is
-    // the one that tells, for the name of a pet of the game is written with
+    if (pet.uncertain) alreadyKept({"release.reason.uncertain", {}});
+    // The forms that come exclusively from Kibo eggs.  The number of the form
+    // is the one that tells, for the name of a pet of the game is written with
     // the mark of its quality before it, and the same form is the same
     // number whatever quality it is of.
-    if (std::find(config.protectedPetIds.begin(), config.protectedPetIds.end(), pet.petId) !=
+    if (config.protectEggExclusive &&
+        std::find(config.protectedPetIds.begin(), config.protectedPetIds.end(), pet.petId) !=
         config.protectedPetIds.end())
-        reasons.push_back({"release.reason.protected_name", {}});
+        reasons.push_back({"release.reason.egg_exclusive", {}});
     if (config.protectStarters && IsStarter(pet))
         reasons.push_back({"release.reason.starter", {}});
     if (whitelist.count(pet.petId)) reasons.push_back({"release.reason.whitelist", {}});
-    if (IsBondGift(pet)) reasons.push_back({"release.reason.gift", {}});
-    // The worth of a pet of the hard tier is still told, after the reasons
-    // that make it hard.
-    const auto hard = !reasons.empty();
+    for (const auto& rule : config.customRules) {
+        if (rule.enabled && CustomRuleMatches(rule, pet))
+            reasons.push_back({"release.reason.custom", {rule.label}});
+    }
+    if (IsBondGift(pet)) alreadyKept({"release.reason.gift", {}});
+    // The worth of an already kept pet is still told, after the reasons
+    // that put it in that tier.
 
     // The second level: the pet is worth keeping.
-    if (pet.gradeRank >= config.minGradeRank)
+    if (config.protectMinGrade && pet.gradeRank >= config.minGradeRank)
         reasons.push_back({"release.reason.grade", {GradeLetter(tables, pet.gradeRank)}});
-    int strong = 0;
     int good = 0;
     for (const auto level : pet.comprehensionLevels) {
-        if (level >= 8) ++strong;
         if (level >= 7) ++good;
     }
-    if (config.protectSSDim && strong > 0) reasons.push_back({"release.reason.ss", {}});
-    if (config.protectDoubleS && good >= 2) reasons.push_back({"release.reason.doubles", {}});
+    if (config.protectSOrAbove && good > 0) reasons.push_back({"release.reason.one_s", {}});
     const auto gold = GoldGenes(pet, tables);
-    if (static_cast<int>(gold.size()) >= config.minNonInnateGoldGenes)
+    if (config.protectGoldGenes && static_cast<int>(gold.size()) >= config.minNonInnateGoldGenes)
         reasons.push_back({"release.reason.gold", {std::to_string(gold.size())}});
-    for (const auto& row : pet.laborInfo) {
-        const auto found = topLabor.find(row.first);
-        if (found == topLabor.end()) continue;
-        if (row.second < found->second) continue;
-        const auto* name = FindName(tables.laborNames, row.first);
-        reasons.push_back({"release.reason.labor",
-                           {name && !name->empty() ? *name : std::to_string(row.first),
-                            std::to_string(config.laborTopN), std::to_string(row.second)}});
+    if (config.protectLaborTop) {
+        for (const auto& row : pet.laborInfo) {
+            const auto found = topLabor.find(row.first);
+            if (found == topLabor.end()) continue;
+            if (row.second < found->second) continue;
+            const auto* name = FindName(tables.laborNames, row.first);
+            reasons.push_back({"release.reason.labor",
+                               {name && !name->empty() ? *name : std::to_string(row.first),
+                                std::to_string(config.laborTopN), std::to_string(row.second)}});
+        }
+    }
+    if (config.protectLaborScore) {
+        for (const auto& row : pet.laborInfo) {
+            if (row.second < config.minLaborScore) continue;
+            const auto* name = FindName(tables.laborNames, row.first);
+            reasons.push_back({"release.reason.labor_score",
+                               {name && !name->empty() ? *name : std::to_string(row.first),
+                                std::to_string(row.second)}});
+        }
     }
     // The talents that suit the work of the pet.  The ones that do not are
     // not a reason to keep the pet, and they are kept for the third level.
@@ -367,53 +516,57 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
             continue;
         }
         const auto laborId = LaborOfTalent(talentId);
-        const auto found = topTalent.find(laborId);
-        if (found == topTalent.end()) continue;
-        const auto grade = LaborGrade(pet, laborId);
-        if (grade < found->second)
-            optional.push_back({"release.reason.talent_weak",
-                                {std::to_string(config.matchedTalentLaborTopN), label}});
-        else if (config.protectMatchedLv3Talent)
+        if (laborId == 0) continue;
+        if (config.protectMatchedLv3Talent)
             reasons.push_back({"release.reason.talent", {label}});
-        else
-            // The protection of the talent is off: the pet is not free of
-            // the talent, it is still a good fodder, and it goes to the
-            // fodder and not to the pets that are free to go away.
-            optional.push_back({"release.reason.talent_unprotected",
-                                {std::to_string(config.matchedTalentLaborTopN), label}});
     }
     if (pet.mountSpeed > 0) {
-        if (pet.speed >= config.minMountSpeedCoeff)
-            reasons.push_back({"release.reason.mount_speed", {std::to_string(pet.speed / 100)}});
+        if (config.protectMountSpeed && pet.mountSpeed >= config.minMountSpeed)
+            reasons.push_back({"release.reason.mount_speed", {std::to_string(pet.mountSpeed)}});
         if (config.protectFastestPerMount) {
             const auto found = fastest.find(pet.petId);
             if (found != fastest.end() && found->second->guid == pet.guid)
                 reasons.push_back({"release.reason.fastest", {}});
         }
     }
-    if (hard || !reasons.empty()) {
-        verdict.evaluation = hard ? Tier::HardProtect : Tier::ValueProtect;
+    if (hard) {
+        verdict.evaluation = Tier::HardProtect;
+        verdict.tier = verdict.locked ? Tier::HardProtect : verdict.evaluation;
         verdict.reasons = std::move(reasons);
         return verdict;
     }
 
-    // The third level: the pet may be given away, but it is of some use.
-    for (const auto level : pet.comprehensionLevels)
-        if (level == 7) { reasons.push_back({"release.reason.one_s", {}}); break; }
-    for (const auto& text : optional) reasons.emplace_back(text);
     if (!reasons.empty()) {
-        verdict.evaluation = Tier::FodderOptional;
+        // The third level: any keeping recommendation, however small, keeps
+        // the pet out of the fodder tier.  The aptitude rule is one of the
+        // keeping rules, so it never lowers a pet to fodder either.
+        verdict.evaluation = Tier::ValueProtect;
+        verdict.tier = verdict.locked ? Tier::HardProtect : verdict.evaluation;
         verdict.reasons = std::move(reasons);
         return verdict;
     }
 
-    // The fourth level: the pet is of no use and may be given away.
+    // The fourth level: a pet that no rule recommends keeping is a fodder
+    // candidate when it has an aptitude of S or better.  The aptitude is the
+    // only reason shown, so the player can see why it is a fodder candidate.
+    if (good > 0) {
+        reasons.push_back({"release.reason.one_s", {}});
+        for (const auto& text : optional) reasons.emplace_back(text);
+        verdict.evaluation = Tier::FodderOptional;
+        verdict.tier = verdict.locked ? Tier::HardProtect : verdict.evaluation;
+        verdict.reasons = std::move(reasons);
+        return verdict;
+    }
+
+    // The last level: the pet is of no use and may be given away.
     //
     // A pet with a single gold word is of no use, for the words that are
     // worth keeping come in more than one, and one is not worth keeping.
     // The note of it is kept, for the player is to see why the pet is here.
     if (gold.size() == 1) reasons.push_back({"release.reason.one_gold", {}});
+    for (const auto& text : optional) reasons.emplace_back(text);
     verdict.evaluation = Tier::SafeRelease;
+    verdict.tier = verdict.locked ? Tier::HardProtect : verdict.evaluation;
     verdict.reasons = std::move(reasons);
     return verdict;
 }
@@ -423,19 +576,21 @@ Verdict JudgeOne(const Config& config, const Tables& tables, const Pet& pet,
 std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
                               const std::vector<Pet>& pets) {
     const auto topLabor = LaborThresholds(pets, config.laborTopN);
-    const auto topTalent = LaborThresholds(pets, config.matchedTalentLaborTopN);
     const auto fastest = FastestMounts(pets);
     std::unordered_set<int> whitelist;
     for (const auto id : config.whitelistSpeciesIds) whitelist.insert(id);
     std::vector<Verdict> verdicts;
     verdicts.reserve(pets.size());
     for (const auto& pet : pets) {
-        auto verdict = JudgeOne(config, tables, pet, topLabor, topTalent, fastest, whitelist);
+        auto verdict = JudgeOne(config, tables, pet, topLabor, fastest, whitelist);
+        // A locked pet is never put in a release tier.  Its lock is checked
+        // again before any request reaches the game, and this keeps it out of
+        // the lists and bulk choices as well.
         verdict.tier = verdict.locked ? Tier::HardProtect : verdict.evaluation;
         verdicts.push_back(std::move(verdict));
     }
 
-    if (config.keepOnePerSpecies) {
+    if (config.keepOnePerSpecies && !config.safetyOnly) {
         std::map<int, std::vector<std::size_t>> bySpecies;
         for (std::size_t index = 0; index < pets.size(); ++index)
             bySpecies[pets[index].petId].push_back(index);
@@ -453,13 +608,24 @@ std::vector<Verdict> JudgeAll(const Config& config, const Tables& tables,
             std::size_t best = group.second.front();
             for (const auto index : group.second)
                 if (Better(pets[index], pets[best])) best = index;
-            // A locked pet keeps its species already.  The best one is only
-            // told to be the last of it when it is the locked one, so no pet
-            // that is not locked is kept for it.
+            // A locked pet keeps its species already.  Only when the best one
+            // is that locked pet is it marked as the last of the species, so
+            // no pet that is not locked is kept for it.  Its tier stays
+            // HardProtect, and its evaluation tells the player it is worth
+            // keeping once the lock is off.
             if (locked && !verdicts[best].locked) continue;
-            verdicts[best].evaluation = Tier::HardProtect;
-            verdicts[best].tier = Tier::HardProtect;
+            verdicts[best].evaluation = Tier::ValueProtect;
+            verdicts[best].tier = verdicts[best].locked ? Tier::HardProtect : Tier::ValueProtect;
             verdicts[best].reasons.insert(verdicts[best].reasons.begin(), {"release.reason.last_of_species", {}});
+        }
+    }
+    if (config.safetyOnly) {
+        // Pure protection mode lists every pet as hard protected.  The
+        // evaluation is left as the worth of the pet itself, so the unlock
+        // warning counts only the pets that the rules recommend keeping.
+        for (auto& verdict : verdicts) {
+            verdict.tier = Tier::HardProtect;
+            verdict.reasons.insert(verdict.reasons.begin(), {"release.reason.safety_only", {}});
         }
     }
     return verdicts;
@@ -471,7 +637,11 @@ std::vector<std::uint64_t> LeaveOnePerSpecies(
     const std::vector<std::uint64_t>& chosen) {
     const std::unordered_set<std::uint64_t> leaving(chosen.begin(), chosen.end());
     std::unordered_map<std::uint64_t, const Pet*> scanned;
-    for (const auto& pet : pets) scanned.emplace(pet.guid, &pet);
+    std::unordered_set<std::uint64_t> lockedGuids;
+    for (const auto& pet : pets) {
+        scanned.emplace(pet.guid, &pet);
+        if (pet.isLock) lockedGuids.insert(pet.guid);
+    }
     std::unordered_set<int> stays;
     std::unordered_map<std::uint64_t, int> species;
     for (const auto& [guid, id] : warehouse) {
@@ -493,6 +663,8 @@ std::vector<std::uint64_t> LeaveOnePerSpecies(
     }
     std::vector<std::uint64_t> result;
     for (const auto guid : chosen) {
+        // A locked pet never leaves, even if it was asked for by mistake.
+        if (lockedGuids.count(guid)) continue;
         const auto found = species.find(guid);
         if (found != species.end()) {
             const auto kept = keep.find(found->second);

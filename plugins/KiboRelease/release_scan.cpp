@@ -112,7 +112,10 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
         pet.favorLv = Int(row.value("favor_lv", Json(0)));
         pet.heroId = Hero(row.value("hero_id", Json("0")));
         pet.isLock = Bool(row.value("is_lock", Json(false)));
-        pet.isColor = Bool(row.value("is_color", Json(false)));
+        // The host tells the colour both with the flag of the game and with
+        // the colour of the pet itself; the live guard reads both as well.
+        pet.isColor = Bool(row.value("is_color", Json(false))) ||
+            Number(row.value("color", Json(0))) != 0;
         pet.isFlash = Bool(row.value("is_flash", Json(false)));
         pet.isSpecial = Bool(row.value("is_special", Json(false)));
         pet.colorMatId = Int(row.value("color_mat_id", Json(0)));
@@ -168,6 +171,8 @@ bool ParseScan(const std::string& json, std::vector<Pet>& pets, Tables& tables,
     }
     const auto rarity = document.find("gene_rarity");
     if (rarity != document.end()) ReadNumberMap(*rarity, tables.geneRarity);
+    const auto geneNames = document.find("gene_names");
+    if (geneNames != document.end()) ReadNameMap(*geneNames, tables.geneNames);
     const auto talentLevel = document.find("talent_level");
     if (talentLevel != document.end()) ReadNumberMap(*talentLevel, tables.talentLevel);
     const auto talentNames = document.find("talent_names");
