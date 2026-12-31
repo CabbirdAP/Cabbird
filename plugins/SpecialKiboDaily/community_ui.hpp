@@ -227,8 +227,8 @@ void DrawEarly(const CabbirdUiServiceV1* ui, Context& c, const CommunityView& vi
         const auto time = ShareTime(view.earlyAt, view.zone);
         const std::string_view args[]{view.today, time};
         line(c.text.Format("early.received", "Kibo totals for {0} confirmed at {1}. Counting continues.", args));
-        line(c.text.Text("early.public", "One report is enough to publish aggregate counts. Identifiers and personal logs stay private."));
-        if (DailyButton(ui, c.text.Text("early.result", "View my results") + "##skd-early-result", false))
+        line(c.text.Text("early.public", "Received. Public totals update after 04:00 next game day."));
+        if (DailyButton(ui, c.text.Text("early.result", "View local journal") + "##skd-early-result", false))
             c.skdPage = 0;
         return;
     }
@@ -378,6 +378,7 @@ void DrawCommunity(const CabbirdUiServiceV1* ui, Context& c) {
         return true;
     };
     if (!view.ready) {
+        if (DrawLoginIncident(ui,c)) return;
         if (leave()) return;
         line(c.text.Text("share.login", "Log in and let the inventory load before sharing."));
         return;

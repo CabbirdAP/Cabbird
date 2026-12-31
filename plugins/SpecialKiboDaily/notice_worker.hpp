@@ -65,7 +65,7 @@ void ReadNoticeStore(Context& c) noexcept {
                     if (!skd_notice::KnownSignal(k) || bits<1 || bits>3) throw std::invalid_argument("Invalid signal");
             }
             for (const auto& item : p.cases) {
-                if (!skd_share::Date(item.day) || item.deadline.empty() || item.slot<0 || item.slot>7 ||
+                if (!skd_share::Date(item.day) || item.deadline.empty() || item.estimate<0 || item.estimate>5 || item.hold<0 || item.hold>4 || item.slot<0 || item.slot>7 ||
                     item.band<0 || item.band>4 || item.start < -1 || item.start>7 || item.reason<0 || item.reason>5 || item.term<0 || item.term>11 ||
                     item.context<0 || item.context>2 || (item.sent && item.pending))
                     throw std::invalid_argument("Invalid notice");
@@ -143,7 +143,10 @@ void NoticeChanged(Context& c) {
 }
 bool CaseAllowed(const Context& c,const std::string& owner,const skd_notice::Profile& p) {
     return skd_share::Configured && skd_share::KnownClient(c.client) && !c.notices.unreadable &&
-        p.informed && p.notices && c.grants.contains(owner) && !c.declined.contains(owner);
+        p.informed && p.notices && !c.declined.contains(owner) &&
+        (c.grants.contains(owner) || (owner.starts_with(c.client+"-notice-") && p.cases.size()==1 &&
+         p.cases.front().historical && !p.cases.front().include &&
+         owner==c.client+"-notice-"+p.cases.front().receipt));
 }
 void CancelNotices(Context& c,const std::string& owner) {
     ++c.notices.epoch;
@@ -439,40 +442,102 @@ std::optional<skd_notice::Signal> NoticeFromPage(rt::Runtime& r) {
     return {};
 }
 
+// An event pseudonym, scoped to this destination, region and official end.
+// Exclude the observation time, remaining duration, language and device.
+std::string IncidentKey(const Context& c,const skd_notice::Signal& signal) {
+    auto end=signal.deadline;
+    if (end.size()==12) end+="00";
+    auto input="cabbird/notice/v2/"+std::string(skd_share::Origin)+"/"+c.client+"/"+signal.uid+"/"+end;
+    std::array<UCHAR,32> digest{};
+    if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,
+        reinterpret_cast<PUCHAR>(input.data()),static_cast<ULONG>(input.size()),digest.data(),32))) return {};
+    return skd_share::HexId(digest.data());
+}
+
 bool RegisterNotice(Context& c,const skd_notice::Signal& signal,const std::string& key,GameClock clock) {
     auto& service=c.notices;
     if (service.unreadable || !skd_share::KnownClient(c.client)) return false;
-    // The login page may precede myPlayerData. Only a unique previously
-    // confirmed display UID in this region can own a pre-login report.
+    const auto receipt=IncidentKey(c,signal);
+    if (receipt.empty()) return false;
+    const auto isolated=c.client+"-notice-"+receipt;
     std::string owner;
     for (const auto& [name,p]:service.data.profiles) {
-        if (!name.starts_with(c.client+"-") || !name.ends_with("-"+signal.uid)) continue;
+        if (!name.starts_with(c.client+"-") || name.starts_with(c.client+"-notice-") ||
+            !name.ends_with("-"+signal.uid)) continue;
         if (!owner.empty()) return false;
         owner=name;
     }
     if (!key.empty() && PlayerKey(c,key)!=owner) return false;
-    if (owner.empty()) return false;
-    auto& p=service.data.profiles.at(owner);
-    if (!clock.Synced() && p.zone>=-12 && p.zone<=14)
-        clock={GameClock::Mono::now(),static_cast<double>(skd_share::Now()),p.zone};
-    if (!clock.Synced()) return false;
-    for (const auto& prior:p.cases) if (prior.deadline==signal.deadline) return false;
+    const bool login=key.empty() || !SessionReady(c);
+    if (service.data.profiles.contains(isolated)) owner=isolated;
+    const bool unbound=owner.empty();
+    if (unbound) {
+        if (!key.empty()) return false;
+        for (const auto& id:c.declined)
+            if (id.starts_with(c.client+"-") && id.ends_with("-"+signal.uid)) return false;
+        owner=isolated;
+    }
+    const auto existing=service.data.profiles.find(owner);
+    if (!clock.Synced()) {
+        const int zone=unbound ? 8 : existing->second.zone;
+        if (zone < -12 || zone>14) return false;
+        clock={GameClock::Mono::now(),static_cast<double>(skd_share::Now()),zone};
+    }
+    const auto show=[&](const skd_notice::Incident& item) {
+        if (!login) return;
+        service.loginOwner=owner;
+        service.loginPreview=item;
+        service.loginUnbound=unbound;
+    };
+    if (!unbound) for (const auto& prior:existing->second.cases)
+        if (prior.receipt==receipt || prior.deadline==signal.deadline ||
+            (signal.deadline!="permanent" && skd_notice::WallStamp(prior.deadline)==skd_notice::WallStamp(signal.deadline))) {
+            show(prior);
+            return false;
+        }
     skd_notice::Incident item;
     item.day=clock.CivilDay();
     item.slot=clock.Wall().wHour/3;
-    item.context=owner==service.live && !key.empty() && SessionReady(c) ? 1 : 2;
+    item.context=login ? 2 : 1;
     item.deadline=signal.deadline;
     item.seen=clock.Now();
-    item.receipt=skd_share::NewId();
+    item.receipt=receipt;
+    const auto wall=item.seen+clock.zone*3600LL;
+    const auto start=skd_notice::WallStamp(signal.began);
+    const auto ends=skd_notice::WallStamp(signal.deadline);
+    const auto remaining=ends-wall;
+    if (signal.deadline!="permanent" && (!ends || (signal.deadline.size()>=12 && remaining < -60))) return false;
+    if (start && (start>wall+300 || (ends && start>=ends))) return false;
+    item.hold=!ends || remaining>36600LL*86400 ? 4 : remaining>3659LL*86400 ? 3 :
+              remaining>368LL*86400 ? 2 : remaining>28LL*86400 ? 1 : 0;
+    // Login is an observation, not proof that a restriction just began.
+    item.historical=unbound || (start && (start>wall || wall-start>300)) ||
+        (login && (!start || signal.began.size()<12));
+    if (!signal.term && !start && remaining>3600 && signal.deadline.size()>=12)
+        for (int i=1;i<=5;++i) if (remaining<=86400LL*skd_notice::candidateDays[i]) {
+            item.estimate=i;
+            break;
+        }
     item.term=signal.term;
     item.band=signal.band;
     item.reason=signal.reason;
     item.start=signal.start;
+    if (!item.term && start && ends>start && signal.began.size()>=12 && signal.deadline.size()>=12) {
+        const auto minutes=(ends-start+59)/60;
+        item.term=skd_notice::Term(std::to_string(minutes)+"\u5206\u949F",&item.band);
+    }
+    if (unbound) { show(item); return false; }
+    auto& p=existing->second;
     item.pending=!item.receipt.empty() && CaseAllowed(c,owner,p);
     item.deferred=!item.pending && !item.receipt.empty() && p.informed;
-    item.include=(item.pending || item.deferred) && p.Observing() && p.categories && p.activity.contains(item.day);
+    std::string activityDay;
+    if (start && start<=wall && signal.began.size()>=12) {
+        const GameClock began{GameClock::Mono::now(),static_cast<double>(start-clock.zone*3600LL),clock.zone};
+        activityDay=began.CivilDay();
+    } else if (!login && owner==service.live && !start) activityDay=item.day;
+    item.include=(item.pending || item.deferred) && p.Observing() && p.categories && p.activity.contains(activityDay);
     if (item.include) {
-        const auto& day = p.activity.at(item.day);
+        const auto& day = p.activity.at(activityDay);
         item.categories = day.flags;
         if (p.named) {
             for (const auto& [id, flags] : day.signals)
@@ -480,7 +545,7 @@ bool RegisterNotice(Context& c,const skd_notice::Signal& signal,const std::strin
                     item.signals.push_back({id, flags});
         }
     }
-    if (p.log && p.reviewed) {
+    if (!login && p.log && p.reviewed) {
         auto& day = p.activity[item.day];
         const int minute = clock.Wall().wHour * 60 + clock.Wall().wMinute;
         if (day.events.empty()) day.first = minute;
@@ -488,7 +553,34 @@ bool RegisterNotice(Context& c,const skd_notice::Signal& signal,const std::strin
         MarkActivity(day, minute, 0, 7);
         while (p.activity.size()>30) p.activity.erase(p.activity.begin());
     }
+    show(item);
     p.cases.push_back(std::move(item));
+    NoticeChanged(c);
+    return true;
+}
+
+// A one-time explicit choice while the official dialog is present.
+// The isolated profile cannot enable ordinary sharing or collect activity.
+bool ShareLoginIncident(Context& c,const std::string& receipt) {
+    auto& s=c.notices;
+    if (!skd_share::Configured || !skd_share::KnownClient(c.client) || s.unreadable ||
+        !s.loginUnbound || !s.loginPreview || s.loginPreview->receipt!=receipt ||
+        !skd_share::ValidId(receipt) || s.loginOwner!=c.client+"-notice-"+receipt ||
+        s.data.profiles.contains(s.loginOwner)) return false;
+    auto item=*s.loginPreview;
+    item.historical=true;
+    item.include=false;
+    item.signals.clear();
+    item.categories={};
+    item.pending=true;
+    skd_notice::Profile isolated;
+    isolated.informed=true;
+    isolated.log=isolated.named=isolated.categories=isolated.alerts=false;
+    isolated.zone=8;
+    isolated.cases.push_back(item);
+    s.data.profiles.emplace(s.loginOwner,std::move(isolated));
+    s.loginPreview=item;
+    s.loginUnbound=false;
     NoticeChanged(c);
     return true;
 }
@@ -499,6 +591,8 @@ void ObserveNotice(Context& c,rt::Runtime& r,const std::string& key,const GameCl
         const auto signal=NoticeFromPage(r);
         std::scoped_lock lock(c.mutex);
         auto& s=c.notices;
+        s.loginPreview.reset();
+        s.loginOwner.clear();
         if (signal) RegisterNotice(c,*signal,key,clock);
         if (key.empty()) EndActivity(c);
         if (s.task.id || s.unreadable) return;

@@ -2911,6 +2911,13 @@ CabbirdStatusV1 CABBIRD_CALL ProbeLogin(void* raw, const CabbirdIl2CppApiV2* api
             c.worldCreated = !created || r.Value<bool>(r.Invoke(created));
         } catch (...) {}
         if (!c.worldCreated) ObserveNotice(c, r, {}, {});
+        else {
+            std::scoped_lock lock(c.mutex);
+            if (SessionReady(c)) {
+                c.notices.loginPreview.reset();
+                c.notices.loginOwner.clear();
+            }
+        }
         return Ok();
     } catch (...) { return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE); }
 }
@@ -4198,6 +4205,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.5"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.6"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

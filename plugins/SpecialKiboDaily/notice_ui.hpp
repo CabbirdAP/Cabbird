@@ -234,7 +234,58 @@ std::string LocalDeadline(Context& c, const std::string& raw) {
     if (raw.size()<8 || raw.size()>14 || raw.find_first_not_of("0123456789")!=std::string::npos) return "?";
     std::string text=raw.substr(0,4)+"-"+raw.substr(4,2)+"-"+raw.substr(6,2);
     if (raw.size()>=12) text+=" "+raw.substr(8,2)+":"+raw.substr(10,2);
+    if (raw.size()==14) text+=":"+raw.substr(12,2);
     return text;
+}
+
+std::string EstimateNotice(Context& c,const skd_notice::Incident& item) {
+    if (item.estimate<1 || item.estimate>5 || item.term) return {};
+    const auto days=skd_notice::candidateDays[item.estimate];
+    auto stamp=skd_notice::WallStamp(item.deadline);
+    if (stamp<=0) return {};
+    ULARGE_INTEGER value{};
+    value.QuadPart=static_cast<ULONGLONG>(stamp-86400LL*days+11644473600LL)*10000000;
+    FILETIME ft{value.LowPart,value.HighPart};
+    SYSTEMTIME t{};
+    if (!FileTimeToSystemTime(&ft,&t)) return {};
+    char buf[32]{};
+    std::snprintf(buf,sizeof(buf),"%04u-%02u-%02u %02u:%02u:%02u",unsigned(t.wYear),unsigned(t.wMonth),
+                  unsigned(t.wDay),unsigned(t.wHour),unsigned(t.wMinute),unsigned(t.wSecond));
+    const auto count=std::to_string(days);
+    const std::string_view args[]{count,buf};
+    return c.text.Format("case.estimate","If {0} days, start would be {1}. Estimate only.",args);
+}
+
+bool DrawLoginIncident(const CabbirdUiServiceV1* ui,Context& c) {
+    skd_notice::Incident item;
+    bool unbound{}, failed{};
+    {
+        std::scoped_lock guard(c.mutex);
+        auto& s=c.notices;
+        if (!s.loginPreview) return false;
+        item=*s.loginPreview;
+        unbound=s.loginUnbound;
+        failed=s.failed || s.unreadable;
+        if (auto it=s.data.profiles.find(s.loginOwner);it!=s.data.profiles.end())
+            for (const auto& saved:it->second.cases) if (saved.receipt==item.receipt) { item=saved; break; }
+    }
+    const auto line=[&](const std::string& text) { DailyLine(ui,StringView(text)); };
+    line(c.text.Text("case.login","At login")+"  ·  "+c.client+"  ·  "+
+        c.text.Text(("reason."+std::to_string(item.reason)).c_str(),"?"));
+    line(c.text.Text("case.ends","Official end")+"  "+LocalDeadline(c,item.deadline));
+    line(c.text.Text(("term."+std::to_string(item.term)).c_str(),"?"));
+    if (auto estimate=EstimateNotice(c,item);!estimate.empty()) line(estimate);
+    if (!item.include) line(c.text.Text("case.no_history","No matching usage history attached."));
+    if (failed) line(c.text.Text("case.io","Local data unavailable"));
+    else if (unbound) {
+        line(c.text.Text("case.once_hint","No character history. Share only this event without activity or a live alert."));
+        if (skd_share::Configured && DailyButton(ui,c.text.Text("case.once","Share this record once")+"##skd-case-once",false)) {
+            std::scoped_lock guard(c.mutex);
+            ShareLoginIncident(c,item.receipt);
+        }
+    } else line(item.sent ? c.text.Text("case.sent","Received") :
+                item.pending ? c.text.Text("case.pending","Queued") : c.text.Text("case.private","Local"));
+    return true;
 }
 } // namespace
 
@@ -276,6 +327,7 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
                 item.slot=src.slot;
                 item.start=src.start;
                 item.term=src.term;
+                item.estimate=src.estimate;
                 item.reason=src.reason;
                 item.sent=src.sent;
                 item.pending=src.pending;
@@ -395,6 +447,7 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
             line(item.day+"   "+std::to_string(item.slot*3)+"–"+std::to_string(item.slot*3+3)+"h  "+
                 c.text.Text(("reason."+std::to_string(item.reason)).c_str(),"?")+" · "+
                 c.text.Text(("term."+std::to_string(item.term)).c_str(),"?")+" · "+status);
+            if (auto estimate=EstimateNotice(c,item);!estimate.empty()) line(estimate);
             const auto where=item.context==1 ? c.text.Text("case.game","In session") :
                              item.context==2 ? c.text.Text("case.login","At login") : "?";
             const auto start=item.start<0 ? "?" : std::to_string(item.start*3)+"–"+std::to_string(item.start*3+3)+"h";

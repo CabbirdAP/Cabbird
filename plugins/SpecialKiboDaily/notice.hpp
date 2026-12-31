@@ -8,6 +8,7 @@ namespace skd_notice {
 struct Signal {
     std::string uid, deadline;
     int reason{}, term{}, start{-1}, band{};
+    std::string began;
 };
 
 inline std::string_view Trim(std::string_view text) {
@@ -21,7 +22,7 @@ inline int Classify(std::string_view reason) {
     if (has("\u4EA4\u6613") || has("\u9000\u6B3E") || has("\u5145\u503C")) return 2;
     if (has("\u8A00\u8BBA") || has("\u53D1\u8A00") || has("\u8FB1\u9A82") || has("\u804A\u5929")) return 3;
     if (has("\u5B89\u5168") || has("\u76D7\u53F7") || has("\u88AB\u76D7")) return 4;
-    if (has("\u8FDD\u89C4") || has("\u8FDD\u53CD") || has("\u4F5C\u5F0A") || has("\u5916\u6302") || has("\u975E\u6CD5")) return 1;
+    if (has("\u7B2C\u4E09\u65B9\u8F85\u52A9") || has("\u8FDD\u89C4") || has("\u8FDD\u53CD") || has("\u4F5C\u5F0A") || has("\u5916\u6302") || has("\u975E\u6CD5")) return 1;
     return 5;
 }
 
@@ -48,8 +49,38 @@ inline int Term(std::string_view text,int* band=nullptr) {
         minutes<5256000 ? 8 : minutes<10512000 ? 9 : 10;
 }
 
+// Wall times are interpreted in the verified region, never in the PC's zone.
+inline std::int64_t WallStamp(std::string_view digits) {
+    if ((digits.size()!=14 && digits.size()!=12 && digits.size()!=8) ||
+        digits.find_first_not_of("0123456789")!=digits.npos) return 0;
+    auto field=[&](unsigned at,unsigned width=2) {
+        int n{};
+        if (at+width<=digits.size()) std::from_chars(digits.data()+at,digits.data()+at+width,n);
+        return n;
+    };
+    SYSTEMTIME t{};
+    t.wYear=static_cast<WORD>(field(0,4));
+    t.wMonth=static_cast<WORD>(field(4));
+    t.wDay=static_cast<WORD>(field(6));
+    t.wHour=static_cast<WORD>(field(8));
+    t.wMinute=static_cast<WORD>(field(10));
+    t.wSecond=static_cast<WORD>(field(12));
+    FILETIME v{};
+    if (t.wYear<2000 || !SystemTimeToFileTime(&t,&v)) return 0;
+    return static_cast<std::int64_t>(((std::uint64_t{v.dwHighDateTime}<<32)|v.dwLowDateTime)/10000000)-11644473600LL;
+}
+
+inline std::string StampDigits(std::string_view value) {
+    std::string digits;
+    for (unsigned char ch:value) if (ch>='0' && ch<='9') digits+=static_cast<char>(ch);
+    return WallStamp(digits) ? digits : std::string{};
+}
+
+inline constexpr int candidateDays[]{0,1,3,7,30,365};
+
 inline std::optional<Signal> Parse(std::string_view text) {
     if (text.size()>4096) return {};
+    text=Trim(text);
     auto line=[&] {
         const auto end=text.find('\n');
         auto value=Trim(text.substr(0,end));
@@ -60,19 +91,21 @@ inline std::optional<Signal> Parse(std::string_view text) {
         const auto value=line();
         return value.starts_with(name) ? Trim(value.substr(name.size())) : std::string_view{};
     };
-    const auto uid=field("UID:");
+    const auto uid=field(text.starts_with("UID\uFF1A") ? "UID\uFF1A" : "UID:");
     if (uid.empty() || uid.size()>20 || uid.find_first_not_of("0123456789")!=uid.npos ||
         line()!="\u60A8\u7684\u8D26\u53F7\u5DF2\u88AB\u5C01\u7981\uFF0C\u5982\u6709\u95EE\u9898\u8BF7\u8054\u7CFB\u5BA2\u670D\u3002") return {};
     const auto end=field("\u5C01\u7981\u7ED3\u675F\u65F6\u95F4\uFF1A");
     if (end.empty() || end.size()>64 || !text.starts_with("\u5C01\u7981\u7406\u7531\uFF1A")) return {};
     const auto reason=field("\u5C01\u7981\u7406\u7531\uFF1A");
-    Signal s{std::string(uid),{},Classify(reason)};
+    Signal s;
+    s.uid=uid;
+    s.reason=Classify(reason);
     if (end=="\u6C38\u4E45" || end=="\u6C38\u4E45\u5C01\u7981") {
         s.deadline="permanent";
         s.term=11;
     } else {
-        for (unsigned char ch:end) if (ch>='0' && ch<='9') s.deadline.push_back(static_cast<char>(ch));
-        if (s.deadline.size()<8 || s.deadline.size()>14) return {};
+        s.deadline=StampDigits(end);
+        if (s.deadline.empty()) return {};
     }
     while (!text.empty()) {
         const auto extra=line();
@@ -80,6 +113,7 @@ inline std::optional<Signal> Parse(std::string_view text) {
         if (!s.term && extra.starts_with(duration)) s.term=Term(Trim(extra.substr(duration.size())),&s.band);
         if (extra.starts_with(start)) {
             const auto time=Trim(extra.substr(start.size()));
+            s.began=StampDigits(time);
             const auto mark=time.find(':');
             if (mark>=2 && mark<time.size()) {
                 int hour{};
@@ -101,18 +135,21 @@ struct Incident {
     // Only an explicit resumption may queue a deferred event. Its original
     // receipt and snapshot survive, but it must never raise a live alert.
     bool deferred{};
-    int band{};
+    int band{}, estimate{}, hold{};
+    bool historical{};
     std::vector<std::array<int, 2>> signals;
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Incident,deadline,receipt,day,seen,retry,slot,start,term,reason,
-        context,attempts,categories,include,pending,sent,signals,deferred,band)
+        context,attempts,categories,include,pending,sent,signals,deferred,band,estimate,hold,historical)
     bool Recent(std::int64_t now) const noexcept {
-        return !deferred && (context==1 || context==2) && now>=seen && now-seen<=300;
+        return !historical && !deferred && (context==1 || context==2) && now>=seen && now-seen<=300;
     }
     std::string Body(const std::string& region,std::int64_t now) const {
         nlohmann::json payload{{"v",1},{"region",region},{"receipt",receipt},{"day",day},{"slot",slot},
             {"start",start},{"term",term},{"reason",reason},{"context",context},
             {"recent",Recent(now)},{"activity",nullptr}};
         if (band && (term==6 || term==7)) payload["band"]=band;
+        if (estimate && !term) payload["estimate"]=estimate;
+        if (hold) payload["hold"]=hold;
         if (include) payload["activity"]=categories;
         if (include && !signals.empty()) payload["signals"]=signals;
         return payload.dump();
@@ -162,6 +199,11 @@ struct Service {
     bool unreadable{}, failed{};
     unsigned version{}, saved{};
     std::string live, liveDay;
+    // Only while the official dialog is visible. A new account cannot inherit
+    // another character's consent or activity. No UID is persisted here.
+    std::string loginOwner;
+    std::optional<Incident> loginPreview;
+    bool loginUnbound{};
     int lastMinute{-1}, lastPage{-1};
     std::uint64_t nextRead{};
     struct Watch {
