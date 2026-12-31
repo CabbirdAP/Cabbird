@@ -215,6 +215,7 @@ struct CaptureEntry {
     std::uint64_t guid{};
     std::int32_t configId{};
     std::uint32_t special{};
+    bool bossCaptured{}; // Caught from a live boss; never inferred from species.
     std::int32_t lv{};
     std::uint32_t exp{}, rank{}, favorLv{}, favorVal{}, grade{};
     std::string gradeLetter;
@@ -284,7 +285,7 @@ std::string CaptureSourceText(const cabbird::sdk::Localizer& text, const Capture
     if (source == AcquisitionSource::Other) return text.Text("source.initial", "Initial partner");
     if (source == AcquisitionSource::Unknown) return text.Text("source.unknown", "Unknown");
     return source == AcquisitionSource::Hatch ? text.Text("source.egg", "Likely hatched")
-                                               : text.Text("source.wild", "Likely captured");
+        : text.Text("source.wild", "Likely captured");
 }
 
 struct Ledger {
@@ -878,8 +879,9 @@ std::string EncodeCaptureDetails(const CaptureEntry& entry) {
     if (!entry.initialGrade.empty()) details["initialGrade"] = entry.initialGrade;
     if (!entry.initialAptitude.Empty())
         details["initialAptitude"] = {entry.initialAptitude.crown, entry.initialAptitude.levels};
-    if (entry.currentCrown) details["currentCrown"] = entry.currentCrown;
-    if (entry.receipt != AcquisitionSource::Unknown) details["receipt"] = entry.receipt;
+if (entry.currentCrown) details["currentCrown"] = entry.currentCrown;
+if (entry.bossCaptured) details["bossCaptured"] = true;
+if (entry.receipt != AcquisitionSource::Unknown) details["receipt"] = entry.receipt;
     if (entry.hatchObserved || entry.hatchFinish)
         details["hatchTimes"] = {entry.hatchStart, entry.hatchFinish, entry.hatchObserved};
     if (!entry.speciesName.empty()) details["species"] = entry.speciesName;
@@ -900,8 +902,9 @@ void DecodeCaptureDetails(CaptureEntry& entry, std::string_view encoded) {
     details.at("speed").get_to(entry.speed);
     details.at("baseSpeed").get_to(entry.baseSpeed);
     details.at("catchItem").get_to(entry.catchItem);
-    entry.verifiedCard = details.value("verifiedCard", false);
-    entry.suppressMissing = details.value("suppressMissing", false);
+entry.verifiedCard = details.value("verifiedCard", false);
+entry.suppressMissing = details.value("suppressMissing", false);
+entry.bossCaptured = details.value("bossCaptured", false);
     entry.initialGrade = details.value("initialGrade", "");
     entry.currentCrown = details.value("currentCrown", 0);
     if (const auto it = details.find("initialAptitude"); it != details.end()) {
@@ -1829,8 +1832,9 @@ bool RefreshCapture(CaptureEntry& saved, CaptureEntry fresh, bool isAddition = f
     if (!fresh.catchLevel) fresh.catchLevel = saved.catchLevel;
     if (!fresh.catchItem) fresh.catchItem = saved.catchItem;
     if (saved.verifiedCard && fresh.catchItem == saved.catchItem) fresh.verifiedCard = true;
-    fresh.receipt = saved.receipt;
-    fresh.suppressMissing = saved.suppressMissing;
+fresh.receipt = saved.receipt;
+fresh.bossCaptured = saved.bossCaptured;
+fresh.suppressMissing = saved.suppressMissing;
     const bool matchingAxes = !saved.initialAptitude.Complete() ||
         saved.initialAptitude.levels == fresh.initialAptitude.levels;
     if (!supplement || !matchingAxes || !saved.initialGrade.empty()) fresh.initialGrade = saved.initialGrade;
@@ -2286,6 +2290,10 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
     if (c.waiting || key.empty() || c.account != key || c.ledger.date != today) return;
     if (c.community.Cleared(today)) return;
     const auto scanTime = std::chrono::steady_clock::now();
+    const bool captureReceiptBoss = batch && batch->sources.size() == 1 && batch->captureTarget &&
+        std::ranges::any_of(c.wildCursor.nextLiving, [&](const auto& item) {
+            return item.second.uuid == batch->captureTarget && item.second.seen.boss;
+        });
     std::erase_if(c.acquisitionUntil, [&](const auto& row) { return row.second <= scanTime; });
     bool changed{}, newSightings{};
     if (batch) {
@@ -2470,6 +2478,12 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
                 }
                 const auto [egg, place] = applyReceipt(*it);
                 const auto source = CaptureSource(*it);
+                if (captureReceiptBoss && batch->sources.contains(it->guid) &&
+                    batch->sources.at(it->guid) == AcquisitionSource::ConfirmedCapture &&
+                    !it->bossCaptured) {
+                    it->bossCaptured = true;
+                    changed = true;
+                }
                 RememberNames(c, *it);
                 // A source or egg correction moves the original measurements
                 // already held by the book. Never backfill it from old inventory.
@@ -2533,6 +2547,9 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
         if (batch) c.lastInventory.emplace_back(guid, entry.special);
         const auto [egg, place] = applyReceipt(entry);
         const auto source = CaptureSource(entry);
+        if (captureReceiptBoss && batch->sources.contains(guid) &&
+            batch->sources.at(guid) == AcquisitionSource::ConfirmedCapture)
+            entry.bossCaptured = true;
         RememberNames(c, entry);
         c.homeCatalog.Queue(entry);
         changed |= c.community.Observe(guid, entry.configId, entry.special, source, entry.initialGrade, true,
@@ -3920,8 +3937,9 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
         Ledger snapshot;
         CapturePage rows;
-        std::array<std::uint64_t, 5> wildExact{}, eggExact{};
+        std::array<std::uint64_t, 5> wildExact{}, eggExact{}, quotaExact{};
         std::uint64_t wildSource{}, eggSource{}, unknownSource{}, otherSource{}, confirmedHatched{};
+        std::uint64_t bossCaptured{};
         std::uint64_t baselineCount{}, selected{};
         EncounterStats encounters;
         std::int32_t labor{};
@@ -3960,7 +3978,11 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         if (entry.special >= 1u && entry.special <= 5u) ++eggExact[entry.special - 1u];
                     } else {
                         ++wildSource;
-                        if (entry.special >= 1u && entry.special <= 5u) ++wildExact[entry.special - 1u];
+                        if (entry.special >= 1u && entry.special <= 5u) {
+                            ++wildExact[entry.special - 1u];
+                            if (entry.bossCaptured) ++bossCaptured;
+                            else ++quotaExact[entry.special - 1u];
+                        }
                     }
                 }
             } else {
@@ -3990,6 +4012,50 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             const std::string_view totalArgs[]{total};
             DailyLine(ui, StringView(c.text.Format("status.date", "Journal for {0}", dateArgs) + "  ·  " +
                 c.text.Format("status.total", "Special Kibos acquired: {0}", totalArgs)));
+            std::uint64_t quotaUsed{};
+            std::array<std::uint64_t, 5> quotaLeft{}, quotaFound{};
+            for (std::size_t i{}; i < quotaExact.size(); ++i) {
+                const auto held = (std::min)(quotaExact[i], std::uint64_t{3});
+                quotaUsed += held;
+                quotaFound[i] = held;
+                quotaLeft[i] = 3 - held;
+            }
+            const std::string quotaUsedText = std::to_string(quotaUsed),
+                quotaLeftText = std::to_string(15 - quotaUsed);
+            const std::string_view quotaTotalArgs[]{quotaUsedText, quotaLeftText};
+            DailyLine(ui, StringView(c.text.Format("status.quota",
+                "Today's special Kibos: {0} of 15 found · {1} left (counted from captures)", quotaTotalArgs)));
+            const std::string quotaFoundFlash = std::to_string(quotaFound[1]),
+                quotaFoundStar = std::to_string(quotaFound[3]),
+                quotaFoundColor = std::to_string(quotaFound[0]),
+                quotaFoundFlashStar = std::to_string(quotaFound[4]),
+                quotaFoundFlashColor = std::to_string(quotaFound[2]);
+            const std::string_view quotaFoundArgs[]{quotaFoundFlash, quotaFoundStar, quotaFoundColor,
+                quotaFoundFlashStar, quotaFoundFlashColor};
+            DailyLine(ui, StringView(c.text.Format("status.quota_found",
+                "Found: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}", quotaFoundArgs)));
+            const std::string quotaFlash = std::to_string(quotaLeft[1]),
+                quotaStar = std::to_string(quotaLeft[3]),
+                quotaColor = std::to_string(quotaLeft[0]),
+                quotaFlashStar = std::to_string(quotaLeft[4]),
+                quotaFlashColor = std::to_string(quotaLeft[2]);
+            const std::string_view quotaLeftArgs[]{quotaFlash, quotaStar, quotaColor, quotaFlashStar,
+                quotaFlashColor};
+            DailyLine(ui, StringView(c.text.Format("status.quota_left",
+                "Left: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}", quotaLeftArgs)));
+            const std::string eggFlash = std::to_string(eggExact[1]),
+                eggStar = std::to_string(eggExact[3]),
+                eggColor = std::to_string(eggExact[0]),
+                eggFlashStar = std::to_string(eggExact[4]),
+                eggFlashColor = std::to_string(eggExact[2]);
+            const std::string_view quotaEggArgs[]{eggFlash, eggStar, eggColor, eggFlashStar,
+                eggFlashColor};
+            DailyLine(ui, StringView(c.text.Format("status.quota_egg",
+                "Hatched: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}", quotaEggArgs)));
+            const std::string quotaBoss = std::to_string(bossCaptured);
+            const std::string_view quotaBossArgs[]{quotaBoss};
+            DailyLine(ui, StringView(c.text.Format("status.quota_boss",
+                "Boss specials counted separately: {0}", quotaBossArgs)));
             DailyLine(ui, StringView(EncounterText(c, encounters.all, c.text.Text("field.special", "Overworld · special"))));
             DrawRoundCounts(ui, c, encounters.all);
             DrawExcludedDeaths(ui, c, encounters.excluded);

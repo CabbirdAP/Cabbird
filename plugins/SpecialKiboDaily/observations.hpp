@@ -585,6 +585,17 @@ inline void Nearby(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<Seen>&
         if (species <= 0) continue;
         auto seen = type ? SeeActor(r, row, id, key, species, static_cast<std::uint32_t>(type), &cursor)
                          : Seen{id, key, species, 0};
+        if (type) {
+            try {
+                int monsterKind = -1;
+                auto* dataClass = r.Api().v1.il2cpp_object_get_class(row);
+                if (auto* mt = r.TryMethod(dataClass, "get_monsterType",
+                        "Lens.Gameplay.Modules.BigWorld.EMonsterType"))
+                    monsterKind = r.Value<std::int32_t>(r.Invoke(mt, row),
+                        "Lens.Gameplay.Modules.BigWorld.EMonsterType");
+                seen.boss = monsterKind == 1 || r.TypeName(row).find("KiBoBoss") != std::string::npos;
+            } catch (...) {}
+        }
         if (type && r.Value<bool>(r.Invoke(inWorld, row))) sightings.push_back(seen);
         if (tracked) {
             seen.source = 7;
