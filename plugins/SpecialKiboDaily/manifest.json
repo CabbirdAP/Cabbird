@@ -5,7 +5,7 @@
   "description": "Scan the map, record Kibos, hatches and draws. Compare initial stats and egg outcomes with community samples on demand. For new characters, anonymous daily, draw and memory totals, verified restriction categories and their daily usage flags are shared by default. Review or turn off sharing in Community. Detailed usage stays local.",
   "author": "z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / 银花",
   "license": "AGPL-3.0-only",
-  "version": "1.7.6",
+  "version": "1.7.7",
   "entry": "plugin.dll",
   "api": {
     "major": 1,

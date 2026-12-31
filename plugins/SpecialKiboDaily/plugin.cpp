@@ -2914,6 +2914,7 @@ CabbirdStatusV1 CABBIRD_CALL ProbeLogin(void* raw, const CabbirdIl2CppApiV2* api
         else {
             std::scoped_lock lock(c.mutex);
             if (SessionReady(c)) {
+                c.notices.loginUnbound=false;
                 c.notices.loginPreview.reset();
                 c.notices.loginOwner.clear();
             }
@@ -3837,16 +3838,18 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
         } hotkeys{c};
         if (!ui || !HAS_UI_FIELD(ui, text) || !HAS_UI_FIELD(ui, separator) ||
             !HAS_UI_FIELD(ui, button) || c.window.id == 0u) return;
-        DrawAdvisory(ui,c);
         CabbirdWindowStateV1 state{sizeof(state)};
-        if (!Succeeded(c.windows->state(c.windows->user, c.window, &state)) || state.open == 0) return;
+        if (!Succeeded(c.windows->state(c.windows->user, c.window, &state)) || state.open == 0)
+            return DrawAdvisory(ui,c);
         std::int32_t visible{};
-        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0u, &visible))) return;
+        if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0u, &visible)))
+            return DrawAdvisory(ui,c);
         struct EndWin {
             const CabbirdWindowServiceV1* windows;
             CabbirdGenerationHandleV1 handle;
             ~EndWin() { static_cast<void>(windows->end(windows->user, handle)); }
         } endWin{c.windows, c.window};
+        DrawAdvisory(ui,c,visible && c.skdPage==4 && !c.queryOpen && c.earlyPrompt.empty());
         // begin_window may return success with a collapsed/hidden window. Its
         // matching end_window must still run or Cabbird marks the UI stack unbalanced.
         if (visible == 0) return;
@@ -4205,6 +4208,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.6"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.7"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

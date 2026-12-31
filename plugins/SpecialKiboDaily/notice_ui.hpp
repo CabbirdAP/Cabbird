@@ -2,21 +2,30 @@
 
 // Foreground draw primitives remain active when the host hides tool windows.
 // Never move the cursor or capture input. Wrap on UTF-8 boundaries.
-void DrawAdvisory(const CabbirdUiServiceV1* ui,Context& c) {
+void DrawAdvisory(const CabbirdUiServiceV1* ui,Context& c,bool inlineNotice=false) {
     if (!HAS_UI_FIELD(ui,overlay_viewport_size) || !HAS_UI_FIELD(ui,overlay_measure_text) ||
         !HAS_UI_FIELD(ui,overlay_text) || !HAS_UI_FIELD(ui,overlay_rect_filled)) return;
     auto& s=c.notices;
     AdvisoryMessage msg;
     std::uint64_t serial{};
+    std::string disclosure;
     {
         std::scoped_lock lock(c.mutex);
-        if (!s.overlay) return;
-        serial=s.overlaySerial;
-        if (!SessionReady(c)) return;
-        if (!PulseAllowed(c)) {
-            s.overlay.reset();return;
+        if (s.loginUnbound && s.loginPreview && !s.failed && !s.unreadable && skd_share::Configured) {
+            if (inlineNotice) return;
+            disclosure=s.loginPreview->receipt;
+            msg.title=c.text.Text("case.alert_title","Daily report");
+            msg.region=c.client;
+            msg.body=c.text.Text("case.once_hint","Automatic event sharing after 10 seconds. No UID or activity.");
+        } else {
+            if (!s.overlay) return;
+            serial=s.overlaySerial;
+            if (!SessionReady(c)) return;
+            if (!PulseAllowed(c)) {
+                s.overlay.reset();return;
+            }
+            msg=*s.overlay;
         }
-        msg=*s.overlay;
     }
     float vw{},vh{};
     ui->overlay_viewport_size(ui->user,&vw,&vh);
@@ -55,7 +64,7 @@ void DrawAdvisory(const CabbirdUiServiceV1* ui,Context& c) {
         wrap(msg.note,19*unit*factor,0xffc7d5e5u);
         if (height<vh*.90f) break;
     }
-    const float x=(vw-width)*.5f,y=(vh-height)*.5f;
+    const float x=(vw-width)*.5f,y=disclosure.empty() ? (vh-height)*.5f : vh*.025f;
     ui->overlay_rect_filled(ui->user,x,y+6*unit,width,height,0x48110c09u,18*unit);
     ui->overlay_rect_filled(ui->user,x,y,width,height,0xf236281du,18*unit);
     ui->overlay_rect_filled(ui->user,x+width*.37f,y,width*.26f,3*unit,accent,1*unit);
@@ -64,7 +73,7 @@ void DrawAdvisory(const CabbirdUiServiceV1* ui,Context& c) {
         ui->overlay_text(ui->user,(vw-l.w)*.5f,top,StringView(l.text),l.color,l.size);
         top+=l.h;
     }
-    const float bw=260*unit,bh=40*unit;
+    const float bw=(disclosure.empty()?260.f:390.f)*unit,bh=40*unit;
     const float bx=(vw-bw)*.5f,by=y+height-56*unit;
     CabbirdInputSnapshotV1 keys{sizeof(keys)};
     const auto* input=c.advisoryInput;
@@ -74,13 +83,21 @@ void DrawAdvisory(const CabbirdUiServiceV1* ui,Context& c) {
     const bool down=available && (keys.mouse_buttons&1u);
     const bool hot=available && (keys.modifiers&CABBIRD_INPUT_MODIFIER_V1_CONTROL) &&
         (keys.keys[13/8] & (1u<<(13%8)));
-    const auto label=c.text.Text("case.preview_ok","Got it")+(available ? "   Ctrl + Enter" : "");
+    const auto label=disclosure.empty() ? c.text.Text("case.preview_ok","Got it")+(available ? "   Ctrl + Enter" : "")
+                                        : c.text.Text("case.once","Keep local")+(available ? "   Ctrl + Enter" : "");
     float w{},h{};
     ui->overlay_measure_text(ui->user,StringView(label),18*unit,&w,&h);
     ui->overlay_rect_filled(ui->user,bx,by,bw,bh,hover ? 0xffffffffu : accent,bh*.5f);
     ui->overlay_text(ui->user,(vw-w)*.5f,by+(bh-h)*.5f,StringView(label),0xff36281du,18*unit);
     {
         std::scoped_lock lock(c.mutex);
+        if (!disclosure.empty()) {
+            if (!available || height>vh*.95f) return;
+            if (s.disclosureReceipt!=disclosure) s.disclosureReleased=false;
+            if (!down && !hot) s.disclosureReleased=true;
+            AdvanceLoginDisclosure(c,disclosure,s.disclosureReleased && (hot || (hover && down)),GetTickCount64());
+            return;
+        }
         if (!s.overlay || s.overlaySerial!=serial) return;
         if (available && !down && !hot) s.released=true;
         if (s.released && (hot || (hover && down && !s.wasDown))) {
@@ -275,13 +292,21 @@ bool DrawLoginIncident(const CabbirdUiServiceV1* ui,Context& c) {
     line(c.text.Text("case.ends","Official end")+"  "+LocalDeadline(c,item.deadline));
     line(c.text.Text(("term."+std::to_string(item.term)).c_str(),"?"));
     if (auto estimate=EstimateNotice(c,item);!estimate.empty()) line(estimate);
+    if (item.confirmedStart && item.historical) {
+        const auto age=skd_share::Now()-item.confirmedStart;
+        if (age>=1800) line(age<86400 ? c.text.Text("case.day_old","Within 24 hours · statistics only") :
+                                      c.text.Text("case.older","Earlier · statistics only"));
+    }
     if (!item.include) line(c.text.Text("case.no_history","No matching usage history attached."));
     if (failed) line(c.text.Text("case.io","Local data unavailable"));
     else if (unbound) {
-        line(c.text.Text("case.once_hint","No character history. Share only this event without activity or a live alert."));
-        if (skd_share::Configured && DailyButton(ui,c.text.Text("case.once","Share this record once")+"##skd-case-once",false)) {
+        line(c.text.Text("case.once_hint","Auto-share this event after 10 seconds. No UID or activity."));
+        if (skd_share::Configured && DailyButton(ui,c.text.Text("case.once","Keep local")+"##skd-case-once",false)) {
             std::scoped_lock guard(c.mutex);
-            ShareLoginIncident(c,item.receipt);
+            AdvanceLoginDisclosure(c,item.receipt,true,GetTickCount64());
+        } else {
+            std::scoped_lock guard(c.mutex);
+            AdvanceLoginDisclosure(c,item.receipt,false,GetTickCount64());
         }
     } else line(item.sent ? c.text.Text("case.sent","Received") :
                 item.pending ? c.text.Text("case.pending","Queued") : c.text.Text("case.private","Local"));

@@ -145,7 +145,7 @@ bool CaseAllowed(const Context& c,const std::string& owner,const skd_notice::Pro
     return skd_share::Configured && skd_share::KnownClient(c.client) && !c.notices.unreadable &&
         p.informed && p.notices && !c.declined.contains(owner) &&
         (c.grants.contains(owner) || (owner.starts_with(c.client+"-notice-") && p.cases.size()==1 &&
-         p.cases.front().historical && !p.cases.front().include &&
+         !p.cases.front().include && p.cases.front().signals.empty() &&
          owner==c.client+"-notice-"+p.cases.front().receipt));
 }
 void CancelNotices(Context& c,const std::string& owner) {
@@ -511,7 +511,8 @@ bool RegisterNotice(Context& c,const skd_notice::Signal& signal,const std::strin
     item.hold=!ends || remaining>36600LL*86400 ? 4 : remaining>3659LL*86400 ? 3 :
               remaining>368LL*86400 ? 2 : remaining>28LL*86400 ? 1 : 0;
     // Login is an observation, not proof that a restriction just began.
-    item.historical=unbound || (start && (start>wall || wall-start>300)) ||
+    if (start && signal.began.size()>=12) item.confirmedStart=start-clock.zone*3600LL;
+    item.historical=(start && (start>wall || wall-start>=1800)) ||
         (login && (!start || signal.began.size()<12));
     if (!signal.term && !start && remaining>3600 && signal.deadline.size()>=12)
         for (int i=1;i<=5;++i) if (remaining<=86400LL*skd_notice::candidateDays[i]) {
@@ -559,21 +560,27 @@ bool RegisterNotice(Context& c,const skd_notice::Signal& signal,const std::strin
     return true;
 }
 
-// A one-time explicit choice while the official dialog is present.
+// Count visible frames only. Neither a hidden menu nor a stalled render thread can grant disclosure time.
 // The isolated profile cannot enable ordinary sharing or collect activity.
-bool ShareLoginIncident(Context& c,const std::string& receipt) {
+bool AdvanceLoginDisclosure(Context& c,const std::string& receipt,bool cancel,std::uint64_t tick) {
     auto& s=c.notices;
     if (!skd_share::Configured || !skd_share::KnownClient(c.client) || s.unreadable ||
         !s.loginUnbound || !s.loginPreview || s.loginPreview->receipt!=receipt ||
         !skd_share::ValidId(receipt) || s.loginOwner!=c.client+"-notice-"+receipt ||
         s.data.profiles.contains(s.loginOwner)) return false;
+    if (s.disclosureReceipt!=receipt || tick<s.disclosureTick || tick-s.disclosureTick>1000) {
+        s.disclosureReceipt=receipt;
+        s.disclosureMs=0;
+    } else s.disclosureMs+=tick-s.disclosureTick;
+    s.disclosureTick=tick;
+    if (!cancel && s.disclosureMs<10000) return false;
     auto item=*s.loginPreview;
-    item.historical=true;
     item.include=false;
     item.signals.clear();
     item.categories={};
-    item.pending=true;
+    item.pending=!cancel;
     skd_notice::Profile isolated;
+    isolated.notices=!cancel;
     isolated.informed=true;
     isolated.log=isolated.named=isolated.categories=isolated.alerts=false;
     isolated.zone=8;
@@ -591,9 +598,16 @@ void ObserveNotice(Context& c,rt::Runtime& r,const std::string& key,const GameCl
         const auto signal=NoticeFromPage(r);
         std::scoped_lock lock(c.mutex);
         auto& s=c.notices;
-        s.loginPreview.reset();
-        s.loginOwner.clear();
-        if (signal) RegisterNotice(c,*signal,key,clock);
+        // A player may dismiss the original dialog before the opt-out period
+        // elapses. Keep only its isolated event until timeout or account change.
+        const bool retain=!signal && key.empty() && s.loginUnbound && s.loginPreview &&
+            skd_share::Now()-s.loginPreview->seen<60;
+        if (!retain) {
+            s.loginPreview.reset();
+            s.loginOwner.clear();
+            s.loginUnbound=false;
+            if (signal) RegisterNotice(c,*signal,key,clock);
+        }
         if (key.empty()) EndActivity(c);
         if (s.task.id || s.unreadable) return;
         const auto now=skd_share::Now();

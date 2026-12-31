@@ -137,11 +137,13 @@ struct Incident {
     bool deferred{};
     int band{}, estimate{}, hold{};
     bool historical{};
+    std::int64_t confirmedStart{}; // Local only, never serialized into the request.
     std::vector<std::array<int, 2>> signals;
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Incident,deadline,receipt,day,seen,retry,slot,start,term,reason,
-        context,attempts,categories,include,pending,sent,signals,deferred,band,estimate,hold,historical)
+        context,attempts,categories,include,pending,sent,signals,deferred,band,estimate,hold,historical,confirmedStart)
     bool Recent(std::int64_t now) const noexcept {
-        return !historical && !deferred && (context==1 || context==2) && now>=seen && now-seen<=300;
+        return !historical && !deferred && (context==1 || context==2) && now>=seen && now-seen<=300 &&
+            (!confirmedStart || (now>=confirmedStart && now-confirmedStart<1800));
     }
     std::string Body(const std::string& region,std::int64_t now) const {
         nlohmann::json payload{{"v",1},{"region",region},{"receipt",receipt},{"day",day},{"slot",slot},
@@ -199,11 +201,14 @@ struct Service {
     bool unreadable{}, failed{};
     unsigned version{}, saved{};
     std::string live, liveDay;
-    // Only while the official dialog is visible. A new account cannot inherit
+    // A short disclosure may outlive the dialog. A new account cannot inherit
     // another character's consent or activity. No UID is persisted here.
     std::string loginOwner;
     std::optional<Incident> loginPreview;
     bool loginUnbound{};
+    std::string disclosureReceipt;
+    std::uint64_t disclosureTick{}, disclosureMs{};
+    bool disclosureReleased{};
     int lastMinute{-1}, lastPage{-1};
     std::uint64_t nextRead{};
     struct Watch {
