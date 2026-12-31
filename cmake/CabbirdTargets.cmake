@@ -64,7 +64,7 @@ target_include_directories(cabbird_core PUBLIC include src/core "${imgui_SOURCE_
     "${imgui_SOURCE_DIR}/backends")
 target_compile_definitions(cabbird_core PUBLIC ${CABBIRD_DEFS} CABBIRD_IMGUI_NO_WIN32)
 target_compile_options(cabbird_core PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:/W3 /EHsc>)
-target_link_libraries(cabbird_core PUBLIC abc_render_common abc_render_dx11
+target_link_libraries(cabbird_core PUBLIC abc_render abc_render_dx11
     d3d11 dxgi dxguid cabbird_imgui cabbird_ui abc_runtime abc_hook abc_platform_windows
     abc_services abc_i18n abc_diagnostics abc_repository abc_plugin_host)
 
@@ -110,7 +110,7 @@ target_link_libraries(cabbird_ported PUBLIC
 )
 target_link_libraries(cabbird_ported PRIVATE cabbird_mem minhook)
 
-if(CABBIRD_ENABLE_ASAN)
+if(CABBIRD_ENABLE_ASAN AND TARGET abc_plugin_host)
     target_compile_definitions(abc_plugin_host PRIVATE ABC_ENABLE_ASAN=1)
 endif()
 

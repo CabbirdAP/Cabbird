@@ -6,6 +6,10 @@
 
 **稳定、灵活、开放的《蓝色星原: 旅谣》插件平台**
 
+<p align="center">
+  由 <a href="https://github.com/DetourWorks/ABCFramework"><strong>ABCFramework</strong></a> 强力驱动
+</p>
+
 <a href="https://discord.gg/tfeh8QQ9Vy"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Cabbird Discord" /></a>
 
 <p align="center">
@@ -17,6 +21,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/DetourWorks/ABCFramework"><img src="https://img.shields.io/badge/Powered%20by-ABCFramework-7C3AED" alt="Powered by ABCFramework" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows" alt="Platform" />
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus" alt="C++20" />
   <img src="https://img.shields.io/badge/plugin%20ABI-v1-success" alt="Plugin ABI v1" />
@@ -171,6 +176,7 @@
 
 ## ❤️ 鸣谢
 
+- [ABCFramework](https://github.com/DetourWorks/ABCFramework) — 跨引擎插件平台核心框架
 - [Dear ImGui](https://github.com/ocornut/imgui) — 内嵌图形界面
 - [MinHook](https://github.com/TsudaKageyu/minhook)（含 Hacker Disassembler Engine 32/64）— 函数 hook 与指令长度解码
 - [nlohmann/json](https://github.com/nlohmann/json) 与 [JSON schema validator](https://github.com/pboettch/json-schema-validator) — JSON 解析与 Profile / Manifest Schema 校验

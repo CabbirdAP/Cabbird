@@ -8228,31 +8228,41 @@ CabbirdStatusV1 CABBIRD_CALL OverlaySubscribe(
 }
 
 CabbirdStatusV1 CABBIRD_CALL OverlayUnsubscribe(
-    void*, CabbirdGenerationHandleV1 handle) {
+    void*, CabbirdGenerationHandleV1 handle) noexcept {
     if (handle.id == 0) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
-    if (handle.generation != UnityAdapterServices::Current()->Endpoint()->generation) {
-        return {CABBIRD_STATUS_V1_NOT_FOUND, 0, {}};
+    try {
+        auto* const services = UnityAdapterServices::Current();
+        const auto endpoint = services != nullptr ? services->Endpoint() : nullptr;
+        if (endpoint == nullptr || handle.generation != endpoint->generation) {
+            return {CABBIRD_STATUS_V1_NOT_FOUND, 0, {}};
+        }
+        auto& state = State();
+        std::shared_ptr<Subscription> removed;
+        {
+            std::scoped_lock lock(state.mutex);
+            const auto& entries = *state.subscriptions;
+            const auto found = std::find_if(entries.begin(), entries.end(),
+                [handle](const auto& entry) { return entry->id == handle.id; });
+            if (found == entries.end()) return {CABBIRD_STATUS_V1_NOT_FOUND, 0, {}};
+            auto next = std::make_shared<Subscribers>(entries);
+            next->erase(next->begin() + (found - entries.begin()));
+            removed = *found;
+            removed->calls.Close();
+            state.subscriptions = std::move(next);
+        }
+        // A callback may remove itself. Other callers can release callback_user
+        // as soon as we return, so drain any in-flight draw outside the list lock
+        // with a bounded deadline so a stuck draw callback cannot hang unload forever.
+        if (g_drawing_subscription.Get() != removed.get()) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            if (!removed->calls.DrainUntil(deadline)) {
+                return {CABBIRD_STATUS_V1_TIMEOUT, 0, {}};
+            }
+        }
+        return {CABBIRD_STATUS_V1_OK, 0, {}};
+    } catch (...) {
+        return {CABBIRD_STATUS_V1_FAILED, 0, {}};
     }
-    auto& state = State();
-    std::shared_ptr<Subscription> removed;
-    {
-        std::scoped_lock lock(state.mutex);
-        const auto& entries = *state.subscriptions;
-        const auto found = std::find_if(entries.begin(), entries.end(),
-            [handle](const auto& entry) { return entry->id == handle.id; });
-        if (found == entries.end()) return {CABBIRD_STATUS_V1_NOT_FOUND, 0, {}};
-        auto next = std::make_shared<Subscribers>(entries);
-        next->erase(next->begin() + (found - entries.begin()));
-        removed = *found;
-        removed->calls.Close();
-        state.subscriptions = std::move(next);
-    }
-    // A callback may remove itself. Other callers can release callback_user
-    // as soon as we return, so drain any in-flight draw outside the list lock.
-    if (g_drawing_subscription.Get() != removed.get()) {
-        static_cast<void>(removed->calls.DrainUntil(std::chrono::steady_clock::time_point::max()));
-    }
-    return {CABBIRD_STATUS_V1_OK, 0, {}};
 }
 
 

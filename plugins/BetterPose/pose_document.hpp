@@ -85,7 +85,7 @@ inline bool DeserializePoseJson(const nlohmann::json& doc,
 
     struct PendingEntry {
         EulerAngles euler{};
-        size_t fallbackIndex;
+        size_t fallbackIndex{};
     };
     std::vector<PendingEntry> unmatched;
     std::vector<bool> claimed(n, false);

@@ -5,7 +5,7 @@ set_target_properties(cabbird_cli PROPERTIES OUTPUT_NAME "cabbird-cli")
 target_include_directories(cabbird_cli PRIVATE include)
 target_compile_definitions(cabbird_cli PRIVATE ${CABBIRD_DEFS})
 target_compile_options(cabbird_cli PRIVATE /W3 /EHsc)
-target_link_libraries(cabbird_cli PRIVATE abc_platform_memory abc_platform_windows abc_diagnostics)
+target_link_libraries(cabbird_cli PRIVATE abc_cli_tools abc_platform_memory abc_platform_windows abc_diagnostics)
 
 add_executable(cabbird_plugin_tool
     apps/plugin_tool/main.cpp
@@ -16,7 +16,7 @@ set_target_properties(cabbird_plugin_tool PROPERTIES OUTPUT_NAME "cabbird-plugin
 target_include_directories(cabbird_plugin_tool PRIVATE include)
 target_compile_definitions(cabbird_plugin_tool PRIVATE ${CABBIRD_DEFS})
 target_compile_options(cabbird_plugin_tool PRIVATE /W4 /EHsc)
-target_link_libraries(cabbird_plugin_tool PRIVATE abc_engine_unity bcrypt abc_base abc_repository abc_services abc_i18n abc_plugin_host
+target_link_libraries(cabbird_plugin_tool PRIVATE abc_cli_tools abc_engine_unity bcrypt abc_base abc_repository abc_services abc_i18n abc_plugin_host
     nlohmann_json::nlohmann_json nlohmann_json_schema_validator::validator)
 
 if(CABBIRD_BUILD_TEST_FIXTURES)
@@ -83,6 +83,7 @@ target_compile_options(cabbird_launcher PRIVATE
     $<$<COMPILE_LANGUAGE:C,CXX>:/W3 /EHsc /utf-8>
 )
 target_link_libraries(cabbird_launcher PRIVATE
+    abc_launcher_ui
     cabbird_ported
     cabbird_runtime
     cabbird_mem

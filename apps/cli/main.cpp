@@ -1,41 +1,13 @@
-#include <Windows.h>
+#include <abc/cli/diagnostic_cli.hpp>
 
 #include "cabbird/pipe_identity.hpp"
 
-#include <algorithm>
-#include <array>
-#include <cerrno>
-#include <iostream>
-#include <limits>
-#include <optional>
+#include <Windows.h>
+
 #include <string>
-#include <string_view>
 
 namespace {
 
-constexpr std::size_t kMaximumRequestBytes = 64U * 1024U;
-constexpr std::size_t kResponseChunkBytes = 64U * 1024U;
-
-std::optional<std::string> Utf8(std::wstring_view value) {
-    if (value.empty()) return std::string{};
-    if (value.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
-        return std::nullopt;
-    }
-    const int length = WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
-        nullptr, 0, nullptr, nullptr);
-    if (length <= 0) return std::nullopt;
-    std::string output(static_cast<std::size_t>(length), '\0');
-    if (WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
-        output.data(), length, nullptr, nullptr) != length) {
-        return std::nullopt;
-    }
-    return output;
-}
-
-// Keep the local help aligned with Analyzer::Execute. The runtime's help command
-// describes the commands provided by the version loaded in the selected process.
 constexpr char kUsageText[] =
     "cabbird-cli - one-shot client for the Cabbird runtime diagnostics pipe\n"
     "\n"
@@ -124,8 +96,6 @@ constexpr char kUsageText[] =
     "  cabbird-cli --pid 1234 plugins\n"
     "  cabbird-cli --pid 1234 modules\n"
     "  cabbird-cli --pid 1234 profile\n";
-void Usage(std::ostream& stream) { stream << kUsageText; }
-
 
 std::wstring TargetImagePath(DWORD process_id, DWORD& error) {
     error = ERROR_SUCCESS;
@@ -144,168 +114,19 @@ std::wstring TargetImagePath(DWORD process_id, DWORD& error) {
     return path;
 }
 
-bool WriteRequest(const HANDLE pipe, const std::string_view request, DWORD& error) {
-    const DWORD request_size = static_cast<DWORD>(request.size());
-    DWORD written{};
-    if (WriteFile(
-            pipe, request.data(), request_size, &written, nullptr) == FALSE) {
-        error = GetLastError();
-        return false;
-    }
-    if (written != request_size) {
-        error = ERROR_WRITE_FAULT;
-        return false;
-    }
-    error = ERROR_SUCCESS;
-    return true;
-}
-
-bool WriteResponseChunk(const char* data, const DWORD size) {
-    if (size == 0) return true;
-    std::cout.write(data, size);
-    return static_cast<bool>(std::cout);
-}
-
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc >= 2) {
-        const std::wstring_view first(argv[1]);
-        if (first == L"--help" || first == L"-h" || first == L"/?" || first == L"help") {
-            Usage(std::cout);
-            return 0;
-        }
-    }
-    if (argc < 4 || std::wstring_view(argv[1]) != L"--pid") {
-        Usage(std::cerr);
-        return 2;
-    }
-    const std::wstring_view pid_text(argv[2]);
-    if (pid_text.empty() || !std::all_of(pid_text.begin(), pid_text.end(),
-            [](wchar_t character) { return character >= L'0' && character <= L'9'; })) {
-        Usage(std::cerr);
-        return 2;
-    }
-    errno = 0;
-    wchar_t* end{};
-    const unsigned long pid = wcstoul(argv[2], &end, 10);
-    if (pid == 0 || errno == ERANGE || end == argv[2] || *end != L'\0') {
-        Usage(std::cerr);
-        return 2;
-    }
-
-    std::string request;
-    for (int index = 3; index < argc; ++index) {
-        const auto argument = Utf8(argv[index]);
-        if (!argument) {
-            std::cerr << "argument cannot be encoded as UTF-8\n";
-            return 2;
-        }
-        if (argument->find_first_of("\r\n") != std::string::npos) {
-            std::cerr << "arguments must not contain line breaks\n";
-            return 2;
-        }
-        const std::size_t separator = request.empty() ? 0U : 1U;
-        const std::size_t maximum_command_bytes = kMaximumRequestBytes - 1U;
-        if (request.size() > maximum_command_bytes - separator ||
-            argument->size() > maximum_command_bytes - request.size() - separator) {
-            std::cerr << "request exceeds the 64 KiB diagnostics pipe limit\n";
-            return 2;
-        }
-        if (separator != 0) request.push_back(' ');
-        request += *argument;
-    }
-    if (request.empty()) {
-        Usage(std::cerr);
-        return 2;
-    }
-    request.push_back('\n');
-    DWORD query_error{};
-    const std::wstring target_image = TargetImagePath(pid, query_error);
-    if (query_error == ERROR_ACCESS_DENIED) {
-        std::cerr << "process query failed: " << query_error << '\n';
-        std::cerr << "hint: access denied; the target process belongs to a higher integrity "
-                     "level, or to another Windows user\n";
-        return 3;
-    }
-    const std::wstring pipe_name = cabbird::BuildDerivedPipeName(target_image, pid);
-    const std::string pipe_name_utf8 = Utf8(pipe_name).value_or(std::string{});
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    DWORD pipe_error = ERROR_FILE_NOT_FOUND;
-    for (int attempt = 0; attempt < 50; ++attempt) {
-        pipe = CreateFileW(
-            pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-            OPEN_EXISTING, 0, nullptr);
-        if (pipe != INVALID_HANDLE_VALUE) break;
-        pipe_error = GetLastError();
-        if (pipe_error == ERROR_PIPE_BUSY) {
-            static_cast<void>(WaitNamedPipeW(pipe_name.c_str(), 100));
-        } else if (pipe_error == ERROR_FILE_NOT_FOUND) {
-            Sleep(100);
-        } else {
-            break;
-        }
-    }
-    if (pipe == INVALID_HANDLE_VALUE) {
-        std::cerr << "pipe connection failed: " << pipe_error << " (" << pipe_name_utf8 << ")\n";
-        if (pipe_error == ERROR_FILE_NOT_FOUND) {
-            std::cerr << "hint: no diagnostics pipe for that PID; confirm the PID is the running "
-                         "game process and that the Cabbird runtime is loaded\n";
-        } else if (pipe_error == ERROR_ACCESS_DENIED) {
-            std::cerr << "hint: access denied; the pipe belongs to a runtime of a higher integrity "
-                         "level, or to another Windows user\n";
-        }
-        return 3;
-    }
-
-    DWORD read_mode = PIPE_READMODE_MESSAGE;
-    const BOOL mode_configured = SetNamedPipeHandleState(pipe, &read_mode, nullptr, nullptr);
-    const DWORD mode_error = mode_configured != FALSE ? ERROR_SUCCESS : GetLastError();
-    if (mode_configured == FALSE && mode_error != ERROR_INVALID_PARAMETER) {
-        std::cerr << "pipe read-mode configuration failed: " << mode_error << '\n';
-        CloseHandle(pipe);
-        return 4;
-    }
-
-    DWORD write_error{};
-    if (!WriteRequest(pipe, request, write_error)) {
-        std::cerr << "pipe write failed: " << write_error << '\n';
-        CloseHandle(pipe);
-        return 4;
-    }
-
-    std::array<char, kResponseChunkBytes> buffer{};
-    bool received_response{};
-    for (;;) {
-        DWORD read{};
-        const BOOL read_succeeded = ReadFile(
-            pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr);
-        const DWORD read_error = read_succeeded != FALSE ? ERROR_SUCCESS : GetLastError();
-
-        if (!WriteResponseChunk(buffer.data(), read)) {
-            std::cerr << "stdout write failed\n";
-            CloseHandle(pipe);
-            return 5;
-        }
-        received_response = received_response || read != 0;
-
-        if (read_succeeded != FALSE) {
-            if (read == 0) break;
-            continue;
-        }
-        if (read_error == ERROR_MORE_DATA && read != 0) continue;
-        if (read_error == ERROR_BROKEN_PIPE || read_error == ERROR_NO_DATA ||
-            read_error == ERROR_PIPE_NOT_CONNECTED) {
-            break;
-        }
-        std::cerr << "pipe read failed: " << read_error << '\n';
-        CloseHandle(pipe);
-        return 5;
-    }
-    CloseHandle(pipe);
-    if (!received_response) {
-        std::cerr << "pipe closed before returning a response\n";
-        return 5;
-    }
-    return std::cout ? 0 : 5;
+    abc::cli::DiagnosticCliSpec spec;
+    spec.tool_name = "cabbird-cli";
+    spec.brand_name = "Cabbird";
+    spec.include_ue_commands = false;
+    spec.usage_override = kUsageText;
+    spec.resolve_pipe_name = [](DWORD pid, DWORD& error) -> std::wstring {
+        const std::wstring target_image = TargetImagePath(pid, error);
+        if (error == ERROR_ACCESS_DENIED) return {};
+        error = ERROR_SUCCESS;
+        return cabbird::BuildDerivedPipeName(target_image, pid);
+    };
+    return abc::cli::RunDiagnosticCli(argc, argv, spec);
 }

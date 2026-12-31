@@ -1,7 +1,7 @@
 # Production composition root, manual-map image policy and runtime resource staging.
 
 add_library(cabbird_core_main_probe OBJECT EXCLUDE_FROM_ALL src/app/core_main.cpp)
-target_link_libraries(cabbird_core_main_probe PRIVATE cabbird_core)
+target_link_libraries(cabbird_core_main_probe PRIVATE cabbird_core abc_core_host)
 target_compile_options(cabbird_core_main_probe PRIVATE /EHsc)
 
 add_library(cabbird_core_image SHARED
@@ -26,7 +26,7 @@ target_link_libraries(cabbird_core_image PRIVATE
     abc_runtime
     abc_plugin_scope
     abc_hook
-    abc_platform_memory abc_platform_windows abc_services abc_i18n abc_diagnostics abc_repository abc_bootstrap abc_plugin_host
+    abc_platform_memory abc_platform_windows abc_services abc_i18n abc_diagnostics abc_repository abc_bootstrap abc_plugin_host abc_core_host
     cabbird_ported
     cabbird_plugin
     cabbird_ui
@@ -38,6 +38,7 @@ add_dependencies(cabbird_core_image cabbird_runtime_resources)
 # Cabbird.Core is manually mapped: loader-managed TLS and static-init guards
 # cannot be used. Thread-local state uses the FLS-backed ThreadLocalValue.
 set(CABBIRD_MANUAL_MAP_TLS_FREE_TARGETS
+    abc_core_host
     abc_ui_materials abc_render_shader_bytecode
     cabbird_core_image
     cabbird_runtime

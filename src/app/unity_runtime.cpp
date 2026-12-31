@@ -1,5 +1,6 @@
 #include "unity_runtime.hpp"
 
+#include "abc/path_utf8.hpp"
 #include "cabbird/config.hpp"
 #include "cabbird/platform_host.hpp"
 #include "cabbird/unity_profile_runtime.hpp"
@@ -49,7 +50,7 @@ void BindUnityDiagnostics(
         }
         const auto current = runtime->Evidence();
         document.loaded = current.unity_profile.has_value();
-        document.source = current.unity_profile_path.string();
+        document.source = abc::PathToUtf8(current.unity_profile_path);
         document.hash = current.unity_profile_hash;
         document.error = current.unity_profile_error;
         if (current.unity_profile.has_value()) {

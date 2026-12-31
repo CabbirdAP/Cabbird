@@ -1,186 +1,103 @@
 #include "cabbird/obfuscated_literal.hpp"
 #include "cabbird/pipe_identity.hpp"
+#include "cabbird/pipe_server.hpp"
 #include "cabbird/unitymem_compat.hpp"
-#include "cabbird/analyzer.hpp"
 #include "cabbird/json.hpp"
 #include "cabbird/core_api.hpp"
-#include "cabbird/adapter_service_registry.hpp"
-#include "cabbird/crash_reporter.hpp"
-#include "cabbird/diagnostic_pipe_service.hpp"
-#include "cabbird/i18n.hpp"
 #include "cabbird/unity_profile_runtime.hpp"
-#include "cabbird/platform_settings.hpp"
 #include "cabbird/repository_coordinator.hpp"
-#include "cabbird/runtime_session.hpp"
-#include "cabbird/runtime_dispatchers.hpp"
 #include "cabbird/sdk/version.h"
-#include "cabbird/service_graph.hpp"
 #include "cabbird/service_graph_diagnostics.hpp"
-#include "cabbird/structured_logger.hpp"
-#include "cabbird/config.hpp"
-#include "cabbird/telemetry.hpp"
-#include "cabbird/pipe_server.hpp"
 #include "cabbird/platform_host.hpp"
 #include "cabbird/plugin_manager.hpp"
 #include "cabbird/unity_services.hpp"
 #include "cabbird/host_ui_service.hpp"
 #include "cabbird/web_server.hpp"
 #include "cabbird/websocket_server.hpp"
-#include "build_provenance.hpp"
-#include "core_instance_claim.hpp"
 #include "unity_runtime.hpp"
+
+#include <abc/core_host/core_host.hpp>
+#include <abc/path_utf8.hpp>
 
 #include <Windows.h>
 
 #include <algorithm>
 #include <chrono>
-#include <condition_variable>
-#include <cmath>
-#include <cstdlib>
+#include <cstdio>
 #include <cwctype>
-#include <exception>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <memory>
-#include <mutex>
-#include <new>
-#include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
-extern "C" IMAGE_DOS_HEADER __ImageBase;
-
 namespace {
 
-struct CoreContext {
-    std::shared_ptr<cabbird::ResourceLedger> hook_ledger;
-    std::shared_ptr<cabbird::HookManager> hooks;
-    std::filesystem::path runtime_root;
-    std::filesystem::path log_directory;
-    unitymem::AnalyzerConfig config;
-    std::shared_ptr<const cabbird::Translator> translator;
-    std::shared_ptr<cabbird::TelemetryClient> telemetry;
-    cabbird::CoreMemoryServices memory_services;
-    std::unique_ptr<cabbird::CrashReporter> crash_reporter;
-    std::shared_ptr<cabbird::DiagnosticPipeService> diagnostic_pipe;
-    std::shared_ptr<cabbird::StructuredLogger> logger;
-    std::shared_ptr<cabbird::PlatformSettingsStore> settings;
-    HMODULE game_module{};
-    bool compatibility_mode{false};
-    std::shared_ptr<cabbird::UnityProfileRuntime> profile_runtime;
-    std::shared_ptr<cabbird::RepositoryCoordinator> repository;
-    std::shared_ptr<cabbird::WebSocketServer> websocket;
-    std::shared_ptr<cabbird::WebServer> web;
-    std::string repository_diagnostics{
-        "{\"schemaVersion\":1,\"state\":\"unavailable\",\"reason\":\"not-started\"}"};
-    mutable std::mutex plugins_mutex;
-    std::shared_ptr<unitymem::PluginManager> plugins;
-    std::weak_ptr<cabbird::RuntimeSession> session;
-    std::string plugin_stop_diagnostics{"[]"};
-    std::string profile_diagnostics{"null"};
-    std::weak_ptr<cabbird::ServiceGraph> services;
-};
-
-std::string EscapeJson(std::string_view value);
-
-struct RuntimeControl {
-    std::mutex mutex;
-    cabbird::app::CoreInstanceClaim process_claim;
-    std::shared_ptr<cabbird::RuntimeSession> session;
-    cabbird::RuntimeSessionSnapshot last_snapshot;
-};
-
 HMODULE g_core_module{};
-std::unique_ptr<RuntimeControl> g_runtime_control = std::make_unique<RuntimeControl>();
+std::unique_ptr<abc::CoreHostApp> g_core_host = std::make_unique<abc::CoreHostApp>();
 
-DWORD CurrentExceptionError() noexcept {
+struct CabbirdSessionState final {
+    bool compatibility_mode{};
+    std::shared_ptr<cabbird::UnityProfileRuntime> profile_runtime;
+};
+
+constexpr std::wstring_view kJapaneseGameExecutable = L"AzurPromiliaJP.exe";
+
+bool SameFileName(std::wstring_view left, std::wstring_view right) noexcept {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (std::towlower(left[index]) != std::towlower(right[index])) return false;
+    }
+    return true;
+}
+
+bool GameClientRefusesEmbeddedOverlay(HMODULE game_module) noexcept {
     try {
-        throw;
-    } catch (const std::bad_alloc&) {
-        return ERROR_NOT_ENOUGH_MEMORY;
-    } catch (const std::filesystem::filesystem_error&) {
-        return ERROR_PATH_NOT_FOUND;
-    } catch (const std::system_error&) {
-        return ERROR_GEN_FAILURE;
+        std::wstring path(MAX_PATH, L'\0');
+        for (;;) {
+            const DWORD length = GetModuleFileNameW(
+                game_module, path.data(), static_cast<DWORD>(path.size()));
+            if (length == 0) return false;
+            if (static_cast<std::size_t>(length) < path.size()) {
+                path.resize(length);
+                break;
+            }
+            if (path.size() >= 32768) return false;
+            path.resize((std::min)(path.size() * 2, std::size_t{32768}));
+        }
+        const auto separator = path.find_last_of(L"\\/");
+        const std::wstring_view name = std::wstring_view(path).substr(
+            separator == std::wstring_view::npos ? 0 : separator + 1);
+        return SameFileName(name, kJapaneseGameExecutable);
     } catch (...) {
-        return ERROR_UNHANDLED_EXCEPTION;
+        return false;
     }
 }
 
-std::filesystem::path ModulePath(HMODULE module) {
-    if (module == nullptr) return {};
-    std::wstring path(32768, L'\0');
-    const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
-    if (length == 0 || length >= path.size()) return {};
-    path.resize(length);
-    return path;
-}
-
-std::filesystem::path ModuleDirectory(HMODULE module) {
-    return ModulePath(module).parent_path();
-}
-
-void RuntimeLog(
-    const std::shared_ptr<CoreContext>& context,
-    cabbird::LogLevel level,
-    std::string event_id,
-    std::string message,
-    cabbird::LogThreadDomain thread_domain = cabbird::LogThreadDomain::Lifecycle) {
-    std::ofstream(context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.log"), std::ios::app)
-        << "pid=" << GetCurrentProcessId() << ' ' << message << '\n';
-    if (context->logger == nullptr) return;
-    cabbird::LogDetails details;
-    details.thread_domain = thread_domain;
-    details.event_id = std::move(event_id);
-    static_cast<void>(context->logger->Log(
-        level, "runtime", std::move(message), std::move(details)));
-}
-
-std::shared_ptr<unitymem::PluginManager> PluginHostSnapshot(
-    const std::shared_ptr<CoreContext>& context) {
-    std::scoped_lock lock(context->plugins_mutex);
-    return context->plugins;
-}
-
-void PublishPluginHost(
-    const std::shared_ptr<CoreContext>& context,
-    std::shared_ptr<unitymem::PluginManager> plugins) {
-    std::scoped_lock lock(context->plugins_mutex);
-    context->plugins = std::move(plugins);
-}
-
-std::shared_ptr<unitymem::PluginManager> TakePluginHost(
-    const std::shared_ptr<CoreContext>& context) {
-    std::scoped_lock lock(context->plugins_mutex);
-    return std::exchange(context->plugins, {});
-}
-
 bool WriteDiagnosticsSummary(
-    const std::shared_ptr<CoreContext>& context,
+    const abc::CoreHostContext& context,
     std::string_view runtime_state) noexcept {
     try {
-        const std::filesystem::path state_directory = context->runtime_root / L"state";
+        const std::filesystem::path state_directory = context.runtime_root / L"state";
         const std::filesystem::path destination = state_directory / L"diagnostics-summary.json";
         const std::filesystem::path temporary = state_directory /
             (L"diagnostics-summary.json.tmp-" + std::to_wstring(GetCurrentProcessId()));
 
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) return false;
-        const std::string repository = context->repository == nullptr
-            ? context->repository_diagnostics
+        const std::string repository = context.repository == nullptr
+            ? context.repository_diagnostics
             : cabbird::SerializeRepositoryCoordinatorSnapshotJson(
-                  context->repository->Snapshot());
+                  context.repository->Snapshot());
         output << "{\"schemaVersion\":1,\"runtimeVersion\":\""
                << CABBIRD_SDK_VERSION_STRING << "\",\"runtimeState\":\""
                << runtime_state << "\",\"profile\":"
-               << context->profile_diagnostics << ",\"repository\":" << repository
+               << context.profile_diagnostics << ",\"repository\":" << repository
                << ",\"plugins\":"
-               << context->plugin_stop_diagnostics << "}\n";
+               << context.plugin_stop_diagnostics << "}\n";
         output.flush();
         if (!output) {
             output.close();
@@ -200,314 +117,20 @@ bool WriteDiagnosticsSummary(
     }
 }
 
-void LogDiagnosticsSummaryFailure(
-    const std::shared_ptr<CoreContext>& context,
-    cabbird::LogThreadDomain thread_domain = cabbird::LogThreadDomain::Lifecycle) {
-    RuntimeLog(
-        context, cabbird::LogLevel::Warning,
-        "diagnostics.summary.write_failed", "diagnostics_summary=unavailable",
-        thread_domain);
-}
-
-// Whether this client's protection refuses an overlay that hooks inside the game process.
-//
-// The Japan client terminates the process when the embedded (in-process swapchain) platform
-// starts, while the same image runs embedded on the other clients, so the region is a property
-// of the client and not of the user's configuration.  This is the composition root's decision
-// to make: the runtime kernel stays game-agnostic, and `[Platform] Embedded` keeps deciding for
-// every client that does not appear here.  Remove the entry once embedded mode works there.
-constexpr std::wstring_view kJapaneseGameExecutable = L"AzurPromiliaJP.exe";
-
-bool SameFileName(const std::wstring_view left, const std::wstring_view right) noexcept {
-    // Windows compares file names case-insensitively; the game is installed under whatever
-    // case the shell or an upgrade left behind.
-    if (left.size() != right.size()) return false;
-    for (std::size_t index = 0; index < left.size(); ++index) {
-        if (std::towlower(left[index]) != std::towlower(right[index])) return false;
-    }
-    return true;
-}
-
-bool GameClientRefusesEmbeddedOverlay(HMODULE game_module) noexcept {
-    try {
-        // GetModuleFileNameW reports truncation by returning the buffer size, so grow on the
-        // heap until the whole path fits instead of reserving 32 KiB of stack for it.
-        std::wstring path(MAX_PATH, L'\0');
-        for (;;) {
-            const DWORD length = GetModuleFileNameW(
-                game_module, path.data(), static_cast<DWORD>(path.size()));
-            if (length == 0) return false;
-            if (static_cast<std::size_t>(length) < path.size()) {
-                path.resize(length);
-                break;
-            }
-            if (path.size() >= 32768) return false;
-            path.resize((std::min)(path.size() * 2, std::size_t{32768}));
-        }
-        const auto separator = path.find_last_of(L"\\/");
-        const std::wstring_view name = std::wstring_view(path).substr(
-            separator == std::wstring::npos ? 0 : separator + 1);
-        return SameFileName(name, kJapaneseGameExecutable);
-    } catch (...) {
-        return false;
+void WriteDiagnosticsSummaryOrLog(
+    const abc::CoreHostContext& context,
+    std::string_view runtime_state,
+    cabbird::LogThreadDomain domain = cabbird::LogThreadDomain::Lifecycle) noexcept {
+    if (!WriteDiagnosticsSummary(context, runtime_state)) {
+        context.Log(cabbird::LogLevel::Warning,
+            "diagnostics.summary.write_failed", "diagnostics_summary=unavailable", domain);
     }
 }
 
-DWORD InitializeCore(const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
-    if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    context->hook_ledger = std::make_shared<cabbird::ResourceLedger>();
-    context->hooks = std::make_shared<cabbird::HookManager>(cabbird::CreateMinHookBackend(), context->hook_ledger);
-
-    std::error_code error;
-    std::filesystem::create_directories(context->runtime_root / L"plugins", error);
-    if (error) return ERROR_CANNOT_MAKE;
-    std::filesystem::create_directories(context->log_directory, error);
-    if (error) return ERROR_CANNOT_MAKE;
-    std::filesystem::create_directories(context->runtime_root / L"state", error);
-    if (error) return ERROR_CANNOT_MAKE;
-    std::filesystem::create_directories(context->runtime_root / L"config", error);
-    if (error) return ERROR_CANNOT_MAKE;
-
-    context->settings = std::make_shared<cabbird::PlatformSettingsStore>(context->runtime_root);
-    static_cast<void>(context->settings->Start());
-    const auto platform_settings = context->settings->Snapshot();
-
-    std::string logger_failure{"startup exception"};
-    try {
-        cabbird::StructuredLoggerOptions logger_options;
-        if (platform_settings.ready) {
-            logger_options.ring_capacity = platform_settings.values.diagnostics_ring_capacity;
-            logger_options.minimum_level = static_cast<cabbird::LogLevel>(
-                platform_settings.values.diagnostics_log_level);
-        }
-        logger_options.max_file_size_bytes = 16U * 1024U * 1024U;
-        logger_options.retained_archive_count = 4;
-        logger_options.retention_directories = {context->log_directory, context->runtime_root};
-        logger_options.retention.max_age = std::chrono::hours{24 * 3};
-        logger_options.retention.max_total_bytes = 48U * 1024U * 1024U;
-        auto logger = std::make_shared<cabbird::StructuredLogger>(std::move(logger_options));
-        if (logger->Start(context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.jsonl"))) {
-            context->logger = std::move(logger);
-        } else if (const auto failure = logger->LastError()) {
-            logger_failure = "operation=" +
-                std::to_string(static_cast<unsigned>(failure->operation)) +
-                " code=" + std::to_string(failure->code.value()) +
-                " message=" + failure->message;
-        }
-    } catch (const std::exception& exception) {
-        logger_failure = exception.what();
-    } catch (...) {
+std::wstring ResolveCabbirdPipeName(const abc::CoreHostContext& context) {
+    if (!context.config.pipe_prefix.empty()) {
+        return unitymem::BuildPipeName(context.config.pipe_prefix, GetCurrentProcessId());
     }
-    if (context->logger == nullptr) {
-        std::ofstream(context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.log"), std::ios::app)
-            << "pid=" << GetCurrentProcessId() << " structured_logger=disabled error="
-            << logger_failure << '\n';
-    }
-
-    context->hooks->SetErrorReporter([weak = std::weak_ptr<cabbird::StructuredLogger>(context->logger)](
-        const cabbird::HookBackendError& error) {
-        if (const auto logger = weak.lock()) {
-            cabbird::LogDetails details;
-            details.event_id = "hook.backend_failure";
-            details.fields = {{"code",std::to_string(static_cast<unsigned>(error.code))},
-                {"ip",std::to_string(error.ip)}};
-            static_cast<void>(logger->Log(error.code == cabbird::HookBackendError::Code::OwnershipLost
-                ? cabbird::LogLevel::Warning : cabbird::LogLevel::Error,"hook",error.detail,std::move(details)));
-        }
-    });
-
-    auto crash_reporter = std::make_unique<cabbird::CrashReporter>(
-        cabbird::CrashReporterOptions{
-            context->runtime_root / L"crashes", CABBIRD_SDK_VERSION_STRING});
-    std::string crash_error;
-    if (!crash_reporter->Install(&crash_error)) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning, "crash_reporter.disabled",
-            "crash_reporter=disabled error=" + crash_error);
-    } else {
-        context->crash_reporter = std::move(crash_reporter);
-    }
-
-    context->config = unitymem::AnalyzerConfig::Load(context->runtime_root / CABBIRD_TEXT(L"cabbird.ini"));
-    for (const auto& diagnostic : context->config.diagnostics) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning, "config.invalid_value",
-            "config_key=" + diagnostic.key + " reason=" + diagnostic.message);
-    }
-    if (context->config.platform_embedded && GameClientRefusesEmbeddedOverlay(context->game_module)) {
-        context->config.platform_embedded = false;
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning, "platform.embedded_unsupported",
-            "platform_embedded=disabled reason=this game client runs the overlay in its own window");
-    }
-    const auto locale = cabbird::ResolveUserLocale(context->config.platform_language);
-    if (locale.system_query_failed) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning, "i18n.system_locale_unavailable",
-            "requested_locale=auto fallback_locale=en-US");
-    }
-    auto translator = cabbird::LoadHostCatalog(
-        locale.locale, context->runtime_root / L"locales" / L"host");
-    for (const auto& diagnostic : translator.diagnostics) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning, "i18n.host_catalog_invalid",
-            "catalog_path=" + diagnostic.path + " reason=" + diagnostic.message);
-    }
-    context->translator = std::move(translator.translator);
-    if (context->config.telemetry_enabled && !context->config.telemetry_endpoint.empty()) {
-        try {
-            cabbird::TelemetryOptions options;
-            options.endpoint = context->config.telemetry_endpoint;
-            options.language = cabbird::LocaleName(context->translator->locale());
-            options.mode = "inject";
-            context->telemetry = std::make_shared<cabbird::TelemetryClient>(std::move(options));
-        } catch (...) {} // Optional telemetry must never fail runtime startup.
-    }
-
-    context->profile_diagnostics = "null";
-    if (!WriteDiagnosticsSummary(context, "starting")) {
-        LogDiagnosticsSummaryFailure(context);
-    }
-    RuntimeLog(
-        context, cabbird::LogLevel::Info, "runtime.start",
-        "runtime=start version=" CABBIRD_SDK_VERSION_STRING);
-    return stop_token.stop_requested() ? ERROR_CANCELLED : ERROR_SUCCESS;
-}
-
-DWORD PrepareRepository(
-    const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
-    if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    cabbird::RepositoryCoordinatorOptions options;
-    options.runtime_root = context->runtime_root;
-    options.plugin_directory = context->config.plugin_directory;
-    options.game = context->config.game_id;
-    options.api_major = CABBIRD_PLUGIN_API_V1_MAJOR;
-    if (context->settings != nullptr) {
-        const auto settings = context->settings->Snapshot();
-        if (settings.ready) options.automatic_refresh = settings.values.updates_automatic_check;
-    }
-    auto repository = std::make_shared<cabbird::RepositoryCoordinator>(std::move(options));
-    const bool started = repository->Start();
-    const auto snapshot = repository->Snapshot();
-    context->repository_diagnostics =
-        cabbird::SerializeRepositoryCoordinatorSnapshotJson(snapshot);
-    RuntimeLog(
-        context,
-        started ? cabbird::LogLevel::Info : cabbird::LogLevel::Warning,
-        "repository.coordinator",
-        "repository=" + std::string(cabbird::RepositoryCoordinatorStateName(snapshot.state)) +
-            " sources=" + std::to_string(snapshot.configured_sources) +
-            " plugins=" + std::to_string(snapshot.plugins.size()) +
-            " reason=" + snapshot.reason,
-        cabbird::LogThreadDomain::Worker);
-    if (!started) return ERROR_GEN_FAILURE;
-    if (stop_token.stop_requested()) {
-        repository->Stop();
-        return ERROR_CANCELLED;
-    }
-    // Publishing ownership commits this start. A later cancellation is handled
-    // by the graph's reverse StopAll rather than leaving an unstarted live owner.
-    context->repository = std::move(repository);
-    return ERROR_SUCCESS;
-}
-
-void StopRepository(const std::shared_ptr<CoreContext>& context) noexcept {
-    auto repository = std::exchange(context->repository, {});
-    if (repository != nullptr) {
-        context->repository_diagnostics =
-            cabbird::SerializeRepositoryCoordinatorSnapshotJson(repository->Snapshot());
-        repository->Stop();
-    }
-}
-
-void StopWebService(const std::shared_ptr<CoreContext>& context) noexcept;
-void StopWebSocketService(const std::shared_ptr<CoreContext>& context) noexcept;
-
-DWORD PrepareWebSocketService(
-    const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
-    if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    auto server = std::make_shared<cabbird::WebSocketServer>();
-    if (!server->Start()) {
-        RuntimeLog(context, cabbird::LogLevel::Warning, "websocket.unavailable",
-            "websocket=unavailable reason=listen-failed");
-        return ERROR_SUCCESS;
-    }
-    const auto* service = server->Service();
-    if (service == nullptr || !cabbird::ProcessAdapterServices().Publish(
-            CABBIRD_WEBSOCKET_SERVICE_V1_ID, CABBIRD_WEBSOCKET_SERVICE_V1_VERSION,
-            service, {}, std::static_pointer_cast<const void>(server))) {
-        server->Stop();
-        RuntimeLog(context, cabbird::LogLevel::Warning, "websocket.unavailable",
-            "websocket=unavailable reason=service-publish-failed");
-        return ERROR_SUCCESS;
-    }
-    context->websocket = std::move(server);
-    RuntimeLog(context, cabbird::LogLevel::Info, "websocket.ready",
-        "websocket=ready address=127.0.0.1:" +
-            std::to_string(context->websocket->Snapshot().port));
-    if (stop_token.stop_requested()) {
-        StopWebSocketService(context);
-        return ERROR_CANCELLED;
-    }
-    return ERROR_SUCCESS;
-}
-
-DWORD PrepareWebService(
-    const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
-    if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    const auto session = context->session;
-    auto server = std::make_shared<cabbird::WebServer>(
-        [session](std::string owner, std::uint64_t generation, std::function<void()> work) {
-            const auto runtime = session.lock();
-            return runtime != nullptr && static_cast<bool>(runtime->Dispatchers().Post(
-                cabbird::ExecutionDomain::Worker,
-                std::string(CABBIRD_WEB_SERVICE_V1_ID) + "." + owner,
-                generation, std::move(work)));
-        });
-    if (!server->Start()) {
-        const DWORD error = server->LastError() != ERROR_SUCCESS
-            ? server->LastError() : ERROR_OPEN_FAILED;
-        RuntimeLog(context, cabbird::LogLevel::Warning, "web.unavailable",
-            "web=unavailable reason=listen-failed error=" + std::to_string(error));
-        return ERROR_SUCCESS;
-    }
-    if (!cabbird::ProcessAdapterServices().Publish(cabbird::kWebProviderId, 1,
-            server->Provider(), {}, std::static_pointer_cast<const void>(server))) {
-        server->Stop();
-        RuntimeLog(context, cabbird::LogLevel::Warning, "web.unavailable",
-            "web=unavailable reason=provider-publish-failed");
-        return ERROR_SUCCESS;
-    }
-    context->web = std::move(server);
-    RuntimeLog(context, cabbird::LogLevel::Info, "web.ready", "web=ready");
-    if (stop_token.stop_requested()) {
-        StopWebService(context);
-        return ERROR_CANCELLED;
-    }
-    return ERROR_SUCCESS;
-}
-
-void StopWebService(const std::shared_ptr<CoreContext>& context) noexcept {
-    const auto server = std::exchange(context->web, {});
-    if (server == nullptr) return;
-    static_cast<void>(cabbird::ProcessAdapterServices().Revoke(
-        cabbird::kWebProviderId, server->Provider()));
-    server->Stop();
-}
-
-void StopWebSocketService(const std::shared_ptr<CoreContext>& context) noexcept {
-    const auto server = std::exchange(context->websocket, {});
-    if (server == nullptr) return;
-    static_cast<void>(cabbird::ProcessAdapterServices().Revoke(
-        CABBIRD_WEBSOCKET_SERVICE_V1_ID, server->Service()));
-    server->Stop();
-}
-
-DWORD PrepareDiagnosticPipe(
-    const std::shared_ptr<CoreContext>& context,
-    const std::weak_ptr<cabbird::ServiceGraph>& services,
-    std::stop_token stop_token) {
-    if (stop_token.stop_requested()) return ERROR_CANCELLED;
     std::wstring image_path(32768, L'\0');
     DWORD image_length = static_cast<DWORD>(image_path.size());
     if (QueryFullProcessImageNameW(
@@ -519,1029 +142,472 @@ DWORD PrepareDiagnosticPipe(
             nullptr, image_path.data(), static_cast<DWORD>(image_path.size()));
         image_path.resize(module_length < image_path.size() ? module_length : 0);
     }
-    const auto pipe_name = context->config.pipe_prefix.empty()
-        ? cabbird::BuildDerivedPipeName(image_path, GetCurrentProcessId())
-        : unitymem::BuildPipeName(context->config.pipe_prefix, GetCurrentProcessId());
-    abc::AnalyzerOptions analyzer_options;
-    analyzer_options.runtime_status = [context, services] {
-            const auto graph = services.lock();
-            std::string runtime = graph == nullptr
-                ? std::string("null")
-                : cabbird::SerializeServiceGraphSnapshotJson(graph->Snapshot());
-            std::string plugin_diagnostics{"{\"schemaVersion\":1,\"plugins\":[]}"};
+    return cabbird::BuildDerivedPipeName(image_path, GetCurrentProcessId());
+}
+
+std::string BuildCabbirdRuntimeStatus(
+    const std::shared_ptr<abc::CoreHostContext>& context,
+    const std::weak_ptr<abc::ServiceGraph>& services) {
+    const auto graph = services.lock();
+    std::string runtime = graph == nullptr
+        ? std::string("null")
+        : cabbird::SerializeServiceGraphSnapshotJson(graph->Snapshot());
+    std::string plugin_diagnostics{"{\"schemaVersion\":1,\"plugins\":[]}"};
+    try {
+        if (const auto plugins = context->PluginHostSnapshot()) {
+            plugin_diagnostics = plugins->DiagnosticsJson();
+        }
+    } catch (...) {
+        plugin_diagnostics = "{\"schemaVersion\":1,\"plugins\":[]}";
+    }
+    if (runtime.empty() || runtime.back() != '}') return runtime;
+    runtime.pop_back();
+    const std::string repository = context->repository == nullptr
+        ? context->repository_diagnostics
+        : cabbird::SerializeRepositoryCoordinatorSnapshotJson(
+              context->repository->Snapshot());
+    runtime += ",\"repository\":" + repository +
+        ",\"unity_dump\":" + [] {
             try {
-                if (const auto plugins = PluginHostSnapshot(context)) {
-                    plugin_diagnostics = plugins->DiagnosticsJson();
-                }
+                const cabbird::HostDumpStats stats = cabbird::SnapshotHostUnityDump();
+                return std::string("{\"state\":") + std::to_string(stats.state) +
+                    ",\"claimed\":" + (stats.claimed ? "true" : "false") +
+                    ",\"classes\":" + std::to_string(stats.classes) +
+                    ",\"fields\":" + std::to_string(stats.fields) +
+                    ",\"images\":" + std::to_string(stats.images) +
+                    ",\"elapsedMs\":" + std::to_string(stats.elapsed_ms) + "}";
             } catch (...) {
-                plugin_diagnostics = "{\"schemaVersion\":1,\"plugins\":[]}";
+                return std::string("null");
             }
-            if (runtime.empty() || runtime.back() != '}') return runtime;
-            runtime.pop_back();
-            const std::string repository = context->repository == nullptr
-                ? context->repository_diagnostics
-                : cabbird::SerializeRepositoryCoordinatorSnapshotJson(
-                      context->repository->Snapshot());
-            runtime += ",\"repository\":" + repository +
-                // The dump service's own view of the walk.  Added because "the progress
-                // shows all zeros" has two causes that the plugin CANNOT distinguish from
-                // the outside: the walk is genuinely stalled before its first report, or the
-                // plugin's polling is broken.  Reading the PRODUCER directly separates them
-                // -- `elapsedMs` advancing while `classes` stays 0 localises the stall to
-                // the walk, not to the reporting.
-                ",\"unity_dump\":" + [context] {
-                    try {
-                        const cabbird::HostDumpStats stats =
-                            cabbird::SnapshotHostUnityDump();
-                        return std::string("{\"state\":") + std::to_string(stats.state) +
-                            ",\"claimed\":" + (stats.claimed ? "true" : "false") +
-                            ",\"classes\":" + std::to_string(stats.classes) +
-                            ",\"fields\":" + std::to_string(stats.fields) +
-                            ",\"images\":" + std::to_string(stats.images) +
-                            ",\"elapsedMs\":" + std::to_string(stats.elapsed_ms) + "}";
-                    } catch (...) {
-                        return std::string("null");
-                    }
-                }() +
-                // The entity overlay source's own view, for the same reason the dump service's is
-                // here: "0 entities" has several causes that a plugin cannot tell apart from
-                // the outside, and the producer's own words are the only way to separate
-                // "not in a battle yet" from "the binding is wrong".
-                //
-                // The camera fields are here because the camera is the OTHER half of the ESP
-                // and it is probed on the same tick; without them, "the boxes do not appear"
-                // is again two indistinguishable failures.
-                ",\"unity_entity_overlay\":" + [] {
-                    try {
-                        const cabbird::HostEntityStats stats =
-                            cabbird::SnapshotHostEntities();
-                        return std::string("{\"entities\":") +
-                            std::to_string(stats.entities) +
-                            ",\"generation\":" + std::to_string(stats.generation) +
-                            ",\"classResolved\":" +
-                            (stats.class_resolved ? "true" : "false") +
-                            ",\"reason\":" + cabbird::json::Quote(
-                                stats.unavailable_reason == nullptr
-                                    ? std::string_view{}
-                                    : std::string_view{stats.unavailable_reason}) +
-                            ",\"cameraAnchorResolved\":" +
-                            (stats.camera_anchor_resolved ? "true" : "false") +
-                            ",\"cameraMatrixValid\":" +
-                            (stats.camera_matrix_valid ? "true" : "false") +
-                            // The self-check: a point the solve did NOT use, projected through
-                            // the finished matrix versus the camera's own answer.  "Valid" and
-                            // "correct" are different claims, and this is the one that
-                            // separates them without a screenshot.
-                            ",\"cameraCheckOk\":" +
-                            (stats.camera_check_ok ? "true" : "false") +
-                            ",\"cameraCheckErrorPixels\":" +
-                            std::to_string(stats.camera_check_error_pixels) +
-                            ",\"mainCamera\":\"" + [&stats] {
-                                char buffer[32]{};
-                                std::snprintf(buffer, sizeof(buffer), "0x%llX",
-                                              static_cast<unsigned long long>(
-                                                  stats.main_camera_object));
-                                return std::string(buffer);
-                            }() + "\",\"mainCameraNative\":\"" + [&stats] {
-                                char buffer[32]{};
-                                std::snprintf(buffer, sizeof(buffer), "0x%llX",
-                                              static_cast<unsigned long long>(
-                                                  stats.main_camera_native));
-                                return std::string(buffer);
-                            }() + "\",\"cameraReason\":" + cabbird::json::Quote(
-                                stats.camera_reason == nullptr
-                                    ? std::string_view{}
-                                    : std::string_view{stats.camera_reason}) +
-                            ",\"cameraRaw\":" + cabbird::json::Quote(
-                                stats.camera_raw == nullptr
-                                    ? std::string_view{}
-                                    : std::string_view{stats.camera_raw}) +
-                            ",\"cameraCrossCheck\":" + cabbird::json::Quote(
-                                stats.camera_cross_check == nullptr
-                                    ? std::string_view{}
-                                    : std::string_view{stats.camera_cross_check}) +
-                            ",\"projectedEntities\":" + std::to_string(stats.projected_entities) +
-                            ",\"fullMaskEntities\":" + std::to_string(stats.full_mask_entities) +
-                            ",\"totalEntities\":" + std::to_string(stats.total_entities) +
-                            ",\"tickMicros\":" + std::to_string(stats.tick_micros) +
-                            ",\"cameraMicros\":" + std::to_string(stats.camera_micros) +
-                            ",\"walkMicros\":" + std::to_string(stats.walk_micros) +
-                            ",\"labelsResolved\":" +
-                            (stats.labels_resolved ? "true" : "false") + ",\"labelReason\":" +
-                            cabbird::json::Quote(stats.label_reason == nullptr
-                                                     ? std::string_view{}
-                                                     : std::string_view{stats.label_reason}) +
-                            ",\"campStage\":" + cabbird::json::Quote(stats.camp_stage == nullptr
-                                                            ? std::string_view{}
-                                                            : std::string_view{stats.camp_stage}) +
-                            ",\"nameProbe\":" + cabbird::json::Quote(stats.name_probe == nullptr
-                                                            ? std::string_view{}
-                                                            : std::string_view{stats.name_probe}) +
-                            ",\"positionReads\":" + std::to_string(stats.position_reads) +
-                            ",\"positionFailures\":" + std::to_string(stats.position_failures) +
-                            ",\"positionMicros\":" + std::to_string(stats.position_micros) +
-                            ",\"directPosition\":" +
-                            cabbird::json::Quote(stats.direct_position == nullptr
-                                                     ? std::string_view{}
-                                                     : std::string_view{stats.direct_position}) +
-                            ",\"directPositionReads\":" +
-                            std::to_string(stats.direct_position_reads) +
-                            ",\"directPositionFaults\":" +
-                            std::to_string(stats.direct_position_faults) +
-                            ",\"directPositionMicros\":" +
-                            std::to_string(stats.direct_position_micros) +
-                            ",\"labelReads\":" + std::to_string(stats.label_reads) +
-                            ",\"labelCacheHits\":" + std::to_string(stats.label_cache_hits) +
-                            ",\"labelMicros\":" + std::to_string(stats.label_micros) +
-                            ",\"positionCacheHits\":" + std::to_string(stats.position_cache_hits) +
-                            ",\"positionCacheRejects\":" + std::to_string(stats.position_cache_rejects) +
-                            ",\"labelCacheRejects\":" + std::to_string(stats.label_cache_rejects) +
-                            ",\"kinds\":" + cabbird::json::Quote(stats.kind_histogram == nullptr
-                                                            ? std::string_view{}
-                                                            : std::string_view{stats.kind_histogram}) +
-                            ",\"dataClasses\":" + cabbird::json::Quote(stats.data_class_histogram == nullptr
-                                                            ? std::string_view{}
-                                                            : std::string_view{stats.data_class_histogram}) +
-                            ",\"labelStages\":" + cabbird::json::Quote(stats.label_stage_summary == nullptr
-                                                            ? std::string_view{}
-                                                            : std::string_view{stats.label_stage_summary}) +
-                            ",\"labelSamples\":" + cabbird::json::Quote(stats.label_samples == nullptr
-                                                            ? std::string_view{}
-                                                            : std::string_view{stats.label_samples}) +
-                            ",\"campsKnown\":" + (stats.camps_known ? "true" : "false") +
-                            ",\"campMonster\":" + std::to_string(stats.camp_monster) +
-                            ",\"campPlayer\":" + std::to_string(stats.camp_player) + "}";
-                    } catch (...) {
-                        return std::string("null");
-                    }
-                }() +
-                ",\"unity_player\":" + [] {
-                    try {
-                        const cabbird::HostUnityPlayerStats stats =
-                            cabbird::SnapshotHostUnityPlayer();
-                        return std::string("{\"live\":") +
-                            (stats.live ? "true" : "false") +
-                            ",\"entityId\":" + std::to_string(stats.entity_id) +
-                            ",\"sampleCount\":" + std::to_string(stats.sample_count) +
-                            ",\"sampleTickInterval\":" + std::to_string(stats.sample_tick_interval) +
-                            ",\"dataClass\":" + cabbird::json::Quote(stats.data_class) +
-                            ",\"identityFromProximity\":" +
-                            (stats.identity_from_proximity ? "true" : "false") +
-                            ",\"position\":[" + std::to_string(stats.position[0]) + "," +
-                            std::to_string(stats.position[1]) + "," +
-                            std::to_string(stats.position[2]) + "]" +
-                            ",\"distanceToCamera\":" +
-                            std::to_string(stats.distance_to_camera) +
-                            ",\"reason\":" + cabbird::json::Quote(
-                                stats.reason == nullptr
-                                    ? std::string_view{}
-                                    : std::string_view{stats.reason}) + "}";
-                    } catch (...) {
-                        return std::string("null");
-                    }
-                }() +
-                ",\"plugin_diagnostics\":" + plugin_diagnostics + '}';
-            return runtime;
-        };
-    analyzer_options.memory_services = context->memory_services;
-    analyzer_options.profile_status = [context] {
-            return context->profile_runtime == nullptr
-                ? std::string("{\"ok\":true,\"state\":\"no-profile\",\"symbols\":[],\"features\":[]}")
-                : context->profile_runtime->DiagnosticsJson();
-        };
-    analyzer_options.snapshot_key = "profile";
-    analyzer_options.help_commands = {"ping", "help", "status", "plugins", "modules", "sections <module|.>", "regions <module|.>", "unity", "profile", "scan <module|.> <section> <pattern>", "heap-scan <ascii|utf16> <text> [limit<=4096]", "il2cpp-objects <namespace|-> <class> [field|-] [limit<=256]", "xrefs <module|.> <target>", "read <address> <size<=1048576>", "write <address> <hex bytes>", "patch <address> <hex bytes>", "protect <address> <size> <r|rw|x|rx|rwx>", "alloc <size> [protection]", "free <address>", "chain <base> [offset ...]", "rip <instruction> <disp_offset> <instruction_size>", "ptr <address>", "f32 <address> [count]", "f64 <address> [count]", "snapshot [filename]"};
-    std::function<std::string(std::string_view)> reflection_query = [](std::string_view arguments) {
-            static_cast<void>(arguments);
-            return std::string{CABBIRD_TEXT("{\"ok\":false,\"error\":\"Use cabbird.il2cpp for Unity reflection queries\"}")};
-        };
-    analyzer_options.profile_unavailable_error = "Unity profile snapshot is unavailable: no profile status provider is connected";
-    analyzer_options.profile_failure_error = "Unity profile snapshot is unavailable: the profile status provider failed";
-    analyzer_options.commands.push_back({"unity",
-        [query = std::move(reflection_query)](const abc::Analyzer& analyzer, std::string_view arguments) {
-            if (arguments.empty()) return analyzer.ProfileSnapshot();
-            if (!query) return std::string{"{\"ok\":false,\"error\":\"Unity reflection queries are unavailable: no query provider is connected\"}"};
-            try { return query(arguments); }
-            catch (...) { return std::string{"{\"ok\":false,\"error\":\"Unity reflection query failed\"}"}; }
-        }});
-    analyzer_options.commands.push_back({"profile",
-        [](const abc::Analyzer& analyzer, std::string_view arguments) {
-            return arguments.empty() ? analyzer.ProfileSnapshot() :
-                std::string{"{\"ok\":false,\"error\":\"usage: profile\"}"};
-        }});
-    analyzer_options.commands.push_back({"plugins",
-        [](const abc::Analyzer& analyzer, std::string_view arguments) {
-            return arguments.empty() ? analyzer.PluginSnapshot() :
-                std::string{"{\"ok\":false,\"error\":\"usage: plugins\"}"};
-        }});
-    analyzer_options.commands.push_back({"heap-scan",
-        [](const abc::Analyzer& analyzer, std::string_view arguments) {
-            return analyzer.HeapScan(arguments);
-        }});
-    analyzer_options.commands.push_back({"il2cpp-objects",
-        [](const abc::Analyzer&, std::string_view arguments) {
-            const auto shift = [](std::string_view value) {
-                const auto first = value.find_first_not_of(" \t\r\n");
-                if (first == std::string_view::npos)
-                    return std::pair<std::string_view, std::string_view>{};
-                value.remove_prefix(first);
-                value = value.substr(0, value.find_last_not_of(" \t\r\n") + 1);
-                const auto split = value.find_first_of(" \t");
-                if (split == std::string_view::npos)
-                    return std::pair{value, std::string_view{}};
-                auto remaining = value.substr(split + 1);
-                const auto next = remaining.find_first_not_of(" \t\r\n");
-                remaining = next == std::string_view::npos ? std::string_view{} : remaining.substr(next);
-                return std::pair{value.substr(0, split), remaining};
-            };
-            const auto [namespaze, after_namespace] = shift(arguments);
-            const auto [class_name, after_class] = shift(after_namespace);
-            const auto [field_name, limit_text] = shift(after_class);
-            const std::string owned(limit_text);
-            char* parsed_end{};
-            const auto limit = limit_text.empty() ? 32ULL : _strtoui64(owned.c_str(), &parsed_end, 0);
-            if (namespaze.empty() || class_name.empty() ||
-                (!limit_text.empty() && (parsed_end == owned.c_str() || *parsed_end != '\0')))
-                return std::string{"{\"ok\":false,\"error\":\"usage: il2cpp-objects <namespace> <class> [field] [limit<=256]\"}"};
-            return cabbird::RequestUnityIl2CppObjectScan(
-                namespaze == "-" ? std::string_view{} : namespaze, class_name,
-                field_name == "-" ? std::string_view{} : field_name,
-                static_cast<std::size_t>(limit));
-        }});
-    auto analyzer = std::make_shared<const unitymem::Analyzer>(context->runtime_root,
-        context->config, std::move(analyzer_options));
-    auto pipe = std::make_shared<cabbird::DiagnosticPipeService>(
-        cabbird::PipeServiceOptions{std::move(analyzer), pipe_name});
-    const DWORD result = pipe->Prepare();
-    if (result != ERROR_SUCCESS) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Error, "diagnostics.pipe_prepare_failed",
-            "pipe_prepare=failed code=" + std::to_string(result));
-        return ERROR_SUCCESS;
-    }
-    if (stop_token.stop_requested()) {
-        pipe->Stop();
-        return ERROR_CANCELLED;
-    }
-    std::string pipe_message{"pipe="};
-    for (const auto character : pipe_name) {
-        pipe_message.push_back(static_cast<char>(character));
-    }
-    RuntimeLog(
-        context, cabbird::LogLevel::Info, "diagnostics.pipe_ready",
-        std::move(pipe_message));
-    context->diagnostic_pipe = std::move(pipe);
-    return ERROR_SUCCESS;
+        }() +
+        ",\"unity_entity_overlay\":" + [] {
+            try {
+                const cabbird::HostEntityStats stats = cabbird::SnapshotHostEntities();
+                return std::string("{\"entities\":") +
+                    std::to_string(stats.entities) +
+                    ",\"generation\":" + std::to_string(stats.generation) +
+                    ",\"classResolved\":" + (stats.class_resolved ? "true" : "false") +
+                    ",\"reason\":" + cabbird::json::Quote(
+                        stats.unavailable_reason == nullptr
+                            ? std::string_view{} : std::string_view{stats.unavailable_reason}) +
+                    ",\"cameraAnchorResolved\":" + (stats.camera_anchor_resolved ? "true" : "false") +
+                    ",\"cameraMatrixValid\":" + (stats.camera_matrix_valid ? "true" : "false") +
+                    ",\"cameraCheckOk\":" + (stats.camera_check_ok ? "true" : "false") +
+                    ",\"cameraCheckErrorPixels\":" + std::to_string(stats.camera_check_error_pixels) +
+                    ",\"mainCamera\":\"" + [&stats] {
+                        char buffer[32]{};
+                        std::snprintf(buffer, sizeof(buffer), "0x%llX",
+                            static_cast<unsigned long long>(stats.main_camera_object));
+                        return std::string(buffer);
+                    }() + "\",\"mainCameraNative\":\"" + [&stats] {
+                        char buffer[32]{};
+                        std::snprintf(buffer, sizeof(buffer), "0x%llX",
+                            static_cast<unsigned long long>(stats.main_camera_native));
+                        return std::string(buffer);
+                    }() + "\",\"cameraReason\":" + cabbird::json::Quote(
+                        stats.camera_reason == nullptr
+                            ? std::string_view{} : std::string_view{stats.camera_reason}) +
+                    ",\"cameraRaw\":" + cabbird::json::Quote(
+                        stats.camera_raw == nullptr
+                            ? std::string_view{} : std::string_view{stats.camera_raw}) +
+                    ",\"cameraCrossCheck\":" + cabbird::json::Quote(
+                        stats.camera_cross_check == nullptr
+                            ? std::string_view{} : std::string_view{stats.camera_cross_check}) +
+                    ",\"projectedEntities\":" + std::to_string(stats.projected_entities) +
+                    ",\"fullMaskEntities\":" + std::to_string(stats.full_mask_entities) +
+                    ",\"totalEntities\":" + std::to_string(stats.total_entities) +
+                    ",\"tickMicros\":" + std::to_string(stats.tick_micros) +
+                    ",\"cameraMicros\":" + std::to_string(stats.camera_micros) +
+                    ",\"walkMicros\":" + std::to_string(stats.walk_micros) +
+                    ",\"labelsResolved\":" + (stats.labels_resolved ? "true" : "false") +
+                    ",\"labelReason\":" + cabbird::json::Quote(
+                        stats.label_reason == nullptr
+                            ? std::string_view{} : std::string_view{stats.label_reason}) +
+                    ",\"campStage\":" + cabbird::json::Quote(
+                        stats.camp_stage == nullptr
+                            ? std::string_view{} : std::string_view{stats.camp_stage}) +
+                    ",\"nameProbe\":" + cabbird::json::Quote(
+                        stats.name_probe == nullptr
+                            ? std::string_view{} : std::string_view{stats.name_probe}) +
+                    ",\"positionReads\":" + std::to_string(stats.position_reads) +
+                    ",\"positionFailures\":" + std::to_string(stats.position_failures) +
+                    ",\"positionMicros\":" + std::to_string(stats.position_micros) +
+                    ",\"directPosition\":" + cabbird::json::Quote(
+                        stats.direct_position == nullptr
+                            ? std::string_view{} : std::string_view{stats.direct_position}) +
+                    ",\"directPositionReads\":" + std::to_string(stats.direct_position_reads) +
+                    ",\"directPositionFaults\":" + std::to_string(stats.direct_position_faults) +
+                    ",\"directPositionMicros\":" + std::to_string(stats.direct_position_micros) +
+                    ",\"labelReads\":" + std::to_string(stats.label_reads) +
+                    ",\"labelCacheHits\":" + std::to_string(stats.label_cache_hits) +
+                    ",\"labelMicros\":" + std::to_string(stats.label_micros) +
+                    ",\"positionCacheHits\":" + std::to_string(stats.position_cache_hits) +
+                    ",\"positionCacheRejects\":" + std::to_string(stats.position_cache_rejects) +
+                    ",\"labelCacheRejects\":" + std::to_string(stats.label_cache_rejects) +
+                    ",\"kinds\":" + cabbird::json::Quote(
+                        stats.kind_histogram == nullptr
+                            ? std::string_view{} : std::string_view{stats.kind_histogram}) +
+                    ",\"dataClasses\":" + cabbird::json::Quote(
+                        stats.data_class_histogram == nullptr
+                            ? std::string_view{} : std::string_view{stats.data_class_histogram}) +
+                    ",\"labelStages\":" + cabbird::json::Quote(
+                        stats.label_stage_summary == nullptr
+                            ? std::string_view{} : std::string_view{stats.label_stage_summary}) +
+                    ",\"labelSamples\":" + cabbird::json::Quote(
+                        stats.label_samples == nullptr
+                            ? std::string_view{} : std::string_view{stats.label_samples}) +
+                    ",\"campsKnown\":" + (stats.camps_known ? "true" : "false") +
+                    ",\"campMonster\":" + std::to_string(stats.camp_monster) +
+                    ",\"campPlayer\":" + std::to_string(stats.camp_player) + "}";
+            } catch (...) {
+                return std::string("null");
+            }
+        }() +
+        ",\"unity_player\":" + [] {
+            try {
+                const cabbird::HostUnityPlayerStats stats = cabbird::SnapshotHostUnityPlayer();
+                return std::string("{\"live\":") + (stats.live ? "true" : "false") +
+                    ",\"entityId\":" + std::to_string(stats.entity_id) +
+                    ",\"sampleCount\":" + std::to_string(stats.sample_count) +
+                    ",\"sampleTickInterval\":" + std::to_string(stats.sample_tick_interval) +
+                    ",\"dataClass\":" + cabbird::json::Quote(stats.data_class) +
+                    ",\"identityFromProximity\":" + (stats.identity_from_proximity ? "true" : "false") +
+                    ",\"position\":[" + std::to_string(stats.position[0]) + "," +
+                    std::to_string(stats.position[1]) + "," +
+                    std::to_string(stats.position[2]) + "]" +
+                    ",\"distanceToCamera\":" + std::to_string(stats.distance_to_camera) +
+                    ",\"reason\":" + cabbird::json::Quote(
+                        stats.reason == nullptr ? std::string_view{} : std::string_view{stats.reason}) + "}";
+            } catch (...) {
+                return std::string("null");
+            }
+        }() +
+        ",\"plugin_diagnostics\":" + plugin_diagnostics + '}';
+    return runtime;
 }
 
-DWORD RunDiagnosticPipe(
-    const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
-    const auto pipe = context->diagnostic_pipe;
-    if (pipe == nullptr) return ERROR_SUCCESS;
-    const DWORD result = pipe->Run(stop_token);
-    if (result != ERROR_SUCCESS && !stop_token.stop_requested()) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Error, "diagnostics.pipe_run_failed",
-            "pipe_run=failed code=" + std::to_string(result),
-            cabbird::LogThreadDomain::Worker);
-        return ERROR_SUCCESS;
+void RegisterBoundaryNode(
+    abc::ServiceGraph& graph,
+    std::string id,
+    abc::ServiceAffinity affinity,
+    std::vector<abc::ServiceDependency> dependencies = {}) {
+    abc::ServiceDescriptor descriptor;
+    descriptor.id = std::move(id);
+    descriptor.lifetime = abc::ServiceLifetime::Provided;
+    descriptor.affinity = affinity;
+    descriptor.required_dependencies = std::move(dependencies);
+    const DWORD registration = graph.Register(std::move(descriptor));
+    if (registration != ERROR_SUCCESS) {
+        throw std::system_error(
+            static_cast<int>(registration), std::system_category(),
+            "register production boundary service");
     }
-    return result;
 }
 
-void StopDiagnosticPipe(const std::shared_ptr<CoreContext>& context) noexcept {
-    if (context->diagnostic_pipe != nullptr) context->diagnostic_pipe->Stop();
-}
+abc::CoreHostSpec BuildCabbirdCoreHostSpec(bool compatibility_mode) {
+    auto state = std::make_shared<CabbirdSessionState>();
+    state->compatibility_mode = compatibility_mode;
 
-DWORD PrepareUnityProfile(
-    const std::shared_ptr<CoreContext>& context,
-    std::stop_token stop_token) {
-    if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    auto options = cabbird::app::MakeUnityRuntimeOptions(
-        context->runtime_root, context->game_module, context->config);
-    options.hooks = context->hooks;
-    auto runtime = std::make_shared<cabbird::UnityProfileRuntime>(std::move(options));
-    if (!runtime->Start(stop_token)) {
-        return stop_token.stop_requested() ? ERROR_CANCELLED : ERROR_GEN_FAILURE;
-    }
-    if (stop_token.stop_requested()) {
-        runtime->Stop();
-        return ERROR_CANCELLED;
-    }
-    if (const auto adapter = runtime->Adapter()) {
-        adapter->SetGameDispatcherPump([session = context->session]() -> std::size_t {
-            const auto current = session.lock();
-            return current ? current->Dispatchers().PumpGame() : 0;
+    const std::string config_id = CABBIRD_TEXT("cabbird.config");
+    const std::string module_memory_id = CABBIRD_TEXT("cabbird.internal.module-memory");
+    const std::string pattern_id = CABBIRD_TEXT("cabbird.internal.pattern");
+    const std::string unity_profile_id = CABBIRD_TEXT("cabbird.internal.unity-profile");
+    const std::string repo_id = CABBIRD_TEXT("cabbird.repository.coordinator");
+    const std::string plugin_host_id = CABBIRD_TEXT("cabbird.plugin.host");
+    const std::string pipe_id = CABBIRD_TEXT("cabbird.internal.pipe");
+    const std::string platform_host_id = CABBIRD_TEXT("cabbird.platform.host");
+
+    abc::CoreHostSpec spec;
+    spec.service_names.config = config_id;
+    spec.service_names.websocket = CABBIRD_WEBSOCKET_SERVICE_V1_ID;
+    spec.service_names.web = cabbird::kWebServerServiceId;
+    spec.service_names.repository = repo_id;
+    spec.service_names.plugins = plugin_host_id;
+    spec.service_names.pipe = pipe_id;
+
+    spec.paths.default_runtime_subdir = CABBIRD_TEXT(L"Cabbird");
+    spec.paths.ini_relative_path = CABBIRD_TEXT(L"cabbird.ini");
+    spec.paths.crash_dumps_relative_path = L"crashes";
+    spec.paths.runtime_log_name = CABBIRD_TEXT(L"cabbird-runtime.log");
+    spec.paths.runtime_jsonl_name = CABBIRD_TEXT(L"cabbird-runtime.jsonl");
+    spec.paths.platform_log_name = CABBIRD_TEXT(L"cabbird-platform.log");
+
+    spec.separate_logger_service = false;
+    spec.prefer_settings_language = false;
+    spec.enable_telemetry = true;
+    spec.enable_plugin_cache_sweeper = true;
+    spec.enable_runtime_health_worker = true;
+    spec.allowed_start_flags = CABBIRD_START_FLAG_COMPATIBILITY_MODE;
+
+    spec.plugin_dependencies = {
+        {config_id, 1},
+        {CABBIRD_WEBSOCKET_SERVICE_V1_ID, 1},
+        {unity_profile_id, 1},
+        {repo_id, 1},
+    };
+    spec.pipe_dependencies = {
+        {config_id, 1},
+        {module_memory_id, 1},
+        {pattern_id, 1},
+        {unity_profile_id, 1},
+    };
+
+    spec.adjust_config = [](abc::CoreHostContext& context) {
+        if (context.config.platform_embedded && GameClientRefusesEmbeddedOverlay(context.game_module)) {
+            context.config.platform_embedded = false;
+            context.Log(cabbird::LogLevel::Warning, "platform.embedded_unsupported",
+                "platform_embedded=disabled reason=this game client runs the overlay in its own window");
+        }
+    };
+
+    spec.on_runtime_started = [](abc::CoreHostContext& context) {
+        context.Log(cabbird::LogLevel::Info, "runtime.start",
+            "runtime=start version=" CABBIRD_SDK_VERSION_STRING);
+    };
+
+    spec.write_diagnostics_summary = [](abc::CoreHostContext& context, std::string_view runtime_state) {
+        WriteDiagnosticsSummaryOrLog(context, runtime_state);
+    };
+
+    spec.resolve_pipe_name = [](const abc::CoreHostContext& context) {
+        return ResolveCabbirdPipeName(context);
+    };
+
+    spec.build_runtime_status = BuildCabbirdRuntimeStatus;
+
+    spec.register_services = [state, config_id, module_memory_id, pattern_id, unity_profile_id,
+                              repo_id, plugin_host_id, platform_host_id](
+                                 abc::ServiceGraph& graph,
+                                 std::shared_ptr<abc::CoreHostContext> context) {
+        RegisterBoundaryNode(graph, CABBIRD_TEXT("cabbird.runtime.info"), abc::ServiceAffinity::Any);
+        RegisterBoundaryNode(graph, module_memory_id, abc::ServiceAffinity::Any);
+        RegisterBoundaryNode(graph, pattern_id, abc::ServiceAffinity::Any, {{module_memory_id, 1}});
+        RegisterBoundaryNode(graph, CABBIRD_TEXT("cabbird.dispatchers.lifecycle"), abc::ServiceAffinity::Lifecycle);
+        RegisterBoundaryNode(graph, CABBIRD_TEXT("cabbird.dispatchers.worker"), abc::ServiceAffinity::Worker);
+        RegisterBoundaryNode(graph, CABBIRD_TEXT("cabbird.dispatchers.game"), abc::ServiceAffinity::Game);
+        RegisterBoundaryNode(graph, CABBIRD_TEXT("cabbird.dispatchers.render"), abc::ServiceAffinity::Render);
+        RegisterBoundaryNode(graph, platform_host_id, abc::ServiceAffinity::Render, {{plugin_host_id, 1}});
+        RegisterBoundaryNode(graph, CABBIRD_TEXT("cabbird.platform.input"), abc::ServiceAffinity::Render, {{platform_host_id, 1}});
+        RegisterBoundaryNode(graph, CABBIRD_TEXT("cabbird.platform.ui"), abc::ServiceAffinity::Render, {{platform_host_id, 1}});
+
+        const DWORD result = graph.Register({
+            .id = unity_profile_id,
+            .version = 1,
+            .startup = cabbird::ServiceStartup::Blocking,
+            .affinity = cabbird::ServiceAffinity::Worker,
+            .required_dependencies = {{config_id, 1}, {module_memory_id, 1}, {pattern_id, 1}, {repo_id, 1}},
+            .start = [context, state](std::stop_token stop_token) -> DWORD {
+                if (stop_token.stop_requested()) return ERROR_CANCELLED;
+                auto options = cabbird::app::MakeUnityRuntimeOptions(
+                    context->runtime_root, context->game_module, context->config);
+                options.hooks = context->hooks;
+                auto runtime = std::make_shared<cabbird::UnityProfileRuntime>(std::move(options));
+                if (!runtime->Start(stop_token)) {
+                    return stop_token.stop_requested() ? ERROR_CANCELLED : ERROR_GEN_FAILURE;
+                }
+                if (stop_token.stop_requested()) {
+                    runtime->Stop();
+                    return ERROR_CANCELLED;
+                }
+                if (const auto adapter = runtime->Adapter()) {
+                    adapter->SetGameDispatcherPump([session = context->session]() -> std::size_t {
+                        const auto current = session.lock();
+                        return current ? current->Dispatchers().PumpGame() : 0;
+                    });
+                }
+                context->profile_diagnostics = runtime->DiagnosticsJson();
+                WriteDiagnosticsSummaryOrLog(*context, "running", cabbird::LogThreadDomain::Worker);
+                context->Log(cabbird::LogLevel::Info, "profile.ready",
+                    "profile=" + context->profile_diagnostics, cabbird::LogThreadDomain::Worker);
+                state->profile_runtime = std::move(runtime);
+                return ERROR_SUCCESS;
+            },
+            .stop = [context, state]() {
+                if (state->profile_runtime != nullptr) {
+                    const auto runtime = state->profile_runtime;
+                    const bool stopped = runtime->Stop(std::chrono::seconds(5));
+                    context->profile_diagnostics = runtime->DiagnosticsJson();
+                    state->profile_runtime.reset();
+                    if (!stopped) {
+                        context->Log(cabbird::LogLevel::Warning, "profile.stop_deferred",
+                            "profile=game_tick_generation_quarantined");
+                        throw std::system_error(ERROR_TIMEOUT, std::system_category());
+                    }
+                }
+            },
         });
-    }
-    context->profile_diagnostics = runtime->DiagnosticsJson();
-    if (!WriteDiagnosticsSummary(context, "running")) {
-        LogDiagnosticsSummaryFailure(context);
-    }
-    RuntimeLog(
-        context, cabbird::LogLevel::Info, "profile.ready",
-        "profile=" + context->profile_diagnostics);
-    context->profile_runtime = std::move(runtime);
-    return ERROR_SUCCESS;
-}
-
-DWORD StopUnityProfile(const std::shared_ptr<CoreContext>& context) noexcept {
-    DWORD result = ERROR_SUCCESS;
-    if (context->profile_runtime != nullptr) {
-        const auto runtime = context->profile_runtime;
-        const bool stopped = runtime->Stop(std::chrono::seconds(5));
-        context->profile_diagnostics = runtime->DiagnosticsJson();
-        if (!stopped) {
-            result = ERROR_TIMEOUT;
-            RuntimeLog(
-                context, cabbird::LogLevel::Warning, "profile.stop_deferred",
-                "profile=game_tick_generation_quarantined");
-        }
-    }
-    context->profile_runtime.reset();
-    return result;
-}
-
-std::string EscapeJson(std::string_view value) {
-    std::string result;
-    result.reserve(value.size() + 8);
-    for (const unsigned char character : value) {
-        switch (character) {
-        case '\\': result += "\\\\"; break;
-        case '"': result += "\\\""; break;
-        case '\n': result += "\\n"; break;
-        case '\r': result += "\\r"; break;
-        case '\t': result += "\\t"; break;
-        default:
-            if (character < 0x20) result += '?';
-            else result.push_back(static_cast<char>(character));
-            break;
-        }
-    }
-    return result;
-}
-
-DWORD PreparePluginHost(
-    const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
-    if (stop_token.stop_requested()) return ERROR_CANCELLED;
-    try {
-        RuntimeLog(context, cabbird::LogLevel::Info, "plugin.host.starting",
-            "plugin_host=initializing");
-        auto plugins = std::make_shared<unitymem::PluginManager>(
-            context->runtime_root, context->config.plugin_directory,
-            context->memory_services,
-            unitymem::PluginCallbackBudgets{
-                context->config.update_slow_milliseconds,
-                context->config.draw_slow_milliseconds},
-            context->logger,
-            [session = context->session](
-                std::string owner, std::uint64_t generation,
-                std::function<void()> callback) -> bool {
-                const auto runtime = session.lock();
-                if (runtime == nullptr || !callback) return false;
-                return static_cast<bool>(runtime->Dispatchers().Post(
-                    cabbird::ExecutionDomain::Lifecycle,
-                    std::move(owner), generation, std::move(callback)));
-            },
-            [session = context->session](
-                std::string owner, std::uint64_t generation,
-                std::function<void()> callback) -> bool {
-                const auto runtime = session.lock();
-                if (runtime == nullptr || !callback) return false;
-                return static_cast<bool>(runtime->Dispatchers().Post(
-                    cabbird::ExecutionDomain::Worker,
-                    std::move(owner), generation, std::move(callback)));
-            },
-            [session = context->session](
-                const std::uint32_t affinity,
-                std::string owner, std::uint64_t generation,
-                std::function<void()> callback) -> bool {
-                const auto runtime = session.lock();
-                if (runtime == nullptr || !callback) return false;
-                cabbird::ExecutionDomain domain{};
-                switch (affinity) {
-                case CABBIRD_IPC_AFFINITY_V1_LIFECYCLE:
-                    domain = cabbird::ExecutionDomain::Lifecycle;
-                    break;
-                case CABBIRD_IPC_AFFINITY_V1_GAME:
-                    domain = cabbird::ExecutionDomain::Game;
-                    break;
-                case CABBIRD_IPC_AFFINITY_V1_RENDER:
-                    domain = cabbird::ExecutionDomain::Render;
-                    break;
-                default:
-                    domain = cabbird::ExecutionDomain::Worker;
-                    break;
-                }
-                return static_cast<bool>(runtime->Dispatchers().Post(
-                    domain, std::move(owner), generation, std::move(callback)));
-            }, context->hooks);
-        plugins->SetTranslator(context->translator);
-        plugins->SetCompatibilityMode(context->compatibility_mode);
-        const auto profile_adapter = context->profile_runtime ? context->profile_runtime->Adapter() : nullptr;
-        if (profile_adapter && profile_adapter->Started()) {
-            const auto evidence = context->profile_runtime->Evidence();
-            plugins->SetProfileVariant(evidence.unity_profile_path.parent_path().filename().string());
-        }
-        if (context->telemetry) {
-            plugins->SetUsageObserver([session = context->session, telemetry = context->telemetry](
-                std::vector<unitymem::PluginUsageObservation> observations) {
-                if (const auto runtime = session.lock()) {
-                    static_cast<void>(runtime->Dispatchers().Post(
-                        cabbird::ExecutionDomain::Worker, CABBIRD_TEXT("cabbird.telemetry"), 1,
-                        [telemetry, observations = std::move(observations)] {
-                            for (const auto& observation : observations)
-                                telemetry->ObservePlugins({observation.id}, observation.observed_at);
-                        }));
-                }
-            });
-        }
-
-        abc::BindPluginDispatchers(*plugins, context->session);
-        RuntimeLog(context, cabbird::LogLevel::Info, "plugin.host.loading",
-            "plugin_host=loading");
-        plugins->LoadAll();
-        PublishPluginHost(context, std::move(plugins));
-        const auto published = PluginHostSnapshot(context);
-        RuntimeLog(
-            context, cabbird::LogLevel::Info, "plugin.host.ready",
-            "plugin_host=ready count=" +
-                std::to_string(published == nullptr ? 0 : published->Plugins().size()));
-        return ERROR_SUCCESS;
-    } catch (...) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Error, "plugin.host.start_failed",
-            "plugin_host=start_failed");
-        return CurrentExceptionError();
-    }
-}
-
-DWORD StopPluginHost(
-    const std::shared_ptr<CoreContext>& context,
-    std::chrono::milliseconds timeout) noexcept {
-    // A bounded UI teardown may leave a lifecycle callback owner in
-    // quarantine. Do not start unloading the corresponding PluginManager
-    // until that owner has either drained or been retired; the owner keeps
-    // the module mapping alive for late callbacks.
-    const auto current = PluginHostSnapshot(context);
-    if (current != nullptr && unitymem::PlatformHostQuarantined(current.get())) {
-        RuntimeLog(
-            context, cabbird::LogLevel::Warning, "plugin.host.stop_deferred",
-            "plugin_host=stop_deferred reason=platform_ui_quarantine");
-        return ERROR_TIMEOUT;
-    }
-    const auto plugins = TakePluginHost(context);
-    if (plugins == nullptr) {
-        // RuntimeSession invokes this callback before ServiceGraph::StopAll;
-        // the plugin-host service callback can therefore arrive a second time.
-        // Keep the diagnostics captured by the first stop instead of erasing
-        // them when the ownership slot is already empty.
-        return ERROR_SUCCESS;
-    }
-    bool stopped{};
-    try {
-        stopped = plugins->StopForRuntime(timeout);
-        const auto diagnostics = plugins->StopDiagnostics();
-        std::ostringstream json;
-        json << '[';
-        for (std::size_t index = 0; index < diagnostics.size(); ++index) {
-            if (index != 0) json << ',';
-            const auto& diagnostic = diagnostics[index];
-            json << "{\"id\":\"" << EscapeJson(diagnostic.id)
-                 << "\",\"generation\":" << diagnostic.generation
-                 << ",\"drained\":" << (diagnostic.drained ? "true" : "false")
-                 << ",\"timedOut\":" << (diagnostic.timed_out ? "true" : "false")
-                 << ",\"inFlight\":" << diagnostic.in_flight_callbacks
-                 << ",\"resources\":" << diagnostic.resources
-                 << ",\"reason\":\"" << EscapeJson(diagnostic.reason) << "\"}";
-        }
-        json << ']';
-        context->plugin_stop_diagnostics = json.str();
-        RuntimeLog(
-            context, stopped ? cabbird::LogLevel::Info : cabbird::LogLevel::Warning,
-            "plugin.host.stopped",
-            "plugin_host=stopped drained=" + std::to_string(stopped ? 1 : 0) +
-                " generations=" + std::to_string(diagnostics.size()));
-    } catch (...) {
-        context->plugin_stop_diagnostics = "[]";
-        RuntimeLog(
-            context, cabbird::LogLevel::Error, "plugin.host.stop_failed",
-            "plugin_host=stop_exception");
-        return CurrentExceptionError();
-    }
-    return stopped ? ERROR_SUCCESS : ERROR_TIMEOUT;
-}
-
-DWORD RunPlatform(const std::shared_ptr<CoreContext>& context, std::stop_token stop_token) {
-    if (stop_token.stop_requested() || !context->config.platform_enabled) return ERROR_SUCCESS;
-    unitymem::PlatformDiagnostics diagnostics;
-    diagnostics.translator = context->translator;
-    diagnostics.runtime_root = context->runtime_root;
-    diagnostics.log_file = context->runtime_root / CABBIRD_TEXT(L"cabbird-platform.log");
-    diagnostics.service_graph = [weak = context->services] {
-        const auto graph = weak.lock();
-        return graph ? graph->Snapshot() : cabbird::ServiceGraphSnapshot{};
-    };
-    cabbird::app::BindUnityDiagnostics(
-        diagnostics, context->profile_runtime, context->config.game_id);
-    diagnostics.hook_manager = context->hooks;
-    diagnostics.hooks = [weak = std::weak_ptr<cabbird::HookManager>(context->hooks)] {
-        const auto hooks = weak.lock();
-        return hooks ? hooks->Snapshot() : std::vector<cabbird::HookRecordView>{};
-    };
-    diagnostics.repository_snapshot =
-        [weak = std::weak_ptr<cabbird::RepositoryCoordinator>(context->repository)] {
-            const auto repository = weak.lock();
-            return repository == nullptr
-                ? cabbird::RepositoryCoordinatorSnapshot{}
-                : repository->Snapshot();
-        };
-    diagnostics.repository_refresh =
-        [weak = std::weak_ptr<cabbird::RepositoryCoordinator>(context->repository)] {
-            const auto repository = weak.lock();
-            return repository == nullptr
-                ? cabbird::RepositoryOperationSubmission{
-                      false, 0, "repository coordinator is unavailable"}
-                : repository->Refresh();
-        };
-    diagnostics.repository_install =
-        [weak = std::weak_ptr<cabbird::RepositoryCoordinator>(context->repository)](
-            std::string_view plugin_id, std::string_view version) {
-            const auto repository = weak.lock();
-            return repository == nullptr
-                ? cabbird::RepositoryOperationSubmission{
-                      false, 0, "repository coordinator is unavailable"}
-                : repository->InstallPlugin(plugin_id, version);
-        };
-    diagnostics.repository_uninstall =
-        [weak = std::weak_ptr<cabbird::RepositoryCoordinator>(context->repository)](
-            std::string_view plugin_id) {
-            const auto repository = weak.lock();
-            return repository == nullptr
-                ? cabbird::RepositoryOperationSubmission{
-                      false, 0, "repository coordinator is unavailable"}
-                : repository->UninstallPlugin(plugin_id);
-        };
-    diagnostics.repository_config =
-        [weak = std::weak_ptr<cabbird::RepositoryCoordinator>(context->repository)] {
-            const auto repository = weak.lock();
-            return repository == nullptr ? cabbird::PluginRepositoryConfig{}
-                                         : repository->Configuration();
-        };
-    diagnostics.repository_configure =
-        [weak = std::weak_ptr<cabbird::RepositoryCoordinator>(context->repository)](
-            const cabbird::PluginRepositoryConfig& config) {
-            const auto repository = weak.lock();
-            return repository == nullptr
-                ? cabbird::RepositoryOperationSubmission{
-                      false, 0, "repository coordinator is unavailable"}
-                : repository->Configure(config);
-        };
-    diagnostics.settings_snapshot =
-        [weak = std::weak_ptr<cabbird::PlatformSettingsStore>(context->settings)] {
-            const auto settings = weak.lock();
-            return settings == nullptr
-                ? cabbird::PlatformSettingsSnapshot{}
-                : settings->Snapshot();
-        };
-    diagnostics.settings_apply =
-        [weak = std::weak_ptr<cabbird::PlatformSettingsStore>(context->settings),
-         logger = std::weak_ptr<cabbird::StructuredLogger>(context->logger),
-         repository = std::weak_ptr<cabbird::RepositoryCoordinator>(context->repository)](
-            const cabbird::PlatformSettingsApplyRequest& request) {
-            const auto settings = weak.lock();
-            if (settings == nullptr) return cabbird::PlatformSettingsApplyResult{};
-            auto result = settings->Apply(request);
-            if (!result.Applied()) return result;
-            if (const auto active_logger = logger.lock()) {
-                static_cast<void>(active_logger->Reconfigure(
-                    static_cast<cabbird::LogLevel>(
-                        result.snapshot.values.diagnostics_log_level),
-                    result.snapshot.values.diagnostics_ring_capacity));
-            }
-            if (const auto active_repository = repository.lock()) {
-                static_cast<void>(active_repository->Refresh());
-            }
-            return result;
-        };
-    diagnostics.settings_record_route =
-        [weak = std::weak_ptr<cabbird::PlatformSettingsStore>(context->settings)](
-            const std::string_view route) {
-            const auto settings = weak.lock();
-            return settings != nullptr && settings->RecordLastRoute(route);
-        };
-    diagnostics.settings_record_notice_scroll =
-        [weak = std::weak_ptr<cabbird::PlatformSettingsStore>(context->settings)](
-            const std::uint32_t version) {
-            const auto settings = weak.lock();
-            return settings != nullptr && settings->RecordNoticeScrollCompletion(version);
-        };
-    abc::BindPlatformDispatchers(diagnostics, context->session);
-    diagnostics.logger = context->logger;
-    if (context->config.platform_embedded) {
-        unitymem::RunEmbeddedPlatform(
-            context->runtime_root, context->config, stop_token, context->memory_services,
-            context->profile_runtime == nullptr ? nullptr : context->profile_runtime->Adapter(),
-            std::move(diagnostics), PluginHostSnapshot(context));
-    } else {
-        unitymem::RunPlatform(
-            context->runtime_root, context->config, stop_token, context->memory_services,
-            context->profile_runtime == nullptr ? nullptr : context->profile_runtime->Adapter(),
-            std::move(diagnostics), PluginHostSnapshot(context));
-    }
-    const auto plugins = PluginHostSnapshot(context);
-    const bool stopped = !unitymem::PlatformHostQuarantined(plugins.get());
-    return stopped ? ERROR_SUCCESS : ERROR_TIMEOUT;
-}
-
-void ShutdownCore(const std::shared_ptr<CoreContext>& context) noexcept {
-    try {
-        if (context->crash_reporter != nullptr) context->crash_reporter->Uninstall();
-        context->crash_reporter.reset();
-    } catch (...) {
-    }
-    try {
-        if (!WriteDiagnosticsSummary(context, "stopped")) {
-            LogDiagnosticsSummaryFailure(context);
-        }
-        RuntimeLog(
-            context, cabbird::LogLevel::Info, "runtime.stop", "runtime=stopped");
-    } catch (...) {
-    }
-    if (context->logger != nullptr) {
-        try {
-            const bool stopped = context->logger->Stop();
-            const auto stats = context->logger->Stats();
-            if (!stopped || stats.error_count != 0 || stats.dropped != 0) {
-                std::ofstream output(
-                    context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.log"), std::ios::app);
-                output << "pid=" << GetCurrentProcessId()
-                       << " structured_logger=degraded stopped=" << (stopped ? 1 : 0)
-                       << " errors=" << stats.error_count
-                       << " dropped=" << stats.dropped;
-                if (const auto failure = context->logger->LastError()) {
-                    output << " operation=" << static_cast<unsigned>(failure->operation)
-                           << " code=" << failure->code.value();
-                }
-                output << '\n';
-            }
-        } catch (...) {
-            try {
-                std::ofstream(context->log_directory / CABBIRD_TEXT(L"cabbird-runtime.log"), std::ios::app)
-                    << "pid=" << GetCurrentProcessId()
-                    << " structured_logger=stop_exception\n";
-            } catch (...) {
-            }
-        }
-        context->logger.reset();
-    }
-}
-
-DWORD ValidateStartInfo(const CabbirdStartInfo* start_info) noexcept {
-    if (start_info == nullptr) return ERROR_INVALID_PARAMETER;
-    if (start_info->struct_size < CABBIRD_START_INFO_V1_SIZE) {
-        return ERROR_INSUFFICIENT_BUFFER;
-    }
-    if (start_info->bootstrap_abi_version != CABBIRD_BOOTSTRAP_ABI_VERSION) {
-        return ERROR_REVISION_MISMATCH;
-    }
-    if ((start_info->flags & ~CABBIRD_START_FLAG_COMPATIBILITY_MODE) != 0) {
-        return ERROR_INVALID_FLAGS;
-    }
-    if (start_info->bootstrap_type > CABBIRD_BOOTSTRAP_TYPE_EXTERNAL) {
-        return ERROR_INVALID_PARAMETER;
-    }
-    return ERROR_SUCCESS;
-}
-
-cabbird::RuntimeStartContext BuildStartContext(const CabbirdStartInfo& start_info) {
-    cabbird::RuntimeStartContext result;
-    result.bootstrap_abi_version = start_info.bootstrap_abi_version;
-    result.bootstrap_type = start_info.bootstrap_type;
-    result.bootstrap_module = start_info.bootstrap_module;
-    result.game_module = start_info.game_module != nullptr
-        ? start_info.game_module
-        : GetModuleHandleW(nullptr);
-
-    if (start_info.runtime_root != nullptr && start_info.runtime_root[0] != L'\0') {
-        result.runtime_root = start_info.runtime_root;
-    } else if (start_info.bootstrap_module != nullptr) {
-        result.runtime_root = ModuleDirectory(start_info.bootstrap_module) / CABBIRD_TEXT(L"Cabbird");
-    } else {
-        result.runtime_root = ModuleDirectory(g_core_module);
-    }
-    if (result.runtime_root.empty()) {
-        throw std::filesystem::filesystem_error(
-            "runtime root is unavailable", std::error_code{});
-    }
-    result.runtime_root = std::filesystem::absolute(result.runtime_root);
-
-    if (start_info.log_directory != nullptr && start_info.log_directory[0] != L'\0') {
-        result.log_directory = std::filesystem::absolute(start_info.log_directory);
-    } else {
-        result.log_directory = result.runtime_root / L"logs";
-    }
-    result.external_stop_event = start_info.external_stop_event;
-    return result;
-}
-
-cabbird::RuntimeSessionOptions BuildSessionOptions(
-    const std::shared_ptr<CoreContext>& context) {
-    cabbird::RuntimeSessionOptions options;
-    auto services = std::make_shared<cabbird::ServiceGraph>();
-    context->services = services;
-    context->memory_services = cabbird::CreateCoreMemoryServices();
-
-    cabbird::ServiceDescriptor runtime_info;
-    runtime_info.id = CABBIRD_TEXT("cabbird.runtime.info");
-    runtime_info.lifetime = cabbird::ServiceLifetime::Provided;
-    DWORD result = services->Register(std::move(runtime_info));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(), "register runtime info service");
-    }
-
-    cabbird::ServiceDescriptor config;
-    config.id = CABBIRD_TEXT("cabbird.config");
-    config.startup = cabbird::ServiceStartup::Blocking;
-    config.affinity = cabbird::ServiceAffinity::Lifecycle;
-    config.required_dependencies.push_back({CABBIRD_TEXT("cabbird.runtime.info"), 1});
-    config.start = [context](std::stop_token stop_token) {
-        return InitializeCore(context, stop_token);
-    };
-    config.stop = [] {};
-    result = services->Register(std::move(config));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(), "register config service");
-    }
-
-    cabbird::ServiceDescriptor module_memory;
-    module_memory.id = CABBIRD_TEXT("cabbird.internal.module-memory");
-    module_memory.lifetime = cabbird::ServiceLifetime::Provided;
-    module_memory.affinity = cabbird::ServiceAffinity::Any;
-    result = services->Register(std::move(module_memory));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(),
-            "register module memory service");
-    }
-
-    cabbird::ServiceDescriptor websocket;
-    websocket.id = CABBIRD_WEBSOCKET_SERVICE_V1_ID;
-    websocket.affinity = cabbird::ServiceAffinity::Lifecycle;
-    websocket.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
-    websocket.start = [context](std::stop_token token) {
-        return PrepareWebSocketService(context, token);
-    };
-    websocket.stop = [context] { StopWebSocketService(context); };
-    result = services->Register(std::move(websocket));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(), "register websocket service");
-    }
-
-    // This node completes optional listener initialization. Public SDK readiness
-    // comes from the published provider, including when listener setup fails.
-    cabbird::ServiceDescriptor web;
-    web.id = cabbird::kWebServerServiceId;
-    web.affinity = cabbird::ServiceAffinity::Lifecycle;
-    web.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
-    web.start = [context](std::stop_token token) { return PrepareWebService(context, token); };
-    web.stop = [context] { StopWebService(context); };
-    result = services->Register(std::move(web));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(), "register loopback web service");
-    }
-
-    cabbird::ServiceDescriptor pattern;
-    pattern.id = CABBIRD_TEXT("cabbird.internal.pattern");
-    pattern.lifetime = cabbird::ServiceLifetime::Provided;
-    pattern.affinity = cabbird::ServiceAffinity::Any;
-    pattern.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.module-memory"), 1});
-    result = services->Register(std::move(pattern));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(),
-            "register pattern service");
-    }
-
-    cabbird::ServiceDescriptor pipe;
-    pipe.id = CABBIRD_TEXT("cabbird.internal.pipe");
-    pipe.startup = cabbird::ServiceStartup::Blocking;
-    pipe.affinity = cabbird::ServiceAffinity::Worker;
-    pipe.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
-    pipe.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.module-memory"), 1});
-    pipe.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.pattern"), 1});
-    pipe.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.unity-profile"), 1});
-    const std::weak_ptr<cabbird::ServiceGraph> weak_services = services;
-    pipe.start = [context, weak_services](std::stop_token stop_token) {
-        return PrepareDiagnosticPipe(context, weak_services, stop_token);
-    };
-    pipe.stop = [context] { StopDiagnosticPipe(context); };
-    result = services->Register(std::move(pipe));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(),
-            "register diagnostic pipe service");
-    }
-
-    cabbird::ServiceDescriptor profile;
-    profile.id = CABBIRD_TEXT("cabbird.internal.unity-profile");
-    profile.startup = cabbird::ServiceStartup::Blocking;
-    profile.affinity = cabbird::ServiceAffinity::Worker;
-    profile.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
-    profile.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.module-memory"), 1});
-    profile.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.pattern"), 1});
-    profile.required_dependencies.push_back({CABBIRD_TEXT("cabbird.repository.coordinator"), 1});
-    profile.start = [context](std::stop_token stop_token) {
-        return PrepareUnityProfile(context, stop_token);
-    };
-    profile.stop = [context] {
-        const DWORD result = StopUnityProfile(context);
         if (result != ERROR_SUCCESS) {
-            throw std::system_error(static_cast<int>(result), std::system_category());
-        }
-    };
-    result = services->Register(std::move(profile));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(),
-            "register UNITY profile service");
-    }
-
-    cabbird::ServiceDescriptor repository;
-    repository.id = CABBIRD_TEXT("cabbird.repository.coordinator");
-    repository.startup = cabbird::ServiceStartup::Blocking;
-    repository.affinity = cabbird::ServiceAffinity::Worker;
-    repository.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
-    repository.start = [context](std::stop_token stop_token) {
-        return PrepareRepository(context, stop_token);
-    };
-    repository.stop = [context] { StopRepository(context); };
-    result = services->Register(std::move(repository));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(),
-            "register repository coordinator service");
-    }
-
-    cabbird::ServiceDescriptor plugin_host;
-    plugin_host.id = CABBIRD_TEXT("cabbird.plugin.host");
-    plugin_host.startup = cabbird::ServiceStartup::Blocking;
-    plugin_host.affinity = cabbird::ServiceAffinity::Lifecycle;
-    plugin_host.required_dependencies.push_back({CABBIRD_TEXT("cabbird.config"), 1});
-    plugin_host.required_dependencies.push_back({CABBIRD_WEBSOCKET_SERVICE_V1_ID, 1});
-    plugin_host.optional_dependencies.push_back({cabbird::kWebServerServiceId, 1});
-    plugin_host.required_dependencies.push_back({CABBIRD_TEXT("cabbird.internal.unity-profile"), 1});
-    plugin_host.required_dependencies.push_back({CABBIRD_TEXT("cabbird.repository.coordinator"), 1});
-    plugin_host.start = [context](std::stop_token stop_token) {
-        return PreparePluginHost(context, stop_token);
-    };
-    plugin_host.stop = [context] {
-        const DWORD result = StopPluginHost(context, std::chrono::seconds(1));
-        if (result != ERROR_SUCCESS) {
-            throw std::system_error(static_cast<int>(result), std::system_category());
-        }
-    };
-    result = services->Register(std::move(plugin_host));
-    if (result != ERROR_SUCCESS) {
-        throw std::system_error(
-            static_cast<int>(result), std::system_category(),
-            "register plugin host service");
-    }
-
-    // These provided nodes make the production ownership boundaries explicit
-    // in diagnostics; their concrete pumps are owned by RuntimeSession and
-    // the platform worker below.
-    const auto register_provided = [&](std::string id, cabbird::ServiceAffinity affinity,
-                                       std::vector<cabbird::ServiceDependency> dependencies = {}) {
-        cabbird::ServiceDescriptor descriptor;
-        descriptor.id = std::move(id);
-        descriptor.lifetime = cabbird::ServiceLifetime::Provided;
-        descriptor.affinity = affinity;
-        descriptor.required_dependencies = std::move(dependencies);
-        const DWORD registration = services->Register(std::move(descriptor));
-        if (registration != ERROR_SUCCESS) {
             throw std::system_error(
-                static_cast<int>(registration), std::system_category(),
-                "register production boundary service");
+                static_cast<int>(result), std::system_category(),
+                "register UNITY profile service");
         }
     };
-    register_provided(CABBIRD_TEXT("cabbird.dispatchers.lifecycle"), cabbird::ServiceAffinity::Lifecycle);
-    register_provided(CABBIRD_TEXT("cabbird.dispatchers.worker"), cabbird::ServiceAffinity::Worker);
-    register_provided(CABBIRD_TEXT("cabbird.dispatchers.game"), cabbird::ServiceAffinity::Game);
-    register_provided(CABBIRD_TEXT("cabbird.dispatchers.render"), cabbird::ServiceAffinity::Render);
-    register_provided(
-        CABBIRD_TEXT("cabbird.platform.host"), cabbird::ServiceAffinity::Render,
-        {{CABBIRD_TEXT("cabbird.plugin.host"), 1}});
-    register_provided(
-        CABBIRD_TEXT("cabbird.platform.input"), cabbird::ServiceAffinity::Render,
-        {{CABBIRD_TEXT("cabbird.platform.host"), 1}});
-    register_provided(
-        CABBIRD_TEXT("cabbird.platform.ui"), cabbird::ServiceAffinity::Render,
-        {{CABBIRD_TEXT("cabbird.platform.host"), 1}});
-    options.services = std::move(services);
-    options.stop_plugins = [context](std::chrono::milliseconds timeout) {
-        return StopPluginHost(context, timeout);
+
+    spec.create_plugin_manager = [](
+        abc::CoreHostContext& context,
+        const std::filesystem::path& plugin_directory,
+        abc::PluginCallbackBudgets budgets,
+        abc::HotkeyDispatcher lifecycle_dispatcher,
+        abc::UiResourceWorkerDispatcher worker_dispatcher,
+        abc::IpcPost ipc_post,
+        abc::PluginHostOptions) -> std::shared_ptr<abc::PluginManager> {
+        return std::make_shared<unitymem::PluginManager>(
+            context.runtime_root, plugin_directory, context.memory_services, budgets,
+            context.logger, std::move(lifecycle_dispatcher), std::move(worker_dispatcher),
+            std::move(ipc_post), context.hooks);
     };
-    options.shutdown = [context] { ShutdownCore(context); };
-    options.workers.push_back({"telemetry", [context](std::stop_token stop_token) {
-        if (context->telemetry) context->telemetry->Run(stop_token);
-        return ERROR_SUCCESS;
-    }});
-    options.workers.push_back({"pipe", [context](std::stop_token stop_token) {
-        return RunDiagnosticPipe(context, stop_token);
-    }});
-    options.workers.push_back({"platform", [context](std::stop_token stop_token) {
-        return RunPlatform(context, stop_token);
-    }});
-    options.workers.push_back({"plugin-cache", [context](std::stop_token stop) {
-        const auto& configured = context->config.plugin_directory;
-        const auto directory = configured.is_absolute() ? configured : context->runtime_root / configured;
-        std::condition_variable_any timer;
-        std::mutex mutex;
-        while (!stop.stop_requested()) {
-            const auto began = GetTickCount64();
-            const auto result = cabbird::ReclaimStalePluginCaches(directory / L".cache", stop, context->logger);
-            RuntimeLog(context, cabbird::LogLevel::Info, "plugin.cache.sweep",
-                "reclaimed=" + std::to_string(result.reclaimed) +
-                    " in_use=" + std::to_string(result.in_use) + " failed=" + std::to_string(result.failed) +
-                    " elapsed_ms=" + std::to_string(GetTickCount64() - began));
-            std::unique_lock lock(mutex);
-            timer.wait_for(lock, stop, std::chrono::minutes(1), [] { return false; });
+
+    spec.on_plugins_loaded = [state](abc::PluginManager& plugins, abc::CoreHostContext&) {
+        auto& product = static_cast<unitymem::PluginManager&>(plugins);
+        product.SetCompatibilityMode(state->compatibility_mode);
+        const auto profile_adapter = state->profile_runtime ? state->profile_runtime->Adapter() : nullptr;
+        if (profile_adapter && profile_adapter->Started()) {
+            const auto evidence = state->profile_runtime->Evidence();
+            product.SetProfileVariant(abc::PathToUtf8(evidence.unity_profile_path.parent_path().filename()));
         }
-        return ERROR_SUCCESS;
-    }});
-    return options;
-}
+    };
 
-cabbird::RuntimeSessionSnapshot CurrentSnapshotLocked(const RuntimeControl& control) {
-    return control.session != nullptr ? control.session->Snapshot() : control.last_snapshot;
-}
+    spec.is_platform_quarantined = [](const abc::PluginManager* owner) {
+        return unitymem::PlatformHostQuarantined(
+            static_cast<const unitymem::PluginManager*>(owner));
+    };
 
-void ArchiveStoppedSessionLocked(RuntimeControl& control) {
-    if (control.session == nullptr ||
-        control.session->Snapshot().state != CABBIRD_RUNTIME_STATE_STOPPED) {
-        return;
-    }
-    control.session->Join();
-    control.last_snapshot = control.session->Snapshot();
-    control.session.reset();
+    spec.configure_analyzer = [state](abc::AnalyzerOptions& options, abc::CoreHostContext&) {
+        options.profile_status = [state] {
+            return state->profile_runtime == nullptr
+                ? std::string("{\"ok\":true,\"state\":\"no-profile\",\"symbols\":[],\"features\":[]}")
+                : state->profile_runtime->DiagnosticsJson();
+        };
+        options.snapshot_key = "profile";
+        options.help_commands = {
+            "ping", "help", "status", "plugins", "modules", "sections <module|.>",
+            "regions <module|.>", "unity", "profile", "scan <module|.> <section> <pattern>",
+            "heap-scan <ascii|utf16> <text> [limit<=4096]",
+            "il2cpp-objects <namespace|-> <class> [field|-] [limit<=256]",
+            "xrefs <module|.> <target>", "read <address> <size<=1048576>",
+            "write <address> <hex bytes>", "patch <address> <hex bytes>",
+            "protect <address> <size> <r|rw|x|rx|rwx>", "alloc <size> [protection]",
+            "free <address>", "chain <base> [offset ...]",
+            "rip <instruction> <disp_offset> <instruction_size>",
+            "ptr <address>", "f32 <address> [count]", "f64 <address> [count]", "snapshot [filename]"
+        };
+        options.profile_unavailable_error =
+            "Unity profile snapshot is unavailable: no profile status provider is connected";
+        options.profile_failure_error =
+            "Unity profile snapshot is unavailable: the profile status provider failed";
+        options.commands.push_back({"unity",
+            [](const abc::Analyzer& analyzer, std::string_view arguments) {
+                if (arguments.empty()) return analyzer.ProfileSnapshot();
+                return std::string{CABBIRD_TEXT(
+                    "{\"ok\":false,\"error\":\"Use cabbird.il2cpp for Unity reflection queries\"}")};
+            }});
+        options.commands.push_back({"profile",
+            [](const abc::Analyzer& analyzer, std::string_view arguments) {
+                return arguments.empty() ? analyzer.ProfileSnapshot()
+                    : std::string{"{\"ok\":false,\"error\":\"usage: profile\"}"};
+            }});
+        options.commands.push_back({"plugins",
+            [](const abc::Analyzer& analyzer, std::string_view arguments) {
+                return arguments.empty() ? analyzer.PluginSnapshot()
+                    : std::string{"{\"ok\":false,\"error\":\"usage: plugins\"}"};
+            }});
+        options.commands.push_back({"heap-scan",
+            [](const abc::Analyzer& analyzer, std::string_view arguments) {
+                return analyzer.HeapScan(arguments);
+            }});
+        options.commands.push_back({"il2cpp-objects",
+            [](const abc::Analyzer&, std::string_view arguments) {
+                const auto shift = [](std::string_view value) {
+                    const auto first = value.find_first_not_of(" \t\r\n");
+                    if (first == std::string_view::npos)
+                        return std::pair<std::string_view, std::string_view>{};
+                    value.remove_prefix(first);
+                    value = value.substr(0, value.find_last_not_of(" \t\r\n") + 1);
+                    const auto split = value.find_first_of(" \t");
+                    if (split == std::string_view::npos)
+                        return std::pair{value, std::string_view{}};
+                    auto remaining = value.substr(split + 1);
+                    const auto next = remaining.find_first_not_of(" \t\r\n");
+                    remaining = next == std::string_view::npos ? std::string_view{} : remaining.substr(next);
+                    return std::pair{value.substr(0, split), remaining};
+                };
+                const auto [namespaze, after_namespace] = shift(arguments);
+                const auto [class_name, after_class] = shift(after_namespace);
+                const auto [field_name, limit_text] = shift(after_class);
+                const std::string owned(limit_text);
+                char* parsed_end{};
+                const auto limit = limit_text.empty() ? 32ULL : _strtoui64(owned.c_str(), &parsed_end, 0);
+                if (namespaze.empty() || class_name.empty() ||
+                    (!limit_text.empty() && (parsed_end == owned.c_str() || *parsed_end != '\0'))) {
+                    return std::string{
+                        "{\"ok\":false,\"error\":\"usage: il2cpp-objects <namespace> <class> [field] [limit<=256]\"}"};
+                }
+                return cabbird::RequestUnityIl2CppObjectScan(
+                    namespaze == "-" ? std::string_view{} : namespaze, class_name,
+                    field_name == "-" ? std::string_view{} : field_name,
+                    static_cast<std::size_t>(limit));
+            }});
+    };
+
+    spec.run_platform = [state](
+        abc::CoreHostContext& context,
+        abc::PlatformDiagnostics base_diagnostics,
+        std::shared_ptr<abc::PluginManager> base_plugins,
+        std::stop_token stop_token) -> DWORD {
+        auto plugins = std::static_pointer_cast<unitymem::PluginManager>(std::move(base_plugins));
+        unitymem::PlatformDiagnostics diagnostics;
+        static_cast<abc::PlatformDiagnostics&>(diagnostics) = std::move(base_diagnostics);
+        cabbird::app::BindUnityDiagnostics(
+            diagnostics, state->profile_runtime, context.config.game_id);
+        const auto adapter = state->profile_runtime == nullptr
+            ? nullptr : state->profile_runtime->Adapter();
+        if (context.config.platform_embedded) {
+            unitymem::RunEmbeddedPlatform(
+                context.runtime_root, context.config, stop_token, context.memory_services,
+                adapter, std::move(diagnostics), plugins);
+        } else {
+            unitymem::RunPlatform(
+                context.runtime_root, context.config, stop_token, context.memory_services,
+                adapter, std::move(diagnostics), plugins);
+        }
+        return unitymem::PlatformHostQuarantined(plugins.get()) ? ERROR_TIMEOUT : ERROR_SUCCESS;
+    };
+
+    return spec;
 }
 
 }  // namespace
 
 extern "C" __declspec(dllexport) DWORD WINAPI CabbirdStart(
     const CabbirdStartInfo* start_info) {
-    const DWORD validation = ValidateStartInfo(start_info);
+    if (start_info == nullptr) return ERROR_INVALID_PARAMETER;
+    if (g_core_host == nullptr) return ERROR_INVALID_STATE;
+
+    abc::CoreStartRequest request;
+    request.bootstrap_abi_version = start_info->bootstrap_abi_version;
+    request.bootstrap_type = start_info->bootstrap_type;
+    request.flags = start_info->flags;
+    request.core_module = g_core_module;
+    request.bootstrap_module = start_info->bootstrap_module;
+    request.game_module = start_info->game_module;
+    request.runtime_root = start_info->runtime_root;
+    request.log_directory = start_info->log_directory;
+    request.external_stop_event = start_info->external_stop_event;
+
+    const DWORD validation = abc::ValidateCoreStartRequest(
+        request, CABBIRD_START_INFO_V1_SIZE, start_info->struct_size,
+        CABBIRD_BOOTSTRAP_ABI_VERSION, CABBIRD_BOOTSTRAP_TYPE_EXTERNAL,
+        CABBIRD_START_FLAG_COMPATIBILITY_MODE);
     if (validation != ERROR_SUCCESS) return validation;
-    if (g_runtime_control == nullptr) return ERROR_INVALID_STATE;
 
-    try {
-        auto& control = *g_runtime_control;
-        std::scoped_lock lock(control.mutex);
-        ArchiveStoppedSessionLocked(control);
-        if (control.session != nullptr) return ERROR_ALREADY_INITIALIZED;
-        const DWORD ownership = control.process_claim.Acquire();
-        if (ownership != ERROR_SUCCESS) return ownership;
-
-        const auto start_context = BuildStartContext(*start_info);
-        auto core_context = std::make_shared<CoreContext>();
-        core_context->runtime_root = start_context.runtime_root;
-        core_context->log_directory = start_context.log_directory;
-        core_context->game_module = start_context.game_module;
-        core_context->compatibility_mode =
-            (start_info->flags & CABBIRD_START_FLAG_COMPATIBILITY_MODE) != 0;
-        auto session = std::make_shared<cabbird::RuntimeSession>(
-            start_context, BuildSessionOptions(core_context));
-        core_context->session = session;
-
-        const DWORD result = session->Start();
-        control.session = session;
-        if (result != ERROR_SUCCESS) ArchiveStoppedSessionLocked(control);
-        return result;
-    } catch (...) {
-        return CurrentExceptionError();
-    }
+    const bool compatibility_mode =
+        (start_info->flags & CABBIRD_START_FLAG_COMPATIBILITY_MODE) != 0;
+    return g_core_host->Start(request, BuildCabbirdCoreHostSpec(compatibility_mode));
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI CabbirdRequestStop() {
-    if (g_runtime_control == nullptr) return ERROR_INVALID_STATE;
-    std::shared_ptr<cabbird::RuntimeSession> session;
-    {
-        auto& control = *g_runtime_control;
-        std::scoped_lock lock(control.mutex);
-        session = control.session;
-        if (session == nullptr &&
-            control.last_snapshot.state == CABBIRD_RUNTIME_STATE_STOPPED) {
-            return ERROR_SUCCESS;
-        }
-    }
-    if (session == nullptr) return ERROR_NOT_READY;
-    session->RequestStop();
-    return ERROR_SUCCESS;
+    if (g_core_host == nullptr) return ERROR_INVALID_STATE;
+    return g_core_host->RequestStop();
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI CabbirdGetState(
@@ -1553,14 +619,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI CabbirdGetState(
     if (state_info->state_info_version != CABBIRD_RUNTIME_STATE_INFO_VERSION) {
         return ERROR_REVISION_MISMATCH;
     }
-    if (g_runtime_control == nullptr) return ERROR_INVALID_STATE;
-
-    cabbird::RuntimeSessionSnapshot snapshot;
-    {
-        auto& control = *g_runtime_control;
-        std::scoped_lock lock(control.mutex);
-        snapshot = CurrentSnapshotLocked(control);
-    }
+    if (g_core_host == nullptr) return ERROR_INVALID_STATE;
+    const auto snapshot = g_core_host->Snapshot();
     state_info->state = snapshot.state;
     state_info->last_error = snapshot.last_error;
     state_info->session_generation = snapshot.generation;
@@ -1568,32 +628,8 @@ extern "C" __declspec(dllexport) DWORD WINAPI CabbirdGetState(
 }
 
 extern "C" __declspec(dllexport) DWORD WINAPI CabbirdWaitForStop(DWORD timeout_ms) {
-    if (g_runtime_control == nullptr) return ERROR_INVALID_STATE;
-    std::shared_ptr<cabbird::RuntimeSession> session;
-    {
-        auto& control = *g_runtime_control;
-        std::scoped_lock lock(control.mutex);
-        session = control.session;
-        if (session == nullptr) {
-            return control.last_snapshot.state == CABBIRD_RUNTIME_STATE_STOPPED
-                ? ERROR_SUCCESS
-                : ERROR_NOT_READY;
-        }
-    }
-
-    const auto timeout = timeout_ms == INFINITE
-        ? std::chrono::milliseconds::max()
-        : std::chrono::milliseconds(timeout_ms);
-    if (!session->WaitForStop(timeout)) return ERROR_TIMEOUT;
-    session->Join();
-
-    auto& control = *g_runtime_control;
-    std::scoped_lock lock(control.mutex);
-    if (control.session == session) {
-        control.last_snapshot = session->Snapshot();
-        control.session.reset();
-    }
-    return ERROR_SUCCESS;
+    if (g_core_host == nullptr) return ERROR_INVALID_STATE;
+    return g_core_host->WaitForStop(timeout_ms);
 }
 
 BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID) {
@@ -1602,7 +638,7 @@ BOOL WINAPI DllMain(HMODULE module, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(module);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_core_module = nullptr;
-        static_cast<void>(g_runtime_control.release());
+        static_cast<void>(g_core_host.release());
     }
     return TRUE;
 }

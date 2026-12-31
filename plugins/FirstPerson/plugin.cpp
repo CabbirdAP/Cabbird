@@ -58,7 +58,7 @@ struct Context {
     CabbirdGenerationHandleV1 window{}, cleanup{};
     cabbird::sdk::UnityMethodHook<void(Object*,void*,const Method*)> hook;
     cabbird::sdk::UnityMethodHook<std::int32_t(Object*,float,std::int32_t,const Method*)> fade_hook;
-    bool hook_attempted{}, fade_attempted{};
+    Clock::time_point next_hook_attempt{}, next_fade_attempt{};
     std::mutex settings_mutex;
     Settings settings, game_settings;
     std::atomic_bool enabled{true}, running{false};
@@ -230,7 +230,8 @@ CabbirdStatusV1 ReleaseHook(Context& c) {
         if (!Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
     }
     active.store(nullptr, std::memory_order_release);
-    c.hook_attempted = c.fade_attempted = false;
+    c.next_hook_attempt = {};
+    c.next_fade_attempt = {};
     c.idle_since = {};
     c.idle_frames = 0;
     c.visibility_unavailable.store(false);
@@ -242,7 +243,8 @@ bool InstallHook(Context& c) {
         c.issue.store(available ? Issue::None : Issue::Hook);
         return available;
     }
-    if (c.hook_attempted) return false;
+    const auto now = Clock::now();
+    if (now < c.next_hook_attempt) return false;
     // Verified in the shipped CN dump and GameAssembly: CameraManager's late
     // update calls Brain.ManualUpdate -> ProcessActiveCamera -> this final write.
     // The general SRP notification only observes the UI camera on this game.
@@ -253,7 +255,6 @@ bool InstallHook(Context& c) {
         parameters, std::size(parameters)};
     request.detour = reinterpret_cast<void*>(AfterCameraState);
     request.label = StringView("cabbird.first-person.camera-state");
-    c.hook_attempted = true;
     auto status = c.hook.Reset(c.hooks,request);
     if (Succeeded(status)) {
         original.store(c.hook.OriginalDisposeSafe(),std::memory_order_release);
@@ -263,12 +264,16 @@ bool InstallHook(Context& c) {
     if (!Succeeded(status)) {
         active.store(nullptr, std::memory_order_release);
         c.issue.store(Issue::Hook);
+        c.next_hook_attempt = now + std::chrono::seconds(1);
         if (status.message.data && status.message.size) {
             const std::string detail(status.message.data, status.message.size);
             LogDetail(c, c.hook_logged, detail.c_str());
         } else LogOnce(c, c.hook_logged, "log.hook", "First Person: native camera state hook is unavailable");
         static_cast<void>(c.hook.Release());
-    } else c.issue.store(Issue::None);
+    } else {
+        c.next_hook_attempt = {};
+        c.issue.store(Issue::None);
+    }
     return Succeeded(status);
 }
 
@@ -281,7 +286,9 @@ void InstallVisibilityHook(Context& c, Runtime& r) {
         c.visibility_unavailable.store(!Succeeded(c.fade_hook.Refresh()));
         return;
     }
-    if (c.fade_attempted) return;
+    const auto now = Clock::now();
+    if (now < c.next_fade_attempt) return;
+    c.next_fade_attempt = now + std::chrono::seconds(1);
     c.visibility_unavailable.store(true);
     try {
         // CameraColliderMain's request path does not cover the final render
@@ -299,7 +306,6 @@ void InstallVisibilityHook(Context& c, Runtime& r) {
             StringView(type), StringView("ApplyFade"), StringView("Lens.Gameplay.Managers.ESetterStatus"), parameters, std::size(parameters)};
         request.detour = reinterpret_cast<void*>(BeforeModelFade);
         request.label = StringView("cabbird.first-person.model-visibility");
-        c.fade_attempted = true;
         auto status = c.fade_hook.Reset(c.hooks,request);
         if (Succeeded(status)) {
             original_fade.store(c.fade_hook.OriginalDisposeSafe(),std::memory_order_release);
@@ -309,6 +315,8 @@ void InstallVisibilityHook(Context& c, Runtime& r) {
         if (!Succeeded(status)) {
             LogOnce(c, c.visibility_logged, "log.visibility_hook", "First Person: model visibility hook is unavailable");
             static_cast<void>(c.fade_hook.Release());
+        } else {
+            c.next_fade_attempt = {};
         }
     } catch (const std::exception& error) { LogDetail(c, c.visibility_logged, error.what()); }
     catch (...) {

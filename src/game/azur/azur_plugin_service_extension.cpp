@@ -252,11 +252,14 @@ public:
                     ProcessAdapterServices().Query(CABBIRD_UNITY_PLAYER_SERVICE_V1_ID, minimum_version));
                 if (!adapter || adapter->struct_size < sizeof(*adapter) || !adapter->snapshot)
                     return StatusV1(CABBIRD_STATUS_V1_UNAVAILABLE, "player service is not ready");
-                context->adapter_player = adapter;
-                // The append-only read table still has write entries. Their per-call
-                // unity-player-teleport grant is enforced by these generation wrappers.
-                context->player_service = {sizeof(context->player_service), adapter->service_version,
-                    context, PlayerSnapshotV1, PlayerWritePositionV1, PlayerWriteStateV1};
+                {
+                    std::scoped_lock lock(context->motion_mutex);
+                    context->adapter_player = adapter;
+                    // The append-only read table still has write entries. Their per-call
+                    // unity-player-teleport grant is enforced by these generation wrappers.
+                    context->player_service = {sizeof(context->player_service), adapter->service_version,
+                        context, PlayerSnapshotV1, PlayerWritePositionV1, PlayerWriteStateV1};
+                }
                 *table = &context->player_service;
                 return StatusV1(CABBIRD_STATUS_V1_OK);
             }
@@ -266,9 +269,12 @@ public:
                 if (!adapter || adapter->struct_size < sizeof(*adapter) || !adapter->acquire ||
                     !adapter->update || !adapter->release)
                     return StatusV1(CABBIRD_STATUS_V1_UNAVAILABLE, "player motion service is not ready");
-                context->adapter_motion = adapter;
-                context->motion_service = {sizeof(context->motion_service), adapter->service_version,
-                    context, PlayerMotionAcquireV1, PlayerMotionUpdateV1, PlayerMotionReleaseV1};
+                {
+                    std::scoped_lock lock(context->motion_mutex);
+                    context->adapter_motion = adapter;
+                    context->motion_service = {sizeof(context->motion_service), adapter->service_version,
+                        context, PlayerMotionAcquireV1, PlayerMotionUpdateV1, PlayerMotionReleaseV1};
+                }
                 *table = &context->motion_service;
                 return StatusV1(CABBIRD_STATUS_V1_OK);
             }
