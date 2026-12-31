@@ -48,6 +48,7 @@ public:
         const auto status = hook_.Release();
         if (!sdk::Succeeded(status) && status.code != CABBIRD_STATUS_V1_NOT_FOUND) return status;
         active_.store(nullptr, std::memory_order_release);
+        next_.store(nullptr, std::memory_order_release);
         owner_ = nullptr;
         return sdk::Ok();
     }
