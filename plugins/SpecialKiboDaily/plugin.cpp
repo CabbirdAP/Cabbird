@@ -28,6 +28,7 @@
 #include "../shared/daily_activity.hpp"
 #include "../shared/activity_provider.hpp"
 #include "notice.hpp"
+#include "push.hpp"
 
 #include <algorithm>
 #include <array>
@@ -396,6 +397,7 @@ struct Context : AccountRecords {
     explicit Context(const CabbirdHostApiV1* host) : text(host) {}
 
     cabbird::sdk::Localizer text;
+    skd_push::Service push;
     std::unique_ptr<skd_draw::Context> draws;
     special_kibo::markers::Module markers;
     bool legacyMarkers{}, markersBound{};
@@ -2043,6 +2045,26 @@ bool RecordSighting(Context& c, skd_wild::Seen& seen, bool polling) {
 
 using skd_share::KillKind;
 
+// Called under c.mutex while a newly recorded special sighting or hatch is applied.
+std::string PushName(const Context& c, int configId, const std::string& preferred = {}) {
+    if (!preferred.empty()) return preferred;
+    if (auto it = c.speciesNames.find(configId); it != c.speciesNames.end() && !it->second.empty())
+        return it->second;
+    return "#" + std::to_string(configId);
+}
+
+void PushDiscovery(Context& c, const skd_wild::Seen& seen) {
+    if (!c.push.ready || seen.configId <= 0 || seen.special < 1u || seen.special > 5u) return;
+    c.push.NotifyDiscovery(PushName(c, seen.configId), SpecialTypeText(c.text, seen.special), seen.boss);
+}
+
+void PushHatch(Context& c, const CaptureEntry& entry, AcquisitionSource source) {
+    if (!c.push.ready || source != AcquisitionSource::ConfirmedHatch ||
+        entry.special < 1u || entry.special > 5u) return;
+    const auto name = PushName(c, entry.configId, entry.speciesName.empty() ? entry.name : entry.speciesName);
+    c.push.NotifyHatch(name, SpecialTypeText(c.text, entry.special));
+}
+
 bool RecordDailyKill(Context& c, std::uint64_t uuid, KillKind kind, const std::string& today,
                      std::string_view account, skd_wild::Seen sighting, bool defeated) {
     if (!uuid || !defeated || !sighting.world || !sighting.uuid || sighting.configId <= 0 || today.empty()) return false;
@@ -2062,6 +2084,7 @@ bool RecordDailyKill(Context& c, std::uint64_t uuid, KillKind kind, const std::s
     if (sighting.special && sighting.spawn > 1 && c.community.initialScanDone && c.clock.Synced())
         sighting.source = 9;
     bool newWild = RecordSighting(c, sighting, false);
+    if (c.community.wild.size() > oldCount) PushDiscovery(c, sighting);
     if (c.clock.Synced() && sighting.source == 9 && c.community.wild.size() > oldCount)
         c.community.survey.Record(9, tick, sighting.configId);
     const auto before = c.community.defeats.size();
@@ -2436,6 +2459,7 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
             const auto oldCount = c.community.wild.size();
             if (seen.source == 9 && !synced) seen.source = 3;
             newSightings |= RecordSighting(c, seen, true);
+            if (c.community.wild.size() > oldCount) PushDiscovery(c, seen);
             if (seen.source == 9 && c.community.wild.size() > oldCount)
                 c.community.survey.Record(9, tick, seen.configId);
         }
@@ -2561,6 +2585,7 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
         changed |= StampHatch(c, entry);
         entry.caughtAt = CaptureTime(c.clock);
         if (entry.special) {
+            PushHatch(c, entry, source);
             c.ledger.seen.insert(guid);
             ++c.ledger.total;
             ++c.ledger.exact.at(entry.special - 1u);
@@ -3029,6 +3054,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
             return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE);
 
         if (auto result = LoadFilter(*c, host); !Succeeded(result)) return result;
+        const auto stateDir = skd_push::Utf8Path(c->stateDirectory);
+        const auto cabbirdRoot = stateDir.empty() ? std::filesystem::path{} :
+            stateDir.parent_path().parent_path().parent_path();
+        if (auto pushStatus = c->push.Init(host, cabbirdRoot, stateDir, &c->text, c->core, c->il2cpp, c->ui);
+            !Succeeded(pushStatus)) return pushStatus;
         c->restoreState=skd_backup::Apply(c->stateDirectory);
         c->advisoryInput=services.Query<CabbirdInputServiceV1>(CABBIRD_INPUT_SERVICE_V1_ID).get();
         ReadNoticeStore(*c);
@@ -3084,6 +3114,7 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
                 c.notices.endpoint={};
         }
         c.running.store(true, std::memory_order_release);
+        c.push.StartWorker();
         {
             std::scoped_lock lock(c.mutex);
             if (!c.notices.data.profiles.empty()) WakeNotices(c,0);
@@ -3105,6 +3136,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         c.community.lastWall = 0;
         const bool markersStopped = Succeeded(c.markers.Stop());
         const bool drawStopped = Succeeded(skd_draw::Stop(c.draws.get()));
+        const bool pushStopped = c.push.Stop();
         const bool hooksReleased = ReleaseDeathHook(c);
         const bool noticesReleased=StopNotices(c);
         const bool networkReleased = StopCommunity(c) && noticesReleased;
@@ -3124,7 +3156,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         }
         const bool filterSaved = c.settings.Flush();
         const bool persisted = FlushPersist(c) && filterSaved;
-        CabbirdStatusV1 result = markersStopped && drawStopped && hooksReleased && networkReleased && persisted ? Ok() : MakeStatus(CABBIRD_STATUS_V1_FAILED);
+        CabbirdStatusV1 result = markersStopped && drawStopped && pushStopped && hooksReleased && networkReleased && persisted ? Ok() : MakeStatus(CABBIRD_STATUS_V1_FAILED);
         if (c.window.id != 0u) {
             const auto released = c.windows->release_window(c.windows->user, c.window);
             if (Succeeded(released) || released.code == CABBIRD_STATUS_V1_NOT_FOUND) c.window = {};
@@ -3192,6 +3224,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
             if (c.worldCreated && !wasLive) c.nextPoll = {};
         }
+        c.push.Update(c.worldCreated);
         if (!c.worldCreated) return;
         skd_draw::Update(c.draws.get());
         // Keep scan progress independent of the journal's two-second cadence.
@@ -3698,12 +3731,13 @@ bool DrawPreviousDay(const CabbirdUiServiceV1* ui, Context& c) {
 #include "history_ui.hpp"
 #include "map_page.hpp"
 #include "journal_tools.hpp"
+#include "push_ui.hpp"
 
 // These are views of the same journal, not independent tools. Keep only
 // the four destinations at the top and expose Kibo filters in their own view.
 void DrawJournalNavigation(const CabbirdUiServiceV1* ui, Context& c) {
     auto& page = c.skdPage;
-    const auto inKibo = [](int p) { return p != 4 && p != 10 && p != 11; };
+    const auto inKibo = [](int p) { return p != 4 && p != 10 && p != 11 && p != 13; };
     const auto previous = page;
     JournalRow row(ui);
     float em{}, unused{};
@@ -3725,13 +3759,14 @@ void DrawJournalNavigation(const CabbirdUiServiceV1* ui, Context& c) {
             prefix + c.text.Text("nav.map", "Map scan"),
             prefix + c.text.Text("nav.records", "Kibo records"), prefix + c.text.Text("nav.analysis", "Statistics"),
             prefix + c.text.Text("page.history", "History"), c.text.Text("page.draw", "Draws"),
-            c.text.Text("history.memory", "Memory openings"), c.text.Text("nav.full_community", "Community")};
-        const std::array targets{0, 12, c.recordTab, c.analysisTab, 9, 10, 11, 4};
+            c.text.Text("history.memory", "Memory openings"), c.text.Text("nav.full_community", "Community"),
+            c.text.Text("nav.push", "Push")};
+        const std::array targets{0, 12, c.recordTab, c.analysisTab, 9, 10, 11, 4, 13};
         auto index = static_cast<std::size_t>(std::ranges::find(targets, page) - targets.begin());
         if (JournalChoice(ui, "##skd-destination", options, index)) page = targets[index];
     } else {
-        const bool table = grid && ui->begin_table(ui->user, StringView("##journal-main"), 4, 0,
-            em && row.width > 44 * em ? 40 * em : 0, 0);
+        const bool table = grid && ui->begin_table(ui->user, StringView("##journal-main"), 5, 0,
+            em && row.width > 54 * em ? 50 * em : 0, 0);
         struct EndNav {
             const CabbirdUiServiceV1* ui;
             ~EndNav() { if (ui) ui->end_table(ui->user); }
@@ -3752,6 +3787,7 @@ void DrawJournalNavigation(const CabbirdUiServiceV1* ui, Context& c) {
                            c.text.Text("history.memory", "Memory openings"), "memory");
         main(4, compact ? c.text.Text("nav.community", "Share") :
                           c.text.Text("nav.full_community", "Community"), "community");
+        main(13, c.text.Text("nav.push", "Push"), "push");
     }
     if (!single && inKibo(page)) {
         const auto tab = [&](int target, const std::string& label, const char* suffix, bool first = false) {
@@ -3840,6 +3876,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             const auto id = page == 12 && c.mapPage.settings ? "##journal-map-settings" :
                 "##journal-content-" + std::to_string(page);
             if (!ui->begin_child(ui->user, StringView(id), 0, 0, 0)) return;
+        }
+        if (page == 13) {
+            DrawPushPage(ui, c);
+            return;
         }
         if (page == 12) {
             DrawMapPage(ui, c, pinned);
@@ -4148,6 +4188,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi"), StringView("1.7.3"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.3"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

@@ -345,10 +345,12 @@ cabbird_add_plugin(SpecialKiboDaily
         plugins/SpecialKiboDaily/journal_backup.cpp plugins/SpecialKiboDaily/journal_backup.hpp
         plugins/SpecialKiboDaily/journal_card.cpp plugins/SpecialKiboDaily/journal_card.hpp
         plugins/SpecialKiboDaily/journal_tools.hpp plugins/SpecialKiboDaily/journal_files.hpp plugins/SpecialKiboDaily/export_data.hpp
+        plugins/SpecialKiboDaily/push.hpp plugins/SpecialKiboDaily/push_ui.hpp
+        plugins/SpecialKiboDaily/push_smtp.hpp plugins/SpecialKiboDaily/push_http.hpp
     MANIFEST plugins/SpecialKiboDaily/manifest.json
     PACKAGE_NAME SpecialKiboDaily)
 target_include_directories(SpecialKiboDaily PRIVATE plugins/common/include plugins/SpecialKiboMarkers)
-target_link_libraries(SpecialKiboDaily PRIVATE nlohmann_json::nlohmann_json cabbird_miniz winhttp bcrypt gdiplus user32)
+target_link_libraries(SpecialKiboDaily PRIVATE nlohmann_json::nlohmann_json cabbird_miniz winhttp ws2_32 secur32 crypt32 bcrypt gdiplus user32)
 # Public site only. Sharing defaults on for new profiles and can be disabled in Community.
 # Distributors may explicitly set the cache entry to "" for an offline build.
 set(CABBIRD_KIBO_STATS_ORIGIN "https://kibo-daily-production.up.railway.app" CACHE STRING "Community Kibo Daily HTTPS origin, empty for offline only")
