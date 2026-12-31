@@ -3178,11 +3178,10 @@ CabbirdStatusV1 CABBIRD_CALL StopCleanup(void* raw) noexcept {
     c.stopping.store(true, std::memory_order_release);
     c.running.store(false, std::memory_order_release);
     const auto released = RemoveAfterLateHook(c);
-    if (!Succeeded(released)) return released;
-    if (c.il2cpp && c.il2cpp->with_runtime) {
-        static_cast<void>(c.il2cpp->with_runtime(c.il2cpp->user, CleanupWithRuntime, &c));
-    }
-    return Ok();
+    const auto cleanup = c.il2cpp && c.il2cpp->with_runtime
+        ? c.il2cpp->with_runtime(c.il2cpp->user, CleanupWithRuntime, &c)
+        : Ok();
+    return Succeeded(released) ? cleanup : released;
 }
 
 // ---------- Worker Async File I/O & MMD Retargeting (NEVER runs on Game/Render threads) ----------
@@ -5491,7 +5490,6 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, uint32_t) noexcept {
         c.stopping.store(true, std::memory_order_release);
         c.running.store(false, std::memory_order_release);
         const auto hookReleased = RemoveAfterLateHook(c);
-        if (!Succeeded(hookReleased)) return hookReleased;
 
         if (c.il2cpp && c.il2cpp->release_handles) {
             std::vector<CabbirdIl2CppGCHandleV1> handles;
@@ -5528,6 +5526,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, uint32_t) noexcept {
             released = released && (Succeeded(st) || st.code == CABBIRD_STATUS_V1_NOT_FOUND);
             c.cleanup = {};
         }
+        if (!Succeeded(hookReleased)) return hookReleased;
         return (saved && released) ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
     } catch (...) {
         return Status(CABBIRD_STATUS_V1_FAILED);
