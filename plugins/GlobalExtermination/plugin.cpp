@@ -8556,8 +8556,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** out) noex
             CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID).get();
         context->motion = Host(host).Query<CabbirdUnityPlayerMotionServiceV1>(
             CABBIRD_UNITY_PLAYER_MOTION_SERVICE_V1_ID).get();
-        context->hooks = Host(host).Query<CabbirdUnityMethodHookServiceV2>(
-            CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION).get();
+        context->hooks = Host(host).QuerySized<CabbirdUnityMethodHookServiceV2>(
+            CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, sizeof(CabbirdUnityMethodHookServiceV2),
+            CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION);
         context->dump = Host(host).Query<CabbirdUnityDumpServiceV1>(
             CABBIRD_UNITY_DUMP_SERVICE_V1_ID).get();
         if (context->core == nullptr || context->core->log == nullptr ||

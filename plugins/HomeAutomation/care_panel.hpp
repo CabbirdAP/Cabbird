@@ -542,8 +542,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         c->il2cpp = services.Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V2_ID, 2u).get();
         c->player = services.Query<CabbirdUnityPlayerServiceV1>(CABBIRD_UNITY_PLAYER_SERVICE_V1_ID).get();
         c->lifecycle = services.Query<CabbirdGameLifecycleServiceV1>(CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
-        c->methodHooks =
-            services.Query<CabbirdUnityMethodHookServiceV2>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION).get();
+        c->methodHooks = services.QuerySized<CabbirdUnityMethodHookServiceV2>(
+            CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, sizeof(CabbirdUnityMethodHookServiceV2),
+            CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION);
 
         if (!c->core || !c->ui || !c->windows || !c->windows->register_window || !c->windows->release_window ||
             !c->windows->state || !c->windows->begin || !c->windows->end || !c->input || !c->input->snapshot ||
