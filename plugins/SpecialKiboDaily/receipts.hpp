@@ -321,6 +321,8 @@ CabbirdStatusV1 CABBIRD_CALL ReceiptRuntime(void* raw, const CabbirdIl2CppApiV2*
                     batch.places.emplace(guid, CapturePlace(r, batch.captureMap));
                     try { batch.captureTarget = r.PropertyValue<std::uint64_t>(event.reply, "tarId"); }
                     catch (...) {} // Missing target must not discard a successful catch.
+                    if (batch.captureTarget && batch.places.at(guid)==skd_share::Place::World)
+                        batch.capturePoint=skd_wild::CapturePoint(r,batch.captureMap,batch.captureTarget);
                 }
                 break;
             case EventKind::EggFinish:

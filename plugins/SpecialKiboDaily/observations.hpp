@@ -342,15 +342,37 @@ inline int SlotKind(const Slot& slot, int index, int local) {
     return slot.index == index ? slot.special : 0;
 }
 
-inline int ActorKind(Runtime& r, MapScan* scan, std::uint64_t world, std::uint64_t uuid, int local) {
+// Resolve the exact monster within its group. A player-owned pet GUID is
+// never a world object ID. Both the poll and the receipt use the same decoder.
+inline bool MonsterSlot(Runtime& r,std::uint64_t uuid,std::int32_t& objectId,std::int32_t& index) {
     constexpr auto entities = "Lens.Gameplay.Modules.BigWorld.EntityManager";
+    const auto* convert = r.TryMethod(entities, "ConvertUUID2WorldObjInfo", "System.Void",
+        {"System.UInt64", "Protocal.Cs.FightObjType&", "System.Int32&", "System.Int32&"}, true);
+    if (!uuid || !convert) return false;
+    std::int32_t type{};
+    r.Invoke(convert,nullptr,{&uuid,&type,&objectId,&index});
+    return type==3 && objectId>0 && index>=0;
+}
+
+// Called before the original successful catch handler can retire the map
+// marker. Read one already synchronised slot; never query or move the player.
+inline Seen CapturePoint(Runtime& r,std::uint64_t world,std::uint64_t target) noexcept {
     try {
-        const auto* convert = r.TryMethod(entities, "ConvertUUID2WorldObjInfo", "System.Void",
-            {"System.UInt64", "Protocal.Cs.FightObjType&", "System.Int32&", "System.Int32&"}, true);
-        if (!convert) return local;
-        std::int32_t type{}, objectId{}, index{-1};
-        r.Invoke(convert, nullptr, {&uuid, &type, &objectId, &index});
-        if (type != 3 || objectId <= 0 || index < 0) return local; // FightObjType.FOMonster
+        std::int32_t objectId{},index{-1};
+        if (!world || world>INT32_MAX || !MonsterSlot(r,target,objectId,index)) return {};
+        const auto scene=static_cast<std::int32_t>(world);
+        const auto slot=ReadSlot(r,MapService(r),scene,scene,objectId);
+        if (!slot.sync || slot.inactive || !slot.known || slot.index!=index || !slot.special) return {};
+        const auto species=SpeciesAt(r,Roll(r,slot.sync,scene,objectId),index);
+        if (species<=0) return {};
+        return MapSighting(world,objectId,species,slot.special);
+    } catch (...) { return {}; }
+}
+
+inline int ActorKind(Runtime& r, MapScan* scan, std::uint64_t world, std::uint64_t uuid, int local) {
+    try {
+        std::int32_t objectId{},index{-1};
+        if (!MonsterSlot(r,uuid,objectId,index)) return local;
         const auto scene = static_cast<std::int32_t>(world);
         const auto state = scan ? scan->State(scene, objectId) : ReadSlot(r, MapService(r), scene, scene, objectId);
         return SlotKind(state, index, local);

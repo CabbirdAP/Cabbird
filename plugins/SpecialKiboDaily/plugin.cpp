@@ -2288,9 +2288,43 @@ struct ReceiptBatch {
     std::map<std::uint64_t, HatchTimes> hatchTimes;
     std::map<std::uint64_t, skd_share::Place> places;
     std::set<std::uint64_t> added, missingSuppress, providedSuppress, mutated;
+    skd_wild::Seen capturePoint{};
     std::uint64_t captureTarget{};
     std::uint64_t captureMap{}; // Scene at catch receipt or inventory addition.
 };
+
+// The catch and map streams can arrive in either order. Add a sighting
+// only when an independent map observation exists, using its original key.
+bool RecordCapturePoint(Context& c,const ReceiptBatch& batch) {
+    auto seen=batch.capturePoint;
+    if (!batch.captureTarget || c.community.captureTargets.contains(batch.captureTarget) ||
+        !batch.captureMap || seen.configId<=0 ||
+        !skd_wild::IsMapPoint(seen.world,seen.uuid,seen.special) ||
+        static_cast<std::uint32_t>(seen.world)!=batch.captureMap ||
+        batch.sources.size()!=1 || batch.sources.begin()->second!=AcquisitionSource::ConfirmedCapture ||
+        !c.clock.Synced() || c.clock.zone!=c.dayZone || c.clock.Day()!=c.ledger.date) return false;
+    const auto guid=batch.sources.begin()->first;
+    const auto place=batch.places.find(guid);
+    if (!guid || place==batch.places.end() || place->second!=skd_share::Place::World) return false;
+    if (auto it=c.community.observations.find(guid);it!=c.community.observations.end() &&
+        (it->second.group.species!=seen.configId || it->second.group.special!=static_cast<int>(seen.special))) return false;
+    if (c.visible.contains({batch.captureMap,batch.captureTarget})) return false;
+    if (c.community.wildIndex) {
+        const auto& index=*c.community.wildIndex;
+        auto it=index.lower_bound({batch.captureMap,batch.captureTarget,0});
+        if (it!=index.end() && std::get<0>(it->first)==batch.captureMap &&
+            std::get<1>(it->first)==batch.captureTarget) return false;
+    }
+    auto& round=c.wildCursor.points[skd_wild::Point(batch.captureMap,static_cast<std::uint32_t>(seen.uuid>>32))];
+    round.Live(0,0,true);
+    seen.spawn=round.serial;
+    if (seen.spawn>1 && c.community.initialScanDone) seen.source=9;
+    const auto before=c.community.wild.size();
+    const auto changed=RecordSighting(c,seen,false);
+    if (seen.source==9 && c.community.wild.size()>before)
+        c.community.survey.Record(9,GetTickCount64(),seen.configId);
+    return changed;
+}
 
 bool StampHatch(Context& c, const CaptureEntry& entry) {
     if (entry.receipt != AcquisitionSource::ConfirmedHatch || !entry.hatchObserved ||
@@ -2326,6 +2360,7 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
     if (batch) {
         if (!SessionReady(c)) return;
         if (batch->captureTarget) {
+            newSightings |= RecordCapturePoint(c,*batch);
             KillKind removed{KillKind::Legacy};
             changed |= c.community.CapturedTarget(batch->captureTarget, &removed);
             if (removed == KillKind::Normal && c.ledger.normalKills) --c.ledger.normalKills;
@@ -4213,6 +4248,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.8"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.9"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
