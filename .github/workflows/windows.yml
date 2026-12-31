@@ -32,12 +32,18 @@ jobs:
           arch: x64
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Record ABCFramework revision
+        id: abc-rev
+        shell: pwsh
+        run: |
+          $sha = (git -C third_party/ABCFramework rev-parse HEAD).Trim()
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Restore dependency sources
         id: dependency-sources
         uses: actions/cache/restore@v4
         with:
           path: .build/windows-vs2022/_deps/*-src
-          key: windows-2022-dependency-sources-v1-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', 'CMakePresets.json', '.github/workflows/windows.yml') }}
+          key: windows-2022-dependency-sources-v1-${{ steps.abc-rev.outputs.sha }}-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake', 'CMakePresets.json', '.github/workflows/windows.yml') }}
       - name: Restore sccache
         id: sccache-cache
         uses: actions/cache/restore@v4

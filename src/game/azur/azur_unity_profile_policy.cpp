@@ -1,3 +1,4 @@
+#include <abc/path_utf8.hpp>
 #include "cabbird/unity_build_profile.hpp"
 #include <utility>
 
@@ -22,7 +23,7 @@ std::filesystem::path MatchingUnityBuildProfilePath(
             reason = entry.how;
         }
         if (!failures.empty()) failures += "; ";
-        failures += path.parent_path().filename().string() + ": " + reason;
+        failures += abc::PathToUtf8(path.parent_path().filename()) + ": " + reason;
     }
     if (error) *error = std::move(failures);
     return {};

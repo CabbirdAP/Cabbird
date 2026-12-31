@@ -17,6 +17,7 @@
 #include "unity_runtime.hpp"
 
 #include <abc/core_host/core_host.hpp>
+#include <abc/path_utf8.hpp>
 
 #include <Windows.h>
 
@@ -462,7 +463,7 @@ abc::CoreHostSpec BuildCabbirdCoreHostSpec(bool compatibility_mode) {
         const auto profile_adapter = state->profile_runtime ? state->profile_runtime->Adapter() : nullptr;
         if (profile_adapter && profile_adapter->Started()) {
             const auto evidence = state->profile_runtime->Evidence();
-            product.SetProfileVariant(evidence.unity_profile_path.parent_path().filename().string());
+            product.SetProfileVariant(abc::PathToUtf8(evidence.unity_profile_path.parent_path().filename()));
         }
     };
 

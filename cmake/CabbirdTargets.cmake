@@ -99,7 +99,7 @@ target_link_libraries(cabbird_ported PUBLIC
 )
 target_link_libraries(cabbird_ported PRIVATE cabbird_mem minhook)
 
-if(CABBIRD_ENABLE_ASAN)
+if(CABBIRD_ENABLE_ASAN AND TARGET abc_plugin_host)
     target_compile_definitions(abc_plugin_host PRIVATE ABC_ENABLE_ASAN=1)
 endif()
 

@@ -25,12 +25,16 @@ function Get-CabbirdSbomDependencies([string]$Component) {
         [pscustomobject]@{
             Id = 'SPDXRef-Dependency-miniz'; Name = 'miniz'; Version = '3.0.2'
             License = 'MIT'; Source = 'https://github.com/richgel999/miniz/releases/tag/3.0.2'
+        },
+        [pscustomobject]@{
+            Id = 'SPDXRef-Dependency-abcframework'; Name = 'ABCFramework'; Version = '1.1.1'
+            License = 'AGPL-3.0-only'; Source = 'https://github.com/DetourWorks/ABCFramework'
         }
     )
     switch ($Component) {
         'Runtime' { return $all }
         'Tools' { return @($all | Where-Object { $_.Id -in @(
-            'SPDXRef-Dependency-nlohmann-json', 'SPDXRef-Dependency-json-schema-validator') }) }
+            'SPDXRef-Dependency-nlohmann-json', 'SPDXRef-Dependency-json-schema-validator', 'SPDXRef-Dependency-abcframework') }) }
         default { return @() }
     }
 }

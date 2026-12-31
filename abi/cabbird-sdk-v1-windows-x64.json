@@ -1540,6 +1540,32 @@
       ]
     },
     {
+      "name": "CabbirdHookRequestV1",
+      "size": 40,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "kind", "offset": 4, "size": 4 },
+        { "name": "target", "offset": 8, "size": 8 },
+        { "name": "detour", "offset": 16, "size": 8 },
+        { "name": "label", "offset": 24, "size": 16 }
+      ]
+    },
+    {
+      "name": "CabbirdHookServiceV1",
+      "size": 48,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "service_version", "offset": 4, "size": 4 },
+        { "name": "user", "offset": 8, "size": 8 },
+        { "name": "create", "offset": 16, "size": 8 },
+        { "name": "release", "offset": 24, "size": 8 },
+        { "name": "begin_callback", "offset": 32, "size": 8 },
+        { "name": "end_callback", "offset": 40, "size": 8 }
+      ]
+    },
+    {
       "name": "CabbirdHookSpecV2",
       "size": 104,
       "align": 8,
@@ -1604,6 +1630,46 @@
         { "name": "disable", "offset": 64, "size": 8 },
         { "name": "state", "offset": 72, "size": 8 },
         { "name": "read_original_bytes", "offset": 80, "size": 8 }
+      ]
+    },
+    {
+      "name": "CabbirdUnityMethodHookRequestV1",
+      "size": 144,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "method", "offset": 8, "size": 88 },
+        { "name": "detour", "offset": 96, "size": 8 },
+        { "name": "passthrough", "offset": 104, "size": 8 },
+        { "name": "label", "offset": 112, "size": 16 },
+        { "name": "abi_evidence", "offset": 128, "size": 16 }
+      ]
+    },
+    {
+      "name": "CabbirdUnityMethodHookInfoV1",
+      "size": 32,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "flags", "offset": 4, "size": 4 },
+        { "name": "original", "offset": 8, "size": 8 },
+        { "name": "handle", "offset": 16, "size": 16 }
+      ]
+    },
+    {
+      "name": "CabbirdUnityMethodHookServiceV1",
+      "size": 64,
+      "align": 8,
+      "fields": [
+        { "name": "struct_size", "offset": 0, "size": 4 },
+        { "name": "service_version", "offset": 4, "size": 4 },
+        { "name": "user", "offset": 8, "size": 8 },
+        { "name": "create", "offset": 16, "size": 8 },
+        { "name": "refresh", "offset": 24, "size": 8 },
+        { "name": "release", "offset": 32, "size": 8 },
+        { "name": "begin_callback", "offset": 40, "size": 8 },
+        { "name": "end_callback", "offset": 48, "size": 8 },
+        { "name": "with_runtime", "offset": 56, "size": 8 }
       ]
     },
     {
