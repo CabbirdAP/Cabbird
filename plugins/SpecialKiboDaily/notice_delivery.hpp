@@ -71,7 +71,7 @@ void DeliverAdvisory(Context& c,rt::Runtime& r,const std::string& key) noexcept 
         auto& s=c.notices;
         skd_share::ReportWindow w;
         bool test{},legacy{};
-        std::int64_t oldUntil{};
+        std::int64_t oldUntil{},drill{};
         const auto tick=GetTickCount64();
         {
             std::scoped_lock guard(c.mutex);
@@ -79,19 +79,32 @@ void DeliverAdvisory(Context& c,rt::Runtime& r,const std::string& key) noexcept 
             const auto now=c.clock.Now();
             w=c.query.window;
             oldUntil=c.query.advisoryUntil;
-            test=s.previewUntil>tick;
             legacy=!w.total && oldUntil>now && oldUntil<=now+1800 && oldUntil>s.data.lastAlert;
-            if (!test && !legacy && (!w.total || w.until<=now || w.id>now+60 || w.until>now+1860 ||
-                w.id<s.data.windowId || (w.id==s.data.windowId && w.level<=s.data.level))) return;
+            const bool fresh=w.total && w.until>now && w.id<=now+60 && w.until<=now+1860 &&
+                (w.id>s.data.windowId || (w.id==s.data.windowId && w.level>s.data.level));
+            if (!fresh && !legacy) {
+                if (s.drillExpiry>skd_share::Now() && s.drillExpiry>s.data.lastDrill) drill=s.drillExpiry;
+                test=drill || s.previewUntil>tick;
+                if (!test) return;
+            }
             if (legacy) w.level=2;
         }
         auto msg=AdvisoryText(c,w,test);
+        if (drill) {
+            msg.level=0;
+            msg.title=c.text.Text("case.drill_title","Azur Daily · Regional push test");
+            msg.body=c.text.Text("case.drill_note","The regional server sent this test. Your account is unaffected.");
+        }
         const auto result=TryCommunityTip(r,msg,c.text.Text("case.preview_ok","Got it"));
         if (result==TipResult::Busy) return;
         {
             std::scoped_lock guard(c.mutex);
             if (c.account!=key || !PulseAllowed(c)) return;
-            if (test) s.previewUntil=0;
+            if (drill) {
+                s.data.lastDrill=drill;
+                s.drillExpiry=0;
+                NoticeChanged(c);
+            } else if (test) s.previewUntil=0;
             else {
                 if (!legacy) { s.data.windowId=w.id; s.data.level=static_cast<int>(w.level); }
                 if (legacy || w.concentrated) s.data.lastAlert=oldUntil;

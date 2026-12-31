@@ -149,7 +149,8 @@ struct Store {
     std::int64_t lastAlert{};
     std::int64_t windowId{};
     int level{};
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Store,profiles,lastAlert,windowId,level)
+    std::int64_t lastDrill{};
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Store,profiles,lastAlert,windowId,level,lastDrill)
 };
 
 struct Service {
@@ -201,5 +202,6 @@ struct Service {
     bool wasDown{}, released{};
     std::uint64_t nextTip{};
     std::uint64_t localTestUntil{};
+    std::int64_t drillExpiry{};
 };
 } // namespace skd_notice

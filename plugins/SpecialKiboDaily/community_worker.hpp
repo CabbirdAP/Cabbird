@@ -255,7 +255,7 @@ void PauseSharing(Context& c) {
     ++c.notices.watch.epoch;
     // A date rollover or a momentary loss of clock sync must not dismiss
     // the confirmation. Only clear it on a different player or opt-out.
-    c.notices.previewUntil=0;
+    c.notices.previewUntil=0; c.notices.drillExpiry=0;
     c.notices.testState=0;
     c.manual = false;
     c.rewardRequest.reset();

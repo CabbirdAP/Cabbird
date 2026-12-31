@@ -57,12 +57,19 @@ void CABBIRD_CALL AdvisoryTask(void* raw,CabbirdGenerationHandleV1 task) noexcep
                 const auto frame=w.stream->Reply();
                 const bool ping=*status==200 && frame=="0";
                 std::scoped_lock lock(c.mutex);
-                auto alert=ping ? std::optional<skd_share::ReportWindow>{} :
+                const auto test=skd_share::ParseDrill(key.region,frame,skd_share::Now());
+                auto alert=(ping || test) ? std::optional<skd_share::ReportWindow>{} :
                     skd_share::ParseAdvisory(key,*status,frame,c.clock.Now(),false);
-                if (*status!=200 || (!ping && !alert) || w.epoch!=epoch || !PulseAllowed(c) ||
+                if (*status!=200 || (!ping && !alert && !test) || w.epoch!=epoch || !PulseAllowed(c) ||
                     w.session!=s.session || !SessionReady(c)) w.closing=true;
                 else {
                     if (alert) RememberAdvisory(c,*alert);
+                    if (test>s.data.lastDrill && test>s.drillExpiry) {
+                        s.drillExpiry=test;
+                        if (c.core && c.core->log)
+                            c.core->log(c.core->user,CABBIRD_CORE_LOG_LEVEL_V1_INFO,
+                                StringView("Azur Daily: regional test received over live connection"));
+                    }
                     w.online=true;
                     w.retry=0;
                     if (now-w.started>=110000) w.failures=0;

@@ -152,6 +152,25 @@ inline ReportWindow ReadWindow(const nlohmann::json& value) {
         throw std::invalid_argument("Inconsistent report window");
     return w;
 }
+// Unlike a restriction window, this frame has no counts, text, or player data.
+// The operator-selected expiry also identifies the campaign across reconnects.
+inline std::int64_t ParseDrill(std::string_view region,std::string_view frame,std::int64_t now) noexcept {
+    if (frame.size()<26 || frame.size()>40 || !KnownClient(region) || !frame.starts_with("[2,\"")) return 0;
+    frame.remove_prefix(4);
+    if (!frame.starts_with(region)) return 0;
+    frame.remove_prefix(region.size());
+    constexpr std::string_view kind="\",\"drill\",";
+    if (!frame.starts_with(kind)) return 0;
+    frame.remove_prefix(kind.size());
+    if (frame.size()!=11 || frame.back()!=']') return 0;
+    std::int64_t expiry{};
+    for (unsigned i=0;i<10;++i) {
+        if (frame[i]<'0' || frame[i]>'9') return 0;
+        expiry=expiry*10+(frame[i]-'0');
+    }
+    return now>0 && expiry>now && expiry-now<=93600 ? expiry : 0;
+}
+
 inline std::optional<ReportWindow> ParseAdvisory(const SummaryKey& key,unsigned status,std::string_view body,
                                                 std::int64_t now,bool preview) noexcept {
     try {

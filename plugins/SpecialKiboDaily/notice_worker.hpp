@@ -202,6 +202,7 @@ void EndActivity(Context& c) {
     }
     s.live.clear();
     s.session = 0;
+    s.drillExpiry = 0;
     s.pollDue = false;
     s.modulesLive = {};
 }

@@ -1060,6 +1060,8 @@
     "read.link": "查看网站图表",
     "read.timeline": "逐日数量 · {0} 天，从早到晚，— 表示缺报",
     "read.rewards": "截至 {0} · {1} 份报告，共 {2} 次",
+    "case.drill_title": "蓝源日报 · 同服推送测试",
+    "case.drill_note": "服务器已送达测试消息。“你快被封禁了”是测试文案，账号未受影响。",
     "case.preview_title": "蓝源日报 · 测试通知",
     "case.jp": "日服",
     "case.cn": "国服",

@@ -1060,6 +1060,8 @@
     "read.link": "Open details on the website",
     "read.timeline": "{0} days · oldest first · — no report",
     "read.rewards": "Through {0} · {1} reports · {2} results",
+    "case.drill_title": "Azur Daily · Regional push test",
+    "case.drill_note": "The server sent this test message. “You’re about to be banned” is sample text. Your account is unaffected.",
     "case.preview_title": "Azur Daily · Test notification",
     "case.jp": "Japan",
     "case.cn": "China",

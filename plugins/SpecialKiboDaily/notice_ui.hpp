@@ -341,7 +341,7 @@ bool DrawNoticeSettings(const CabbirdUiServiceV1* ui,Context& c,const CommunityV
         if (member==&Profile::alerts) {
             service.nextRead=0;
             ++service.watch.epoch;
-            if (!p.alerts) { service.showing=0; service.testState=0; service.overlay.reset(); service.previewUntil=0; }
+            if (!p.alerts) { service.showing=0; service.testState=0; service.overlay.reset(); service.previewUntil=0; service.drillExpiry=0; }
         }
         if (member==&Profile::notices) {
             if (p.notices) ResumeNotices(c,owner);

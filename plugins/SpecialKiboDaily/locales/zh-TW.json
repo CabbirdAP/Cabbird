@@ -1060,6 +1060,8 @@
     "read.link": "查看網站圖表",
     "read.timeline": "逐日數量 · {0} 天，由早到晚，— 表示缺報",
     "read.rewards": "截至 {0} · {1} 份報告，共 {2} 次",
+    "case.drill_title": "藍源日報 · 同服推播測試",
+    "case.drill_note": "已收到伺服器的測試訊息。「你快被停權了」是測試文字，帳號未受影響。",
     "case.preview_title": "藍源日報 · 測試通知",
     "case.jp": "日服",
     "case.cn": "國服",

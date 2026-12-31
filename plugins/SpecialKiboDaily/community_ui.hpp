@@ -127,7 +127,7 @@ void ChangeSharing(Context& c, const CommunityView& view, bool join) {
             CancelNotices(c,key);
             ++c.notices.watch.epoch;
             c.notices.overlay.reset();
-            c.notices.previewUntil=0;
+            c.notices.previewUntil=0; c.notices.drillExpiry=0;
             c.notices.testState=0;
             c.community.Leave(c.ledger.date);
             QueueSettings(c);
