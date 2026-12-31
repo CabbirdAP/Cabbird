@@ -709,9 +709,9 @@
     "window.title": "蓝源日报",
     "status.date": "{0} 日报",
     "status.total": "共获得特殊奇波：{0} 只",
-    "status.quota": "今日15只特殊奇波：已出 {0} 只 · 还剩 {1} 只（按已捕捉统计）",
-    "status.quota_found": "已出：闪光 {0} · 星彩 {1} · 异色 {2} · 星彩闪光 {3} · 异色闪光 {4}",
-    "status.quota_left": "未出：闪光 {0} · 星彩 {1} · 异色 {2} · 星彩闪光 {3} · 异色闪光 {4}",
+    "status.quota": "今日目标 {0}/15 · 还差 {1} 只（每种 3 只，仅计确认捕获）",
+    "status.quota_found": "实抓：闪光 {0} · 星彩 {1} · 异色 {2} · 星彩闪光 {3} · 异色闪光 {4}",
+    "status.quota_left": "距目标：闪光 {0} · 星彩 {1} · 异色 {2} · 星彩闪光 {3} · 异色闪光 {4}",
     "status.quota_egg": "孵蛋：闪光 {0} · 星彩 {1} · 异色 {2} · 星彩闪光 {3} · 异色闪光 {4}",
     "status.quota_boss": "首领特殊奇波另计：{0} 只（不计入15只）",
     "status.breakdown": "异色 {2} · 闪光 {0} · 异色闪光 {4} · 星彩 {1} · 星彩闪光 {3}",
@@ -1221,7 +1221,7 @@
     "push.settings.notify_hatch": "特殊孵化推送（孵出特殊奇波）",
     "push.settings.notify_special": "发现特殊个体（路线捕捉日志）",
     "push.settings.notify_capture": "捕捉成功（仅特殊个体，普通奇波不推送）",
-    "push.settings.notify_stall": "警醒邮件（推荐开启）",
+    "push.settings.notify_stall": "路线捕捉 30 分钟无进展",
     "push.settings.notify_fail": "捕捉失败提醒",
     "push.filter.no_config": "未检测到路线捕捉配置文件，请先在路线捕捉中设置名单",
     "push.filter.empty": "当前同步名单为空（0 种），请先在路线捕捉中勾选杀戮或捕捉名单",
@@ -1323,6 +1323,9 @@
     "push.log.worker_failed": "蓝源日报推送：后台发送线程创建失败",
     "push.log.stall_triggered": "蓝源日报推送：路线捕捉运行中连续 30 分钟无击杀，已触发警醒推送",
     "push.common.sep": "、",
+    "push.import": "导入捕捉通知渠道（含密钥，导入后关闭）",
+    "push.import_error": "读取旧渠道失败，请检查原插件配置。",
+    "push.scope": "这里向你配置的外部渠道发送消息。同服提醒在「社区分享」里设置。已有「捕捉通知」时，请避免两边开启相同事件。",
     "push.unavailable": "推送不可用"
   }
 }

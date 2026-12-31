@@ -709,9 +709,9 @@
     "window.title": "藍源日報",
     "status.date": "{0}の日報",
     "status.total": "入手した特殊個体は計{0}体",
-    "status.quota": "本日の特殊奇波15匹枠：出現 {0} 匹・残り {1} 匹（捕獲数から）",
-    "status.quota_found": "出現：輝き {0}・星彩 {1}・色違い {2}・星彩・輝き {3}・色違い・輝き {4}",
-    "status.quota_left": "未出現：輝き {0}・星彩 {1}・色違い {2}・星彩・輝き {3}・色違い・輝き {4}",
+    "status.quota": "本日の目標 {0}/15・残り {1} 匹（各種3匹、捕獲確認済みのみ）",
+    "status.quota_found": "捕獲済み：輝き {0}・星彩 {1}・色違い {2}・星彩・輝き {3}・色違い・輝き {4}",
+    "status.quota_left": "目標まで：輝き {0}・星彩 {1}・色違い {2}・星彩・輝き {3}・色違い・輝き {4}",
     "status.quota_egg": "孵化：輝き {0}・星彩 {1}・色違い {2}・星彩・輝き {3}・色違い・輝き {4}",
     "status.quota_boss": "ボスの特殊奇波は別枠：{0} 匹（15匹枠に含まない）",
     "status.breakdown": "色違い{2} · 輝き{0} · 色違い・輝き{4} · 星彩{1} · 星彩・輝き{3}",
@@ -1221,7 +1221,7 @@
     "push.settings.notify_hatch": "特殊孵化通知（特殊キボが孵化）",
     "push.settings.notify_special": "特殊個体を発見（ルートキャプチャログ）",
     "push.settings.notify_capture": "捕獲成功（特殊個体のみ、通常キボは通知しない）",
-    "push.settings.notify_stall": "停滞アラート（推奨）",
+    "push.settings.notify_stall": "ルート捕獲で30分間進展なし",
     "push.settings.notify_fail": "捕獲失敗の通知",
     "push.filter.no_config": "ルートキャプチャの設定ファイルが見つかりません",
     "push.filter.empty": "同期リストが空です（0種） / ルートキャプチャで対象を選択してください",
@@ -1323,6 +1323,9 @@
     "push.log.worker_failed": "藍源日報プッシュ：送信スレッドの作成に失敗しました",
     "push.log.stall_triggered": "藍源日報プッシュ：ルートキャプチャ実行中に30分間討伐がないため停滞アラートを送信しました",
     "push.common.sep": "、",
+    "push.import": "捕獲通知の設定とキーを取り込む（初期状態はオフ）",
+    "push.import_error": "捕獲通知の設定を読み込めませんでした。",
+    "push.scope": "ここでは外部サービスに送信します。同じサーバーの通知はコミュニティ共有で設定します。捕獲通知と同じイベントを両方で有効にすると重複します。",
     "push.unavailable": "プッシュを利用できません"
   }
 }

@@ -709,9 +709,9 @@
     "window.title": "Azur Daily",
     "status.date": "Journal for {0}",
     "status.total": "Special Kibos acquired: {0}",
-    "status.quota": "Today's special Kibos: {0} of 15 found · {1} left (captured records only)",
-    "status.quota_found": "Found: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}",
-    "status.quota_left": "Left: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}",
+    "status.quota": "Daily target: {0}/15 · {1} left (3 per type, confirmed captures only)",
+    "status.quota_found": "Caught: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}",
+    "status.quota_left": "To go: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}",
     "status.quota_egg": "Hatched: Flash {0} · Star {1} · Color {2} · Star Flash {3} · Color Flash {4}",
     "status.quota_boss": "Boss specials counted separately: {0} (not part of the 15)",
     "status.breakdown": "Color {2} / Flash {0} / Color Flash {4} / Star {1} / Star Flash {3}",
@@ -1221,7 +1221,7 @@
     "push.settings.notify_hatch": "Special hatch push (special Kibo hatched)",
     "push.settings.notify_special": "Special sighted in Route Capture log (Color / Flash / Star)",
     "push.settings.notify_capture": "Special captured (ordinary captures ignored)",
-    "push.settings.notify_stall": "Stall alert (recommended)",
+    "push.settings.notify_stall": "No route progress for 30 min",
     "push.settings.notify_fail": "Capture failed",
     "push.filter.no_config": "Route Capture config not found",
     "push.filter.empty": "Synced list is empty (0 species); select targets in Route Capture",
@@ -1323,6 +1323,9 @@
     "push.log.worker_failed": "Azur Daily push: failed to start sender thread",
     "push.log.stall_triggered": "Azur Daily push: no kills for 30 minutes while Route Capture is active; stall alert sent",
     "push.common.sep": ", ",
+    "push.import": "Import Capture Notify channels and keys (off after import)",
+    "push.import_error": "Could not read Capture Notify settings.",
+    "push.scope": "These channels send messages to external services. Regional alerts are under Community. Avoid enabling the same events here and in Capture Notify.",
     "push.unavailable": "Push is unavailable"
   }
 }

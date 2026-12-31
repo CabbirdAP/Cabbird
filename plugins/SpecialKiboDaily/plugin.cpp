@@ -881,9 +881,9 @@ std::string EncodeCaptureDetails(const CaptureEntry& entry) {
     if (!entry.initialGrade.empty()) details["initialGrade"] = entry.initialGrade;
     if (!entry.initialAptitude.Empty())
         details["initialAptitude"] = {entry.initialAptitude.crown, entry.initialAptitude.levels};
-if (entry.currentCrown) details["currentCrown"] = entry.currentCrown;
-if (entry.bossCaptured) details["bossCaptured"] = true;
-if (entry.receipt != AcquisitionSource::Unknown) details["receipt"] = entry.receipt;
+    if (entry.currentCrown) details["currentCrown"] = entry.currentCrown;
+    if (entry.bossCaptured) details["bossCaptured"] = true;
+    if (entry.receipt != AcquisitionSource::Unknown) details["receipt"] = entry.receipt;
     if (entry.hatchObserved || entry.hatchFinish)
         details["hatchTimes"] = {entry.hatchStart, entry.hatchFinish, entry.hatchObserved};
     if (!entry.speciesName.empty()) details["species"] = entry.speciesName;
@@ -904,9 +904,9 @@ void DecodeCaptureDetails(CaptureEntry& entry, std::string_view encoded) {
     details.at("speed").get_to(entry.speed);
     details.at("baseSpeed").get_to(entry.baseSpeed);
     details.at("catchItem").get_to(entry.catchItem);
-entry.verifiedCard = details.value("verifiedCard", false);
-entry.suppressMissing = details.value("suppressMissing", false);
-entry.bossCaptured = details.value("bossCaptured", false);
+    entry.verifiedCard = details.value("verifiedCard", false);
+    entry.suppressMissing = details.value("suppressMissing", false);
+    entry.bossCaptured = details.value("bossCaptured", false);
     entry.initialGrade = details.value("initialGrade", "");
     entry.currentCrown = details.value("currentCrown", 0);
     if (const auto it = details.find("initialAptitude"); it != details.end()) {
@@ -1834,9 +1834,9 @@ bool RefreshCapture(CaptureEntry& saved, CaptureEntry fresh, bool isAddition = f
     if (!fresh.catchLevel) fresh.catchLevel = saved.catchLevel;
     if (!fresh.catchItem) fresh.catchItem = saved.catchItem;
     if (saved.verifiedCard && fresh.catchItem == saved.catchItem) fresh.verifiedCard = true;
-fresh.receipt = saved.receipt;
-fresh.bossCaptured = saved.bossCaptured;
-fresh.suppressMissing = saved.suppressMissing;
+    fresh.receipt = saved.receipt;
+    fresh.bossCaptured = saved.bossCaptured;
+    fresh.suppressMissing = saved.suppressMissing;
     const bool matchingAxes = !saved.initialAptitude.Complete() ||
         saved.initialAptitude.levels == fresh.initialAptitude.levels;
     if (!supplement || !matchingAxes || !saved.initialGrade.empty()) fresh.initialGrade = saved.initialGrade;
@@ -2055,14 +2055,18 @@ std::string PushName(const Context& c, int configId, const std::string& preferre
 
 void PushDiscovery(Context& c, const skd_wild::Seen& seen) {
     if (!c.push.ready || seen.configId <= 0 || seen.special < 1u || seen.special > 5u) return;
-    c.push.NotifyDiscovery(PushName(c, seen.configId), SpecialTypeText(c.text, seen.special), seen.boss);
+    c.push.NotifyDiscovery(seen.configId, PushName(c, seen.configId), SpecialTypeText(c.text, seen.special), seen.boss);
 }
 
-void PushHatch(Context& c, const CaptureEntry& entry, AcquisitionSource source) {
-    if (!c.push.ready || source != AcquisitionSource::ConfirmedHatch ||
+void PushAcquisition(Context& c, const CaptureEntry& entry, AcquisitionSource source) {
+    if (c.push.ready && source == AcquisitionSource::ConfirmedCapture)
+        c.push.ResetStallWatchdog(skd_push::Clock::now());
+    if (!c.push.ready || (source != AcquisitionSource::ConfirmedHatch && source != AcquisitionSource::ConfirmedCapture) ||
         entry.special < 1u || entry.special > 5u) return;
     const auto name = PushName(c, entry.configId, entry.speciesName.empty() ? entry.name : entry.speciesName);
-    c.push.NotifyHatch(name, SpecialTypeText(c.text, entry.special));
+    if (source == AcquisitionSource::ConfirmedHatch)
+        c.push.NotifyHatch(name, SpecialTypeText(c.text, entry.special));
+    else c.push.NotifyCapture(entry.configId, name, SpecialTypeText(c.text, entry.special));
 }
 
 bool RecordDailyKill(Context& c, std::uint64_t uuid, KillKind kind, const std::string& today,
@@ -2500,7 +2504,10 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
                     it->suppressMissing = false;
                     changed = true;
                 }
+                const auto previousReceipt = it->receipt;
                 const auto [egg, place] = applyReceipt(*it);
+                if (previousReceipt == AcquisitionSource::Unknown && it->receipt != previousReceipt)
+                    PushAcquisition(c, *it, it->receipt);
                 const auto source = CaptureSource(*it);
                 if (captureReceiptBoss && batch->sources.contains(it->guid) &&
                     batch->sources.at(it->guid) == AcquisitionSource::ConfirmedCapture &&
@@ -2585,7 +2592,7 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
         changed |= StampHatch(c, entry);
         entry.caughtAt = CaptureTime(c.clock);
         if (entry.special) {
-            PushHatch(c, entry, source);
+            PushAcquisition(c, entry, source);
             c.ledger.seen.insert(guid);
             ++c.ledger.total;
             ++c.ledger.exact.at(entry.special - 1u);
@@ -3057,8 +3064,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         const auto stateDir = skd_push::Utf8Path(c->stateDirectory);
         const auto cabbirdRoot = stateDir.empty() ? std::filesystem::path{} :
             stateDir.parent_path().parent_path().parent_path();
-        if (auto pushStatus = c->push.Init(host, cabbirdRoot, stateDir, &c->text, c->core, c->il2cpp, c->ui);
-            !Succeeded(pushStatus)) return pushStatus;
+        // Optional external channels must never prevent the journal from loading.
+        try {
+            if (!Succeeded(c->push.Init(host, cabbirdRoot, stateDir, &c->text, c->core, c->ui)))
+                c->push.ready = false;
+        } catch (...) { c->push.ready = false; }
         c->restoreState=skd_backup::Apply(c->stateDirectory);
         c->advisoryInput=services.Query<CabbirdInputServiceV1>(CABBIRD_INPUT_SERVICE_V1_ID).get();
         ReadNoticeStore(*c);
@@ -3224,7 +3234,6 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
             }
             if (c.worldCreated && !wasLive) c.nextPoll = {};
         }
-        c.push.Update(c.worldCreated);
         if (!c.worldCreated) return;
         skd_draw::Update(c.draws.get());
         // Keep scan progress independent of the journal's two-second cadence.
@@ -4020,8 +4029,10 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         ++wildSource;
                         if (entry.special >= 1u && entry.special <= 5u) {
                             ++wildExact[entry.special - 1u];
-                            if (entry.bossCaptured) ++bossCaptured;
-                            else ++quotaExact[entry.special - 1u];
+                            if (source == AcquisitionSource::ConfirmedCapture) {
+                                if (entry.bossCaptured) ++bossCaptured;
+                                else ++quotaExact[entry.special - 1u];
+                            }
                         }
                     }
                 }
@@ -4053,23 +4064,22 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             DailyLine(ui, StringView(c.text.Format("status.date", "Journal for {0}", dateArgs) + "  ·  " +
                 c.text.Format("status.total", "Special Kibos acquired: {0}", totalArgs)));
             std::uint64_t quotaUsed{};
-            std::array<std::uint64_t, 5> quotaLeft{}, quotaFound{};
+            std::array<std::uint64_t, 5> quotaLeft{};
             for (std::size_t i{}; i < quotaExact.size(); ++i) {
                 const auto held = (std::min)(quotaExact[i], std::uint64_t{3});
                 quotaUsed += held;
-                quotaFound[i] = held;
                 quotaLeft[i] = 3 - held;
             }
             const std::string quotaUsedText = std::to_string(quotaUsed),
                 quotaLeftText = std::to_string(15 - quotaUsed);
             const std::string_view quotaTotalArgs[]{quotaUsedText, quotaLeftText};
             DailyLine(ui, StringView(c.text.Format("status.quota",
-                "Today's special Kibos: {0} of 15 found · {1} left (counted from captures)", quotaTotalArgs)));
-            const std::string quotaFoundFlash = std::to_string(quotaFound[1]),
-                quotaFoundStar = std::to_string(quotaFound[3]),
-                quotaFoundColor = std::to_string(quotaFound[0]),
-                quotaFoundFlashStar = std::to_string(quotaFound[4]),
-                quotaFoundFlashColor = std::to_string(quotaFound[2]);
+                "Daily target: {0}/15 · {1} left (3 per type, confirmed captures only)", quotaTotalArgs)));
+            const std::string quotaFoundFlash = std::to_string(quotaExact[1]),
+                quotaFoundStar = std::to_string(quotaExact[3]),
+                quotaFoundColor = std::to_string(quotaExact[0]),
+                quotaFoundFlashStar = std::to_string(quotaExact[4]),
+                quotaFoundFlashColor = std::to_string(quotaExact[2]);
             const std::string_view quotaFoundArgs[]{quotaFoundFlash, quotaFoundStar, quotaFoundColor,
                 quotaFoundFlashStar, quotaFoundFlashColor};
             DailyLine(ui, StringView(c.text.Format("status.quota_found",

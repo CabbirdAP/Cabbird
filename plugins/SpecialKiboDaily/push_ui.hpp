@@ -78,6 +78,7 @@ void DrawPushOverview(skd_push::Service& p, skd_push::Settings& s,
     const auto* ui = p.ui;
     const auto sep = p.Tr("push.common.sep", ", ");
 
+    PushTextWrapped(ui, p.Tr("push.scope", "These channels are separate from regional alerts. Avoid enabling the same events in Capture Notify."));
     int enabled = s.enabled;
     const auto enabledLabel = p.Tr("push.settings.enabled", "Enable capture push (master switch)") + "###skd-push-enabled";
     if (ui->checkbox(ui->user, StringView(enabledLabel), &enabled)) s.enabled = enabled;
@@ -433,9 +434,34 @@ void DrawPushHistory(skd_push::Service& p, const std::string& lastSuccess, const
 
 void DrawPushPage(const CabbirdUiServiceV1* ui, Context& c) {
     auto& p = c.push;
-    if (!p.ready || !p.ui) {
+    if (!p.ready || !p.running.load() || !p.ui || !PUSH_HAS_UI(p.ui, button_enabled) || !PUSH_HAS_UI(p.ui, input_text)) {
         DailyLine(ui, StringView(c.text.Text("push.unavailable", "Push is unavailable")));
         return;
+    }
+    if (p.canImport) {
+        const int result = p.importResult.load();
+        if (result == 1) {
+            std::optional<skd_push::Settings> candidate;
+            {
+                std::scoped_lock guard(p.lock);
+                candidate = std::move(p.imported);
+            }
+            if (candidate) {
+                p.SaveSettings(*candidate);
+                p.drawInit = false;
+                p.canImport = false;
+            }
+        } else {
+            const auto label = p.Tr("push.import", "Import Capture Notify channels (including keys, initially off)");
+            if (ui->button_enabled(ui->user, StringView(label), -1.0f, 0.0f, result != 2)) {
+                p.importResult = 2;
+                p.importRequested = true;
+                p.queueCv.notify_one();
+                return;
+            }
+            if (result < 0) PushTextWrapped(ui, p.Tr("push.import_error", "Could not read Capture Notify settings."));
+            if (result == 2) return;
+        }
     }
     if (!p.drawInit) {
         {
@@ -476,29 +502,16 @@ void DrawPushPage(const CabbirdUiServiceV1* ui, Context& c) {
         routeFilter = p.routeFilter;
     }
     const auto enabledNames = p.EnabledChannelNames(s);
-    const bool hasTabs = PUSH_HAS_UI(ui, begin_tab_bar) && PUSH_HAS_UI(ui, begin_tab_item) &&
-                         PUSH_HAS_UI(ui, end_tab_item) && PUSH_HAS_UI(ui, end_tab_bar);
-    if (hasTabs && ui->begin_tab_bar(ui->user, StringView("##skd-push-tabs"), CABBIRD_UI_TAB_BAR_V1_NONE)) {
-        const auto tabOverview = p.Tr("push.tab.overview", "Overview") + "###skd-push-tab-overview";
-        if (ui->begin_tab_item(ui->user, StringView(tabOverview), nullptr, CABBIRD_UI_TAB_ITEM_V1_NONE, 1)) {
-            DrawPushOverview(p, s, enabledNames, lastSuccess, lastError, monitorError, history, routeFilter);
-            ui->end_tab_item(ui->user);
-        }
-        const auto tabChannels = p.Tr("push.tab.channels", "Channels") + "###skd-push-tab-channels";
-        if (ui->begin_tab_item(ui->user, StringView(tabChannels), nullptr, CABBIRD_UI_TAB_ITEM_V1_NONE, 1)) {
-            DrawPushChannels(p, s, enabledNames);
-            ui->end_tab_item(ui->user);
-        }
-        const auto tabHistory = p.Tr("push.tab.history", "History") + "###skd-push-tab-history";
-        if (ui->begin_tab_item(ui->user, StringView(tabHistory), nullptr, CABBIRD_UI_TAB_ITEM_V1_NONE, 1)) {
-            DrawPushHistory(p, lastSuccess, lastError, history);
-            ui->end_tab_item(ui->user);
-        }
-        ui->end_tab_bar(ui->user);
-    } else {
-        DrawPushOverview(p, s, enabledNames, lastSuccess, lastError, monitorError, history, routeFilter);
-        ui->separator(ui->user);
-        DrawPushChannels(p, s, enabledNames);
+    const std::array tabs{p.Tr("push.tab.overview", "Overview") + "###skd-push-tab-overview",
+                          p.Tr("push.tab.channels", "Channels") + "###skd-push-tab-channels",
+                          p.Tr("push.tab.history", "History") + "###skd-push-tab-history"};
+    JournalRow row(ui);
+    for (std::size_t i = 0; i < tabs.size(); ++i) {
+        row.Next(tabs[i].substr(0, tabs[i].find("###")), i == 0);
+        if (DailyButton(ui, tabs[i], i == p.selectedTab)) p.selectedTab = i;
     }
+    if (p.selectedTab == 1) DrawPushChannels(p, s, enabledNames);
+    else if (p.selectedTab == 2) DrawPushHistory(p, lastSuccess, lastError, history);
+    else DrawPushOverview(p, s, enabledNames, lastSuccess, lastError, monitorError, history, routeFilter);
     p.SaveSettings(s);
 }

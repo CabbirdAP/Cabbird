@@ -228,6 +228,11 @@ inline bool PostJson(const std::string& url, const std::string& jsonBody, Respon
         return false;
     }
 
+    DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+    if (!WinHttpSetOption(request.h, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) {
+        error = "HTTP request policy unavailable";
+        return false;
+    }
     const wchar_t* headers = L"Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n";
     if (!WinHttpSendRequest(request.h, headers, static_cast<DWORD>(-1L), const_cast<char*>(jsonBody.data()),
             static_cast<DWORD>(jsonBody.size()), static_cast<DWORD>(jsonBody.size()), 0)) {

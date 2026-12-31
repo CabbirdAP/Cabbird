@@ -709,9 +709,9 @@
     "window.title": "藍源日報",
     "status.date": "{0} 日報",
     "status.total": "共獲得特殊奇波：{0} 隻",
-    "status.quota": "今日15隻特殊奇波：已出 {0} 隻 · 還剩 {1} 隻（按已捕捉統計）",
-    "status.quota_found": "已出：閃光 {0} · 星彩 {1} · 異色 {2} · 星彩閃光 {3} · 異色閃光 {4}",
-    "status.quota_left": "未出：閃光 {0} · 星彩 {1} · 異色 {2} · 星彩閃光 {3} · 異色閃光 {4}",
+    "status.quota": "今日目標 {0}/15 · 還差 {1} 隻（每種 3 隻，只計已確認捕獲）",
+    "status.quota_found": "實抓：閃光 {0} · 星彩 {1} · 異色 {2} · 星彩閃光 {3} · 異色閃光 {4}",
+    "status.quota_left": "距目標：閃光 {0} · 星彩 {1} · 異色 {2} · 星彩閃光 {3} · 異色閃光 {4}",
     "status.quota_egg": "孵蛋：閃光 {0} · 星彩 {1} · 異色 {2} · 星彩閃光 {3} · 異色閃光 {4}",
     "status.quota_boss": "首領特殊奇波另計：{0} 隻（不計入15隻）",
     "status.breakdown": "異色 {2} · 閃光 {0} · 異色閃光 {4} · 星彩 {1} · 星彩閃光 {3}",
@@ -1221,7 +1221,7 @@
     "push.settings.notify_hatch": "特殊孵化推送（孵出特殊奇波）",
     "push.settings.notify_special": "發現特殊個體（路線捕捉日誌）",
     "push.settings.notify_capture": "捕捉成功（僅特殊個體，普通奇波不推送）",
-    "push.settings.notify_stall": "警醒郵件（推薦開啟）",
+    "push.settings.notify_stall": "路線捕捉 30 分鐘無進展",
     "push.settings.notify_fail": "捕捉失敗提醒",
     "push.filter.no_config": "未偵測到路線捕捉設定檔，請先在路線捕捉中設定名單",
     "push.filter.empty": "目前同步名單為空（0 種），請先在路線捕捉中勾選殺戮或捕捉名單",
@@ -1323,6 +1323,9 @@
     "push.log.worker_failed": "藍源日報推送：背景傳送執行緒建立失敗",
     "push.log.stall_triggered": "藍源日報推送：路線捕捉執行中連續 30 分鐘無擊殺，已觸發警醒推送",
     "push.common.sep": "、",
+    "push.import": "匯入捕捉通知頻道（含金鑰，匯入後關閉）",
+    "push.import_error": "讀取舊頻道失敗，請檢查原插件設定。",
+    "push.scope": "這裡會傳送訊息到你設定的外部頻道。同服提醒請到「社群分享」設定。若已使用「捕捉通知」，請避免重複開啟相同事件。",
     "push.unavailable": "推送不可用"
   }
 }

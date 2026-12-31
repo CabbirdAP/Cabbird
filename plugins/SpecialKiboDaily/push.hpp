@@ -13,9 +13,7 @@
 #include "push_smtp.hpp"
 #include "push_http.hpp"
 
-#include "cabbird/plugin_support/native_capture.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
-#include "cabbird/plugin_support/xlua_values.hpp"
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/services/core.h"
 #include "cabbird/sdk/services/plugin_state.h"
@@ -53,8 +51,6 @@ using Clock = std::chrono::steady_clock;
 using cabbird::sdk::Localizer;
 using cabbird::sdk::StringView;
 using cabbird::sdk::Succeeded;
-namespace native = cabbird::plugins::native;
-namespace xlua = cabbird::plugins::xlua;
 
 struct Settings {
     int enabled{};
@@ -198,29 +194,57 @@ inline bool Valid(const Settings& s) {
            s.customWebhook.size() <= 511;
 }
 
+struct StallWatch {
+    using Time = Clock::time_point;
+    std::string session;
+    std::uint64_t generation{}, revision{};
+    Time pulse{}, progress{}, since{};
+    bool notified{};
+
+    void Reset() noexcept {
+        if (generation) ++revision;
+        generation = 0;
+        session.clear();
+        notified = false;
+    }
+
+    void Activity(Time at) noexcept {
+        if (!generation) return;
+        since = at;
+        notified = false;
+        ++revision;
+    }
+
+    void Active(const std::string& source, std::uint64_t version, Time sent, Time latest) {
+        if (generation == version && session == source && sent <= pulse) return;
+        if (generation != version || session != source || sent - pulse > std::chrono::seconds(45) ||
+            progress != latest) {
+            session = source;
+            generation = version;
+            Activity(sent);
+        }
+        pulse = sent;
+        progress = latest;
+    }
+
+    bool Due(Time now) const noexcept {
+        return generation && now >= pulse && now - pulse <= std::chrono::seconds(8) &&
+               pulse - since >= std::chrono::minutes(30);
+    }
+};
+
 struct Outgoing {
     std::string text;
     bool test{};
     std::string targetChannel;
     std::optional<Settings> settingsSnapshot;
+    std::uint64_t revision{}, stallRevision{};
 };
 
 struct HistoryEntry {
     std::string stamp;
     bool ok{};
     std::string summary;
-};
-
-struct PetInfo {
-    std::string name;
-    Clock::time_point nameSeen{};
-};
-
-struct SpecialSighting {
-    std::uint32_t petId{};
-    int type{};
-    Clock::time_point seen{};
-    bool consumed{};
 };
 
 struct SpeciesMeta {
@@ -255,7 +279,6 @@ struct Service {
 
     const Localizer* text{};
     const CabbirdCoreServiceV1* core{};
-    const CabbirdIl2CppServiceV2* il2cpp{};
     const CabbirdUiServiceV1* ui{};
     cabbird::plugins::ConfigStore config;
     bool ready{};
@@ -263,6 +286,7 @@ struct Service {
     std::atomic_bool logFound{false};
     mutable std::mutex lock;
     Settings settings{};
+    std::atomic<std::uint64_t> revision{};
     std::string lastSuccess, lastError, monitorError;
     std::deque<HistoryEntry> history;
     RouteFilterState routeFilter;
@@ -278,7 +302,7 @@ struct Service {
     std::filesystem::file_time_type lastRouteMtime{};
     bool hasRouteMtime{};
 
-    // Log monitor (Update thread only)
+    // Log monitor (owned by the sender thread while running)
     std::uint64_t logOffset{};
     long long logSeq{-1};
     std::string logSession;
@@ -286,21 +310,16 @@ struct Service {
     bool logBaseline{};
     Clock::time_point nextLogPoll{};
 
-    // Stall watchdog
-    static constexpr auto kStallTimeout = std::chrono::minutes(30);
-    bool stallArmed{};
-    bool stallAlertSent{};
-    Clock::time_point lastKillActivity{};
+    StallWatch stall;
+    std::size_t selectedTab{};
 
-    // Runtime scan (Game callback only)
-    native::Cache cache;
-    std::map<std::uint32_t, PetInfo> pets;
-    std::map<std::pair<std::uint32_t, std::uint64_t>, SpecialSighting> specials;
-    std::unordered_map<std::uint32_t, int> dex;
-    bool dexBaseline{};
-    std::size_t entityCursor{};
-    int pollTick{};
-    Clock::time_point nextMonitor{};
+    // The journal already confirms captures and hatches. Do not scan the
+    // world or infer another acquisition from a bestiary counter.
+    std::atomic_bool importRequested{}, settingsChanged{};
+    std::atomic_int importResult{};
+    std::optional<Settings> imported;
+    bool canImport{};
+    bool monitoring{}, loadedSpecies{};
 
     // Sender thread
     static constexpr std::size_t kMaxQueueSize = 64;
@@ -383,7 +402,11 @@ struct Service {
         if (!ready || !Valid(s)) return;
         std::scoped_lock guard(lock);
         if (!(settings == s)) {
+            if (settings.enabled != s.enabled || settings.notifyStall != s.notifyStall) stall.Reset();
             settings = s;
+            ++revision;
+            settingsChanged = true;
+            queueCv.notify_one();
             if (!config.Queue(Json(settings)))
                 Log(CABBIRD_CORE_LOG_LEVEL_V1_ERROR, Tr("push.log.save_failed", "Azur Daily push: failed to save settings"));
         }
@@ -391,11 +414,10 @@ struct Service {
 
     CabbirdStatusV1 Init(const CabbirdHostApiV1* host, const std::filesystem::path& root,
                          const std::filesystem::path& stateDir, const Localizer* localizer,
-                         const CabbirdCoreServiceV1* coreService, const CabbirdIl2CppServiceV2* il2cppService,
+                         const CabbirdCoreServiceV1* coreService,
                          const CabbirdUiServiceV1* uiService) {
         text = localizer;
         core = coreService;
-        il2cpp = il2cppService;
         ui = uiService;
         if (!root.empty()) {
             logPath = root / "logs" / "cabbird-runtime.jsonl";
@@ -410,8 +432,7 @@ struct Service {
             std::filesystem::create_directories(stateDir, ec);
             statePath = stateDir / "push-state.json";
         }
-        LoadSpeciesTable();
-        SyncRouteFilter(true);
+
         const auto status = config.Bind(host, "push", Schema());
         if (!Succeeded(status)) return status;
         bool loaded = false;
@@ -427,26 +448,31 @@ struct Service {
                 }
             }
         } catch (...) {}
-        if (!loaded && !captureNotifyConfigPath.empty()) {
-            try {
-                std::ifstream in(captureNotifyConfigPath, std::ios::binary);
-                if (in) {
-                    const Json rootDoc = Json::parse(in);
-                    const Json& data = rootDoc.is_object() && rootDoc.contains("data") &&
-                                       rootDoc["data"].is_object() ? rootDoc["data"] : rootDoc;
-                    auto candidate = data.get<Settings>();
-                    Normalize(candidate);
-                    if (Valid(candidate)) {
-                        settings = std::move(candidate);
-                        loaded = true;
-                        static_cast<void>(config.Queue(Json(settings)));
-                    }
-                }
-            } catch (...) {}
-        }
+        std::error_code ec;
+        canImport = !loaded && !captureNotifyConfigPath.empty() &&
+            std::filesystem::is_regular_file(captureNotifyConfigPath, ec);
         LoadLogState();
         ready = true;
         return cabbird::sdk::Ok();
+    }
+
+    void ReadLegacyChannels() noexcept {
+        try {
+            if (std::filesystem::file_size(captureNotifyConfigPath) > 128 * 1024) throw std::runtime_error("size");
+            std::ifstream in(captureNotifyConfigPath, std::ios::binary);
+            const Json doc = Json::parse(in);
+            const auto& data = doc.contains("data") ? doc.at("data") : doc;
+            if (!data.is_object() || !data.contains("enabled")) throw std::runtime_error("shape");
+            auto candidate = data.get<Settings>();
+            Normalize(candidate);
+            if (!Valid(candidate)) throw std::runtime_error("settings");
+            // Preserve previous choices without subscribing to new events.
+            candidate.enabled = candidate.notifyDiscovery = candidate.notifyHatch = 0;
+            if (!data.contains("notifyStall")) candidate.notifyStall = 0;
+            std::scoped_lock guard(lock);
+            imported = std::move(candidate);
+            importResult = 1;
+        } catch (...) { importResult = -1; }
     }
 
     static void Normalize(Settings& s) {
@@ -609,26 +635,37 @@ struct Service {
     // -----------------------------------------------------------------------
     void ResetStallWatchdog(Clock::time_point now) {
         std::scoped_lock guard(lock);
-        stallArmed = true;
-        stallAlertSent = false;
-        lastKillActivity = now;
+        stall.Activity(now);
     }
 
-    static bool IsRouteCaptureTimestampedLog(const std::string& message) {
-        static constexpr std::string_view kPrefix = "RouteCapture: ";
-        if (message.size() < kPrefix.size() + 9 || message.compare(0, kPrefix.size(), kPrefix) != 0) return false;
-        const auto d = [&](std::size_t off) {
-            const unsigned char ch = static_cast<unsigned char>(message[kPrefix.size() + off]);
-            return ch >= '0' && ch <= '9';
-        };
-        return d(0) && d(1) && message[kPrefix.size() + 2] == ':' &&
-               d(3) && d(4) && message[kPrefix.size() + 5] == ':' &&
-               d(6) && d(7) && message[kPrefix.size() + 8] == ' ';
-    }
-
-    static bool IsRouteCaptureStopLog(const std::string& message) {
-        static constexpr const char* kStoppedZh = "\xE5\xB7\xB2\xE5\x81\x9C\xE6\xAD\xA2";
-        return message.find(kStoppedZh) != std::string::npos || message.find("stopped") != std::string::npos;
+    void RunSignal(const Json& entry, std::string_view signal, Clock::time_point now) {
+        const auto actor = entry.find("plugin_id");
+        if (actor == entry.end() || *actor != "sakuya.route-capture" ||
+            entry.value("pid", std::uint64_t{}) != GetCurrentProcessId() ||
+            !entry.value("sequence", std::uint64_t{})) return;
+        const auto owner = entry.value("plugin_generation", std::uint64_t{});
+        const auto origin = entry.find("session_id");
+        if (!owner || origin == entry.end() || !origin->is_string()) return;
+        const auto& session = origin->get_ref<const std::string&>();
+        if (session.empty() || session.size() > 256) return;
+        std::scoped_lock guard(lock);
+        if (!settings.enabled || !settings.notifyStall) return;
+        if (signal == "stopped" || signal == "paused") {
+            stall.Reset();
+            return;
+        }
+        if (!signal.starts_with("active ")) return;
+        signal.remove_prefix(7);
+        const char* end = signal.data() + signal.size();
+        std::int64_t sent{}, progress{};
+        auto t = std::from_chars(signal.data(), end, sent);
+        if (t.ec != std::errc{} || t.ptr == end || *t.ptr != ' ') return;
+        auto p = std::from_chars(t.ptr + 1, end, progress);
+        const auto current = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        if (p.ec != std::errc{} || p.ptr != end || progress <= 0 || progress > sent ||
+            sent > current || current - sent > 5000) return;
+        stall.Active(session, owner, Clock::time_point{std::chrono::milliseconds(sent)},
+                       Clock::time_point{std::chrono::milliseconds(progress)});
     }
 
     void HandleLogLine(const Json& entry, const Settings& s) {
@@ -640,17 +677,12 @@ struct Service {
         if (messageIt == entry.end() || !messageIt->is_string()) return;
         const std::string& message = messageIt->get_ref<const std::string&>();
         const auto now = Clock::now();
-        if (IsRouteCaptureTimestampedLog(message)) {
-            if (IsRouteCaptureStopLog(message)) {
-                std::scoped_lock guard(lock);
-                stallArmed = false;
-                stallAlertSent = false;
-            } else {
-                bool armed{};
-                { std::scoped_lock guard(lock); armed = stallArmed; }
-                if (!armed) ResetStallWatchdog(now);
-            }
+        constexpr std::string_view run = "RouteCapture: capture.run.v1 ";
+        if (message.starts_with(run)) {
+            if (s.notifyStall) RunSignal(entry, std::string_view(message).substr(run.size()), now);
+            return;
         }
+        if (entry.value("pid", std::uint64_t{GetCurrentProcessId()}) != GetCurrentProcessId()) return;
         static constexpr const char* kKilledZhCn = "\xE5\xB7\xB2\xE5\x87\xBB\xE6\x9D\x80\xEF\xBC\x9A";
         static constexpr const char* kKilledZhTw = "\xE5\xB7\xB2\xE6\x93\x8A\xE6\xAE\xBA\xEF\xBC\x9A";
         static constexpr const char* kSpecialZhCn = "\xE8\xAE\xB0\xE5\xBD\x95\xE7\x89\xB9\xE6\xAE\x8A\xE4\xB8\xAA\xE4\xBD\x93\xEF\xBC\x9A";
@@ -819,192 +851,81 @@ struct Service {
     }
 
     // -----------------------------------------------------------------------
-    // Read-only game monitor for Route Capture events
-    // -----------------------------------------------------------------------
-    void ScanEntities(native::Runtime& r, Clock::time_point now) {
-        try {
-            auto* list = r.Invoke(r.Method(native::kCaptureEntities, "GetAllMonsters",
-                "System.Collections.Generic.List<Lens.Gameplay.Modules.BigWorld.EntityHandle>", {}, true));
-            if (!list) return;
-            auto* cls = r.Api().v1.il2cpp_object_get_class(list);
-            const int count = r.Value<int>(r.Invoke(r.Method(cls, "get_Count", "System.Int32"), list));
-            if (count <= 0) return;
-            const std::size_t total = static_cast<std::size_t>(count);
-            if (entityCursor >= total) entityCursor = 0;
-            const std::size_t batch = (std::min)(total, std::size_t{180});
-            for (std::size_t step = 0; step < batch; ++step) {
-                int index = static_cast<int>((entityCursor + step) % total);
-                try {
-                    auto* handle = r.Invoke(r.Method(cls, "get_Item", native::kCaptureHandle, {"System.Int32"}), list,
-                        {&index});
-                    if (!handle) continue;
-                    const auto creature = native::ReadCaptureCreature(r, handle);
-                    if (!creature || creature->petId <= 0) continue;
-                    auto& info = pets[static_cast<std::uint32_t>(creature->petId)];
-                    if (!creature->name.empty()) {
-                        info.name = creature->name;
-                        info.nameSeen = now;
-                    }
-                    if (creature->specialType > 0 && creature->uuid != 0) {
-                        const auto key = std::make_pair(static_cast<std::uint32_t>(creature->petId), creature->uuid);
-                        auto& sighting = specials[key];
-                        sighting.petId = static_cast<std::uint32_t>(creature->petId);
-                        if (!sighting.consumed) sighting.type = creature->specialType;
-                        sighting.seen = now;
-                    }
-                } catch (...) {}
+    // File polling and parsing must never block the game callback.
+    void PollSources() {
+        if (importRequested.exchange(false)) ReadLegacyChannels();
+        Settings snapshot;
+        {
+            std::scoped_lock guard(lock);
+            if (!settings.enabled || !(settings.notifySpecial || settings.notifyFail ||
+                settings.notifyStall || settings.filterByRouteList)) {
+                monitoring = false;
+                stall.Reset();
+                return;
             }
-            entityCursor = (entityCursor + batch) % total;
-            if (pets.size() > 3000) {
-                const auto cutoff = std::chrono::seconds(900);
-                for (auto it = pets.begin(); it != pets.end();) {
-                    if (now - it->second.nameSeen > cutoff) it = pets.erase(it);
-                    else ++it;
-                }
+            snapshot = settings;
+        }
+        const auto now = Clock::now();
+        if (!monitoring) {
+            monitoring = true;
+            logBaseline = false; // Never replay events from a disabled interval.
+            logPartial.clear();
+            logSeq = -1;
+            nextRouteSync = nextLogPoll = {};
+        }
+        if (snapshot.filterByRouteList && now >= nextRouteSync) {
+            nextRouteSync = now + std::chrono::seconds(2);
+            if (!loadedSpecies) { LoadSpeciesTable(); loadedSpecies = true; }
+            SyncRouteFilter();
+        }
+        if (now >= nextLogPoll && (snapshot.notifySpecial || snapshot.notifyFail || snapshot.notifyStall)) {
+            nextLogPoll = now + std::chrono::milliseconds(500);
+            const auto oldOffset = logOffset;
+            PollLog(snapshot);
+            if (logOffset != oldOffset) SaveLogState();
+        }
+        std::uint64_t alert{}, version{};
+        {
+            std::scoped_lock guard(lock);
+            if (!settings.enabled || !settings.notifyStall || now - stall.pulse > std::chrono::seconds(45))
+                stall.Reset();
+            if (!stall.notified && stall.Due(now)) {
+                stall.notified = true;
+                alert = stall.revision;
+                version = revision.load();
             }
-            if (specials.size() > 3000) {
-                const auto cutoff = std::chrono::seconds(900);
-                for (auto it = specials.begin(); it != specials.end();) {
-                    if (now - it->second.seen > cutoff) it = specials.erase(it);
-                    else ++it;
-                }
-            }
-        } catch (...) {}
+        }
+        if (alert) EnqueueOne({Tr("push.stall", "No Route Capture progress for 30 minutes"),
+                               false, {}, std::nullopt, version, alert});
     }
 
-    std::string SpecialLabel(int type) const {
-        switch (type) {
-            case 1: return Tr("push.rarity.color", "Color ");
-            case 2: return Tr("push.rarity.flash", "Flash ");
-            case 3: return Tr("push.rarity.flash_color", "Flash Color ");
-            case 4: return Tr("push.rarity.star", "Star ");
-            case 5: return Tr("push.rarity.flash_star", "Flash Star ");
-            default: return {};
-        }
-    }
-
-    void ReadDex(native::Runtime& r, const Settings& s, Clock::time_point now) {
-        xlua::Values v(r);
-        auto* store = v.GetGlobal("L_CatalogStore");
-        if (!store) throw std::runtime_error("L_CatalogStore is unavailable");
-        auto* data = v.Get(store, "data");
-        if (!data) data = v.Get(store, "m_data");
-        if (!data && v.IsFunction(v.Get(store, "getData"))) {
-            auto values = v.CallMethod(store, "getData");
-            if (!values.empty()) data = values.front();
-        }
-        if (!data) throw std::runtime_error("L_CatalogStore data is unavailable");
-        auto* map = v.Get(data, "petCatalog");
-        if (!map) throw std::runtime_error("petCatalog is unavailable");
-
-        std::unordered_map<std::uint32_t, int> next;
-        for (auto* key : v.Keys(map)) {
-            try {
-                std::uint64_t pet = 0;
-                try {
-                    pet = v.Integer(key);
-                } catch (...) {
-                    const auto textValue = v.Text(key, "");
-                    if (textValue.empty()) continue;
-                    pet = std::stoull(textValue);
-                }
-                if (pet == 0 || pet > 0x7fffffffULL) continue;
-                auto* entry = v.Get(map, key);
-                if (!entry) continue;
-                if (v.IsTable(entry)) {
-                    auto* count = v.Get(entry, "obtainCount");
-                    if (!count) count = v.Get(entry, "obtain_count");
-                    if (!count) continue;
-                    entry = count;
-                }
-                const auto count = v.Integer(entry);
-                if (count <= 0x7fffffffULL) next[static_cast<std::uint32_t>(pet)] = static_cast<int>(count);
-            } catch (...) {}
-        }
-        if (next.empty()) throw std::runtime_error("petCatalog is empty");
-
-        if (!dexBaseline) {
-            dex = std::move(next);
-            dexBaseline = true;
-            return;
-        }
-        for (const auto& [pet, count] : next) {
-            const auto found = dex.find(pet);
-            const int previous = found == dex.end() ? 0 : found->second;
-            if (count <= previous) continue;
-            ResetStallWatchdog(now);
-            if (!s.enabled || !s.notifyCapture) continue;
-            std::string name = "#" + std::to_string(pet);
-            std::string kind;
-            auto pit = pets.find(pet);
-            if (pit != pets.end() && !pit->second.name.empty() && now - pit->second.nameSeen < std::chrono::seconds(900))
-                name = pit->second.name;
-            SpecialSighting* chosen = nullptr;
-            for (auto& [key, sighting] : specials) {
-                if (sighting.petId != pet || sighting.consumed) continue;
-                if (now - sighting.seen > std::chrono::seconds(120)) continue;
-                if (!chosen || sighting.seen > chosen->seen) chosen = &sighting;
-            }
-            if (chosen) {
-                kind = SpecialLabel(chosen->type);
-                if (kind.empty()) {
-                    const auto idText = std::to_string(chosen->type);
-                    std::string_view args[]{idText};
-                    kind = Fmt("push.rarity.unknown", "Special({0}) ", args);
-                }
-                chosen->consumed = true;
-            }
-            if (kind.empty()) continue;
-            if (s.filterByRouteList && !MatchesRouteList(pet, name)) continue;
-            std::string_view args[]{kind, name};
-            EnqueueFresh(Fmt("push.caught", "Caught {0}{1}", args));
-        }
-        dex.swap(next);
-    }
-
-    static CabbirdStatusV1 CABBIRD_CALL GameTick(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
-        auto& s = *static_cast<Service*>(raw);
-        try {
-            if (!api || api->struct_size < sizeof(*api) || api->api_version != 2)
-                return {CABBIRD_STATUS_V1_UNAVAILABLE, 0u, {nullptr, 0u}};
-            Settings snapshot;
-            {
-                std::scoped_lock guard(s.lock);
-                snapshot = s.settings;
-            }
-            const auto now = Clock::now();
-            native::Runtime r(*api, &s.cache);
-            ++s.pollTick;
-            s.ScanEntities(r, now);
-            if (!s.dexBaseline || (s.pollTick % 2) == 0) s.ReadDex(r, snapshot, now);
-            {
-                std::scoped_lock guard(s.lock);
-                s.monitorError.clear();
-            }
-            return cabbird::sdk::Ok();
-        } catch (const std::exception& error) {
-            std::scoped_lock guard(s.lock);
-            s.monitorError = error.what();
-            return {CABBIRD_STATUS_V1_UNAVAILABLE, 0u, {nullptr, 0u}};
-        } catch (...) {
-            std::scoped_lock guard(s.lock);
-            s.monitorError = s.Tr("push.error.dex_read", "Failed to read bestiary");
-            return {CABBIRD_STATUS_V1_FAILED, 0u, {nullptr, 0u}};
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // Azur Daily native events: world discovery and confirmed hatches
     // -----------------------------------------------------------------------
-    void NotifyDiscovery(const std::string& name, const std::string& type, bool boss) {
+    void NotifyDiscovery(int species, const std::string& name, const std::string& type, bool boss) {
         if (!ready) return;
+        bool filter{};
         {
             std::scoped_lock guard(lock);
             if (!settings.enabled || !settings.notifyDiscovery) return;
+            filter = settings.filterByRouteList != 0;
         }
+        if (filter && !MatchesRouteList(species, name)) return;
         std::string_view args[]{name, type};
         if (boss) EnqueueFresh(Fmt("push.discovery_boss", "Boss special Kibo spotted: {0} ({1})", args));
         else EnqueueFresh(Fmt("push.discovery", "Special Kibo spotted: {0} ({1})", args));
+    }
+
+    void NotifyCapture(int species, const std::string& name, std::string kind) {
+        bool filter{};
+        {
+            std::scoped_lock guard(lock);
+            if (!settings.enabled || !settings.notifyCapture) return;
+            filter = settings.filterByRouteList != 0;
+        }
+        if (filter && !MatchesRouteList(species, name)) return;
+        kind += " ";
+        std::string_view args[]{kind, name};
+        EnqueueFresh(Fmt("push.caught", "Caught {0}{1}", args));
     }
 
     void NotifyHatch(const std::string& name, const std::string& type) {
@@ -1159,36 +1080,54 @@ struct Service {
     }
 
     void EnqueueFresh(std::string line) {
-        EnqueueOne(Outgoing{std::move(line), false, {}, std::nullopt});
+        EnqueueOne(Outgoing{std::move(line), false, {}, std::nullopt, revision.load()});
     }
 
     void WorkerLoop() {
         while (true) {
+            settingsChanged.store(false);
+            try { PollSources(); } catch (...) {}
             std::deque<Outgoing> batch;
             {
                 std::unique_lock guard(queueLock);
-                queueCv.wait(guard, [&] { return stopWorker.load(std::memory_order_acquire) || !queue.empty(); });
-                if (stopWorker.load(std::memory_order_acquire) && queue.empty()) return;
+                const auto wake = [&] { return stopWorker.load() || !queue.empty() || importRequested.load() || settingsChanged.load(); };
+                if (monitoring) queueCv.wait_for(guard, std::chrono::milliseconds(500), wake);
+                else queueCv.wait(guard, wake);
+                if (stopWorker.load()) return;
+                if (queue.empty()) continue;
                 const bool immediate = !queue.empty() && queue.front().test;
                 if (!immediate) {
                     queueCv.wait_for(guard, std::chrono::milliseconds(800),
                                      [&] { return stopWorker.load(std::memory_order_acquire); });
                 }
-                batch.swap(queue);
+                // A test must never carry gameplay details or reroute them
+                // to the recipient entered for the test.
+                do {
+                    batch.push_back(std::move(queue.front()));
+                    queue.pop_front();
+                } while (!immediate && !queue.empty() && !queue.front().test);
             }
             if (stopWorker.load(std::memory_order_acquire)) return;
             if (batch.empty()) continue;
 
             Settings s;
+            std::uint64_t currentRevision{};
             {
                 std::scoped_lock guard(lock);
                 s = settings;
+                currentRevision = revision.load();
             }
             std::vector<Outgoing> singleTests;
             std::vector<std::string> broadcastLines;
             std::optional<Settings> broadcastTestSettings;
             bool broadcastHasTest = false;
             for (auto& item : batch) {
+                if (!item.test && item.revision != currentRevision) continue;
+                if (item.stallRevision) {
+                    try { PollLog(s); } catch (...) { continue; }
+                    std::scoped_lock guard(lock);
+                    if (item.stallRevision != stall.revision || !stall.Due(Clock::now())) continue;
+                }
                 if (!item.targetChannel.empty()) {
                     singleTests.push_back(std::move(item));
                 } else {
@@ -1256,6 +1195,7 @@ struct Service {
             std::vector<std::string> okChannels;
             std::vector<std::string> failDetails;
             for (const auto& ch : channels) {
+                if (!broadcastHasTest && currentRevision != revision.load()) break;
                 if (stopWorker.load(std::memory_order_acquire)) return;
                 std::string label, err;
                 if (SendOneChannel(broadcastSettings, ch, title, body, label, err)) {
@@ -1301,8 +1241,15 @@ struct Service {
             stopWorker.store(false, std::memory_order_release);
         }
         try {
-            worker = std::thread([this] { WorkerLoop(); });
+            worker = std::thread([this] {
+                try { WorkerLoop(); }
+                catch (...) {
+                    running.store(false);
+                    Log(CABBIRD_CORE_LOG_LEVEL_V1_ERROR, "Azur Daily: notification worker stopped");
+                }
+            });
         } catch (...) {
+            running.store(false);
             Log(CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
                 Tr("push.log.worker_failed", "Azur Daily push: failed to start sender thread"));
         }
@@ -1334,56 +1281,6 @@ struct Service {
         return config.Stop();
     }
 
-    void Update(bool inWorld) {
-        if (!ready || !running.load(std::memory_order_acquire)) return;
-        try {
-            const auto now = Clock::now();
-            Settings snapshot;
-            {
-                std::scoped_lock guard(lock);
-                snapshot = settings;
-            }
-            if (now >= nextRouteSync) {
-                nextRouteSync = now + std::chrono::milliseconds(2000);
-                SyncRouteFilter();
-            }
-            if (now >= nextLogPoll) {
-                nextLogPoll = now + std::chrono::milliseconds(500);
-                const auto oldOffset = logOffset;
-                const auto oldSeq = logSeq;
-                const auto oldSession = logSession;
-                PollLog(snapshot);
-                if (logOffset != oldOffset || logSeq != oldSeq || logSession != oldSession) SaveLogState();
-            }
-            if (snapshot.enabled && inWorld && il2cpp && now >= nextMonitor) {
-                nextMonitor = now + std::chrono::milliseconds(1500);
-                try {
-                    static_cast<void>(il2cpp->with_runtime_v2(il2cpp->user, GameTick, this));
-                } catch (...) {}
-            }
-            if (!snapshot.enabled) dexBaseline = false;
-            if (snapshot.enabled && snapshot.notifyStall) {
-                bool alert{};
-                {
-                    std::scoped_lock guard(lock);
-                    if (stallArmed && !stallAlertSent && now - lastKillActivity >= kStallTimeout) {
-                        stallAlertSent = true;
-                        alert = true;
-                    }
-                }
-                if (alert) {
-                    EnqueueFresh(Tr("push.stall", "Auto-capture may be stalled; please check your game"));
-                    Log(CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                        Tr("push.log.stall_triggered",
-                           "Azur Daily push: no kills for 30 minutes while Route Capture is active; stall alert sent"));
-                }
-            } else {
-                std::scoped_lock guard(lock);
-                stallArmed = false;
-                stallAlertSent = false;
-            }
-        } catch (...) {}
-    }
 };
 
 } // namespace skd_push
