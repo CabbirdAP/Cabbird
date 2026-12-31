@@ -292,7 +292,8 @@ inline void CABBIRD_CALL Detour(const Method* method, State* state) noexcept {
 
     if (!guard || !state->running.load(std::memory_order_acquire)) return;
     const auto game_thread = state->game_thread.load(std::memory_order_relaxed);
-    if (game_thread != 0 && cabbird::plugins::platform::CurrentThreadId() != game_thread) return;
+    if (game_thread != cabbird::plugins::platform::ThreadId{} &&
+        cabbird::plugins::platform::CurrentThreadId() != game_thread) return;
 
     const double offset = state->offset.load(std::memory_order_relaxed);
     Object* camera = state->camera.load(std::memory_order_relaxed);
@@ -557,7 +558,7 @@ struct Controller {
         installed = false;
         attempted = false;
         state.offset.store(0.0, std::memory_order_relaxed);
-        state.game_thread.store(0, std::memory_order_relaxed);
+        state.game_thread.store({}, std::memory_order_relaxed);
         return Status(CABBIRD_STATUS_V1_OK);
     }
 

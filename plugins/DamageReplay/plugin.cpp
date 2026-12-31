@@ -667,7 +667,7 @@ bool InstallHook() {
 bool RemoveHook() {
     if (!ReleaseHook(g_hook_slot)) return false;
     g_method_identity = nullptr;
-    g_game_thread.store(0);
+    g_game_thread.store({});
     return true;
 }
 
@@ -720,7 +720,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** context) 
         g_hook_slot = {};
         g_compatibility = {}; g_method_identity = nullptr; g_native_identity = {};
         g_damage_class = nullptr; g_damage_runtime_type = nullptr; g_type_handle = nullptr;
-        g_game_thread.store(0); g_applying = false; g_status.clear();
+        g_game_thread.store({}); g_applying = false; g_status.clear();
         g_reported_refusals = 0; g_next_bind = {};
         CabbirdGenerationHandleV1 registration{};
         auto status = g_config->register_schema(g_config->user, StringView(kSettingsId), 1,
