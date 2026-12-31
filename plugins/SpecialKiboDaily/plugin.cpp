@@ -2030,7 +2030,7 @@ bool RecordSighting(Context& c, skd_wild::Seen& seen, bool polling) {
     if (continuing) return false;
     const auto map = static_cast<std::uint32_t>(seen.world);
     if (seen.source != 9)
-        seen.source = seen.spawn <= 1 && !c.community.activeMaps.contains(map) ? 8 : 3;
+        seen.source = c.community.surveyedMaps.contains(map) ? 9 : 8;
     const auto before = c.community.wild.size();
     const bool changed = c.community.Encountered(seen.world, seen.uuid, seen.configId, seen.special, false, seen.spawn, seen.source);
     if (changed && before < c.community.wild.size() && c.clock.Synced() &&
@@ -2467,6 +2467,11 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
             if (seen.source == 9 && c.community.wild.size() > oldCount)
                 c.community.survey.Record(9, tick, seen.configId);
         }
+        // Commit the whole closing scan as baseline before classifying new
+        // discoveries on that map. This flag follows the account and game day.
+        const auto currentMap=c.wildCursor.onMap && c.clock.Synced() && c.clock.zone==c.dayZone
+            ? static_cast<std::uint32_t>(c.wildCursor.world) : 0u;
+        changed |= c.community.FinishMapPoll(currentMap,tick,observing);
         if (!c.community.initialScanDone && c.wildCursor.initialScanDone && c.clock.Synced()) {
             c.community.initialScanDone = true;
             changed = true;
@@ -4208,6 +4213,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.7"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.7.8"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

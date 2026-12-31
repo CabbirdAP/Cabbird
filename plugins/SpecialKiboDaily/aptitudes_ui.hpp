@@ -193,13 +193,15 @@ struct EncounterStats {
     };
     Row all;
     std::array<std::uint64_t, 2> excluded{};
-    bool scanned{};
+    bool scanned{}, mapComplete{}, onMap{};
     std::optional<std::array<int, 4>> field;
     std::vector<std::array<int, 4>> pairs;
     std::vector<std::array<int, 6>> focus;
     std::map<int, Row> species;
     void Read(const Context& c) {
         scanned = c.community.initialScanDone;
+        onMap=c.community.scanningMap!=0;
+        mapComplete=c.community.surveyedMaps.contains(c.community.scanningMap);
         excluded = c.community.excludedCounts;
         field = c.community.survey.Stats();
         pairs = c.community.survey.Pairs();
@@ -230,6 +232,11 @@ struct EncounterStats {
 void DrawRoundCounts(const CabbirdUiServiceV1* ui, Context& c, const EncounterStats::Row& row) {
     const auto first = std::to_string(row.rounds[0]), again = std::to_string(row.rounds[1]);
     const auto later = std::to_string(row.rounds[2]), ordinary = std::to_string(row.ordinaryDefeats);
+    const auto defeated=std::to_string(row.ordinaryDefeats+row.amounts[2]);
+    const auto special=std::to_string(row.amounts[2]);
+    const auto stars=std::to_string(row.special[0][3]);
+    const std::string_view summary[]{defeated,ordinary,special,stars};
+    DailyLine(ui,StringView(c.text.Format("field.defeat_total","Defeats {0} (ordinary {1}, special {2}) · Star sightings {3}",summary)));
     const std::string_view values[]{first, again, later, ordinary};
     DailyLine(ui, StringView(c.text.Format("field.rounds",
         "Initial sightings {0} · confirmed respawns {1} · unknown spawn time {2} · ordinary defeats {3}", values)));
@@ -317,6 +324,9 @@ std::string MomentLabel(Context& c, int source, int basis) {
 
 void DrawField(const CabbirdUiServiceV1* ui, Context& c, const EncounterStats& stats) {
     const auto line = [&](const std::string& value) { DailyLine(ui, StringView(value)); };
+    if (stats.onMap) line(stats.mapComplete
+        ? c.text.Text("field.map_done","Map scanned · new sightings count as respawns")
+        : c.text.Text("field.map_scanning","First scan · allow five minutes and a complete map scan"));
     DrawRoundCounts(ui, c, stats.all);
     DrawExcludedDeaths(ui, c, stats.excluded);
     if (DailyButton(ui, c.text.Text("hour.today", "Compare today's hours") + "##skd-today-hours", false)) {

@@ -59,7 +59,7 @@ struct Cursor {
     GroupSweep local;
     std::map<std::int32_t, GroupSweep> remote;
     std::map<std::uint64_t, Round> points;
-    bool restored{}, partial{}, markersRead{}, initialScanDone{}, observing{};
+    bool onMap{}, restored{}, partial{}, markersRead{}, initialScanDone{}, observing{};
 };
 
 inline std::uint64_t Point(std::uint64_t scene, std::uint32_t objectId) {
@@ -607,6 +607,7 @@ inline void Nearby(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<Seen>&
 // Game domain. A missing binding in one source cannot discard data already
 // obtained from the others. No map requests, object queries or movement.
 inline std::vector<Seen> Observe(Runtime& r, Cursor& cursor, std::vector<Seen>& deaths) {
+    cursor.onMap = false;
     cursor.partial = false;
     cursor.observing = false;
     std::uint64_t world{};
@@ -614,6 +615,7 @@ inline std::vector<Seen> Observe(Runtime& r, Cursor& cursor, std::vector<Seen>& 
         cursor.nextLiving.clear();
         return {};
     }
+    cursor.onMap = true;
     if (world != cursor.world) {
         cursor.world = world;
         cursor.next = 0;

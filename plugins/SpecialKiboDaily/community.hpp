@@ -598,6 +598,19 @@ struct Book {
     // Local to this account and game day. A map may arrive over many manual
     // sweeps. Stop adding to its baseline only on observed field activity.
     std::set<std::uint32_t> activeMaps;
+    // Unlike activeMaps (legacy activity evidence), only a full scan of the
+    // current map closes its initial group. No offline time enters the timer.
+    std::set<std::uint32_t> surveyedMaps;
+    std::uint32_t scanningMap{};
+    std::uint64_t scanSince{}, lastMapPoll{};
+    bool FinishMapPoll(std::uint32_t map, std::uint64_t tick, bool complete) {
+        if (!map || map!=scanningMap || tick<lastMapPoll || tick-lastMapPoll>15000) {
+            scanningMap=map;
+            scanSince=tick;
+        }
+        lastMapPoll=tick;
+        return map && complete && tick-scanSince>=300000 && surveyedMaps.insert(map).second;
+    }
     bool legacyWaves{}, legacyDefeats{};
     std::set<std::uint64_t> captureTargets;
     int matchedCaptures{}; // Local provenance for the pre-1.3.1 journal.
@@ -711,16 +724,14 @@ struct Book {
         auto& list = defeated ? defeats : wild;
         const auto ignored = defeated ? ignoredDefeats : ignoredWild;
         const auto update = [&](Encounter& event, int id) {
-            const bool promote = event.source == 3 && source == 8;
-            if ((event.species && id != event.species) || (id == event.species && !promote)) return false;
+            // Enrich an unidentified marker, preserving its original round.
+            if (event.species || !id) return false;
             if (static_cast<std::size_t>(&event - list.data()) < ignored) {
                 event.species = id;
-                if (promote) event.source = source;
                 return true;
             }
             const auto old = totals.find({event.species, event.source, event.special});
             if (--old->second.amount == 0) totals.erase(old);
-            if (promote) event.source = source;
             event.species = id;
             ++totals[{id, event.source, event.special}].amount;
             return true;
@@ -892,6 +903,9 @@ struct Book {
         ClearTimes();
         initialScanDone = false;
         activeMaps.clear();
+        surveyedMaps.clear();
+        scanningMap=0;
+        scanSince=lastMapPoll=0;
         matchedCaptures = 0;
         legacyWaves = false;
         survey = {};
@@ -1081,6 +1095,7 @@ inline nlohmann::json LocalState(const Book& book) {
     state["defeatChecks"] = std::move(checks);
     if (book.excluded) state["excluded"] = *book.excluded;
     if (!book.legacyDefeats) state["captureTargets"] = book.captureTargets;
+    state["surveyedMaps"]=book.surveyedMaps;
     if (!book.legacyWaves) state["activeMaps"] = book.activeMaps;
     if (!book.moments.empty()) {
         for (const auto& [id, m] : book.moments)
@@ -1116,6 +1131,14 @@ inline Book Restore(const nlohmann::json& doc, const std::string& activeDay = {}
         book.legacyDefeats = !doc.contains("captureTargets");
         if (!book.legacyDefeats) doc.at("captureTargets").get_to(book.captureTargets);
         book.legacyWaves = !doc.contains("activeMaps");
+        if (doc.contains("surveyedMaps")) {
+            const auto& maps=doc.at("surveyedMaps");
+            require(maps.is_array());
+            for (const auto& map:maps) {
+                require(map.is_number_unsigned() && map>0 && map<=UINT32_MAX);
+                book.surveyedMaps.insert(map.get<std::uint32_t>());
+            }
+        }
         if (doc.contains("matchedCaptures")) book.matchedCaptures = number(doc.at("matchedCaptures"));
         if (!book.legacyWaves) {
             const auto& maps = doc.at("activeMaps");
