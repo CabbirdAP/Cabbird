@@ -8,6 +8,7 @@ local FRUITS = {
     { id = 402002, exp = 2000 },
     { id = 402003, exp = 5000 },
 }
+local COIN_DENOM = { 1, 5, 20, 50 }
 
 local state = {
     entries = {},
@@ -30,7 +31,10 @@ local state = {
     runnableCount = 0,
     missingPrev = 0,
     busyPrev = 0,
+    dirty = true,
 }
+
+local plan_cache = {}
 
 local function pget(fn)
     local ok, v = pcall(fn)
@@ -139,55 +143,65 @@ local function exp_sum(lt, lv)
 end
 
 -- Pick a fruit combination covering at least need_exp with the least possible
--- overshoot. All fruit values are multiples of 100, so work in 100-exp units.
+-- overshoot and, for the same total, the fewest fruits. All fruit values are
+-- multiples of 100, so work in 100-exp units (coins: 50, 20, 5, 1). Any plan
+-- can be rounded to within 50 units of the requirement, so only a 51-value
+-- window above the requirement is checked, and each total is solved directly.
+local function plan_for_total(total_units, avail)
+    local best = nil
+    local best_count = nil
+    -- A coin's residue class repeats every few steps; checking the top window
+    -- of 50-coins and 20-coins is enough to find the fewest-fruit exact cover.
+    local max50 = math.min(avail[4], math.floor(total_units / 50))
+    for a50 = max50, math.max(0, max50 - 8), -1 do
+        local rest1 = total_units - 50 * a50
+        local max20 = math.min(avail[3], math.floor(rest1 / 20))
+        for a20 = max20, math.max(0, max20 - 4), -1 do
+            local rest2 = rest1 - 20 * a20
+            local a5 = math.min(avail[2], math.floor(rest2 / 5))
+            local a1 = rest2 - 5 * a5
+            if a1 <= avail[1] then
+                local count = a50 + a20 + a5 + a1
+                if best == nil or count < best_count then
+                    best = { a1, a5, a20, a50 }
+                    best_count = count
+                end
+            end
+        end
+    end
+    return best
+end
+
 local function plan_fruits(need_exp)
     if need_exp <= 0 then return { items = {}, total = 0 } end
+    local cached = plan_cache[need_exp]
+    if cached ~= nil then
+        if cached == false then return nil end
+        return cached
+    end
     local need_units = math.ceil(need_exp / 100)
-    local limit = need_units + 50  -- one 5000-exp fruit is 50 units
     local avail = {}
     for i = 1, 4 do avail[i] = math.max(0, math.floor(tonumber(state.bag[i]) or 0)) end
-    -- Process largest first so ties in total prefer fewer fruits.
-    local order = { 4, 3, 2, 1 }
-    local denom = { 1, 5, 20, 50 }
-    local dp = { [0] = { 0, 0, 0, 0 } }
-    local dpcnt = { [0] = 0 }
-    local sums = { [0] = true }
-    for _, idx in ipairs(order) do
-        local d = denom[idx]
-        local maxc = math.min(avail[idx], math.floor(limit / d))
-        local ndp, ncnt = {}, {}
-        for s in pairs(sums) do
-            local base = dp[s]
-            local basecnt = dpcnt[s]
-            for c = 0, maxc do
-                local ns = s + c * d
-                if ns > limit then break end
-                local cnt = basecnt + c
-                if not ndp[ns] or cnt < ncnt[ns] then
-                    local arr = { base[1], base[2], base[3], base[4] }
-                    arr[idx] = arr[idx] + c
-                    ndp[ns] = arr
-                    ncnt[ns] = cnt
-                end
-            end
-        end
-        dp, dpcnt = ndp, ncnt
-        sums = {}
-        for s in pairs(dp) do sums[s] = true end
+    local best = nil
+    for extra = 0, 50 do
+        best = plan_for_total(need_units + extra, avail)
+        if best then break end
     end
-    for s = need_units, limit do
-        local arr = dp[s]
-        if arr then
-            local items = {}
-            for i = 1, 4 do
-                if arr[i] > 0 then
-                    items[#items + 1] = { item_id = FRUITS[i].id, item_num = arr[i] }
-                end
-            end
-            return { items = items, total = s * 100 }
+    if not best then
+        plan_cache[need_exp] = false
+        return nil
+    end
+    local items = {}
+    local total_units = 0
+    for i = 1, 4 do
+        if best[i] > 0 then
+            items[#items + 1] = { item_id = FRUITS[i].id, item_num = best[i] }
+            total_units = total_units + best[i] * COIN_DENOM[i]
         end
     end
-    return nil
+    local plan = { items = items, total = total_units * 100 }
+    plan_cache[need_exp] = plan
+    return plan
 end
 
 local function find_pet(guid)
@@ -203,16 +217,35 @@ local function find_pet(guid)
 end
 
 function M.set_bag(c100, c500, c2000, c5000)
-    state.bag[1] = math.max(0, math.floor(tonumber(c100) or 0))
-    state.bag[2] = math.max(0, math.floor(tonumber(c500) or 0))
-    state.bag[3] = math.max(0, math.floor(tonumber(c2000) or 0))
-    state.bag[4] = math.max(0, math.floor(tonumber(c5000) or 0))
+    local next_bag = {
+        math.max(0, math.floor(tonumber(c100) or 0)),
+        math.max(0, math.floor(tonumber(c500) or 0)),
+        math.max(0, math.floor(tonumber(c2000) or 0)),
+        math.max(0, math.floor(tonumber(c5000) or 0)),
+    }
+    local changed = false
+    for i = 1, 4 do
+        if state.bag[i] ~= next_bag[i] then changed = true end
+        state.bag[i] = next_bag[i]
+    end
+    if changed then
+        plan_cache = {}
+        state.dirty = true
+    end
     return "ok"
 end
 
 function M.set_settings(skip_locked, auto_close_evo)
-    if skip_locked ~= nil then state.settings.skipLocked = skip_locked == true or skip_locked == 1 end
-    if auto_close_evo ~= nil then state.settings.autoCloseEvo = auto_close_evo == true or auto_close_evo == 1 end
+    local changed = false
+    if skip_locked ~= nil then
+        local v = skip_locked == true or skip_locked == 1
+        if state.settings.skipLocked ~= v then state.settings.skipLocked = v; changed = true end
+    end
+    if auto_close_evo ~= nil then
+        local v = auto_close_evo == true or auto_close_evo == 1
+        if state.settings.autoCloseEvo ~= v then state.settings.autoCloseEvo = v; changed = true end
+    end
+    if changed then state.dirty = true end
     return "ok"
 end
 
@@ -439,7 +472,7 @@ local function begin_next(now)
         local cur_total = lt and (exp_sum(lt, lv) + exp) or 0
         local need_exp = target_total - cur_total
         if need_exp < 0 then need_exp = 0 end
-        state.current = { entry = e, guid = e.petGuid, targetPid = e.pid, prevId = e.prevId, levelNeed = e.levelNeed, start = now }
+        state.current = { entry = e, guid = e.petGuid, guidValue = pet.guid, targetPid = e.pid, prevId = e.prevId, levelNeed = e.levelNeed, start = now }
         e.petLv = lv
         e.petExp = exp
         e.needExp = need_exp
@@ -458,7 +491,7 @@ local function begin_next(now)
             return
         end
         local ok, err = pcall(function()
-            _G["L_PetStore"]:req_changeLvUpPet(tonumber(e.petGuid), plan.items)
+            _G["L_PetStore"]:req_changeLvUpPet(pet.guid, plan.items)
         end)
         if not ok then
             finish_current(false, "喂食请求失败：" .. tostring(err))
@@ -542,7 +575,9 @@ local function tick_evolve(now)
         return
     end
     if not state.evoSent then
-        local ok, err = pcall(function() _G["L_PetStore"]:playEvolutionTimeline(tonumber(cur.guid)) end)
+        local guid_value = cur.guidValue
+        if guid_value == nil and pet then guid_value = pet.guid end
+        local ok, err = pcall(function() _G["L_PetStore"]:playEvolutionTimeline(guid_value) end)
         if not ok then
             finish_current(false, "进化请求失败：" .. tostring(err))
             return
@@ -608,8 +643,10 @@ end
 
 function M.tick(now)
     now = tonumber(now) or 0
+    local changed = state.dirty
     if state.running and now >= state.nextAt then
         state.nextAt = now + 0.25
+        changed = true
         if state.phase == "idle" then
             begin_next(now)
         elseif state.phase == "feeding" then
@@ -626,6 +663,7 @@ function M.tick(now)
             end
         end
     end
+    if not changed then return "null" end
     return M.snapshot_json()
 end
 
@@ -641,6 +679,7 @@ function M.snapshot_json()
             status = e.status, canRun = e.canRun,
         }
     end
+    state.dirty = false
     return json_encode({
         scanned = state.scanned,
         running = state.running,

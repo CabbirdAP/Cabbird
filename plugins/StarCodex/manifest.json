@@ -19,8 +19,7 @@
     { "id": "cabbird.config", "minVersion": 1 },
     { "id": "cabbird.json", "minVersion": 1, "optional": true },
     { "id": "cabbird.scheduler", "minVersion": 1 },
-    { "id": "cabbird.unity.il2cpp", "minVersion": 2 },
-    { "id": "cabbird.game-lifecycle", "minVersion": 1 }
+    { "id": "cabbird.unity.il2cpp", "minVersion": 2 }
   ],
   "capabilities": ["ui", "ui-window", "configuration", "scheduler", "unity-il2cpp"]
 }

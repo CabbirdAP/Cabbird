@@ -124,7 +124,7 @@ public:
     }
 
     LuaCallResult DoString(const CabbirdIl2CppApiV2& api, std::string_view lua_code,
-                           std::string_view chunk_name = "kibo_skill_auto") {
+                           std::string_view chunk_name = "star_codex") {
         LuaCallResult out{};
         if (!EnsureBound(api)) {
             out.error = last_error_;

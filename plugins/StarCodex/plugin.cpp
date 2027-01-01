@@ -65,10 +65,15 @@ struct Context final {
 
     starcodex::LuaBridge lua;
     bool luaInstalled{};
+    bool luaRunning{};
+    bool tickPending{true};
     std::string lastLuaError;
     std::string lastMirroredLog;
     double lastErrorLogAt{-100.0};
     bool bagLogged{};
+    std::array<int, 4> lastBag{-1, -1, -1, -1};
+    Settings lastPushedSettings{};
+    bool settingsPushed{};
 
     std::mutex mutex;
     nlohmann::json snapshot = nlohmann::json::object();
@@ -98,8 +103,11 @@ void StoreSnapshot(Context& c, const starcodex::LuaCallResult& result) {
         c.LogError("Lua error: " + result.error);
         return;
     }
+    c.lastLuaError.clear();
     auto parsed = nlohmann::json::parse(result.value, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) return;
+    if (parsed.contains("running") && parsed["running"].is_boolean())
+        c.luaRunning = parsed["running"].get<bool>();
     if (parsed.contains("logs") && parsed["logs"].is_array() && !parsed["logs"].empty()) {
         const auto& last = parsed["logs"].back();
         if (last.is_string()) {
@@ -145,7 +153,10 @@ bool JsonBool(const nlohmann::json& j, const char* key, bool fallback = false) {
 }
 
 CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) noexcept {
+    if (!raw) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     auto& c = *static_cast<Context*>(raw);
+    if (!api || api->struct_size < sizeof(*api) || api->api_version != 2)
+        return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
     try {
         native::Runtime r(*api);
         const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now() - c.startedAt).count();
@@ -160,12 +171,15 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
                 return Ok();
             }
             c.luaInstalled = true;
+            c.tickPending = true;
             c.Log("Lua module installed");
         }
-        // Read exp-fruit stock every tick and hand it to the Lua state machine.
+        // Read exp-fruit stock every tick and hand it to the Lua state machine only on change.
         std::array<int, 4> bag{};
         try { for (std::size_t i = 0; i < bag.size(); ++i) bag[i] = std::max(0, BagCount(r, kFruitItems[i])); } catch (...) {}
-        {
+        if (!c.bagLogged || bag != c.lastBag) {
+            c.lastBag = bag;
+            c.tickPending = true;
             char code[160];
             std::snprintf(code, sizeof(code), "return StarCodex.set_bag(%d,%d,%d,%d)", bag[0], bag[1], bag[2], bag[3]);
             static_cast<void>(c.lua.DoString(r.Api(), code, "star_codex_bag"));
@@ -175,7 +189,10 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
             std::scoped_lock lock(c.mutex);
             settings_now = c.settings;
         }
-        {
+        if (!c.settingsPushed || settings_now != c.lastPushedSettings) {
+            c.settingsPushed = true;
+            c.lastPushedSettings = settings_now;
+            c.tickPending = true;
             char code[160];
             std::snprintf(code, sizeof(code), "return StarCodex.set_settings(%s,%s)",
                 settings_now.skipLocked ? "true" : "false", settings_now.autoCloseEvo ? "true" : "false");
@@ -188,6 +205,7 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         if (c.scanRequested.exchange(false)) {
             const auto res = c.lua.DoString(r.Api(), "return StarCodex.scan()", "star_codex_scan");
             StoreSnapshot(c, res);
+            c.tickPending = true;
         }
         if (!c.bagLogged) {
             c.bagLogged = true;
@@ -197,12 +215,15 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         if (c.startRequested.exchange(false)) {
             const auto res = c.lua.DoString(r.Api(), "return StarCodex.start()", "star_codex_start");
             StoreSnapshot(c, res);
+            c.tickPending = true;
         }
         if (c.stopRequested.exchange(false)) {
             const auto res = c.lua.DoString(r.Api(), "return StarCodex.stop()", "star_codex_stop");
             StoreSnapshot(c, res);
+            c.tickPending = true;
         }
-        {
+        if (c.luaRunning || c.tickPending) {
+            c.tickPending = false;
             char code[128];
             std::snprintf(code, sizeof(code), "return StarCodex.tick(%.3f)", now);
             const auto res = c.lua.DoString(r.Api(), code, "star_codex_tick");
@@ -222,6 +243,7 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
 }
 
 void CABBIRD_CALL Update(void* raw, double) noexcept {
+    if (!raw) return;
     auto& c = *static_cast<Context*>(raw);
     if (!c.running.load() || !c.il2cpp || !c.il2cpp->with_runtime_v2) return;
     const auto now = std::chrono::steady_clock::now();
@@ -231,8 +253,9 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
 }
 
 void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
+    if (!raw) return;
     auto& c = *static_cast<Context*>(raw);
-    if (!ui || !c.window.id) return;
+    if (!ui || ui->struct_size < sizeof(*ui) || !c.windows || !c.window.id) return;
     try {
         std::int32_t visible{};
         if (!Succeeded(c.windows->begin(c.windows->user, c.window, 0, &visible))) return;
@@ -310,10 +333,20 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
 
         if (scanned && snap.contains("entries") && snap["entries"].is_array() && !snap["entries"].empty()) {
             const auto& entries = snap["entries"];
+            struct ChildEnd {
+                const CabbirdUiServiceV1* ui;
+                ~ChildEnd() { ui->end_child(ui->user); }
+            };
+            struct TableEnd {
+                const CabbirdUiServiceV1* ui;
+                ~TableEnd() { ui->end_table(ui->user); }
+            };
             const bool entries_open = ui->begin_child(ui->user, StringView("star-codex-entries"), 0, 0, 0);
+            ChildEnd entries_end{ui};
             if (entries_open) {
                 if (ui->begin_table(ui->user, StringView("##star-codex-table"), 6,
                         CABBIRD_UI_TABLE_V1_SIZING_FIXED_FIT, 0, 0)) {
+                    TableEnd table_end{ui};
                     const auto header = [&](const char* key, const char* fallback) {
                         ui->table_next_column(ui->user);
                         ui->text(ui->user, StringView(c.text.Text(key, fallback)));
@@ -344,22 +377,24 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                         std::string pet = "—";
                         if (JsonInt(e, "candidateCount") > 0) {
                             pet = "Lv." + std::to_string(JsonInt(e, "petLv"));
-                            if (JsonBool(e, "petLocked", false)) pet += "（锁定）";
+                            if (JsonBool(e, "petLocked", false)) pet += c.text.Text("col.pet_locked", "（锁定）");
                             const auto need = JsonInt(e, "needExp");
-                            if (need > 0) pet += " 需" + std::to_string(need) + "经验";
+                            if (need > 0) {
+                                const std::string need_text = std::to_string(need);
+                                const std::array<std::string_view, 1> need_args{need_text};
+                                pet += " " + c.text.Format("col.pet_need_exp", "需{0}经验", need_args);
+                            }
                         } else if (JsonInt(e, "petCount") > 0) {
-                            pet = "无可用（锁定/打工/编队）";
+                            pet = c.text.Text("col.pet_unavailable", "无可用（锁定/打工/编队）");
                         } else if (JsonBool(e, "hasPrev", false)) {
-                            pet = "仓库没有";
+                            pet = c.text.Text("col.pet_missing", "仓库没有");
                         }
                         ui->text(ui->user, StringView(pet));
                         ui->table_next_column(ui->user);
                         ui->text(ui->user, StringView(JsonStr(e, "status", "")));
                     }
-                    ui->end_table(ui->user);
                 }
             }
-            ui->end_child(ui->user);
         } else {
             ui->text(ui->user, StringView(c.text.Text("list.empty", "没有仍有星结奖励的图鉴条目")));
         }
@@ -370,14 +405,18 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
             const auto& logs = snap["logs"];
             const auto total = static_cast<int>(logs.size());
             const int first = total > 12 ? total - 12 : 0;
+            struct LogsEnd {
+                const CabbirdUiServiceV1* ui;
+                ~LogsEnd() { ui->end_child(ui->user); }
+            };
             const bool logs_open = ui->begin_child(ui->user, StringView("star-codex-logs"), 0, 0, 0);
+            LogsEnd logs_end{ui};
             if (logs_open) {
                 for (int i = first; i < total; ++i) {
                     if (logs[static_cast<std::size_t>(i)].is_string())
                         ui->text(ui->user, StringView(logs[static_cast<std::size_t>(i)].get<std::string>()));
                 }
             }
-            ui->end_child(ui->user);
         }
     } catch (...) {}
 }
@@ -412,7 +451,9 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
 }
 
 CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
+    if (!raw) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     auto& c = *static_cast<Context*>(raw);
+    if (!c.windows || !c.windows->register_window) return Status(CABBIRD_STATUS_V1_UNAVAILABLE);
     try {
         CabbirdWindowSpecV1 spec{};
         spec.struct_size = sizeof(spec);
@@ -437,18 +478,22 @@ CabbirdStatusV1 CABBIRD_CALL Start(void* raw) noexcept {
 }
 
 CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
+    if (!raw) return Status(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     auto& c = *static_cast<Context*>(raw);
-    c.running.store(false);
-    const bool saved = c.config.Stop();
-    if (c.window.id) {
-        const auto status = c.windows->release_window(c.windows->user, c.window);
-        if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.window = {};
-        else return status;
-    }
-    return saved ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
+    try {
+        c.running.store(false);
+        const bool saved = c.config.Stop();
+        if (c.window.id && c.windows && c.windows->release_window) {
+            const auto status = c.windows->release_window(c.windows->user, c.window);
+            if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) c.window = {};
+            else return status;
+        }
+        return saved ? Ok() : Status(CABBIRD_STATUS_V1_FAILED);
+    } catch (...) { return Status(CABBIRD_STATUS_V1_FAILED); }
 }
 
 void CABBIRD_CALL Unload(void* raw) noexcept {
+    if (!raw) return;
     try { delete static_cast<Context*>(raw); } catch (...) {}
 }
 }
