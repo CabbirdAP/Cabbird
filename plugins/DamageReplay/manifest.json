@@ -30,7 +30,7 @@
     },
     {
       "id": "cabbird.interop.hook",
-      "minVersion": 1
+      "minVersion": 2
     },
     {
       "id": "cabbird.localization",

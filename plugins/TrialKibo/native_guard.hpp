@@ -6,7 +6,7 @@ struct GuardSlot {
     CabbirdIl2CppGCHandleV1 table{},original{},proxy{};
 };
 struct GuardState {
-    const CabbirdUnityMethodHookServiceV1* hooks{};
+    const CabbirdUnityMethodHookServiceV2* hooks{};
     CabbirdUnityMethodHookInfoV1 hook{sizeof(hook)};
     const CabbirdMethodInfoV1* method{};
     std::uintptr_t passthrough{};
@@ -123,7 +123,7 @@ inline std::int32_t CABBIRD_CALL GuardDetour(std::uintptr_t state,const CabbirdM
     const auto original=reinterpret_cast<DelegateCallFn>(guard.passthrough);
     CabbirdGenerationHandleV1 lease{};
     if(!guard.hooks||!Succeeded(guard.hooks->begin_callback(guard.hooks->user,guard.hook.handle,&lease)))return original?original(state,method):0;
-    struct End {const CabbirdUnityMethodHookServiceV1* service;CabbirdGenerationHandleV1 lease;~End(){service->end_callback(service->user,lease);}}end{guard.hooks,lease};
+    struct End {const CabbirdUnityMethodHookServiceV2* service;CabbirdGenerationHandleV1 lease;~End(){service->end_callback(service->user,lease);}}end{guard.hooks,lease};
     GuardInvocation call{state,method};
     guard.hooks->with_runtime(guard.hooks->user,lease,GuardRuntime,&call);
     if(call.owned)return call.result;

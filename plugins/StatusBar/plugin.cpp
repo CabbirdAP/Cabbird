@@ -847,8 +847,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** plugin_co
     if (host == nullptr || plugin_context == nullptr) return {CABBIRD_STATUS_V1_INVALID_ARGUMENT, 0, {}};
     *plugin_context = nullptr;
     try {
-        const auto* ui = Query<CabbirdUiServiceV1>(
-            host, CABBIRD_UI_SERVICE_V1_ID, CABBIRD_UI_SERVICE_V1_VERSION);
+        const auto* ui = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(
+            CABBIRD_UI_SERVICE_V1_ID, CABBIRD_UI_SERVICE_V1_VERSION).get();
         if (!UiUsable(ui)) return {CABBIRD_STATUS_V1_UNAVAILABLE, 0, {}};
         auto context = std::unique_ptr<Context>(new (std::nothrow) Context());
         if (context == nullptr) return {CABBIRD_STATUS_V1_FAILED, 0, {}};

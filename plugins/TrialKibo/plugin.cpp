@@ -4792,8 +4792,8 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         plugin->windows = services.Query<CabbirdWindowServiceV1>(CABBIRD_WINDOW_SERVICE_V1_ID).get();
         plugin->il2cpp = services.Query<CabbirdIl2CppServiceV2>(CABBIRD_IL2CPP_SERVICE_V1_ID, 2).get();
         plugin->lifecycle = services.Query<CabbirdGameLifecycleServiceV1>(CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID).get();
-        native_trial::guard.hooks=services.Query<CabbirdUnityMethodHookServiceV1>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V1_ID).get();
-        if (plugin->ui == nullptr || plugin->ui->struct_size < sizeof(*plugin->ui) ||
+        native_trial::guard.hooks=services.Query<CabbirdUnityMethodHookServiceV2>(CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_ID, CABBIRD_UNITY_METHOD_HOOK_SERVICE_V2_VERSION).get();
+        if (plugin->ui == nullptr || plugin->ui->struct_size < (offsetof(CabbirdUiServiceV1, button_selected) + sizeof(decltype(CabbirdUiServiceV1::button_selected))) ||
             !plugin->ui->begin_tab_bar || !plugin->ui->end_tab_bar || !plugin->ui->begin_tab_item || !plugin->ui->end_tab_item ||
             plugin->ui->text == nullptr || plugin->ui->button == nullptr || plugin->ui->separator == nullptr ||
             plugin->windows == nullptr || plugin->windows->register_window == nullptr || plugin->windows->begin == nullptr ||

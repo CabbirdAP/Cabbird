@@ -1,3 +1,4 @@
+#include "cabbird/plugin_support/platform.hpp"
 #include "cabbird/sdk/cpp.hpp"
 #include "cabbird/sdk/localization.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -6,7 +7,6 @@
 #include "cabbird/plugin_support/feature_hotkeys.hpp"
 #include "extension.hpp"
 
-#include <Windows.h>
 
 #include <array>
 #include <algorithm>
@@ -96,7 +96,7 @@ struct Context final {
     Host host;
     Localizer localizer;
     const CabbirdCoreServiceV1* core{};
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
     const CabbirdUnityMetadataServiceV1* metadata{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdConfigServiceV1* config{};
@@ -120,7 +120,7 @@ struct Context final {
     std::atomic<bool> skip_requested{};
     std::atomic<bool> speed_requested{};
     std::atomic<float> playback_speed{3};
-    std::atomic<DWORD> game_thread{};
+    std::atomic<cabbird::plugins::platform::ThreadId> game_thread{};
     std::atomic<bool> save_failed{};
 };
 
@@ -634,7 +634,7 @@ public:
     CallbackLease(const CallbackLease&) = delete;
     CallbackLease& operator=(const CallbackLease&) = delete;
 private:
-    const CabbirdHookServiceV1* hooks_;
+    const CabbirdHookServiceV2* hooks_;
     CabbirdGenerationHandleV1 lease_{};
     bool held_{};
 };
@@ -656,7 +656,7 @@ bool CABBIRD_CALL SkipPermissionDetour(std::uintptr_t method_info) noexcept {
         const bool base = original(method_info);
         const bool requested = ctx->running.load(std::memory_order_acquire) &&
             (ctx->unlock_requested.load(std::memory_order_acquire) || ctx->transient_skip_requested.load(std::memory_order_acquire)) &&
-            ctx->game_thread.load(std::memory_order_relaxed) == GetCurrentThreadId();
+            ctx->game_thread.load(std::memory_order_relaxed) == cabbird::plugins::platform::CurrentThreadId();
         return base || requested;
     } catch (...) { return false; }
 }
@@ -672,7 +672,7 @@ bool CABBIRD_CALL AutoPlayDetour(std::uintptr_t self, std::uintptr_t method_info
         const bool base = original(self, method_info);
         const bool requested = ctx->running.load(std::memory_order_acquire) &&
             ctx->auto_requested.load(std::memory_order_acquire) &&
-            ctx->game_thread.load(std::memory_order_relaxed) == GetCurrentThreadId();
+            ctx->game_thread.load(std::memory_order_relaxed) == cabbird::plugins::platform::CurrentThreadId();
         return base || requested;
     } catch (...) { return false; }
 }
@@ -688,7 +688,7 @@ float CABBIRD_CALL StorySpeedDetour(std::uintptr_t self, std::uintptr_t method_i
         const float base = original(self, method_info);
         const bool requested = ctx->running.load(std::memory_order_acquire) &&
             ctx->speed_requested.load(std::memory_order_acquire) &&
-            ctx->game_thread.load(std::memory_order_relaxed) == GetCurrentThreadId();
+            ctx->game_thread.load(std::memory_order_relaxed) == cabbird::plugins::platform::CurrentThreadId();
         if (requested) ctx->speed.applied = true;
         return requested ? ctx->playback_speed.load(std::memory_order_relaxed) : base;
     } catch (...) { return 1; }
@@ -757,7 +757,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* raw, void** output) no
     try {
         auto ctx = std::make_unique<Context>(raw);
         ctx->core = ctx->host.Query<CabbirdCoreServiceV1>(CABBIRD_CORE_SERVICE_V1_ID).get();
-        ctx->hooks = ctx->host.Query<CabbirdHookServiceV1>(CABBIRD_HOOK_SERVICE_V1_ID).get();
+        ctx->hooks = ctx->host.Query<CabbirdHookServiceV2>(CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION).get();
         ctx->metadata = ctx->host.Query<CabbirdUnityMetadataServiceV1>(CABBIRD_UNITY_METADATA_SERVICE_V1_ID).get();
         ctx->windows = ctx->host.Query<CabbirdWindowServiceV1>(CABBIRD_WINDOW_SERVICE_V1_ID).get();
         ctx->config = ctx->host.Query<CabbirdConfigServiceV1>(CABBIRD_CONFIG_SERVICE_V1_ID).get();
@@ -860,7 +860,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         { std::scoped_lock lock(ctx.settings_mutex); ctx.effective = ctx.settings; }
         if (!ctx.hotkeys.Update()) LogFailure(ctx, "Story feature hotkeys could not be applied");
         PublishIntent(ctx, ctx.effective);
-        ctx.game_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        ctx.game_thread.store(cabbird::plugins::platform::CurrentThreadId(), std::memory_order_relaxed);
         ctx.extension.Update();
         const bool forced_skip = ctx.extension.WantsSkip();
         const bool bulk_skip = ctx.extension.BulkActive();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cabbird/plugin_support/spatial.hpp"
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -245,7 +246,8 @@ public:
             FeatureHotkeys& owner; bool& drawn;
             ~Capture() { if (!drawn) owner.CancelCapture(); }
         } capture{*this, drawn};
-        if (!text_ || !ui || ui->struct_size < sizeof(*ui) || !ui->begin_tab_bar || !ui->end_tab_bar ||
+        constexpr auto tabSize = offsetof(CabbirdUiServiceV1, end_tab_bar) + sizeof(ui->end_tab_bar);
+        if (!text_ || !ui || ui->struct_size < tabSize || !ui->begin_tab_bar || !ui->end_tab_bar ||
             !ui->begin_tab_item || !ui->end_tab_item) return;
         if (!ui->begin_tab_bar(ui->user, StringView("feature-hotkeys.tabs"), 0)) return;
         struct EndBar { const CabbirdUiServiceV1* ui; ~EndBar() { ui->end_tab_bar(ui->user); } } bar{ui};
@@ -276,7 +278,8 @@ public:
     }
 
     void Draw(const CabbirdUiServiceV1* ui, bool show_title = true) {
-        if (!text_ || !ui || ui->struct_size < sizeof(*ui) || !ui->text || !ui->button || !ui->checkbox || !ui->same_line ||
+        constexpr auto drawSize = offsetof(CabbirdUiServiceV1, same_line) + sizeof(ui->same_line);
+        if (!text_ || !ui || ui->struct_size < drawSize || !ui->text || !ui->button || !ui->checkbox || !ui->same_line ||
             !ui->open_popup || !ui->begin_popup_modal || !ui->end_popup || !ui->close_current_popup) return;
         std::scoped_lock lock(mutex_);
         if (!bound_ || stopped_) return;
@@ -302,7 +305,8 @@ public:
             }
             if (row.entry.get) {
                 ui->same_line(ui->user, 0, -1); int hold = binding.mode == Mode::Hold;
-                const auto checkbox = ui->checkbox_square ? ui->checkbox_square : ui->checkbox;
+                constexpr auto squareSize = offsetof(CabbirdUiServiceV1, checkbox_square) + sizeof(ui->checkbox_square);
+                const auto checkbox = ui->struct_size >= squareSize && ui->checkbox_square ? ui->checkbox_square : ui->checkbox;
                 if (checkbox(ui->user, StringView(text_->Label("hotkeys.hold", "Hold", "hotkey-mode-" + row.entry.id)), &hold))
                     binding.mode = hold ? Mode::Hold : Mode::Press;
             }

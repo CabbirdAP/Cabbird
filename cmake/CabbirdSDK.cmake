@@ -42,6 +42,7 @@ if(CABBIRD_BUILD_TEST_FIXTURES)
     add_executable(cabbird_abi_snapshot apps/abi_snapshot/main.cpp)
     target_include_directories(cabbird_abi_snapshot PRIVATE "${CABBIRD_GENERATED_DIR}")
     target_link_libraries(cabbird_abi_snapshot PRIVATE Cabbird::sdk)
+    target_compile_options(cabbird_abi_snapshot PRIVATE /EHsc)
     add_test(NAME cabbird_sdk_abi_snapshot COMMAND cabbird_abi_snapshot)
 endif()
 

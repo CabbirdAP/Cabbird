@@ -92,7 +92,7 @@ CabbirdStatusV1 CABBIRD_CALL ProbeString(void* raw, const CabbirdIl2CppApiV2* ap
     return sdk::Ok();
 }
 
-bool IsString(const CabbirdUnityMethodHookServiceV1* service, CabbirdGenerationHandleV1 lease,
+bool IsString(const CabbirdUnityMethodHookServiceV2* service, CabbirdGenerationHandleV1 lease,
               CabbirdIl2CppObjectV1* value, std::u16string_view expected) noexcept {
     if (!service || !service->with_runtime || !value) return false;
     try {
@@ -118,7 +118,7 @@ class HarvestSoundMute final {
     static constexpr std::u16string_view kEvent = u"Play_SFX_CHAR_Home_Ripe";
     static constexpr const char* kLabel = "cabbird.home.harvest-sound";
 public:
-    void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV1* service) {
+    void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV2* service) {
         service_ = service;
         if (info_.handle.id) {
             if (!needsRelease_) {
@@ -209,7 +209,7 @@ private:
                 return CallOriginal(original, result, eventName, target, callback, loadAsync, flag, method);
             }
             struct End {
-                const CabbirdUnityMethodHookServiceV1* service;
+                const CabbirdUnityMethodHookServiceV2* service;
                 CabbirdGenerationHandleV1 lease;
                 ~End() { try { static_cast<void>(service->end_callback(service->user, lease)); } catch (...) {} }
             } end{owner->service_, lease};
@@ -228,7 +228,7 @@ private:
     inline static std::atomic<HarvestSoundMute*> active_{};
     std::atomic_bool enabled_{};
     alignas(std::atomic_ref<std::uintptr_t>::required_alignment) inline static std::uintptr_t passthrough_{};
-    const CabbirdUnityMethodHookServiceV1* service_{};
+    const CabbirdUnityMethodHookServiceV2* service_{};
     CabbirdUnityMethodHookInfoV1 info_{sizeof(info_)};
     const CabbirdMethodInfoV1* method_{};
     bool needsRelease_{};
@@ -245,7 +245,7 @@ class HeroHarvestVoiceMute final {
     static constexpr std::u16string_view kCollectVoice = u"Home_GatheringComplete";
     static constexpr const char* kLabel = "cabbird.home.harvest-voice";
 public:
-    void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV1* service) {
+    void Install(native::Runtime& r, const CabbirdUnityMethodHookServiceV2* service) {
         service_ = service;
         if (info_.handle.id) {
             if (!needsRelease_) {
@@ -324,7 +324,7 @@ private:
                 return CallOriginal(original, voiceKey, timerControl, method);
             }
             struct End {
-                const CabbirdUnityMethodHookServiceV1* service;
+                const CabbirdUnityMethodHookServiceV2* service;
                 CabbirdGenerationHandleV1 lease;
                 ~End() { try { static_cast<void>(service->end_callback(service->user, lease)); } catch (...) {} }
             } end{owner->service_, lease};
@@ -343,7 +343,7 @@ private:
     inline static std::atomic<HeroHarvestVoiceMute*> active_{};
     std::atomic_bool enabled_{};
     alignas(std::atomic_ref<std::uintptr_t>::required_alignment) inline static std::uintptr_t passthrough_{};
-    const CabbirdUnityMethodHookServiceV1* service_{};
+    const CabbirdUnityMethodHookServiceV2* service_{};
     CabbirdUnityMethodHookInfoV1 info_{sizeof(info_)};
     const CabbirdMethodInfoV1* method_{};
     bool needsRelease_{};
@@ -351,7 +351,7 @@ private:
 
 class HarvestVoiceMute final {
 public:
-    void Bind(const CabbirdUnityMethodHookServiceV1* service) noexcept { service_ = service; }
+    void Bind(const CabbirdUnityMethodHookServiceV2* service) noexcept { service_ = service; }
     void Install(native::Runtime& r) {
         native::Require(service_ && service_->create && service_->refresh && service_->release &&
             service_->begin_callback && service_->end_callback && service_->with_runtime,
@@ -378,7 +378,7 @@ public:
         return sound && voice;
     }
 private:
-    const CabbirdUnityMethodHookServiceV1* service_{};
+    const CabbirdUnityMethodHookServiceV2* service_{};
     HarvestSoundMute sound_;
     HeroHarvestVoiceMute voice_;
 };

@@ -1283,7 +1283,7 @@ void UpdateRelease(void* raw) noexcept {
 void Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
     try {
         auto& c = *static_cast<Context*>(raw);
-        if (!ui || ui->struct_size < sizeof(*ui) || !ui->button || !ui->text || !c.window.id) return;
+        if (!ui || ui->struct_size < (offsetof(CabbirdUiServiceV1, button_selected) + sizeof(decltype(CabbirdUiServiceV1::button_selected))) || !ui->button || !ui->text || !c.window.id) return;
         const WindowFrame window(c.windows, c.window);
         if (!window) return;
         Report report;

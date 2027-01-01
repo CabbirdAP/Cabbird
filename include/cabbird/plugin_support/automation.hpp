@@ -297,8 +297,8 @@ public:
                 bool hit{};
                 for (const auto candidate : ids) {
                     if (hit) break;
-                    for (const char* getter : {"GetBreakableItem", "GetBreakableItemByGuid"}) {
-                        const auto* getUnit = m.Member(r, action.get(), getter,
+                    for (const char* unitGetter : {"GetBreakableItem", "GetBreakableItemByGuid"}) {
+                        const auto* getUnit = m.Member(r, action.get(), unitGetter,
                                                        "Azur.Gameplay.Units.World.BreakableItem",
                                                        {"System.Int32"});
                         if (getUnit == nullptr) continue;
@@ -420,7 +420,7 @@ private:
 struct Hook final {
     std::uintptr_t original{};
     CabbirdGenerationHandleV1 handle{};
-    CabbirdStatusV1 Release(const CabbirdHookServiceV1* hooks) {
+    CabbirdStatusV1 Release(const CabbirdHookServiceV2* hooks) {
         if (!handle.id) return Ok();
         const auto status = hooks->release(hooks->user, handle);
         if (Succeeded(status) || status.code == CABBIRD_STATUS_V1_NOT_FOUND) { handle = {}; original = 0; return Ok(); }
@@ -429,13 +429,13 @@ struct Hook final {
 };
 class HookLease final {
 public:
-    HookLease(const CabbirdHookServiceV1* hooks, CabbirdGenerationHandleV1 hook) : hooks_(hooks) {
+    HookLease(const CabbirdHookServiceV2* hooks, CabbirdGenerationHandleV1 hook) : hooks_(hooks) {
         held_ = Succeeded(hooks_->begin_callback(hooks_->user, hook, &lease_));
     }
     ~HookLease() { if (held_) static_cast<void>(hooks_->end_callback(hooks_->user, lease_)); }
     explicit operator bool() const { return held_; }
 private:
-    const CabbirdHookServiceV1* hooks_;
+    const CabbirdHookServiceV2* hooks_;
     CabbirdGenerationHandleV1 lease_{};
     bool held_{};
 };
@@ -459,12 +459,12 @@ inline std::uintptr_t Native(const CabbirdUnityMetadataServiceV1* metadata, cons
     }
     return output.address;
 }
-inline void Install(const CabbirdHookServiceV1* hooks, Hook& slot, std::uintptr_t target, void* detour, const char* label) {
+inline void Install(const CabbirdHookServiceV2* hooks, Hook& slot, std::uintptr_t target, void* detour, const char* label) {
     CabbirdHookRequestV1 request{sizeof(request), CABBIRD_HOOK_V1_FUNCTION, target, detour, StringView(label)};
     const auto status = hooks->create(hooks->user, &request, &slot.original, &slot.handle);
     Require(Succeeded(status) && slot.original && slot.handle.id, "Host refused automation hook");
 }
-inline bool HooksAvailable(const CabbirdHookServiceV1* hooks) {
+inline bool HooksAvailable(const CabbirdHookServiceV2* hooks) {
     return hooks && hooks->create && hooks->release && hooks->begin_callback && hooks->end_callback;
 }
 

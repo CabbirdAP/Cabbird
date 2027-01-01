@@ -101,10 +101,10 @@ struct HookSlot {
 };
 
 struct HookLease {
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
     CabbirdGenerationHandleV1 lease{};
 
-    HookLease(const CabbirdHookServiceV1* service, CabbirdGenerationHandleV1 hookHandle) noexcept
+    HookLease(const CabbirdHookServiceV2* service, CabbirdGenerationHandleV1 hookHandle) noexcept
         : hooks(service) {
         if (hooks && hooks->begin_callback && hookHandle.id != 0) {
             if (!Succeeded(hooks->begin_callback(hooks->user, hookHandle, &lease))) {
@@ -144,7 +144,7 @@ struct Context {
     const CabbirdUnityPlayerTeleportServiceV1* teleport{};
     const CabbirdUnityPlayerMotionServiceV1* motion{};
     const CabbirdGameLifecycleServiceV1* lifecycle{};
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
 
     // Host handles.
     CabbirdGenerationHandleV1 window{};
@@ -1247,7 +1247,10 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** result) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core      = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui        = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui_view = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto required_ui = offsetof(CabbirdUiServiceV1, set_next_item_width)
+            + sizeof(decltype(CabbirdUiServiceV1::set_next_item_width));
+        c->ui = ui_view && ui_view->struct_size >= required_ui ? ui_view.get() : nullptr;
         c->windows   = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->input     = Query<CabbirdInputServiceV1>(host, CABBIRD_INPUT_SERVICE_V1_ID);
         c->il2cpp    = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
@@ -1255,7 +1258,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** result) n
         c->lifecycle = Query<CabbirdGameLifecycleServiceV1>(host, CABBIRD_GAME_LIFECYCLE_SERVICE_V1_ID);
 
         // Optional services.
-        c->hooks    = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
+        c->hooks    = Query<CabbirdHookServiceV2>(host, CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION);
         c->player   = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         c->teleport = Query<CabbirdUnityPlayerTeleportServiceV1>(host, CABBIRD_UNITY_PLAYER_TELEPORT_SERVICE_V1_ID);
         c->motion   = Query<CabbirdUnityPlayerMotionServiceV1>(host, CABBIRD_UNITY_PLAYER_MOTION_SERVICE_V1_ID);

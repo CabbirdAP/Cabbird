@@ -45,7 +45,7 @@ struct Context {
     const CabbirdUiServiceV1* ui{};
     const CabbirdWindowServiceV1* windows{};
     const CabbirdInputServiceV1* input{};
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
     const CabbirdUnityPlayerServiceV1* player{};
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdUnityMetadataServiceV1* metadata{};
@@ -90,7 +90,7 @@ std::uint64_t CABBIRD_CALL SummonDetour(std::uintptr_t self, std::uintptr_t meth
         CabbirdGenerationHandleV1 lease{};
         if (!Succeeded(c->hooks->begin_callback(c->hooks->user, c->summonHook, &lease))) return 0;
         struct Lease {
-            const CabbirdHookServiceV1* hooks; CabbirdGenerationHandleV1 handle;
+            const CabbirdHookServiceV2* hooks; CabbirdGenerationHandleV1 handle;
             ~Lease() { static_cast<void>(hooks->end_callback(hooks->user, handle)); }
         } held{c->hooks, lease};
         // Jump input and the long-press timer both stop before ReqRideMount
@@ -358,10 +358,13 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** result) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui_view = cabbird::sdk::Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto required_ui = offsetof(CabbirdUiServiceV1, frame_state)
+            + sizeof(decltype(CabbirdUiServiceV1::frame_state));
+        c->ui = ui_view && ui_view->struct_size >= required_ui ? ui_view.get() : nullptr;
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
         c->input = Query<CabbirdInputServiceV1>(host, CABBIRD_INPUT_SERVICE_V1_ID);
-        c->hooks = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
+        c->hooks = Query<CabbirdHookServiceV2>(host, CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
         c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);

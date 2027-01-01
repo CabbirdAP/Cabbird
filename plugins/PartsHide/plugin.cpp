@@ -592,7 +592,7 @@ CabbirdStatusV1 CABBIRD_CALL CleanupRuntime(void* raw, const CabbirdIl2CppApiV2*
     }
 }
 
-void CABBIRD_CALL Update(void* raw, double dt) noexcept {
+void CABBIRD_CALL Update(void* raw, double) noexcept {
     auto& c = *static_cast<Context*>(raw);
     try {
         if (!c.running.load(std::memory_order_acquire)) return;

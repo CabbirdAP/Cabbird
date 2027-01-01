@@ -1,4 +1,5 @@
 #pragma once
+#include "map_scan_events.hpp"
 #include "cabbird/sdk/cpp.hpp"
 #include <array>
 #include <cstring>
@@ -11,7 +12,6 @@ struct PacketLayout {
     std::array<std::uint32_t, 3> axes{};
     std::uintptr_t stateClass{};
 };
-enum class PacketResult { Ignored, Observed, Replaced, Failed };
 
 // The caller supplies a validated metadata/Profile snapshot. This function only
 // touches the selected player's coordinates in the outgoing protobuf object.

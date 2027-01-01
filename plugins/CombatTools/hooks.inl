@@ -1,4 +1,5 @@
 // Scoped native hooks, installed only after complete runtime method/field validation.
+#include "cabbird/plugin_support/platform.hpp"
 // This file is included after Context inside plugin.cpp's anonymous namespace.
 std::atomic<Context*> activeContext{};
 struct Callback {
@@ -36,7 +37,7 @@ void __fastcall DodgeDetour(Object* handle, std::int32_t state, const Method* me
     using Fn = void(__fastcall*)(Object*, std::int32_t, const Method*);
     const auto original = reinterpret_cast<Fn>(hook.info.original);
     Callback callback(*c, hook);
-    if (callback && Matches(hook, method) && c->sprintEnabled.load() && GetCurrentThreadId() == c->gameThread.load() && ControlledStillCurrent(*c) &&
+    if (callback && Matches(hook, method) && c->sprintEnabled.load() && cabbird::plugins::platform::CurrentThreadId() == c->gameThread.load() && ControlledStillCurrent(*c) &&
         NativeData(*c, handle, c->handleRoute) == c->controlledData.load()) return;
     try { original(handle, state, method); } catch (...) {}
 }
@@ -45,7 +46,7 @@ void Stamina(Context& c, std::size_t index, Object* self, float value, const Met
     using Fn = void(__fastcall*)(Object*, float, const Method*);
     const auto original = reinterpret_cast<Fn>(hook.info.original);
     Callback callback(c, hook);
-    if (callback && Matches(hook, method) && c.sprintEnabled.load() && GetCurrentThreadId() == c.gameThread.load() && ControlledStillCurrent(c) &&
+    if (callback && Matches(hook, method) && c.sprintEnabled.load() && cabbird::plugins::platform::CurrentThreadId() == c.gameThread.load() && ControlledStillCurrent(c) &&
         reinterpret_cast<std::uintptr_t>(self) == c.controlledData.load()) {
         float current{}, maximum = c.maximumStamina.load();
         const auto raw = reinterpret_cast<std::uintptr_t>(self);

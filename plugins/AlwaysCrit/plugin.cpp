@@ -17,6 +17,7 @@
 #include "cabbird/sdk/localization.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -53,7 +54,7 @@ struct Context {
     std::mutex settings_mutex;
     ConfigStore config;
     const CabbirdCoreServiceV1* core{};
-    const CabbirdHookServiceV1* hooks{};
+    const CabbirdHookServiceV2* hooks{};
     const CabbirdUnityMetadataServiceV1* metadata{};
     const CabbirdIl2CppServiceV1* il2cpp{};
     const CabbirdUnityPlayerServiceV1* player{};
@@ -88,7 +89,7 @@ void CABBIRD_CALL CritDetour(std::uintptr_t self, std::uintptr_t method) noexcep
     CabbirdGenerationHandleV1 lease{};
     if (!Succeeded(c->hooks->begin_callback(c->hooks->user, c->hook, &lease))) return;
     struct Lease {
-        const CabbirdHookServiceV1* hooks; CabbirdGenerationHandleV1 handle;
+        const CabbirdHookServiceV2* hooks; CabbirdGenerationHandleV1 handle;
         ~Lease() { static_cast<void>(hooks->end_callback(hooks->user, handle)); }
     } held{c->hooks, lease};
     const auto original = c->original;
@@ -284,9 +285,11 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
     try {
         auto c = std::make_unique<Context>(host);
         c->core = Query<CabbirdCoreServiceV1>(host, CABBIRD_CORE_SERVICE_V1_ID);
-        c->ui = Query<CabbirdUiServiceV1>(host, CABBIRD_UI_SERVICE_V1_ID);
+        const auto ui = Host(host).Query<CabbirdUiServiceV1>(CABBIRD_UI_SERVICE_V1_ID);
+        constexpr auto uiSize = offsetof(CabbirdUiServiceV1, checkbox) + sizeof(ui->checkbox);
+        c->ui = ui && ui->struct_size >= uiSize ? ui.get() : nullptr;
         c->windows = Query<CabbirdWindowServiceV1>(host, CABBIRD_WINDOW_SERVICE_V1_ID);
-        c->hooks = Query<CabbirdHookServiceV1>(host, CABBIRD_HOOK_SERVICE_V1_ID);
+        c->hooks = Query<CabbirdHookServiceV2>(host, CABBIRD_HOOK_SERVICE_V2_ID, CABBIRD_HOOK_SERVICE_V2_VERSION);
         c->metadata = Query<CabbirdUnityMetadataServiceV1>(host, CABBIRD_UNITY_METADATA_SERVICE_V1_ID);
         c->il2cpp = Query<CabbirdIl2CppServiceV1>(host, CABBIRD_IL2CPP_SERVICE_V1_ID);
         c->player = Query<CabbirdUnityPlayerServiceV1>(host, CABBIRD_UNITY_PLAYER_SERVICE_V1_ID);
@@ -299,7 +302,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         if (!c->core || !c->core->log || !c->core->read_memory || !c->core->write_memory)
             add_missing(CABBIRD_CORE_SERVICE_V1_ID);
         if (!c->hooks || !c->hooks->create || !c->hooks->release || !c->hooks->begin_callback || !c->hooks->end_callback)
-            add_missing(CABBIRD_HOOK_SERVICE_V1_ID);
+            add_missing(CABBIRD_HOOK_SERVICE_V2_ID);
         if (!c->ui || !c->ui->checkbox || !c->ui->button) add_missing(CABBIRD_UI_SERVICE_V1_ID);
         if (!c->windows || !c->windows->register_window || !c->windows->release_window || !c->windows->state ||
             !c->windows->begin || !c->windows->end) add_missing(CABBIRD_WINDOW_SERVICE_V1_ID);
