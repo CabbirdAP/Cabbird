@@ -1,4 +1,5 @@
 #include "cabbird/plugin_support/automation.hpp"
+#include "collection_finish.hpp"
 #include "item_pickup.hpp"
 #include "mining.hpp"
 #include "cabbird/sdk/profile.hpp"
@@ -371,6 +372,8 @@ struct Context {
     CabbirdGenerationHandleV1 cleanup{};
     auto_loot::ItemPickup itemPickup;
     auto_loot::Mining mining;
+    auto_loot::CollectionFinish collectionFinish;
+    std::uint64_t finishNext{};
     CabbirdGenerationHandleV1 window{};
     Metadata methods;
     ChestObjects chests;
@@ -429,6 +432,7 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
     if (!c.hotkeys.ReleaseHolds()) return Status(CABBIRD_STATUS_V1_FAILED);
     c.itemPickup.Reset();
     c.mining.Reset();
+    c.collectionFinish.Reset();
     return Ok();
 }
 using UpdateFn = void(CABBIRD_CALL*)(Object*, float, const Method*);
@@ -466,6 +470,19 @@ CabbirdStatusV1 CABBIRD_CALL Tick(void* raw, const CabbirdIl2CppApiV2* api) noex
         const auto now = GetTickCount64();
         c.mining.Tick(*api, options->instantMining && options->breakable && options->categories[1], now);
         if (sent >= options->maxSends) return Ok();
+        // A collection left at HP 0 without its completion is refused by CanTrigger below forever.
+        if (options->categories[1] == 0) c.collectionFinish.Reset();
+        else if (now >= c.finishNext) {
+            c.finishNext = now + 1000;
+            try {
+                if (c.collectionFinish.Tick(*api, player, std::clamp(options->distance, 1.f, kMaximumDistance), now) &&
+                    sent + 1 >= options->maxSends) return Ok();
+            } catch (const std::exception& e) {
+                // A client without these members still opens chests and picks up below.
+                c.finishNext = now + 30000;
+                Failure(c, e.what());
+            }
+        }
         if (!c.chests.Ready() && !c.chestsTried) {
             c.chestsTried = true;
             if (!c.chests.Bind(c.methods, runtime)) {
@@ -567,6 +584,7 @@ CabbirdStatusV1 CABBIRD_CALL Stop(void* raw, std::uint32_t) noexcept {
         auto status = c.update.Release(c.hooks);
         if (!c.hotkeys.Stop()) status = Status(CABBIRD_STATUS_V1_FAILED);
         c.mining.Reset();
+        c.collectionFinish.Reset();
         if (!c.config.Stop()) { Failure(c, "Settings could not be saved"); status = Status(CABBIRD_STATUS_V1_FAILED); }
         if (c.window.id) {
             const auto released = c.windows->release_window(c.windows->user, c.window);
@@ -587,7 +605,7 @@ void CABBIRD_CALL Update(void* raw, double) noexcept {
         if (const auto desired = c.options.load()) c.effective = *desired;
         if (!c.hotkeys.Update()) Failure(c, "Feature hotkeys could not be applied");
         const auto* options = &c.effective;
-        if (!options->enabled) { c.mining.Reset(); return; }
+        if (!options->enabled) { c.mining.Reset(); c.collectionFinish.Reset(); return; }
         if (c.exploration.Busy()) return;
         const auto now = GetTickCount64();
         if (now < c.next) return;
