@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-CN",
+  "messages": {
+    "window.title": "星临图志",
+    "plugin.description": "检索星临图志中仍有星结成功奖励次数的图鉴条目，查找仓库中对应的上一进化形态并喂食经验果实使其进化到下一形态。",
+    "action.open_catalog": "打开星临图志",
+    "action.scan": "检索图鉴",
+    "action.start": "开始喂食",
+    "action.stop": "停止",
+    "summary.scan": "图鉴 {0} 条 · 仍有星结奖励 {1} 条 · 可执行 {2} 条 · 仓库无上一形态 {3} 条",
+    "summary.bag": "经验果实：100×{0} / 500×{1} / 2000×{2} / 5000×{3}",
+    "summary.counters": "本次执行：成功 {0} 条，失败 {1} 条",
+    "summary.empty": "尚未检索：进入游戏后点击「检索图鉴」",
+    "list.empty": "没有仍有星结奖励的图鉴条目",
+    "log.title": "执行日志",
+    "col.num": "图鉴",
+    "col.name": "名称",
+    "col.remaining": "剩余奖励",
+    "col.prev": "上一形态",
+    "col.pet": "仓库奇波",
+    "col.status": "状态",
+    "settings.skip_locked": "跳过已锁定奇波",
+    "settings.auto_close_evo": "自动关闭进化结算页"
+  }
+}
