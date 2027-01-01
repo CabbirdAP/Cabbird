@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "locale": "zh-TW",
+  "messages": {
+    "window.title": "星臨圖志",
+    "plugin.description": "檢索星臨圖志中仍有星結成功獎勵次數的圖鑑條目，查找倉庫中對應的上一進化形態並餵食經驗果實使其進化到下一形態",
+    "action.open_catalog": "開啟星臨圖志",
+    "action.scan": "檢索圖鑑",
+    "action.start": "開始餵食",
+    "action.stop": "停止",
+    "summary.scan": "圖鑑 {0} 條 · 仍有星結獎勵 {1} 條 · 可執行 {2} 條 · 倉庫無上一形態 {3} 條",
+    "summary.bag": "經驗果實：100×{0} / 500×{1} / 2000×{2} / 5000×{3}",
+    "summary.counters": "本次執行：成功 {0} 條，失敗 {1} 條",
+    "summary.empty": "尚未檢索：進入遊戲後點擊「檢索圖鑑」",
+    "list.empty": "沒有仍有星結獎勵的圖鑑條目",
+    "log.title": "執行日誌",
+    "col.num": "圖鑑",
+    "col.name": "名稱",
+    "col.remaining": "剩餘獎勵",
+    "col.prev": "上一形態",
+    "col.pet": "倉庫奇波",
+    "col.pet_locked": "（鎖定）",
+    "col.pet_need_exp": "需{0}經驗",
+    "col.pet_unavailable": "無可用（鎖定/打工/編隊）",
+    "col.pet_missing": "倉庫沒有",
+    "col.status": "狀態",
+    "settings.skip_locked": "跳過已鎖定奇波",
+    "settings.auto_close_evo": "自動關閉進化結算頁"
+  }
+}

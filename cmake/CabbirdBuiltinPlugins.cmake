@@ -121,6 +121,26 @@ cabbird_add_plugin(AppliedEnergistics2
     SHARED_ASSET plugins/shared/assets/names.json)
 target_link_libraries(AppliedEnergistics2 PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(AppliedEnergistics2 PRIVATE /utf-8)
+cabbird_add_plugin(StarCodex
+    SOURCES plugins/StarCodex/plugin.cpp
+    MANIFEST plugins/StarCodex/manifest.json
+    PACKAGE_NAME StarCodex)
+set(starcodex_lua "${CMAKE_CURRENT_SOURCE_DIR}/plugins/StarCodex/assets/star_codex.lua")
+set(starcodex_header "${CMAKE_CURRENT_BINARY_DIR}/generated/StarCodex/embedded_lua.generated.hpp")
+add_custom_command(OUTPUT "${starcodex_header}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DINPUT=${starcodex_lua}"
+        "-DOUTPUT=${starcodex_header}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/plugins/StarCodex/embed_lua.cmake"
+    DEPENDS "${starcodex_lua}" "${CMAKE_CURRENT_SOURCE_DIR}/plugins/StarCodex/embed_lua.cmake"
+    VERBATIM)
+target_include_directories(StarCodex PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/StarCodex"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/StarCodex")
+target_sources(StarCodex PRIVATE "${starcodex_header}")
+target_link_libraries(StarCodex PRIVATE nlohmann_json::nlohmann_json)
+target_compile_options(StarCodex PRIVATE /utf-8)
+
 cabbird_add_plugin(ModelSwap
     SOURCES plugins/ModelSwap/plugin.cpp
     MANIFEST plugins/ModelSwap/manifest.json

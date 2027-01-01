@@ -49,6 +49,7 @@
 
 | 自动购买（Auto Shop） | `cabbird.auto-shop` | Cabbird / Compeador | 家园与尤尼 NPC 商店按勾选、库存与保留余额自动购买 |
 | 一键送礼（Auto Gift） | `cabbird.auto-gift` | Cabbird / mowuwuwu | 为勾选角色批量赠送好感礼物，支持偏好优先、满级防溢出与每日上限保护 |
+| 星临图志（Star Codex） | `cabbird.star-codex` | Cabbird / subsharp | 检索星临图志中仍有星结奖励次数的图鉴，查找仓库上一进化形态，喂食经验果实并进化到下一形态 |
 | 简化输出循环（Easy Rotation） | `cabbird.easy-rotation` | Cabbird / Compeador | 法兰塔的普通攻击必定接上追击；源千代快速闪A三段；快速蓄力攻击；敌人攻击时自动格挡或闪避 |
 | 家园奇波排班（Home Kibo Planner） | `cabbird.home-kibo-planner` | 帕鲁 | 扫描家园岗位、推荐并执行派驻、一键撤回在岗奇波 |
 | 世界工具（World Tools） | `cabbird.world-tools` | Cabbird | 钓鱼、时间天气、画面控制、星脉恢复、迷雾与常用界面 |
@@ -152,6 +153,7 @@
 | 奇波技能图鉴自动机 | `config-kibo-skill-auto-settings.json` |
 | 全图灭绝计划（Global Extermination） | `config-global-extermination-settings.json` |
 | 一键送礼（Auto Gift） | `config-auto-gift-settings.json` |
+| 星临图志（Star Codex） | `config-star-codex-settings.json` |
 | 蝴蝶/蝙蝠灭杀计划（Butterfly/Bat Extermination Plan） | `config-butterfly-loop-settings.json` |
 | 应用能源2（Applied Energistics 2） | `config-applied-energistics-2-settings.json` |
 
@@ -1045,6 +1047,18 @@ v0.2.0 提供 9 套内建方案，按角色定弦（0～6 弦）调整连段。�
 窗口提供开始/停止、阶段与点位进度、击杀数、上次扫描实体与目标数、下次重扫倒计时；设置包括范围内所有普通奇波、重新扫描间隔、刷新等待、攻击轮间隔和单目标段数。停止或卸载时停止光环并释放玩家位置保持。
 
 保存项：范围内所有普通奇波、重新扫描间隔、刷新等待、攻击轮间隔、单目标段数，配置文件为 `config-butterfly-loop-settings.json`。
+
+## 星临图志（Star Codex）
+
+检索星临图志中仍有星结成功奖励次数的图鉴条目，在仓库里查找对应奇波的上一进化形态，喂食经验果实升到进化等级后再进化到下一形态。
+
+窗口顶部提供「打开星临图志」「检索图鉴」「开始喂食」「停止」。检索读取图鉴各条目的 `reportRewardTimes` 与奇波配置的 `iconographyreporttimes` 计算剩余奖励次数，再用 `getPetRankTpl` 的 `nextPetId` / `levelNeed` 找到上一形态及进化等级；列表显示图鉴编号、名称、剩余奖励、上一形态与目标等级、仓库奇波等级/所需经验和当前状态。
+
+「开始喂食」按等级表 `getPetLevelTpl.getExpSumToCurLevel` 计算到达进化等级所需经验，从背包的经验果实（402000 / 402001 / 402002 / 402003，分别 100 / 500 / 2000 / 5000 经验）中选出一组总经验不低于需求且溢出最少的组合，经游戏自身的 `req_changeLvUpPet` 发送 `CSProtoLvUpPet` 喂食；等待奇波等级达到要求后调用 `playEvolutionTimeline` 进化，并可按设置自动关闭进化结算页 `pagePetEvo`。请求逐只发送，等待奇波数据同步后再处理下一只。
+
+每次检索后每个图鉴条目只处理一次，处理过的条目需重新点击「检索图鉴」才会再次进入队列，避免在剩余奖励次数不变时反复消耗仓库里的上一形态。默认跳过已锁定的奇波；正在打工、派驻或编队中的奇波不会被使用。没有上一形态、上一形态已锁定、在打工/编队中或经验果实不足的条目会显示对应状态并跳过。
+
+保存项：跳过已锁定奇波（默认开启）、自动关闭进化结算页（默认开启），配置文件为 `config-star-codex-settings.json`。
 
 ## 旧插件限制
 
