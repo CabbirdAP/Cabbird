@@ -2,6 +2,7 @@
 
 #include "il2cpp_runtime.hpp"
 #include "settings.hpp"
+#include "../home_native.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,7 +31,7 @@ struct EngineStatus {
     std::uint32_t totalScopeCount{};
     std::uint32_t currentRound{};
     std::uint32_t completedCount{};
-    std::uint32_t queuedCount{};
+    std::uint32_t queuedCount{}, speciesSkipped{};
     bool hasLastResult{};
     std::uint32_t lastPetCount{};
     std::uint32_t lastFavorExp{};
@@ -173,8 +174,38 @@ public:
         if (city != city_ || now < lastTime_) {
             ResetScene(r);
             city_ = city;
+            nextAccountCheckAt_ = 0.0;
         }
         lastTime_ = now;
+        if (account_ == 0u || now >= nextAccountCheckAt_) {
+            const auto account = cabbird::plugins::home::Owner(r);
+            if (!account) {
+                account_ = 0u;
+                nextAccountCheckAt_ = 0.0;
+                PublishWorldNotReady();
+                return;
+            }
+            nextAccountCheckAt_ = now + 5.0;
+            SYSTEMTIME local{};
+            GetLocalTime(&local);
+            const int day = local.wYear * 10000 + local.wMonth * 100 + local.wDay;
+            if (account_ != account || day_ != day) {
+                if (account_ != account) {
+                    ResetScene(r);
+                    hasLastResult_ = false;
+                }
+                account_ = account;
+                day_ = day;
+                speciesPetCount_.clear();
+                speciesCappedToday_.clear();
+                speciesRejectedCode_.clear();
+                speciesByGuid_.clear();
+                speciesSkipped_ = 0;
+                dailyFondleMax_ = 0;
+                petCooldown_.clear();
+                nextStatusRefreshAt_ = 0.0;
+            }
+        }
 
         BindEnums(r);
         PruneCooldowns(now);
@@ -316,6 +347,10 @@ private:
         std::uint64_t petGuid{};
         bool forceRecordCount{};
         double sentAt{};
+        std::int32_t species{};
+        std::uint32_t account{};
+        int day{};
+        bool belowMax{};
         rt::ReplyInbox inbox;
     };
 
@@ -589,7 +624,7 @@ private:
         return maxFavorLevelCache_;
     }
 
-    static bool EnsureCaressLimitsInitialized(rt::Runtime& r, rt::Object* caressModule) noexcept {
+    bool EnsureCaressLimitsInitialized(rt::Runtime& r, rt::Object* caressModule) noexcept {
         if (!caressModule) return false;
         try {
             auto* cls = r.ClassOf(caressModule);
@@ -605,16 +640,57 @@ private:
                 daily = r.Read<std::int32_t>(caressModule, fDaily);
                 fondle = r.Read<std::int32_t>(caressModule, fFondle);
             }
+            dailyFondleMax_ = fondle;
             return daily > 0 && fondle > 0;
         } catch (...) {
             return false;
         }
     }
 
+    static std::int32_t Species(rt::Runtime& r, rt::Object* pet) noexcept {
+        try {
+            if (auto* field = r.TryField(r.ClassOf(pet), "configId", "System.Int32"))
+                return r.Read<std::int32_t>(pet, field);
+        } catch (...) {}
+        return 0;
+    }
+
+    bool Capped(std::int32_t species) const {
+        const auto it = speciesPetCount_.find(species);
+        return speciesCappedToday_.contains(species) ||
+               (dailyFondleMax_ > 0 && it != speciesPetCount_.end() && it->second >= dailyFondleMax_);
+    }
+
+    void CapSpecies(std::int32_t species, std::uint64_t current) {
+        speciesCappedToday_.insert(species);
+        const auto same = [&](std::uint64_t guid) {
+            const auto it = speciesByGuid_.find(guid);
+            return it != speciesByGuid_.end() && it->second == species;
+        };
+        std::unordered_set<std::uint64_t> skipped;
+        std::erase_if(queue_, [&](const QueueItem& item) {
+            if (!same(item.petGuid)) return false;
+            skipped.insert(item.petGuid);
+            return true;
+        });
+        std::erase_if(nextRoundCandidates_, [&](std::uint64_t guid) {
+            if (!same(guid)) return false;
+            skipped.insert(guid);
+            return true;
+        });
+        skipped.erase(current);
+        speciesSkipped_ += static_cast<std::uint32_t>(skipped.size());
+        consecutiveErrors_ = 0;
+    }
+
     bool IsPetEligible(rt::Runtime& r, rt::Object* petData, rt::Object* caressModule, bool caressLimitsReady,
                        std::int32_t maxFavorLv, const Settings& settings, std::uint64_t petGuid,
-                       double now) const noexcept {
+                       double now, std::int32_t knownSpecies = -1) const noexcept {
         if (!petData || petGuid == 0u) return false;
+        if (settings.skipCappedSameSpecies) {
+            const auto species = knownSpecies >= 0 ? knownSpecies : Species(r, petData);
+            if (species > 0 && Capped(species)) return false;
+        }
         if (const auto it = petCooldown_.find(petGuid); it != petCooldown_.end() && it->second > now) {
             return false;
         }
@@ -911,6 +987,7 @@ private:
 
         auto* petCls = r.TryClass(kPetData);
         auto* fGuid = petCls ? r.TryField(petCls, "guid", "System.UInt64") : nullptr;
+        auto* fConfigId = petCls ? r.TryField(petCls, "configId", "System.Int32") : nullptr;
         auto* fWorkStatus = petCls ? r.TryField(petCls, "workStatus", kWorkStatusEnum) : nullptr;
         auto* fWorkBuild = petCls ? r.TryField(petCls, "workBuild", "System.UInt32") : nullptr;
         auto* fShowBuild = petCls ? r.TryField(petCls, "showBuildGuid", "System.UInt32") : nullptr;
@@ -954,9 +1031,11 @@ private:
                 const bool inScope = inHomeScope || (settings.includeAllOwnedPets != 0);
                 if (!inScope) continue;
 
+                const auto species = fConfigId ? r.Read<std::int32_t>(petData, fConfigId) : Species(r, petData);
+                if (species > 0) speciesByGuid_[guid] = species;
                 ++totalInScope;
 
-                if (IsPetEligible(r, petData, caressModule, caressLimitsReady, maxFavorLv, settings, guid, now)) {
+                if (IsPetEligible(r, petData, caressModule, caressLimitsReady, maxFavorLv, settings, guid, now, species)) {
                     ++outEligibleCount;
                     if (nearbyGuids.contains(guid)) {
                         nearbyEligible.push_back(guid);
@@ -1122,6 +1201,7 @@ private:
         sweepActive_ = true;
         sweepUpdateResultWhenEmpty_ = updateResultWhenEmpty;
         currentRound_ = 1u;
+        speciesSkipped_ = 0;
         sessionPetCount_ = 0u;
         sessionFavorExp_ = 0u;
         sessionFavorLv_ = 0u;
@@ -1154,7 +1234,18 @@ private:
                     continue;
                 }
 
+                const auto species = Species(r, petData);
+                if (species > 0) speciesByGuid_[item.petGuid] = species;
+                bool belowMax{false};
+                if (maxLv > 0) {
+                    if (auto* field = r.TryField(r.ClassOf(petData), "favorLv", "System.UInt32"))
+                        belowMax = r.Read<std::uint32_t>(petData, field) < static_cast<std::uint32_t>(maxLv);
+                }
                 if (SendPetCaress(r, item.petGuid, item.forceRecordCount, now, outWarning)) {
+                    inFlight_->species = species;
+                    inFlight_->account = account_;
+                    inFlight_->day = day_;
+                    inFlight_->belowMax = belowMax;
                     nextDispatchAt_ = now + kDispatchIntervalSeconds;
                     return;
                 }
@@ -1280,6 +1371,9 @@ private:
 
         const std::uint64_t petGuid = inFlight_->petGuid;
         const bool forceRecord = inFlight_->forceRecordCount;
+        const auto species = inFlight_->species;
+        const bool sameCycle = (inFlight_->account == account_ && inFlight_->day == day_);
+        const bool capOnFailure = sameCycle && settings.skipCappedSameSpecies && species > 0 && inFlight_->belowMax;
         inFlight_->inbox.Reset(r);
         inFlight_.reset();
 
@@ -1287,7 +1381,7 @@ private:
             consecutiveErrors_ = 0u;
             std::uint32_t favorExpAdd = 0u;
             std::uint32_t favorLvAdd = 0u;
-            ReadFavorAddPayload(r, reply->payload, favorExpAdd, favorLvAdd);
+            const bool parsed = ReadFavorAddPayload(r, reply->payload, favorExpAdd, favorLvAdd);
 
             if (favorExpAdd > 0u || favorLvAdd > 0u) {
                 ++sessionPetCount_;
@@ -1303,7 +1397,13 @@ private:
                 if (settings.petUntilDailyCap != 0) {
                     nextRoundCandidates_.push_back(petGuid);
                 }
+                if (sameCycle && species > 0) {
+                    ++speciesPetCount_[species];
+                    speciesRejectedCode_.erase(species);
+                    if (settings.skipCappedSameSpecies && Capped(species)) CapSpecies(species, petGuid);
+                }
             } else {
+                if (parsed && capOnFailure) CapSpecies(species, petGuid);
                 // Server accepted request with zero favor gain (daily cap or max level reached).
                 petCooldown_[petGuid] = now + kCappedCooldownSeconds;
                 if (forceRecord && settings.recordCaressCount != 0) {
@@ -1311,32 +1411,66 @@ private:
                 }
             }
         } else {
-            petCooldown_[petGuid] = now + kErrorCooldownSeconds;
-            ++consecutiveErrors_;
-            if (consecutiveErrors_ >= kMaxConsecutiveErrors && sessionPetCount_ == 0u) {
-                queue_.clear();
-                nextRoundCandidates_.clear();
+            bool speciesCapHit = false;
+            if (capOnFailure && !IsNetReconnecting(r)) {
+                // Confirm daily cap via client check, prior pets of this species today, or repeated identical rejection.
+                bool clientInvalid = false;
+                if (caressModule && EnsureCaressLimitsInitialized(r, caressModule)) {
+                    auto* petStore = TryGetPetStore(r, homeMgr, petModule);
+                    auto* petData = petStore ? TryGetOwnedPetData(r, petStore, petGuid) : nullptr;
+                    if (petData) {
+                        if (const auto* check = r.TryMethod(r.ClassOf(caressModule), "IsDailyFavorCountValid",
+                                                            "System.Boolean", {kPetData})) {
+                            try {
+                                clientInvalid = !r.Value<bool>(r.Invoke(check, caressModule, {petData}));
+                            } catch (...) {}
+                        }
+                    }
+                }
+                const auto priorCountIt = speciesPetCount_.find(species);
+                const bool pettedToday = priorCountIt != speciesPetCount_.end() && priorCountIt->second > 0;
+                const auto prevErrIt = speciesRejectedCode_.find(species);
+                const bool repeatedCode = prevErrIt != speciesRejectedCode_.end() && prevErrIt->second == reply->code;
+                speciesRejectedCode_[species] = reply->code;
+                if (clientInvalid || pettedToday || repeatedCode) {
+                    CapSpecies(species, petGuid);
+                    speciesCapHit = true;
+                }
+            }
+            if (!speciesCapHit) {
+                petCooldown_[petGuid] = now + kErrorCooldownSeconds;
+                ++consecutiveErrors_;
+                if (consecutiveErrors_ >= kMaxConsecutiveErrors && sessionPetCount_ == 0u) {
+                    queue_.clear();
+                    nextRoundCandidates_.clear();
+                }
             }
         }
 
         nextStatusRefreshAt_ = 0.0;
     }
 
-    static void ReadFavorAddPayload(rt::Runtime& r, rt::Object* payload, std::uint32_t& outExp,
+    static bool ReadFavorAddPayload(rt::Runtime& r, rt::Object* payload, std::uint32_t& outExp,
                                     std::uint32_t& outLv) noexcept {
         outExp = 0u;
         outLv = 0u;
-        if (!payload) return;
+        if (!payload) return false;
         try {
             auto* expected = r.TryClass(kSCPetFavorAddInfo);
-            if (!expected || !r.Is(payload, expected)) return;
+            if (!expected || !r.Is(payload, expected)) return false;
+            bool ok = false;
             if (const auto* getExp = r.TryMethod(r.ClassOf(payload), "get_favorExpAdd", "System.UInt32")) {
                 outExp = r.Value<std::uint32_t>(r.Invoke(getExp, payload));
+                ok = true;
             }
             if (const auto* getLv = r.TryMethod(r.ClassOf(payload), "get_favorLvAdd", "System.UInt32")) {
                 outLv = r.Value<std::uint32_t>(r.Invoke(getLv, payload));
+                ok = true;
             }
-        } catch (...) {}
+            return ok;
+        } catch (...) {
+            return false;
+        }
     }
 
     static void SendRecordCaressCount(rt::Runtime& r, rt::Object* caressModule, std::uint64_t petGuid) noexcept {
@@ -1618,6 +1752,7 @@ private:
                s.includeFormationPets != lastScopeSettings_.includeFormationPets ||
                s.includeShowPets != lastScopeSettings_.includeShowPets ||
                s.includeAllOwnedPets != lastScopeSettings_.includeAllOwnedPets ||
+               s.skipCappedSameSpecies != lastScopeSettings_.skipCappedSameSpecies ||
                s.skipMaxFavorLevel != lastScopeSettings_.skipMaxFavorLevel ||
                s.onlyInHome != lastScopeSettings_.onlyInHome;
     }
@@ -1656,6 +1791,7 @@ private:
         status_.totalScopeCount = cachedTotalScopeCount_;
         status_.currentRound = currentRound_;
         status_.completedCount = sessionPetCount_;
+        status_.speciesSkipped = speciesSkipped_;
         status_.queuedCount = static_cast<std::uint32_t>(queue_.size() + (inFlight_ ? 1u : 0u));
         status_.hasLastResult = hasLastResult_;
         status_.lastPetCount = lastPetCount_;
@@ -1672,6 +1808,12 @@ private:
     std::optional<std::int32_t> workFieldWork_;
     std::optional<std::int32_t> workRanchWork_;
     std::optional<std::int32_t> workCenter_;
+    std::uint32_t account_{}, speciesSkipped_{};
+    int day_{}, dailyFondleMax_{};
+    double nextAccountCheckAt_{};
+    std::unordered_map<std::int32_t, int> speciesPetCount_, speciesRejectedCode_;
+    std::unordered_map<std::uint64_t, std::int32_t> speciesByGuid_;
+    std::unordered_set<std::int32_t> speciesCappedToday_;
     std::int32_t maxFavorLevelCache_{};
 
     std::int32_t city_{};

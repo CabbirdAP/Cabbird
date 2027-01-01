@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -30,16 +31,43 @@ struct SeedOption {
     int itemId{}, count{};
     std::string name;
 };
+struct SimpleSeedCrop {
+    int cropId{}, starsMask{0x1F};
+};
 struct Settings {
+    bool simpleSeedWarehouse{};
+    int simpleSeedStarOrder{};
+    std::vector<SimpleSeedCrop> simpleSeedCrops;
     bool water{}, harvest{}, replant{}, ranch{}, collect{};
     bool autoSell{};                  // independent opt-in: never changes existing home actions
     int sellChange{};                 // minimum final price-change percentage
     std::vector<int> sellGoods;       // explicitly selected exchange item ids
     std::vector<int> replantSeeds;    // seed item ids chosen for fixed replanting; empty = old automatic choice
     std::vector<int> replantCounts;   // parallel to replantSeeds: how many times to replant with each seed (total)
-    bool Active() const { return water || harvest || replant || ranch || collect; }
+    bool Active() const { return water || harvest || replant || ranch || collect || simpleSeedWarehouse; }
 };
+inline std::int64_t RemainingUnits(const std::map<int, int>& targets) {
+    std::int64_t total{};
+    for (const auto& [id, units] : targets) total += units;
+    return total;
+}
+
+// Finish requests have no callback here. Publish inventory changes when the completed queue drains.
+template<class Site>
+inline void ObserveCollections(const std::vector<Site>& sites, std::map<std::uint32_t, int>& pending,
+                               std::atomic<std::uint64_t>& version) {
+    for (const auto& site : sites) {
+        const auto it = pending.find(site.guid);
+        if (it != pending.end() && site.done < it->second) {
+            ++version;
+            pending.erase(it);
+        }
+    }
+}
+
 struct Reading {
+    unsigned materialEvents{};
+    bool planted{};
     struct Production {
         std::string name;
         std::uint64_t amount{}, total{}, finish{};
@@ -234,7 +262,7 @@ struct SeedInfo {
     int item{}, config{}, crop{}, star{};
     std::string name;
 };
-inline SeedInfo DescribeSeed(Runtime& r, int item) {
+inline SeedInfo DescribeSeed(Runtime& r, int item, bool* tableReachable = nullptr) {
     SeedInfo info;
     info.item = item;
     info.name = "#" + std::to_string(item);
@@ -242,6 +270,7 @@ inline SeedInfo DescribeSeed(Runtime& r, int item) {
         std::int32_t seedItem = item;
         auto* config = r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeSeedsTable", "GetConfigByItemId",
             "Azur.Gameplay.Table.TDHomeSeeds", {"System.Int32"}, true), nullptr, {&seedItem});
+        if (tableReachable) *tableReachable = true;
         if (config) {
             const auto read = [&](const char* getter) {
                 return r.Value<std::int32_t>(r.Invoke(r.Method("Azur.Gameplay.Table.TDHomeSeeds", getter, "System.Int32"), config));
@@ -281,6 +310,93 @@ inline std::optional<std::vector<WarehouseSlot>> SeedWarehouse(Runtime& r) noexc
         return std::nullopt;
     }
 }
+struct SeedStock {
+    SeedInfo seed;
+    int bag{}, stored{};
+};
+using SeedCatalog = std::map<int, std::map<int, SeedStock>>;  // crop -> star -> stock
+
+inline SeedCatalog SeedStocks(Runtime& r, std::map<int, SeedInfo>& known, const std::vector<int>& catalog,
+                              const std::vector<SeedOption>& bag, const std::vector<WarehouseSlot>& cells) {
+    const auto include = [&](int id) {
+        if (known.contains(id)) return;
+        bool reachable{};
+        auto seed = DescribeSeed(r, id, &reachable);
+        if (seed.config <= 0 || seed.crop <= 0 || seed.star < 0 || seed.star > 5) {
+            // Only negative-cache when the seed table itself was reachable; transient failures retry later.
+            if (reachable) known.emplace(id, SeedInfo{id, 0, 0, 0, {}});
+            return;
+        }
+        if (seed.star == 0) seed.star = 1;  // ungraded crops have one selectable slot
+        if (const auto* name = home_names::Shared().Find(home_names::Item, seed.crop)) seed.name = *name;
+        known.emplace(id, std::move(seed));
+    };
+    for (int id : catalog) include(id);
+    for (const auto& entry : bag) if (entry.count > 0) include(entry.itemId);
+    for (const auto& cell : cells) include(cell.item);
+    std::map<int, int> counts, stored;
+    for (const auto& entry : bag) counts[entry.itemId] = entry.count;
+    for (const auto& cell : cells) stored[cell.item] += cell.count;
+    SeedCatalog result;
+    for (const auto& [item, seed] : known)
+        if (seed.config > 0) result[seed.crop][seed.star] = {seed, counts[item], stored[item]};
+    return result;
+}
+
+struct SeedPlan {
+    std::vector<int> items;
+    bool clear{};
+};
+
+inline SeedPlan PlanSeeds(const Settings& settings, const SeedCatalog& catalog,
+                          const std::vector<WarehouseSlot>& cells, bool forceReorder = false,
+                          bool allowClear = true) {
+    std::vector<std::vector<const SeedStock*>> rows;
+    for (const auto& [crop, stars] : catalog) {
+        const auto it = std::find_if(settings.simpleSeedCrops.begin(), settings.simpleSeedCrops.end(),
+                                     [crop](const auto& choice) { return choice.cropId == crop; });
+        if (it == settings.simpleSeedCrops.end()) continue;
+        auto& row = rows.emplace_back();
+        for (const auto& [star, stock] : stars)
+            if ((it->starsMask & (1 << (star - 1))) && (stock.bag > 0 || stock.stored > 0)) row.push_back(&stock);
+        if (settings.simpleSeedStarOrder == 0) std::reverse(row.begin(), row.end());
+    }
+    SeedPlan plan;
+    std::vector<int> additions;
+    bool newItem{};
+    std::size_t freeSlots = cells.size() < static_cast<std::size_t>(kSeedWarehouseSlots)
+        ? static_cast<std::size_t>(kSeedWarehouseSlots) - cells.size() : 0;
+    for (std::size_t rank = 0; rank < 5; ++rank) {
+        for (const auto& row : rows) {
+            if (rank >= row.size() || plan.items.size() >= kSeedWarehouseSlots) continue;
+            const auto& stock = *row[rank];
+            plan.items.push_back(stock.seed.item);
+            if (stock.bag > 0) {
+                if (stock.stored > 0) {
+                    additions.push_back(stock.seed.item);
+                } else {
+                    newItem = true;
+                    if (freeSlots > 0) {
+                        additions.push_back(stock.seed.item);
+                        --freeSlots;
+                    }
+                }
+            }
+        }
+    }
+    const bool exactMatch = cells.size() == plan.items.size() &&
+        std::equal(cells.begin(), cells.end(), plan.items.begin(),
+                   [](const auto& cell, int id) { return cell.item == id; });
+    const bool prefixMatch = cells.size() <= plan.items.size() &&
+        std::equal(cells.begin(), cells.end(), plan.items.begin(),
+                   [](const auto& cell, int id) { return cell.item == id; });
+    // Only clear and reorder when allowClear is true (farmland idle and warehouse counts settled).
+    // Otherwise fall back to append-only top-ups/empty-slot fills so HoawtDel never races farming Kibos.
+    plan.clear = allowClear && ((!plan.items.empty() && forceReorder && !exactMatch) || (newItem && !prefixMatch));
+    if (!plan.clear) plan.items = std::move(additions);
+    return plan;
+}
+
 struct CabinLogEntry {
     SeedInfo seed;
     int actual{}, configured{};
@@ -315,27 +431,33 @@ inline int AddSeedWarehouseOne(Runtime& r, int item, int wanted) {
     r.Invoke(method, autoData, {&op, &itemArg, &numArg, &guidArg, nullptr});
     return amount;
 }
-// Removes the first stored seed warehouse cell with Req_OperateSeed(HoawtDel).
-// Returns 1 when a removal request was sent.
-inline int RemoveSeedWarehouseFirst(Runtime& r) {
+// Removes the last stored seed warehouse cell with Req_OperateSeed(HoawtDel).
+// Back-to-front removal avoids colliding with farming Kibos that consume from cell 0 first.
+inline int RemoveSeedWarehouseLast(Runtime& r) {
     auto* autoData = SeedWarehouseAutoData(r);
     if (!autoData) return 0;
     auto* seeds = r.Read<Object*>(autoData, "seeds", "@ref");
+    Object* target{};
+    int targetItem{}, targetNum{};
     for (auto* cell : r.Items(seeds, kSeedWarehouseSlots)) {
         if (!cell) continue;
         const auto item = ReflectiveFieldInt(r, cell, "itemId");
-        if (item <= 0) continue;
-        std::uint32_t itemArg = static_cast<std::uint32_t>(item);
-        std::uint32_t numArg = static_cast<std::uint32_t>(ReflectiveFieldInt(r, cell, "itemNum"));
-        std::uint64_t guidArg = ReflectiveFieldULL(r, cell, "guid");
-        auto op = r.Enum("Protocal.Cs.HomeOperateAutoWorkType", "HoawtDel");
-        const auto* method = r.Method("Lens.Gameplay.UI.Home.HomeBuildAutoData", "Req_OperateSeed", "System.Void",
-            {"Protocal.Cs.HomeOperateAutoWorkType", "System.UInt32", "System.UInt32", "System.UInt64",
-             "Azur.Gameplay.Core.Net.OnNetMsgCallback"});
-        r.Invoke(method, autoData, {&op, &itemArg, &numArg, &guidArg, nullptr});
-        return 1;
+        const auto num = ReflectiveFieldInt(r, cell, "itemNum");
+        if (item <= 0 || num <= 0) continue;
+        target = cell;
+        targetItem = item;
+        targetNum = num;
     }
-    return 0;
+    if (!target) return 0;
+    std::uint32_t itemArg = static_cast<std::uint32_t>(targetItem);
+    std::uint32_t numArg = static_cast<std::uint32_t>(targetNum);
+    std::uint64_t guidArg = ReflectiveFieldULL(r, target, "guid");
+    auto op = r.Enum("Protocal.Cs.HomeOperateAutoWorkType", "HoawtDel");
+    const auto* method = r.Method("Lens.Gameplay.UI.Home.HomeBuildAutoData", "Req_OperateSeed", "System.Void",
+        {"Protocal.Cs.HomeOperateAutoWorkType", "System.UInt32", "System.UInt32", "System.UInt64",
+         "Azur.Gameplay.Core.Net.OnNetMsgCallback"});
+    r.Invoke(method, autoData, {&op, &itemArg, &numArg, &guidArg, nullptr});
+    return 1;
 }
 inline Object* Manager(Runtime& r) {
     return Static(r, World, "get_HomeMgr", "Lens.Gameplay.Home.HomeManager");
@@ -493,7 +615,7 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
     bool seedLoaded{}, inventoryPlanted{};
     if (inventory) {
         PlantInventory(r, InventorySeed(r));
-        seedLoaded = inventoryPlanted = true;
+        seedLoaded = inventoryPlanted = result.planted = true;
     }
     // Fixed replant with quantities: the used counters reset when the configured plan changes.
     if (state.replantPlanSeeds != settings.replantSeeds || state.replantPlanCounts != settings.replantCounts) {
@@ -501,11 +623,13 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
         state.replantPlanCounts = settings.replantCounts;
         state.replantUsed.clear();
     }
-    const bool quotaReplant = settings.replantSeeds.size() == settings.replantCounts.size() &&
+    const bool quotaReplant = !settings.simpleSeedWarehouse &&
+        settings.replantSeeds.size() == settings.replantCounts.size() &&
         std::any_of(settings.replantCounts.begin(), settings.replantCounts.end(), [](int count) { return count > 0; });
     unsigned harvestSent{}, careSent{};
     const unsigned careLimit = farm ? home_pacing::kAutoHarvestWave : 2u;
     bool harvestOverflow{};
+    std::set<std::uint32_t> seenPlots;
     for (auto* build : builds) {
         if (!build) continue;
         auto* crop = r.Ref(build, "crop", Crop);
@@ -522,7 +646,9 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
             if (finish && (!result.nextCrop || finish < result.nextCrop)) result.nextCrop = finish;
         }
         const auto id = r.Read<std::uint32_t>(build, "guid", "System.UInt32");
+        seenPlots.insert(id);
         bool quiet = false;
+        if (current != 4 && state.harvest.erase(id)) ++result.materialEvents;
         if (settings.harvest && harvestWaveOpen && current == 4 && Due(state.harvest, id, now)) {
             if (voiceDeferred) { deferVoice(); continue; }
             if (harvestSent >= home_pacing::kAutoHarvestWave) { harvestOverflow = true; continue; }
@@ -557,14 +683,16 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
                 if (!plantSeed) continue;
                 state.plant[id] = now + 6000;
                 Call(r, crop, "Req_Plant", "System.Void", {"System.UInt32", "System.Boolean", "System.Collections.Generic.List<System.UInt32>"}, {&plantSeed, &quiet, nullptr}); ++careSent;
+                result.planted = true;
                 continue;
             }
             if (!seedLoaded) {
                 seed = SelectedSeed(r, store, state, now, inventoryPlanted);
+                if (inventoryPlanted) result.planted = true;
                 seedLoaded = true;
             }
             if (inventoryPlanted) continue;
-            if (!seed && settings.replantSeeds.empty()) for (auto* candidate : builds) {
+            if (!seed && (settings.simpleSeedWarehouse || settings.replantSeeds.empty())) for (auto* candidate : builds) {
                 if (!candidate) continue;
                 auto* other = r.Ref(candidate, "crop", Crop);
                 if (!other) continue;
@@ -575,23 +703,32 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
             if (seed) {
                 state.plant[id] = now + 6000;
                 Call(r, crop, "Req_Plant", "System.Void", {"System.UInt32", "System.Boolean", "System.Collections.Generic.List<System.UInt32>"}, {&seed, &quiet, nullptr}); ++careSent;
+                result.planted = true;
             }
         }
     }
+    // Prune vanished plots or stale harvest cooldowns so turning off automation settles cleanly.
+    std::erase_if(state.harvest, [&](const auto& entry) {
+        return !seenPlots.contains(entry.first) || now >= entry.second + 10000ULL;
+    });
     // Only a fully drained wave earns the minute of quiet. A capped scan retries shortly so its
     // tail cannot starve behind the harvest cap. Care work has its own quota and never holds it up.
     if (harvestWaveOpen && !voiceDeferred) {
         state.harvestWave.Finish(now, home_pacing::kAutoHarvestPeriodMs, harvestOverflow);
     }
-    if (settings.ranch || inspect) {
+    if (settings.ranch || inspect || !state.ranch.empty() || !state.drops.empty()) {
         const auto ranches = r.Items(Call(r, store, "get_HomeRanchDataDic", "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchData>"), 4096);
         unsigned ranchSent{};
         const bool ranchWaveOpen = settings.ranch && (force || state.ranchWave.Due(now));
         bool ranchOverflow{};
+        std::set<std::uint32_t> seenRanches;
         for (auto* ranch : ranches) {
             if (!ranch) continue;
             auto id = r.Read<std::uint32_t>(ranch, "blockId", "System.UInt32");
-            if (ranchWaveOpen && Due(state.ranch, id, now) && Predicate(r, ranch, "CanReward")) {
+            seenRanches.insert(id);
+            const bool ready = (ranchWaveOpen || state.ranch.contains(id)) && Predicate(r, ranch, "CanReward");
+            if (!ready && state.ranch.erase(id)) ++result.materialEvents;
+            if (ranchWaveOpen && Due(state.ranch, id, now) && ready) {
                 if (voiceDeferred) deferVoice();
                 else if (ranchSent >= home_pacing::kAutoRanchWave) ranchOverflow = true;
                 else {
@@ -608,12 +745,14 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
                 auto* dict = r.Ref(ranch, egg ? "eggs" : "drops", egg
                     ? "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.PetEggData>"
                     : "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeRanchDropReward>");
-                if (!dict) continue;
-                const auto drops = r.Items(dict, 4096);
+                std::set<std::uint32_t> present;
+                const auto drops = dict ? r.Items(dict, 4096) : std::vector<Object*>{};
                 (egg ? result.eggs : result.ranchDrops) += drops.size();
                 for (auto* drop : drops) {
-                    if (!ranchWaveOpen || !drop) continue;
+                    if (!drop) continue;
                     auto guid = r.Read<std::uint32_t>(drop, "guid", "System.UInt32");
+                    present.insert(guid);
+                    if (!ranchWaveOpen) continue;
                     const auto key = std::make_tuple(id, guid, egg);
                     if (!Due(state.drops, key, now)) continue;
                     if (voiceDeferred) { deferVoice(); continue; }
@@ -624,8 +763,18 @@ inline Reading TickBody(Runtime& r, State& state, Settings settings, std::uint64
                     claimRewards();
                     Call(r, store, "Req_PickRanchDrop", "System.Void", {"System.UInt32", "System.UInt32", "System.Boolean", "System.Action"}, {&id, &guid, &egg, nullptr}); ++ranchSent;
                 }
+                result.materialEvents += static_cast<unsigned>(std::erase_if(state.drops, [&](const auto& entry) {
+                    const auto& [block, guid, isEgg] = entry.first;
+                    return block == id && isEgg == egg && !present.contains(guid);
+                }));
             }
         }
+        std::erase_if(state.ranch, [&](const auto& entry) {
+            return !seenRanches.contains(entry.first) || now >= entry.second + 10000ULL;
+        });
+        std::erase_if(state.drops, [&](const auto& entry) {
+            return !seenRanches.contains(std::get<0>(entry.first)) || now >= entry.second + 10000ULL;
+        });
         if (ranchWaveOpen && !voiceDeferred) {
             state.ranchWave.Finish(now, home_pacing::kAutoRanchPeriodMs, ranchOverflow);
         }

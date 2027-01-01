@@ -706,6 +706,11 @@ void DrawTab(Context& c, const CabbirdUiServiceV1* ui) noexcept {
             ui->text(ui->user, StringView(c.text.Format("status.ready", "Homestead pettable Kibos: {0} / {1}", args)));
         }
 
+        if (status.worldReady && status.speciesSkipped) {
+            const auto count = std::to_string(status.speciesSkipped);
+            const std::string_view args[]{count};
+            ui->text(ui->user, StringView(c.text.Format("status.species_skipped", "Same species skipped: {0}", args)));
+        }
         if (status.hasLastResult) {
             if (status.lastPetCount > 0u) {
                 const auto petStr = std::to_string(status.lastPetCount);
@@ -815,6 +820,9 @@ void DrawTab(Context& c, const CabbirdUiServiceV1* ui) noexcept {
             StringView(c.text.Label("settings.skip_max_favor", "Skip Kibos already at max favor level",
                                     "kc.skipmax")),
             &c.settings.skipMaxFavorLevel);
+        ui->checkbox(ui->user,
+                     StringView(c.text.Label("settings.skip_species", "Skip the same species at daily cap", "kc.species")),
+                     &c.settings.skipCappedSameSpecies);
         ui->checkbox(
             ui->user,
             StringView(c.text.Label("settings.record_count", "Also report caress count (dailies & achievements)",
