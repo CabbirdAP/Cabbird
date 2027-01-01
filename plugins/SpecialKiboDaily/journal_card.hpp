@@ -21,6 +21,12 @@ struct PanelSection {
     bool paired{};
     std::vector<std::pair<std::string,std::string>> rows;
 };
+// Additional game textures are used only by the local file writer. Do not
+// persist their lookup keys, inventory data or player identity in the card.
+struct Images {
+    enum : std::size_t { Background, Partner, Gear, Skill=Gear+6, Count=Skill+6 };
+    std::array<std::shared_ptr<const Portrait>,Count> slots;
+};
 struct Card {
     std::string title, date, variants, battle, note;
     std::array<std::string,6> stats, labels;
@@ -29,6 +35,10 @@ struct Card {
     bool ranking{};
     std::vector<std::pair<std::string,std::string>> additional;
     std::vector<PanelSection> panel;
+    Images images;
+    bool actor{};
+    std::size_t companionAt{};
+    std::string partnerName,partnerLevel;
 };
 bool SaveDailyCard(const std::filesystem::path&, const Card&, std::string_view) noexcept;
 } // namespace skd_export

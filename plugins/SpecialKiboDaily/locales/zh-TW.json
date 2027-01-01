@@ -293,7 +293,7 @@
     "rank.reviewonly": "沒有固定首領或僅有分段結算，本次實戰只作復盤",
     "rank.statsunknown": "未核實的常駐屬性不參與比較",
     "rank.frombattle": "從傷害統計選取 · 此處重新讀取目前裝備，核對後再儲存 · 回放資料留在本機",
-    "rank.panelinfo": "先在本機選擇和預覽。上傳預設只含角色，可另選同時上傳搭檔。",
+    "rank.panelinfo": "先在本機選擇並預覽，預設只上傳角色，勾選後可一併上傳搭檔",
     "rank.panelexit": "返回歐非榜",
     "rank.actorerror": "未確認本人的角色資料 · 請回到野外再試",
     "rank.readingactor": "正在核對本人角色與裝備…",

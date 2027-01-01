@@ -34,32 +34,35 @@ CabbirdStatusV1 CABBIRD_CALL CleanupCardArt(void* raw) noexcept {
 CabbirdStatusV1 CABBIRD_CALL ReadCardArt(void* raw,const CabbirdIl2CppApiV2* api) noexcept {
     auto& c=*static_cast<Context*>(raw);
     auto& art=c.ranks.art;
-    skd_rank::Subject subject;
+    using Subject=skd_rank::Subject;
+    Subject subject;
+    std::uint64_t batch{};
     std::shared_ptr<const ::skd_export::Portrait> bitmap;
     try{
-        {
-            std::scoped_lock lock(c.mutex);
-            subject=art.wanted;
-        }
         if(!api)return MakeStatus(CABBIRD_STATUS_V1_UNAVAILABLE);
         cabbird::plugins::native::Runtime rt(*api);
+        {
+            std::scoped_lock lock(c.mutex);
+            if(!art.work.load())return Ok();
+            batch=art.generation;
+            if(GetTickCount64()<art.deadline)subject=art.Next();
+        }
         if(art.started!=subject || art.path.empty()){
             if(art.reader.HasWork()||art.reader.NeedsCleanup())art.reader.Stop(rt);
             art.started=subject;
-            art.path=subject.Path(rt);
+            art.path=subject.kind==Subject::None?std::string{}:subject.Path(rt);
         }
+        const bool large=subject.kind==Subject::HeroArt||subject.kind==Subject::PetArt||
+                         subject.kind==Subject::Area||subject.kind==Subject::PetBackground;
         if(!art.path.empty()&&!art.reader.ReadOnce(rt,art.path,std::chrono::steady_clock::now(),
             [&](const auto& source,float){
                 bitmap=skd_rank::CardArt::Copy(source);
                 return bool(bitmap);
-            }))return Ok();
+            },large?768u:192u))return Ok();
     }catch(...){bitmap.reset();}
     art.path.clear();
     std::scoped_lock lock(c.mutex);
-    if(subject==art.wanted){
-        art.ready=std::move(bitmap);
-        art.work.store(false);
-    }
+    art.Complete(batch,std::move(bitmap));
     return Ok();
 }
 

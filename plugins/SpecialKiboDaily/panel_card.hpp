@@ -12,8 +12,8 @@ using Snapshot=skd_rank::BuildView;
 skd_rank::Subject Picture(const Snapshot& view,bool pet) {
     const auto& data=view.data;
     const int id=data.value(pet?"species":"hero",0);
-    if (pet && id>0 && id<=99999999) return {skd_rank::Subject::Pet,id};
-    if (!pet && id>=100000 && id<200000) return {skd_rank::Subject::Hero,id};
+    if (pet && id>0 && id<=99999999) return {skd_rank::Subject::PetArt,id};
+    if (!pet && id>=100000 && id<200000) return {skd_rank::Subject::HeroArt,id};
     return {};
 }
 
@@ -30,6 +30,36 @@ bool HasPartner(const skd_rank::Builds& b) {
     const auto& doc=b.preview->data;
     const auto pet=doc.find("pet");
     return pet!=doc.end() && pet->is_number_integer() && *pet>0;
+}
+
+// Use only the preview the player picked. The rest of the roster is
+// never traversed for artwork, and hiding a pet also cancels its read.
+skd_rank::ArtList Illustrations(const skd_rank::Builds& builds) {
+    using Slot=::skd_export::Images;
+    using S=skd_rank::Subject;
+    const auto& doc=builds.preview->data;
+    skd_rank::ArtList out{};
+    if(builds.pets){
+        out[Slot::Background]={S::PetBackground,doc.value("species",0)};
+        return out;
+    }
+    out[Slot::Background]={S::Area,0};
+    if(!builds.hideCardPet && HasPartner(builds))
+        out[Slot::Partner]={S::PetArt,doc.at("pet").get<int>()};
+    const auto item=[&](std::size_t at, S::Kind kind, const Json& row) {
+        if(row.is_array()&&!row.empty()&&row.front().is_number_integer())
+            out[at]={kind,row.front().get<int>()};
+    };
+    if(doc.contains("gear")){
+        const auto& rows=doc.at("gear");
+        for(std::size_t i=0;i<rows.size() && i<5;++i)item(Slot::Gear+i,S::Equipment,rows.at(i));
+    }
+    if(doc.contains("soul"))item(Slot::Gear+5,S::Soul,doc.at("soul"));
+    if(doc.contains("skills")){
+        const auto& rows=doc.at("skills");
+        for(std::size_t i=0;i<rows.size() && i<6;++i)item(Slot::Skill+i,S::Ability,rows.at(i));
+    }
+    return out;
 }
 
 bool Prepare(Context& c,const skd_rank::Builds& b,const std::string& day,Context::Export& job) {
@@ -49,6 +79,7 @@ bool Prepare(Context& c,const skd_rank::Builds& b,const std::string& day,Context
     job.kind=3;
     card.title=c.text.Text("window.title","Azur Daily")+" · "+label(b.pets?"kibo":"actor");
     card.date=day;
+    card.actor=!b.pets;
     card.note=label("localCard")+"  ·  v"+doc.at("patch").get<std::string>();
 
     const auto add=[&](std::string title,bool paired=false)->auto& {
@@ -60,6 +91,7 @@ bool Prepare(Context& c,const skd_rank::Builds& b,const std::string& day,Context
             (form?SpecialTypeText(c.text,form):label("petPlain"));
         const auto species=name(pet.at("species").get<int>());
         if(!bound) { card.variants=species;card.battle=description; }
+        else { card.partnerName=species;card.partnerLevel=description; }
         auto& axes=add(bound?label("partnerName")+"  ·  "+species+"  "+description:label("cardPet"),true);
         for(std::size_t i=0;i<skd_share::Axes.size();++i) {
             const int grade=pet.at("axes").at(i).get<int>();
@@ -118,6 +150,7 @@ bool Prepare(Context& c,const skd_rank::Builds& b,const std::string& day,Context
             }
         }
         if(!b.hideCardPet && HasPartner(b)){
+            card.companionAt=card.panel.size();
             const auto partner=doc.find("companion");
             if(partner!=doc.end() && partner->is_object() && partner->at("species")==doc.at("pet") &&
                partner->at("patch")==doc.at("patch") && partner->at("day")==day)
@@ -146,6 +179,7 @@ bool DrawLocalPanelCard(const CabbirdUiServiceV1* ui,Context& c,const skd_rank::
         return false;
     }
     const auto picture=local_panel::Picture(*b.preview,b.pets);
+    const auto requested=local_panel::Illustrations(b);
     auto& live=c.ranks.builds;
     // All reads of the mutable selection are under the account lock. Use
     // the immutable preview to prepare the job after releasing it.
@@ -168,7 +202,7 @@ bool DrawLocalPanelCard(const CabbirdUiServiceV1* ui,Context& c,const skd_rank::
         }
         auto& art=c.ranks.art;
         if(picture.kind!=skd_rank::Subject::None){
-            art.Select(picture);
+            art.Select(picture,requested);
             hasArt=art.wanted==picture && !!art.ready;
             loading=art.wanted==picture && art.work.load() && GetTickCount64()<art.deadline;
         }
@@ -199,8 +233,10 @@ bool DrawLocalPanelCard(const CabbirdUiServiceV1* ui,Context& c,const skd_rank::
         if(!local_panel::Prepare(c,b,day,job)){failure();return true;}
         std::scoped_lock lock(c.mutex);
         if(!current() || c.exporting || c.ledger.date!=day)return true;
-        if(picture.kind!=skd_rank::Subject::None && c.ranks.art.wanted==picture)
+        if(picture.kind!=skd_rank::Subject::None && c.ranks.art.wanted==picture && c.ranks.art.extras==requested){
             job.card.portrait=c.ranks.art.ready;
+            job.card.images=c.ranks.art.images;
+        }
         job.owner=c.account;
         job.day=day;
         std::scoped_lock persist(c.persistMutex);

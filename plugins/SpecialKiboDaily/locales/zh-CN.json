@@ -293,7 +293,7 @@
     "rank.reviewonly": "没有固定首领或仅有分段结算，本次实战只作复盘",
     "rank.statsunknown": "未核实的常驻属性不参与比较",
     "rank.frombattle": "从伤害统计选中 · 此处重读当前装备，核对后再保存 · 回放数据留在本机",
-    "rank.panelinfo": "先在本机选择和预览。上传默认只含角色，可另选同时上传搭档。",
+    "rank.panelinfo": "先在本机选择并预览，默认只上传角色，勾选后可一并上传搭档",
     "rank.panelexit": "返回欧非榜",
     "rank.actorerror": "未核实本人的角色信息 · 请回到野外再试",
     "rank.readingactor": "正在核对本人角色和装备…",
