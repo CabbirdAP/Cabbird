@@ -207,11 +207,17 @@ bool RecordMemoryDrops(Context& c, const HatchSession::Request& request, const M
         c.community.Cleared(c.ledger.date)) return false;
     const auto wall = c.clock.Wall();
     if (ReportDate(wall) != c.ledger.date) return false;
+    int high{};
+    bool read=true;
     for (const auto& [soul, amount] : rewards.souls) {
         const auto info = items.find(soul);
         if (info != items.end() && !info->second.name.empty()) c.soulNames[soul] = info->second.name;
-        c.memories[{request.memory.item, soul, info == items.end() ? 0 : info->second.rarity, wall.wHour}] += amount;
+        const int rarity=info==items.end() ? 0 : info->second.rarity;
+        if (rarity==4) high+=amount;
+        if (!rarity) read=false;
+        c.memories[{request.memory.item, soul, rarity, wall.wHour}] += amount;
     }
+    c.batches.Record(request.memory.item,wall.wHour<4,rewards.count,read ? high : -1);
     RefreshRewards(c);
     SavePlayer(c);
     return true;

@@ -75,14 +75,18 @@ void SaveHomeTalents(CaptureEntry& entry, std::vector<int> ids, auto&& lookup) {
     }
 }
 
-void ReadHomeTalents(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) {
+std::vector<int> ReadTalentIds(rt::Runtime& r,rt::Object* pet) {
     auto* list = r.Ref(pet, "talentIds", "System.Collections.Generic.List<System.UInt32>");
     std::vector<int> ids;
     for (auto* item : r.Items(list, 16u)) {
-        if (!item) return;
+        if (!item) return {};
         ids.push_back(static_cast<int>(r.Value<std::uint32_t>(item)));
     }
-    SaveHomeTalents(entry, std::move(ids), [&](int id) { return LookupHomeTalent(r, id); });
+    return ids;
+}
+
+void ReadHomeTalents(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) {
+    SaveHomeTalents(entry, ReadTalentIds(r,pet), [&](int id) { return LookupHomeTalent(r, id); });
 }
 
 // A comparison ID is for display only. Never assign it to CaptureEntry,

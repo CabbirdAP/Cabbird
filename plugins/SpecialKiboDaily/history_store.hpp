@@ -31,14 +31,24 @@ void SealDay(Context& c, const std::string& today, bool online) {
             book.reports.at(date).rejected = true;
         if (!verified && book.reports.contains(date)) book.reports.at(date).zone = 99;
     }
+    skd_share::Comparisons comparisons;
+    if (seal && baseline && !c.clearSerial && !book.unreadable) {
+        skd_share::Comparisons::Genes genes;
+        for (auto* list : {&c.ledger.captures,&c.normalCaptures,&c.eggCaptures})
+            for (const auto& item:*list) if (item.initialSnapshot && !item.initialGenes.empty())
+                genes.emplace(item.guid,item.initialGenes);
+        comparisons=skd_share::Comparisons::Freeze(book,genes);
+    }
     const auto excluded = book.excludedCounts;
     book.Roll(today, date, c.clock.Now(), online);
     auto closed = book.reports.extract(date);
     c.openings.Plan(skd_share::RewardSource::Memories, today);
-    if (!seal) { c.memories.clear(); return; }
+    if (!seal) { c.memories.clear(); c.batches={}; return; }
 
     auto summary = std::make_shared<skd_share::DaySummary>();
+    summary->comparisons = std::move(comparisons);
     summary->memories.swap(c.memories);
+    summary->batches = std::exchange(c.batches, {});
     summary->excluded = excluded;
     summary->baseline = baseline;
     summary->exact = c.ledger.exact;
@@ -80,6 +90,7 @@ void ClearToday(DailyRecords& day) {
     for (const auto& entry : day.unknownCaptures) day.normalSeen.insert(entry.guid);
     for (const auto& [guid, source] : day.pendingSources) day.normalSeen.insert(guid);
     day.memories.clear();
+    day.batches={};
     day.pendingSources.clear();
     day.pendingEggs.clear();
     day.pendingHatchTimes.clear();
@@ -354,7 +365,7 @@ bool ReadHistory(Context& c, const std::string& key, AccountRecords& records) {
         if (!history.limit || history.limit > skd_share::MaxDays || history.batch.size() > skd_share::MaxDays)
             return false;
         for (const auto& date : history.batch) if (!history.days.contains(date)) return false;
-        if (index.at("origin") == book.origin) {
+        if (skd_share::StoredOrigin(index.at("origin").get_ref<const std::string&>()) == book.origin) {
             index.at("lastDay").get_to(book.lastDay);
             index.at("lastAt").get_to(book.lastAt);
             index.at("lastStatus").get_to(book.lastStatus);

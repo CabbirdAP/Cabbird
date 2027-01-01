@@ -1,6 +1,7 @@
 #pragma once
 
 #include "community.hpp"
+#include "rank_observation.hpp"
 
 namespace skd_share {
 
@@ -11,6 +12,8 @@ struct DaySummary {
     std::array<std::uint64_t, 3> ordinary{}, kills{};
     std::array<std::uint64_t, 2> excluded{};
     bool baseline{}, details{}, unreadable{};
+    Comparisons comparisons;
+    OpeningProof batches;
 };
 
 inline constexpr unsigned MaxDays = 60;
@@ -76,9 +79,12 @@ inline std::string SerializeDay(std::string_view date, const DaySummary& day) {
     if (report.field) snapshot["field"] = *report.field;
     if (!report.pairs.empty()) snapshot["pairs"] = report.pairs;
     if (!report.focus.empty()) snapshot["focus"] = report.focus;
-    return nlohmann::json{{"version", 1}, {"day", date}, {"summary", std::move(snapshot)},
+    nlohmann::json saved{{"version", 1}, {"day", date}, {"summary", std::move(snapshot)},
         {"memories", day.memories}, {"exact", day.exact}, {"ordinary", day.ordinary}, {"kills", day.kills}, {"excluded", day.excluded},
-        {"baseline", day.baseline}, {"details", day.details}}.dump();
+        {"baseline", day.baseline}, {"details", day.details}};
+    day.comparisons.Write(saved);
+    if (!day.batches.spans.empty()) saved["batches"]=day.batches.Save();
+    return saved.dump();
 }
 
 inline std::shared_ptr<const DaySummary> ParseDay(const std::string& date, nlohmann::json& doc,
@@ -101,6 +107,8 @@ inline std::shared_ptr<const DaySummary> ParseDay(const std::string& date, nlohm
     if (doc.contains("excluded")) doc.at("excluded").get_to(result->excluded);
     doc.at("baseline").get_to(result->baseline);
     doc.at("details").get_to(result->details);
+    result->comparisons.Read(doc);
+    if (doc.contains("batches")) result->batches.Load(doc.at("batches"));
     return result;
 }
 

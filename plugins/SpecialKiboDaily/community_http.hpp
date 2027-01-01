@@ -32,7 +32,8 @@ class Exchange final {
     ULONGLONG started_{};
     std::atomic<DWORD> signal_{};
     std::string body_;
-    bool notice_{};
+    bool notice_{}, ranked_{};
+    std::wstring privateHeaders_;
     static constexpr DWORD maxReply = 64 * 1024;
     std::array<char, maxReply + 1> reply_{};
     DWORD used_{};
@@ -107,6 +108,11 @@ public:
     }
     ~Exchange() {
         Close(INFINITE);
+        if (ranked_) {
+            SecureZeroMemory(body_.data(),body_.size());
+            SecureZeroMemory(privateHeaders_.data(),privateHeaders_.size()*sizeof(wchar_t));
+            SecureZeroMemory(reply_.data(),reply_.size());
+        }
         if (drained_) CloseHandle(drained_);
     }
 
@@ -115,6 +121,28 @@ public:
             if (body.empty()) return false;
             body_ = std::move(body);
             return BeginRequest(earlyId.empty() ? L"/v2/daily" : L"/v2/daily/early", active);
+        } else return false;
+    }
+
+    // Only fixed same-origin POST endpoints accept the private credential.
+    // Never attach it to a URL, advisory socket or anonymous report.
+    bool Ranking(std::string_view action,std::string_view bearer,std::string body,
+                 const std::atomic<std::uint64_t>& active) {
+        if constexpr (Configured) {
+            if (body.empty() || bearer.size()!=64 ||
+                bearer.find_first_not_of("0123456789abcdef")!=bearer.npos ||
+                (action!="upload" && action!="loadout" && action!="mine" && action!="code" && action!="forget" && action!="revoke" && action!="devices" && action!="review" && action!="dismiss")) return false;
+            ranked_=true;
+            const bool upload=action=="upload";
+            if (upload && !CompressBody(body)) return false;
+            body_=std::move(body);
+            privateHeaders_=L"Accept: application/json\r\nContent-Type: application/json\r\n";
+            if (upload) privateHeaders_+=L"Content-Encoding: deflate\r\n";
+            privateHeaders_+=L"Authorization: Bearer ";
+            privateHeaders_.append(bearer.begin(),bearer.end());
+            privateHeaders_+=L"\r\n";
+            const auto path=L"/v3/rank/"+std::wstring(action.begin(),action.end());
+            return BeginRequest(path.c_str(),active);
         } else return false;
     }
 
@@ -135,7 +163,7 @@ public:
     }
 
     bool Subscribe(const std::string& region,const std::atomic<std::uint64_t>& active) {
-        if (!Configured || !KnownClient(region)) return false;
+        if (!HasService(region)) return false;
         live_=reading_=true;
         const auto path=L"/v2/advisory/live?region="+std::wstring(region.begin(),region.end())+L"&drill=1";
         return BeginRequest(path.c_str(),active);
@@ -152,7 +180,7 @@ public:
 private:
     bool BeginRequest(const wchar_t* path, const std::atomic<std::uint64_t>& active) {
         if (epoch != active.load()) return false;
-        if (!reading_ && !CompressBody(body_)) return false;
+        if (!reading_ && !ranked_ && !CompressBody(body_)) return false;
         const std::wstring host(Origin.begin() + 8, Origin.end());
         started_ = GetTickCount64();
         session_ = WinHttpOpen(L"KiboDaily/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -174,12 +202,19 @@ private:
             !WinHttpSetOption(request_, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon)) ||
             WinHttpSetStatusCallback(request_, OnStatus, WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
                 WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
-                (reading_ ? WINHTTP_CALLBACK_FLAG_READ_COMPLETE : 0),
+                ((reading_ || ranked_) ? WINHTTP_CALLBACK_FLAG_READ_COMPLETE : 0),
                 0) == WINHTTP_INVALID_STATUS_CALLBACK) return false;
         if (live_) {
             if (!WinHttpSetOption(request_,WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,nullptr,0)) return false;
             return epoch==active.load() && WinHttpSendRequest(request_,WINHTTP_NO_ADDITIONAL_HEADERS,0,
                 WINHTTP_NO_REQUEST_DATA,0,0,reinterpret_cast<DWORD_PTR>(this));
+        }
+        if (ranked_) {
+            DWORD support=WINHTTP_DECOMPRESSION_FLAG_GZIP;
+            WinHttpSetOption(request_,WINHTTP_OPTION_DECOMPRESSION,&support,sizeof(support));
+            const auto size=static_cast<DWORD>(body_.size());
+            return epoch==active.load() && WinHttpSendRequest(request_,privateHeaders_.c_str(),DWORD(-1),
+                body_.data(),size,size,reinterpret_cast<DWORD_PTR>(this));
         }
         if (reading_) {
             DWORD compression = WINHTTP_DECOMPRESSION_FLAG_GZIP;
@@ -207,7 +242,7 @@ public:
                 DWORD status{}, bytes = sizeof(status);
                 if (!WinHttpQueryHeaders(request_, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &bytes, WINHTTP_NO_HEADER_INDEX)) return 0;
-                if (status==429 || status==503) retryAfter=RetryAfterSeconds();
+                if (status==425 || status==429 || status==503) retryAfter=RetryAfterSeconds();
                 if (live_) {
                     if (status!=101) return status==200 ? 0u : status;
                     socket_=WinHttpWebSocketCompleteUpgrade(request_,reinterpret_cast<DWORD_PTR>(this));
@@ -227,7 +262,7 @@ public:
                     if (!WinHttpQueryHeaders(request_,WINHTTP_QUERY_CUSTOM,L"X-Kibo-Receipt",receipt,&bytes,
                             WINHTTP_NO_HEADER_INDEX) || std::wstring_view(receipt)!=L"stored") return 0;
                 }
-                if (!reading_ || status != 200) return status;
+                if ((!reading_ && !ranked_) || status != 200) return status;
                 DWORD length{};
                 bytes = sizeof(length);
                 if (WinHttpQueryHeaders(request_, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
@@ -244,7 +279,7 @@ public:
                     used_=n;
                     return 200;
                 }
-                if (!reading_ || n > maxReply - used_) return 0;
+                if ((!reading_ && !ranked_) || n > maxReply - used_) return 0;
                 if (!n) return used_ ? 200u : 0u;
                 used_ += n;
                 if (!WinHttpReadData(request_, reply_.data() + used_, maxReply + 1 - used_, nullptr)) return 0;

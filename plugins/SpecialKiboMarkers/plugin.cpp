@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Standalone adapter for the shared map module.
-#include "marker_module.hpp"
+#include "cabbird/kibo_markers/marker_module.hpp"
 
 namespace {
 using namespace cabbird::sdk;

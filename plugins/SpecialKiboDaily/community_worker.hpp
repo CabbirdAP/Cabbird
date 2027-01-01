@@ -155,6 +155,9 @@ void RequestComparison(Context& c,const skd_share::PeerKey& key,std::uint64_t ep
 void CABBIRD_CALL SummaryTask(void* raw, CabbirdGenerationHandleV1 task) noexcept {
     auto& c = *static_cast<Context*>(raw);
     std::scoped_lock transport(c.transportMutex);
+    // WinHTTP runs off the UI lock. Only publish completion under the
+    // same state lock used by scheduling and shutdown.
+    std::optional<unsigned> completion;
     auto& query = c.query;
     std::optional<skd_share::Bulletin> result;
     std::optional<skd_share::Comparison> peers;
@@ -163,28 +166,30 @@ void CABBIRD_CALL SummaryTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
         {
             std::scoped_lock lock(c.mutex);
             if (task.id != query.task.id || task.generation != query.task.generation || !query.pending) return;
+            completion = query.completed;
             if (query.armed != query.epoch || !SummaryAllowed(c) || (query.pulse && !PulseAllowed(c)) ||
-                query.pending->today != c.ledger.date) query.completed = 0;
+                query.pending->today != c.ledger.date) completion = 0;
             else if (!query.request) {
                 query.request = std::make_unique<skd_share::Exchange>(query.armed);
                 start = true;
             }
         }
-        if (!query.completed) {
+        if (!completion) {
             if (start) {
                 const auto path = query.peer ? query.peer->Path() : query.pulse ?
                     query.pending->AdvisoryPath(query.preview) : query.pending->Path();
-                if (path.empty() || !query.request->Fetch(path, query.epoch)) query.completed = 0;
-            } else query.completed = query.request->Poll();
+                if (path.empty() || !query.request->Fetch(path, query.epoch)) completion = 0;
+            } else completion = query.request->Poll();
         }
-    } catch (...) { query.completed = 0; }
+    } catch (...) { completion = 0; }
     try {
-        const bool done = query.completed && (!query.request || query.request->Close(0));
-        if (done && !query.pulse && *query.completed == 200 && query.request) {
+        const bool done = completion && (!query.request || query.request->Close(0));
+        if (done && !query.pulse && *completion == 200 && query.request) {
             if (query.peer) peers=skd_share::ParsePeers(*query.peer,query.request->Reply());
             else result = skd_share::ParseBrief(*query.pending, query.request->Reply());
         }
         std::scoped_lock lock(c.mutex);
+        query.completed = completion;
         query.task = {};
         if (!done) {
             ScheduleSummary(c, 50);
@@ -248,6 +253,7 @@ void CABBIRD_CALL SummaryTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
 }
 
 void PauseSharing(Context& c) {
+    c.ranks.Reset();
     c.community.survey.Tick(GetTickCount64(), false);
     ++c.shareEpoch;
     ++c.query.epoch;
@@ -277,8 +283,7 @@ const skd_share::Report* EarlyReady(const Context& c) {
 // Called with the player lock. A death callback can precede the next scan,
 // so refresh the exact final rows now and wait for a successful disk write.
 bool RequestEarly(Context& c, const std::string& today, std::uint64_t epoch, bool retry) {
-    if constexpr (!skd_share::Configured) return false;
-    if (!skd_share::KnownClient(c.client) || epoch != c.shareEpoch ||
+    if (!skd_share::HasService(c.client) || epoch != c.shareEpoch ||
         !ShareReady(c) || c.ledger.date != today || c.dayZone != c.clock.zone ||
         c.earlyRequested || c.manual || c.sending || c.storageError || c.deleteStatus == 1 ||
         c.LocalOnly(today) || c.community.unreadable || c.history.days.contains(today) || c.history.sentDates.contains(today) ||
@@ -482,6 +487,9 @@ void WakeCommunity(Context& c) {
 void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcept {
     auto& c = *static_cast<Context*>(raw);
     std::scoped_lock transport(c.transportMutex);
+    // WinHTTP runs off the UI lock. Only publish completion under the
+    // same state lock used by scheduling and shutdown.
+    std::optional<unsigned> completion;
     try {
         std::vector<skd_share::OutgoingDay> pending;
         std::optional<skd_share::Report> early;
@@ -491,6 +499,7 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
         {
             std::scoped_lock lock(c.mutex);
             if (c.networkTask.id != task.id || c.networkTask.generation != task.generation) return;
+            completion = c.completed;
             if (!c.post) {
                 if (const auto* frozen = EarlyReady(c)) early = *frozen;
                 else if (!c.earlyRequested) {
@@ -535,8 +544,8 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
                 c.rewardPost = std::move(batch);
                 c.sending = true;
             }
-            if (body.empty()) c.completed = 413;
-            else if (!c.post->Begin(std::move(body), c.shareEpoch)) c.completed = 0;
+            if (body.empty()) completion = 413;
+            else if (!c.post->Begin(std::move(body), c.shareEpoch)) completion = 0;
         } else if (early) {
             auto body = skd_share::Payload(c.client, today, *early, nullptr, false, early->revisable);
             {
@@ -551,8 +560,8 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
                 c.earlyRequested = false;
                 c.sending = true;
             }
-            if (body.empty()) c.completed = 413;
-            else if (!c.post->Begin(std::move(body), c.shareEpoch)) c.completed = 0;
+            if (body.empty()) completion = 413;
+            else if (!c.post->Begin(std::move(body), c.shareEpoch)) completion = 0;
         } else if (!pending.empty()) {
             auto upload = skd_share::Pack(c.client, today, pending);
             {
@@ -582,24 +591,27 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
                 c.sending = true;
                 c.manual = false;
             }
-            if (upload.body.empty()) c.completed = 413;
+            if (upload.body.empty()) completion = 413;
             else if (!c.settings.Flush()) {
                 std::scoped_lock lock(c.mutex);
                 c.settingsError = true;
-                c.completed = 0;
+                completion = 0;
             } else {
                 {
                     std::scoped_lock lock(c.mutex);
                     if (epoch != c.shareEpoch || !ShareReady(c) || !Sharing(c) ||
-                        !skd_share::EligibleDay(c.post->day, c.clock.Day())) c.completed = 0;
+                        !skd_share::EligibleDay(c.post->day, c.clock.Day())) completion = 0;
                 }
-                if (!c.completed && !c.post->Begin(std::move(upload.body), c.shareEpoch)) c.completed = 0;
+                if (!completion && !c.post->Begin(std::move(upload.body), c.shareEpoch)) completion = 0;
             }
-        } else if (!c.completed) c.completed = c.post->Poll();
-    } catch (...) { c.completed = 0; }
+        } else if (!completion) completion = c.post->Poll();
+    } catch (...) { completion = 0; }
     try {
-        const bool done = c.completed && c.post && c.post->Close(0);
+        const bool done = completion && c.post && c.post->Close(0);
         std::scoped_lock lock(c.mutex);
+        // Allocation can fail before an exchange exists. Do not leave
+        // a synthetic failure waiting for a later unrelated request.
+        c.completed = c.post ? completion : std::nullopt;
         c.networkTask = {};
         if (done) {
             auto finished = std::move(c.post);
@@ -634,13 +646,19 @@ void CABBIRD_CALL NetworkTask(void* raw, CabbirdGenerationHandleV1 task) noexcep
 // request locally, without initiating a final upload or waiting for a server.
 bool StopCommunity(Context& c) {
     std::scoped_lock transport(c.transportMutex);
-    c.earlyRequested = false;
-    ++c.shareEpoch;
-    ++c.query.epoch;
-    const auto read = std::exchange(c.query.task, {});
+    CabbirdGenerationHandleV1 read{}, task{};
+    {
+        std::scoped_lock lock(c.mutex);
+        c.earlyRequested = false;
+        ++c.shareEpoch;
+        ++c.query.epoch;
+        read = std::exchange(c.query.task, {});
+        task = std::exchange(c.networkTask, {});
+    }
     if (read.id) c.scheduler->cancel(c.scheduler->user, read);
     const bool drained = !c.query.request || c.query.request->Close(200);
     if (drained) {
+        std::scoped_lock lock(c.mutex);
         c.query.request.reset();
         c.query.completed.reset();
         c.query.pending.reset();
@@ -648,9 +666,9 @@ bool StopCommunity(Context& c) {
         c.query.afterPulse.reset();
         c.query.pulse=false;
     }
-    const auto task = std::exchange(c.networkTask, {});
     if (task.id) c.scheduler->cancel(c.scheduler->user, task);
     if (c.post && !c.post->Close(200)) return false;
+    std::scoped_lock lock(c.mutex);
     c.post.reset();
     c.completed.reset();
     c.sending = false;

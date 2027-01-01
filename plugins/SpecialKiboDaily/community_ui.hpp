@@ -3,7 +3,7 @@
 struct CommunityView {
     std::uint64_t epoch{}, historyRevision{};
     std::size_t remaining{};
-    bool ready{}, joined{}, busy{}, damaged{}, unsaved{}, conflict{}, overflow{};
+    bool showRanks{}, ready{}, joined{}, busy{}, damaged{}, unsaved{}, conflict{}, overflow{};
     bool synced{}, correctZone{};
     bool early{}, earlySent{}, earlyCleared{}, earlyConflict{}, earlyLimit{}, earlySiteChanged{};
     bool earlyBusy{}, earlyBlocked{}, localOnly{};
@@ -28,6 +28,7 @@ CommunityView ReadCommunity(Context& c) {
     view.historyRevision = c.history.revision;
     view.remaining = c.history.remaining;
     view.ready = SessionReady(c) && InventoryKnown(c);
+    view.showRanks = view.ready && c.ranks.open && c.ranks.owner==PlayerKey(c,c.account);
     view.joined = !c.waiting && !c.account.empty() && Sharing(c);
     view.synced = c.clock.Synced();
     view.correctZone = c.dayZone == c.clock.zone;
@@ -105,6 +106,8 @@ void ChangeSharing(Context& c, const CommunityView& view, bool join) {
             c.history.remaining || view.historyRevision != c.history.revision)) return;
         const auto key = PlayerKey(c, c.account);
         ++c.shareEpoch;
+        DismissBrowser(c);
+        c.ranks.Reset();
         c.manual = false;
         c.earlyRequested = false;
         c.rewardRequest.reset();
@@ -295,6 +298,8 @@ void DrawSharingToggle(const CabbirdUiServiceV1* ui, Context& c) {
     if (!enabled) ReleaseRestrictedBatch(c);
     c.drawDay.clear();
     ++c.shareEpoch;
+    DismissBrowser(c);
+    c.ranks.Reset();
     c.earlyRequested = false;
     c.manual = false;
     c.rewardRequest.reset();
@@ -361,10 +366,13 @@ void DrawRewardUpload(const CabbirdUiServiceV1* ui, Context& c, RewardSource sou
     }
 }
 
+#include "rank_ui.hpp"
+
 void DrawCommunity(const CabbirdUiServiceV1* ui, Context& c) {
     const auto view = ReadCommunity(c);
     const auto line = [&](const std::string& message) { DailyLine(ui, StringView(message)); };
     if constexpr (skd_share::Configured) {
+        if (view.showRanks && DrawRanks(ui,c,view)) return;
         auto url = std::string(skd_share::Origin) + "/?lang=" + SiteLocale(c.text.Locale());
         if (skd_share::KnownClient(c.client)) url += "&region=" + c.client;
         if (HAS_UI_FIELD(ui, text_link)) {
@@ -382,6 +390,18 @@ void DrawCommunity(const CabbirdUiServiceV1* ui, Context& c) {
         if (leave()) return;
         line(c.text.Text("share.login", "Log in and let the inventory load before sharing."));
         return;
+    }
+    if constexpr (skd_share::Configured) {
+        if (!view.showRanks && DrawRanks(ui,c,view)) return;
+    } else {
+        std::string owner;
+        {
+            std::scoped_lock lock(c.mutex);
+            if(!SessionReady(c)||c.shareEpoch!=view.epoch)return;
+            owner=PlayerKey(c,c.account);
+            if(c.ranks.owner!=owner){c.ranks.Reset();c.ranks.owner=owner;}
+        }
+        if(DrawPanelPicker(ui,c,view,owner,false,false,RankMessage::Idle))return;
     }
     if (view.localOnly) DrawMissingJournal(ui, c);
     if (view.damaged) {

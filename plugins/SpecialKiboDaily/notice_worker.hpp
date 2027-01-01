@@ -90,7 +90,7 @@ void ReadNoticeStore(Context& c) noexcept {
                         !item.attempts && skd_share::ValidId(item.receipt)) item.deferred=true;
                 }
             }
-            if (doc.at("destination").get<std::string>()!=skd_share::Origin) {
+            if (skd_share::StoredOrigin(doc.at("destination").get_ref<const std::string&>())!=skd_share::Origin) {
                 p.informed=false;
                 for (auto& item:p.cases) item.pending=item.deferred=false;
             }
@@ -311,6 +311,11 @@ bool StopNotices(Context& c) {
             lane->response.reset();
         }
     }
+    if (s.ipc && c.panelEndpoint.id) {
+        const auto status=s.ipc->unregister_endpoint(s.ipc->user,c.panelEndpoint);
+        if (Succeeded(status) || status.code==CABBIRD_STATUS_V1_NOT_FOUND) c.panelEndpoint={};
+        else released=false;
+    }
     if (s.ipc && s.endpoint.id) {
         auto status=s.ipc->unregister_endpoint(s.ipc->user,s.endpoint);
         if (Succeeded(status) || status.code==CABBIRD_STATUS_V1_NOT_FOUND) s.endpoint={};
@@ -447,7 +452,7 @@ std::optional<skd_notice::Signal> NoticeFromPage(rt::Runtime& r) {
 std::string IncidentKey(const Context& c,const skd_notice::Signal& signal) {
     auto end=signal.deadline;
     if (end.size()==12) end+="00";
-    auto input="cabbird/notice/v2/"+std::string(skd_share::Origin)+"/"+c.client+"/"+signal.uid+"/"+end;
+    auto input="cabbird/notice/v2/"+std::string(skd_share::IncidentNamespace)+"/"+c.client+"/"+signal.uid+"/"+end;
     std::array<UCHAR,32> digest{};
     if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,
         reinterpret_cast<PUCHAR>(input.data()),static_cast<ULONG>(input.size()),digest.data(),32))) return {};
@@ -564,7 +569,7 @@ bool RegisterNotice(Context& c,const skd_notice::Signal& signal,const std::strin
 // The isolated profile cannot enable ordinary sharing or collect activity.
 bool AdvanceLoginDisclosure(Context& c,const std::string& receipt,bool cancel,std::uint64_t tick) {
     auto& s=c.notices;
-    if (!skd_share::Configured || !skd_share::KnownClient(c.client) || s.unreadable ||
+    if (!skd_share::HasService(c.client) || s.unreadable ||
         !s.loginUnbound || !s.loginPreview || s.loginPreview->receipt!=receipt ||
         !skd_share::ValidId(receipt) || s.loginOwner!=c.client+"-notice-"+receipt ||
         s.data.profiles.contains(s.loginOwner)) return false;

@@ -300,14 +300,12 @@ bool DrawLoginIncident(const CabbirdUiServiceV1* ui,Context& c) {
     if (!item.include) line(c.text.Text("case.no_history","No matching usage history attached."));
     if (failed) line(c.text.Text("case.io","Local data unavailable"));
     else if (unbound) {
-        line(c.text.Text("case.once_hint","Auto-share this event after 10 seconds. No UID or activity."));
-        if (skd_share::Configured && DailyButton(ui,c.text.Text("case.once","Keep local")+"##skd-case-once",false)) {
+        if constexpr (skd_share::Configured) {
+            line(c.text.Text("case.once_hint","Auto-share this event after 10 seconds. No UID or activity."));
+            const bool cancel=DailyButton(ui,c.text.Text("case.once","Keep local")+"##skd-case-once",false);
             std::scoped_lock guard(c.mutex);
-            AdvanceLoginDisclosure(c,item.receipt,true,GetTickCount64());
-        } else {
-            std::scoped_lock guard(c.mutex);
-            AdvanceLoginDisclosure(c,item.receipt,false,GetTickCount64());
-        }
+            AdvanceLoginDisclosure(c,item.receipt,cancel,GetTickCount64());
+        } else line(c.text.Text("case.private","Local"));
     } else line(item.sent ? c.text.Text("case.sent","Received") :
                 item.pending ? c.text.Text("case.pending","Queued") : c.text.Text("case.private","Local"));
     return true;

@@ -10,8 +10,8 @@
 #define NOMINMAX
 #endif
 
-#include "push_smtp.hpp"
-#include "push_http.hpp"
+#include "cabbird/notify/smtp.hpp"
+#include "cabbird/notify/http_push.hpp"
 
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/sdk/localization.hpp"

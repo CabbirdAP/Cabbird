@@ -70,9 +70,14 @@ foreach ($name in $Plugin) {
         $sourceFiles += Get-Item (Join-Path $root 'common/include/cabbird/gacha/tracker.hpp')
         $sourceFiles += Get-Item (Join-Path (Split-Path $root -Parent) 'include/cabbird/plugin_support/page_controls.hpp')
     }
-    if ($name -eq 'SpecialKiboDaily') {
-        $sourceFiles += Get-ChildItem (Join-Path $root 'SpecialKiboMarkers') -File |
-            Where-Object { $_.Extension -in '.cpp','.hpp' -and $_.Name -ne 'plugin.cpp' }
+    if ($name -in 'SpecialKiboDaily','SpecialKiboMarkers') {
+        $markerDir = Join-Path $root 'common/include/cabbird/kibo_markers'
+        if (-not (Test-Path -LiteralPath $markerDir -PathType Container)) {
+            Write-Host '  缺少共享地图模块 common/include/cabbird/kibo_markers'
+            $anyFailed = $true
+            continue
+        }
+        $sourceFiles += Get-ChildItem $markerDir -Recurse -File -Include *.cpp,*.hpp
     }
     # Header-only shared UI contributes keys to each package that uses it.
     if ($sourceFiles | Select-String -Pattern '#\s*include\s*[<"]cabbird/plugin_support/feature_hotkeys\.hpp[>"]' -List) {

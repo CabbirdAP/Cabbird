@@ -30,7 +30,19 @@
 namespace skd_share {
 
 // This is a build setting, never a URL read from a player file or server response.
-inline constexpr std::string_view Origin = CABBIRD_KIBO_STATS_ORIGIN;
+// The hosted journal moved with its receipts. Recognise only that exact
+// historical destination when restoring saved state. An offline or custom
+// build never adopts the hosted service's grants or pending deliveries.
+inline constexpr std::string_view HostedOrigin = "https://kibo-daily-preview.go.altare.global";
+inline constexpr std::string_view FormerOrigin = "https://kibo-daily-production.up.railway.app";
+inline constexpr std::string_view Origin = std::string_view(CABBIRD_KIBO_STATS_ORIGIN) == FormerOrigin ?
+    HostedOrigin : std::string_view(CABBIRD_KIBO_STATS_ORIGIN);
+inline constexpr std::string_view StoredOrigin(std::string_view value) {
+    return Origin == HostedOrigin && value == FormerOrigin ? HostedOrigin : value;
+}
+// Keep the v2 incident key stable across the move, including repeat logins
+// from other devices. This namespace is never used to open a connection.
+inline constexpr std::string_view IncidentNamespace = Origin == HostedOrigin ? FormerOrigin : Origin;
 inline constexpr bool ValidOrigin(std::string_view url) {
     if (!url.starts_with("https://")) return false;
     url.remove_prefix(8);
@@ -51,6 +63,10 @@ inline constexpr bool Configured = ValidOrigin(Origin);
 
 inline bool KnownClient(std::string_view region) {
     return region == "jp" || region == "cn" || region == "global";
+}
+
+inline bool HasService(std::string_view region) {
+    return Configured && KnownClient(region);
 }
 
 inline std::optional<std::chrono::sys_days> Date(std::string_view text) {
@@ -543,9 +559,45 @@ struct Book {
         return true;
     }
 
+    // A comparison requires an uninterrupted, observed span. Retain only
+    // per-map counters. In particular there is no sequence of defeat times.
+    struct ScanSpan {
+        int defeats{}, before{-1};
+        bool opened{}, broken{}, refreshed{};
+    };
+    std::map<int,ScanSpan> spans;
+
+    void CountForComparison(const Encounter& event) {
+        const int map = PublicWorld(static_cast<std::uint32_t>(event.world));
+        if (!map) return;
+        auto& span = spans[map];
+        if (event.source == 7) {
+            ++span.defeats;
+            if (!span.opened || !lastWall || lastWorld != map) span.broken = true;
+        } else if (event.source == 9 && !span.refreshed) {
+            span.refreshed = true;
+            if (span.opened && !span.broken && lastWall && lastWorld == map && surveyedMaps.contains(map))
+                span.before = span.defeats;
+            else span.broken = true;
+        }
+    }
+
     // Only complete seconds bracketed by two successful scans of this map.
     // A scene change, pause, clock correction or reload breaks continuity.
     void Watch(std::uint64_t tick, std::int64_t wall, int world, bool observing) {
+        if (observing && PublicWorld(world)) {
+            auto& span = spans[world];
+            if (!span.opened) {
+                // A restored day already has evidence of an earlier span.
+                span.broken |= surveyedMaps.contains(world) ||
+                    std::ranges::any_of(watched,[world](const auto& r){return r.first.first==world;});
+                span.opened = true;
+            } else if (!lastWall || lastWorld != world || tick < lastTick || tick-lastTick > 10000 ||
+                wall < lastWall || wall-lastWall > 10 ||
+                std::abs((wall-lastWall)*1000-static_cast<std::int64_t>(tick-lastTick)) > 1000) {
+                span.broken = true;
+            }
+        }
         if (observing && lastWall && lastWorld == world && tick >= lastTick &&
             tick - lastTick <= 10000 && wall > lastWall && wall - lastWall <= 10 &&
             std::abs((wall - lastWall) * 1000 - static_cast<std::int64_t>(tick - lastTick)) <= 1000) {
@@ -588,6 +640,7 @@ struct Book {
     }
 
     void ClearTimes() {
+        spans.clear();
         moments.clear();
         watched.clear();
         lastWall = 0;
@@ -775,7 +828,10 @@ struct Book {
         const auto [position, added] = index->emplace(EventId{world, uuid, spawn}, list.size());
         if (!added) return update(list[position->second], species);
         list.push_back({world, uuid, species, static_cast<int>(special), spawn, source});
-        if (list.size() > ignored) ++totals[{species, source, static_cast<int>(special)}].amount;
+        if (list.size() > ignored) {
+            ++totals[{species, source, static_cast<int>(special)}].amount;
+            CountForComparison(list.back());
+        }
         return true;
     }
 
@@ -784,6 +840,13 @@ struct Book {
         auto count = totals.find({row.species, 7, row.special});
         if (--count->second.amount == 0) totals.erase(count);
         survey.UndoDefeat(row.species);
+        if (auto it = spans.find(PublicWorld(static_cast<std::uint32_t>(row.world))); it != spans.end()) {
+            auto& span = it->second;
+            if (span.defeats) --span.defeats;
+            // A late capture can invalidate either side of first refresh.
+            // Do not infer on which side the rescinded hit occurred.
+            if (span.refreshed) span.before = -1;
+        }
         defeatIndex->erase({row.world, row.uuid, row.spawn});
         if (i + 1 < defeats.size()) {
             auto& moved = defeats[i] = defeats.back();
@@ -1149,7 +1212,7 @@ inline Book Restore(const nlohmann::json& doc, const std::string& activeDay = {}
             }
         }
         if (doc.contains("survey")) require(book.survey.Load(doc.at("survey")));
-        doc.at("origin").get_to(book.origin);
+        book.origin = StoredOrigin(doc.at("origin").get_ref<const std::string&>());
         doc.at("joined").get_to(book.joined);
         doc.at("lastDay").get_to(book.lastDay);
         doc.at("lastAt").get_to(book.lastAt);
@@ -1272,7 +1335,7 @@ inline Book Restore(const nlohmann::json& doc, const std::string& activeDay = {}
             report.rejected = entry.value("rejected", false);
             if (entry.contains("early")) {
                 const auto& early = entry.at("early");
-                early.at("site").get_to(report.earlyOrigin);
+                report.earlyOrigin = StoredOrigin(early.at("site").get_ref<const std::string&>());
                 early.at("time").get_to(report.earlyAt);
                 early.at("status").get_to(report.earlyStatus);
                 early.at("cleared").get_to(report.earlyCleared);
