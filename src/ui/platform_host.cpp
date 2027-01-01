@@ -884,6 +884,7 @@ public:
         // context so a device rebuild does not reset the management surface.
         model_.State() = std::move(state);
         model_.State().favorite_plugin_ids = plugins_.FavoritePlugins();
+        model_.State().favorite_authors = plugins_.FavoriteAuthors();
         if (model_.State().route == Route::UnityCompatibility) {
             model_.State().route = Route::Diagnostics;
         }
@@ -3346,8 +3347,292 @@ private:
         }
     }
 
+    [[nodiscard]] bool IsAuthorFavorite(const std::string_view author_key) const {
+        if (author_key.empty() || author_key == cabbird::kPlatformUiUnknownAuthorKey) return false;
+        const std::string normalized = cabbird::NormalizePluginAuthorKey(author_key);
+        const auto& favorites = model_.State().favorite_authors;
+        return favorites.contains(normalized) || favorites.contains(std::string(author_key));
+    }
+
+    void ToggleAuthorFavorite(const std::string_view author_key) {
+        if (author_key.empty() || author_key == cabbird::kPlatformUiUnknownAuthorKey) return;
+        const std::string normalized = cabbird::NormalizePluginAuthorKey(author_key);
+        auto& favorites = model_.State().favorite_authors;
+        const bool was_favorite = favorites.contains(normalized) ||
+            favorites.contains(std::string(author_key));
+        if (was_favorite) {
+            favorites.erase(normalized);
+            favorites.erase(std::string(author_key));
+            plugins_.SetAuthorFavorite(normalized, false);
+            if (normalized != author_key) plugins_.SetAuthorFavorite(author_key, false);
+        } else {
+            favorites.insert(normalized);
+            plugins_.SetAuthorFavorite(normalized, true);
+        }
+    }
+
+    [[nodiscard]] bool DrawAuthorPillBar(
+        const char* id,
+        const std::vector<cabbird::PluginAuthorCount>& authors,
+        const std::size_t total_count,
+        std::string& selected_author,
+        const float max_height,
+        const float outer_pad_x = 4.0f) {
+        struct AuthorPillItem final {
+            std::string key;
+            std::string full_label;
+            std::string count_text;
+            bool selected{};
+            bool has_star{};
+            bool favorite{};
+        };
+        struct PlacedAuthorPill final {
+            float x{};
+            float y{};
+            float w{};
+            float name_w{};
+            float count_w{};
+            std::string shown_label;
+            bool ellipsized{};
+        };
+
+        std::vector<AuthorPillItem> items;
+        items.reserve(authors.size() + 2U);
+        items.push_back({
+            {},
+            Text(cabbird::MessageId::PluginsFilterAll),
+            std::to_string(total_count),
+            selected_author.empty(),
+            false,
+            false,
+        });
+
+        const bool active_in_list = !selected_author.empty() &&
+            std::any_of(authors.begin(), authors.end(), [&](const auto& entry) {
+                return cabbird::PluginAuthorKeysEqual(entry.key, selected_author);
+            });
+        if (!selected_author.empty() && !active_in_list) {
+            const bool unknown = selected_author == cabbird::kPlatformUiUnknownAuthorKey;
+            items.push_back({
+                selected_author,
+                unknown ? std::string(Text(cabbird::MessageId::CommonUnknown)) : selected_author,
+                "0",
+                true,
+                !unknown,
+                !unknown && IsAuthorFavorite(selected_author),
+            });
+        }
+
+        for (const auto& entry : authors) {
+            const bool unknown = entry.key == cabbird::kPlatformUiUnknownAuthorKey ||
+                entry.label.empty();
+            items.push_back({
+                entry.key,
+                unknown ? std::string(Text(cabbird::MessageId::CommonUnknown)) : entry.label,
+                std::to_string(entry.count),
+                !selected_author.empty() &&
+                    cabbird::PluginAuthorKeysEqual(entry.key, selected_author),
+                !unknown,
+                !unknown && IsAuthorFavorite(entry.key),
+            });
+        }
+
+        const float pad_x = Scaled(outer_pad_x);
+        const float pad_top = Scaled(4.0f);
+        const float pad_bottom = Scaled(4.0f);
+        const float pill_pad_x = Scaled(10.0f);
+        const float pill_count_gap = Scaled(5.0f);
+        const float star_gap = Scaled(5.0f);
+        const float star_pad_right = Scaled(8.0f);
+        const float star_size = ImGui::GetFontSize() * 0.85f;
+        const ImVec2 star_extent = ImGui::GetFont()->CalcTextSizeA(
+            star_size, FLT_MAX, 0.0f, ShellGlyphText(ShellGlyph::StarFilled));
+        const float star_w = std::max(Scaled(12.0f), star_extent.x);
+        const float pill_h = std::max(Scaled(24.0f), ImGui::GetTextLineHeight() + Scaled(8.0f));
+        const float gap_x = Scaled(6.0f);
+        const float gap_y = Scaled(6.0f);
+        const float two_row_height = pad_top + pill_h * 2.0f + gap_y + pad_bottom;
+        const float one_row_height = pad_top + pill_h + pad_bottom;
+        const float capped_max_height = max_height > 0.0f
+            ? std::clamp(max_height, one_row_height, two_row_height)
+            : two_row_height;
+        const float avail_width = std::max(Scaled(80.0f), ImGui::GetContentRegionAvail().x);
+
+        std::vector<PlacedAuthorPill> placed;
+        float content_height = 0.0f;
+        const auto compute_layout = [&](const float inner_width) {
+            placed.clear();
+            placed.reserve(items.size());
+            float cursor_x = 0.0f;
+            float cursor_y = 0.0f;
+            for (const auto& item : items) {
+                const float count_w = ImGui::CalcTextSize(item.count_text.c_str()).x;
+                const float trailing_w = item.has_star
+                    ? (star_gap + star_w + star_pad_right) : pill_pad_x;
+                const float max_name_w = std::max(Scaled(20.0f),
+                    inner_width - pill_pad_x - pill_count_gap - count_w - trailing_w);
+                std::string shown = Ellipsize(item.full_label, max_name_w);
+                const bool ellipsized = shown != item.full_label;
+                const float name_w = ImGui::CalcTextSize(shown.c_str()).x;
+                const float pill_w = std::min(inner_width,
+                    pill_pad_x + name_w + pill_count_gap + count_w + trailing_w);
+                if (cursor_x > 0.0f && cursor_x + pill_w > inner_width + 0.5f) {
+                    cursor_x = 0.0f;
+                    cursor_y += pill_h + gap_y;
+                }
+                placed.push_back({
+                    cursor_x, cursor_y, pill_w, name_w, count_w, std::move(shown), ellipsized});
+                cursor_x += pill_w + gap_x;
+            }
+            content_height = pad_top + cursor_y + pill_h + pad_bottom;
+        };
+
+        const float base_inner_width = std::max(Scaled(48.0f), avail_width - pad_x * 2.0f);
+        compute_layout(base_inner_width);
+        const bool needs_scroll = content_height > capped_max_height + 0.5f;
+        if (needs_scroll) {
+            const float scroll_inner_width = std::max(Scaled(48.0f),
+                base_inner_width - ImGui::GetStyle().ScrollbarSize - Scaled(2.0f));
+            compute_layout(scroll_inner_width);
+        }
+
+        const float child_height = needs_scroll ? capped_max_height : content_height;
+        const ImGuiWindowFlags child_flags = ImGuiWindowFlags_NoBackground |
+            (needs_scroll ? ImGuiWindowFlags_None
+                          : (ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse));
+        bool changed = false;
+        std::string toggle_favorite_key;
+        if (ImGui::BeginChild(id, ImVec2(avail_width, child_height), false, child_flags)) {
+            const ImVec2 base = ImGui::GetCursorScreenPos();
+            ImDrawList* const draw_list = ImGui::GetWindowDrawList();
+            const auto& theme = cabbird::CabbirdUiTheme();
+            const bool dark = cabbird::glass::DarkAppearance();
+            const float rounding = pill_h * 0.5f;
+            const float text_offset_y = (pill_h - ImGui::GetTextLineHeight()) * 0.5f;
+            const float border_thickness = std::max(1.0f, PlatformUiScale());
+
+            for (std::size_t index = 0; index < items.size(); ++index) {
+                const auto& item = items[index];
+                const auto& layout = placed[index];
+                const ImVec2 min(base.x + pad_x + layout.x, base.y + pad_top + layout.y);
+                const ImVec2 max(min.x + layout.w, min.y + pill_h);
+                bool main_clicked = false;
+                bool main_hovered = false;
+                bool main_held = false;
+                bool star_clicked = false;
+                bool star_hovered = false;
+                bool star_held = false;
+                const float star_x = min.x + pill_pad_x + layout.name_w +
+                    pill_count_gap + layout.count_w + star_gap;
+
+                ImGui::PushID(static_cast<int>(index));
+                if (item.has_star) {
+                    const float star_hit_left = std::clamp(
+                        star_x - star_gap * 0.5f, min.x + Scaled(8.0f), max.x - Scaled(8.0f));
+                    ImGui::SetCursorScreenPos(min);
+                    main_clicked = ImGui::InvisibleButton(
+                        "##author-pill", ImVec2(std::max(1.0f, star_hit_left - min.x), pill_h));
+                    main_hovered = ImGui::IsItemHovered();
+                    main_held = ImGui::IsItemActive();
+
+                    ImGui::SetCursorScreenPos(ImVec2(star_hit_left, min.y));
+                    star_clicked = ImGui::InvisibleButton(
+                        "##author-star", ImVec2(std::max(1.0f, max.x - star_hit_left), pill_h));
+                    star_hovered = ImGui::IsItemHovered();
+                    star_held = ImGui::IsItemActive();
+                } else {
+                    ImGui::SetCursorScreenPos(min);
+                    main_clicked = ImGui::InvisibleButton("##author-pill", ImVec2(layout.w, pill_h));
+                    main_hovered = ImGui::IsItemHovered();
+                    main_held = ImGui::IsItemActive();
+                }
+                ImGui::PopID();
+
+                const bool pill_hovered = main_hovered || star_hovered;
+                const bool pill_held = main_held || star_held;
+                if (item.selected) {
+                    cabbird::glass::DrawThumb(draw_list, min, max, rounding, PlatformUiScale(), true);
+                } else {
+                    const ImVec4 fill = dark
+                        ? ImVec4(1.0f, 1.0f, 1.0f, pill_held ? 0.14f : pill_hovered ? 0.105f : 0.055f)
+                        : ImVec4(0.47f, 0.47f, 0.50f, pill_held ? 0.22f : pill_hovered ? 0.16f : 0.09f);
+                    draw_list->AddRectFilled(min, max, ImGui::GetColorU32(fill), rounding);
+                    draw_list->AddRect(
+                        ImVec2(min.x + 0.5f, min.y + 0.5f),
+                        ImVec2(max.x - 0.5f, max.y - 0.5f),
+                        ImGui::GetColorU32(InkColor(pill_hovered ? 0.20f : 0.10f)),
+                        rounding, 0, border_thickness);
+                }
+
+                const ImVec4 name_col = item.selected || pill_hovered
+                    ? ThemeColor(theme.text)
+                    : ThemeColorWithAlpha(theme.text, 0.84f);
+                const ImVec4 count_col = item.selected
+                    ? ThemeColorWithAlpha(theme.text, 0.78f)
+                    : ThemeColorWithAlpha(theme.text, pill_hovered ? 0.68f : 0.52f);
+                draw_list->AddText(
+                    ImVec2(min.x + pill_pad_x, min.y + text_offset_y),
+                    ImGui::GetColorU32(name_col), layout.shown_label.c_str());
+                draw_list->AddText(
+                    ImVec2(min.x + pill_pad_x + layout.name_w + pill_count_gap, min.y + text_offset_y),
+                    ImGui::GetColorU32(count_col), item.count_text.c_str());
+
+                if (item.has_star) {
+                    const ImVec4 star_col = item.favorite
+                        ? ThemeColor(star_hovered ? theme.accent_hovered : theme.accent)
+                        : (star_hovered ? ThemeColor(theme.accent)
+                                        : ThemeColorWithAlpha(theme.text,
+                                              item.selected ? 0.65f : 0.42f));
+                    DrawGlyphCentred(
+                        item.favorite ? ShellGlyph::StarFilled : ShellGlyph::Star,
+                        ImVec2(star_x, min.y),
+                        ImVec2(star_x + star_w, max.y),
+                        ImGui::GetColorU32(star_col),
+                        star_size);
+                }
+
+                if (star_hovered) {
+                    ImGui::SetTooltip("%s", Text(item.favorite
+                        ? cabbird::MessageId::PluginsRemoveFavorite
+                        : cabbird::MessageId::PluginsAddFavorite));
+                } else if (main_hovered && layout.ellipsized) {
+                    ImGui::SetTooltip("%s  %s", item.full_label.c_str(), item.count_text.c_str());
+                } else if (main_hovered && item.key.empty()) {
+                    ImGui::SetTooltip("%s", Text(cabbird::MessageId::CommonAuthor));
+                }
+
+                if (star_clicked) {
+                    toggle_favorite_key = item.key;
+                } else if (main_clicked) {
+                    if (item.key.empty()) {
+                        if (!selected_author.empty()) {
+                            selected_author.clear();
+                            changed = true;
+                        }
+                    } else if (item.selected) {
+                        selected_author.clear();
+                        changed = true;
+                    } else {
+                        selected_author = item.key;
+                        changed = true;
+                    }
+                }
+            }
+            // Anchor the child content bounds cleanly for ImGui 1.91+.
+            ImGui::SetCursorScreenPos(ImVec2(base.x, base.y + content_height - pad_bottom));
+            ImGui::Dummy(ImVec2(1.0f, pad_bottom));
+        }
+        ImGui::EndChild();
+        if (!toggle_favorite_key.empty()) {
+            ToggleAuthorFavorite(toggle_favorite_key);
+        }
+        return changed;
+    }
+
     void DrawRepositoryWorkspace(bool updates_only) {
         auto& state = model_.State();
+        std::string& author_filter = updates_only
+            ? updates_author_filter_ : available_author_filter_;
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f);
         SetAvailableItemWidth(0.0f, 360.0f);
         if (ImGui::InputTextWithHint("##RepositorySearch",
@@ -3356,9 +3641,17 @@ private:
             state.search = search_.data();
         }
         ImGui::PopStyleVar();
-        ImGui::Separator();
 
-        std::size_t visible{};
+        struct RepositoryCandidate final {
+            const cabbird::RepositoryPluginView* plugin{};
+            const cabbird::InstalledPluginView* installed{};
+            const cabbird::RepositoryOperationView* operation{};
+            cabbird::RepositoryPluginInstallState install_state{};
+        };
+        std::vector<RepositoryCandidate> candidates;
+        std::vector<std::string_view> candidate_authors;
+        candidates.reserve(model_.Snapshot().repository.plugins.size());
+        candidate_authors.reserve(model_.Snapshot().repository.plugins.size());
         for (const auto& plugin : model_.Snapshot().repository.plugins) {
             if (!state.search.empty() &&
                 plugin.entry.internal_name.find(state.search) == std::string::npos &&
@@ -3374,6 +3667,31 @@ private:
                 !settings_snapshot_.values.updates_include_disabled && installed->IsDisabled()) {
                 continue;
             }
+            candidates.push_back({&plugin, installed, operation, install_state});
+            candidate_authors.push_back(plugin.entry.author);
+        }
+
+        if (!candidates.empty() || !author_filter.empty()) {
+            const auto author_counts = cabbird::CollectPluginAuthorCounts(
+                candidate_authors, state.favorite_authors);
+            ImGui::Dummy(ImVec2(0.0f, Scaled(4.0f)));
+            (void)DrawAuthorPillBar(
+                updates_only ? "PlatformUpdatesAuthorBar" : "PlatformAvailableAuthorBar",
+                author_counts, candidates.size(), author_filter, 0.0f, 0.0f);
+        }
+        ImGui::Separator();
+
+        ImGui::BeginChild(
+            updates_only ? "PlatformUpdatesRows" : "PlatformAvailableRows",
+            ImVec2(0.0f, 0.0f), false, ImGuiWindowFlags_NoBackground);
+        std::size_t visible{};
+        for (const auto& candidate : candidates) {
+            const auto& plugin = *candidate.plugin;
+            if (!cabbird::MatchesPluginAuthor(plugin.entry.author, author_filter)) {
+                continue;
+            }
+            const auto* operation = candidate.operation;
+            const auto install_state = candidate.install_state;
             ++visible;
 
             ImGui::PushID(plugin.entry.internal_name.c_str());
@@ -3432,10 +3750,21 @@ private:
         }
         if (visible == 0) {
             ImGui::Spacing();
-            ImGui::TextDisabled("%s", Text(updates_only
-                ? cabbird::MessageId::PluginsInstalledUpToDate
-                : cabbird::MessageId::PluginsNoRepositoryMatch));
+            if (!author_filter.empty() && !candidates.empty()) {
+                ImGui::TextDisabled("%s", Text(cabbird::MessageId::PluginsNoFilterMatch));
+                const std::string reset_filters = StableLabel(
+                    cabbird::MessageId::PluginsResetFilters, "repo-reset-author-filter");
+                if (ImGui::Button(reset_filters.c_str())) {
+                    author_filter.clear();
+                }
+            } else {
+                ImGui::TextDisabled("%s", Text(updates_only
+                    ? cabbird::MessageId::PluginsInstalledUpToDate
+                    : cabbird::MessageId::PluginsNoRepositoryMatch));
+            }
         }
+        ImGui::Dummy(ImVec2(0.0f, FloatingBarClearance()));
+        ImGui::EndChild();
     }
 
     void DrawShellRoute() {
@@ -3547,9 +3876,11 @@ private:
             EndShellBodyChild();
         } else if (!installed) {
             if (repository.BrowseAvailable()) {
-                BeginShellBodyChild("PlatformRepositoryCatalog", {}, true);
+                BeginCardChild("PlatformRepositoryCatalog", ImVec2(0.0f, 0.0f),
+                    IsCompact() ? 12.0f : 16.0f,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
                 DrawRepositoryWorkspace(state.plugin_tab == Tab::Updates);
-                EndShellBodyChild();
+                ImGui::EndChild();
             } else {
                 DrawShellProviderUnavailable(
                     Text(state.plugin_tab == Tab::Available
@@ -3807,56 +4138,112 @@ private:
         }
     }
 
+    void DrawInstalledPluginListCardBody(std::vector<cabbird::InstalledPluginView>& visible) {
+        auto& state = model_.State();
+        const auto author_facets = model_.AuthorCounts(developer_mode_);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+        if (author_facets.total > 0 || !state.plugin_author.empty()) {
+            if (DrawAuthorPillBar("PlatformInstalledAuthorBar", author_facets.authors,
+                    author_facets.total, state.plugin_author, 0.0f, 4.0f)) {
+                cabbird::ReconcileUiStateSelection(model_.Snapshot(), state, developer_mode_);
+                visible = model_.VisiblePlugins(developer_mode_);
+            }
+            const ImVec2 divider_origin = ImGui::GetCursorScreenPos();
+            const float divider_width = ImGui::GetContentRegionAvail().x;
+            const float inset = Scaled(6.0f);
+            if (divider_width > inset * 2.0f) {
+                ImGui::GetWindowDrawList()->AddLine(
+                    ImVec2(divider_origin.x + inset, divider_origin.y + Scaled(3.0f)),
+                    ImVec2(divider_origin.x + divider_width - inset, divider_origin.y + Scaled(3.0f)),
+                    ImGui::GetColorU32(InkColor(0.08f)));
+            }
+            ImGui::Dummy(ImVec2(0.0f, Scaled(7.0f)));
+        }
+        ImGui::PopStyleVar();
+
+        ImGui::BeginChild("PlatformPluginListRows", ImVec2(0.0f, 0.0f), false,
+            ImGuiWindowFlags_NoBackground);
+        if (visible.empty()) {
+            keyboard_plugin_focus_id_.clear();
+            ImGui::SetCursorPos(ImVec2(Scaled(10.0f), Scaled(10.0f)));
+            ImGui::BeginGroup();
+            if (!state.search.empty()) {
+                const std::array<std::string_view, 1> arguments{state.search};
+                const std::string no_match =
+                    Format(cabbird::MessageId::PluginsNoSearchMatch, arguments);
+                ImGui::TextWrapped("%s", no_match.c_str());
+                ImGui::Spacing();
+                const std::string clear_search = StableLabel(
+                    cabbird::MessageId::PluginsClearSearch, "empty-clear-search");
+                if (ImGui::Button(clear_search.c_str())) {
+                    search_.fill('\0');
+                    state.search.clear();
+                    cabbird::ReconcileUiStateSelection(model_.Snapshot(), state, developer_mode_);
+                    focus_plugin_search_ = true;
+                }
+                if (state.plugin_filter != Filter::All || !state.plugin_author.empty()) {
+                    ImGui::SameLine();
+                    const std::string reset_filters = StableLabel(
+                        cabbird::MessageId::PluginsResetFilters, "empty-search-reset-filters");
+                    if (ImGui::Button(reset_filters.c_str())) {
+                        state.plugin_filter = Filter::All;
+                        state.plugin_author.clear();
+                        cabbird::ReconcileUiStateSelection(
+                            model_.Snapshot(), state, developer_mode_);
+                    }
+                }
+            } else {
+                ImGui::TextDisabled("%s", Text(cabbird::MessageId::PluginsNoFilterMatch));
+                ImGui::Spacing();
+                const std::string reset_filters = StableLabel(
+                    cabbird::MessageId::PluginsResetFilters, "empty-reset-filters");
+                if (ImGui::Button(reset_filters.c_str())) {
+                    state.plugin_filter = Filter::All;
+                    state.plugin_author.clear();
+                    cabbird::ReconcileUiStateSelection(
+                        model_.Snapshot(), state, developer_mode_);
+                }
+            }
+            ImGui::EndGroup();
+            if (layout_mode_ != LayoutMode::Wide) {
+                ImGui::Dummy(ImVec2(0.0f, FloatingBarClearance()));
+            }
+        } else {
+            DrawPluginRows(visible);
+        }
+        ImGui::EndChild();
+    }
+
     void DrawInstalledPluginWorkspace() {
-        const auto visible = model_.VisiblePlugins(developer_mode_);
+        keyboard_plugin_navigation_consumed_ = false;
+        if (model_.Snapshot().installed_plugins.empty()) {
+            keyboard_plugin_focus_id_.clear();
+            BeginShellBodyChild("PlatformPluginEmpty", {}, true);
+            ImGui::TextDisabled("%s", Text(cabbird::MessageId::PluginsNoInstalled));
+            EndShellBodyChild();
+            return;
+        }
+
+        auto visible = model_.VisiblePlugins(developer_mode_);
         if (!visible.empty() && std::ranges::none_of(visible, [&](const auto& plugin) {
                 return plugin.id == model_.State().selected_plugin_id;
             })) {
             model_.State().selected_plugin_id = visible.front().id;
         }
-        keyboard_plugin_navigation_consumed_ = false;
-        if (visible.empty()) {
-            keyboard_plugin_focus_id_.clear();
-            BeginShellBodyChild("PlatformPluginEmpty", {}, true);
-            if (model_.Snapshot().installed_plugins.empty()) {
-                ImGui::TextDisabled("%s", Text(cabbird::MessageId::PluginsNoInstalled));
-            } else if (!model_.State().search.empty()) {
-                const std::array<std::string_view, 1> arguments{model_.State().search};
-                const std::string no_match =
-                    Format(cabbird::MessageId::PluginsNoSearchMatch, arguments);
-                ImGui::TextUnformatted(no_match.c_str());
-                const std::string clear_search = StableLabel(
-                    cabbird::MessageId::PluginsClearSearch, "empty-clear-search");
-                if (ImGui::Button(clear_search.c_str())) {
-                    search_.fill('\0');
-                    model_.State().search.clear();
-                    focus_plugin_search_ = true;
-                }
-            } else {
-                ImGui::TextDisabled("%s", Text(cabbird::MessageId::PluginsNoFilterMatch));
-                const std::string reset_filters = StableLabel(
-                    cabbird::MessageId::PluginsResetFilters, "empty-reset-filters");
-                if (ImGui::Button(reset_filters.c_str())) {
-                    model_.State().plugin_filter = Filter::All;
-                    cabbird::ReconcileUiStateSelection(
-                        model_.Snapshot(), model_.State(), developer_mode_);
-                }
-            }
-            EndShellBodyChild();
-            return;
-        }
 
         if (IsCompact()) {
-            BeginCardChild("PlatformPluginList", ImVec2(0.0f, 0.0f), 6.0f);
-            DrawPluginRows(visible);
+            BeginCardChild("PlatformPluginList", ImVec2(0.0f, 0.0f), 6.0f,
+                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            DrawInstalledPluginListCardBody(visible);
             ImGui::EndChild();
             return;
         }
 
         const float available = ImGui::GetContentRegionAvail().x;
         const float list_width = PluginListWidth(available);
-        BeginCardChild("PlatformPluginList", ImVec2(list_width, 0.0f), 6.0f);
-        DrawPluginRows(visible);
+        BeginCardChild("PlatformPluginList", ImVec2(list_width, 0.0f), 6.0f,
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        DrawInstalledPluginListCardBody(visible);
         ImGui::EndChild();
         ImGui::SameLine(0.0f, 0.0f);
         const ImVec2 splitter_origin = ImGui::GetCursorScreenPos();
@@ -3877,7 +4264,13 @@ private:
         ImGui::SameLine(0.0f, 0.0f);
         BeginCardChild("PlatformPluginDetail", ImVec2(0.0f, 0.0f), 0.0f,
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-        const auto* selected = model_.Snapshot().FindPlugin(model_.State().selected_plugin_id);
+        const cabbird::InstalledPluginView* selected = nullptr;
+        for (const auto& plugin : visible) {
+            if (plugin.id == model_.State().selected_plugin_id) {
+                selected = &plugin;
+                break;
+            }
+        }
         if (selected != nullptr) DrawPluginPublicDetail(*selected);
         else ImGui::TextDisabled("%s", Text(cabbird::MessageId::PluginsSelectDetails));
         ImGui::EndChild();
@@ -8233,6 +8626,8 @@ private:
     bool operation_details_open_{};
     bool operation_details_popup_requested_{};
     float plugin_list_width_{};
+    std::string available_author_filter_;
+    std::string updates_author_filter_;
     std::string performance_selected_plugin_id_;
     bool performance_selected_update_{true};
     std::size_t selected_log_index_{};

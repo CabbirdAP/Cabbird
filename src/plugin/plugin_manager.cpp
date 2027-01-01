@@ -264,14 +264,17 @@ struct PersistentUiState final {
     std::vector<cabbird::UiWindowPersistentState> windows;
     std::unordered_map<std::string, bool> plugin_windows;
     std::unordered_set<std::string> favorites;
+    std::unordered_set<std::string> favorite_authors;
 };
 
 std::string SerializeUiWindowState(
     const std::vector<cabbird::UiWindowPersistentState>& windows,
     const std::unordered_map<std::string, bool>& plugin_windows,
-    const std::unordered_set<std::string>& favorites) {
+    const std::unordered_set<std::string>& favorites,
+    const std::unordered_set<std::string>& favorite_authors) {
     nlohmann::json document{{"schemaVersion", 1}, {"windows", nlohmann::json::array()},
-        {"pluginWindows", nlohmann::json::array()}, {"favorites", nlohmann::json::array()}};
+        {"pluginWindows", nlohmann::json::array()}, {"favorites", nlohmann::json::array()},
+        {"favoriteAuthors", nlohmann::json::array()}};
     for (const cabbird::UiWindowPersistentState& window : windows) {
         document["windows"].push_back({
             {"stableId", window.stable_id},
@@ -296,6 +299,12 @@ std::string SerializeUiWindowState(
     std::ranges::sort(sorted_favorites);
     for (const std::string& plugin_id : sorted_favorites) {
         document["favorites"].push_back(plugin_id);
+    }
+    std::vector<std::string> sorted_favorite_authors(
+        favorite_authors.begin(), favorite_authors.end());
+    std::ranges::sort(sorted_favorite_authors);
+    for (const std::string& author_key : sorted_favorite_authors) {
+        document["favoriteAuthors"].push_back(author_key);
     }
     return document.dump(2) + '\n';
 }
@@ -342,6 +351,22 @@ PersistentUiState ParseUiWindowState(
                 !result.favorites.insert(std::move(plugin_id)).second) {
                 throw std::runtime_error("plugin favorite value is invalid");
             }
+        }
+    }
+    if (document.contains("favoriteAuthors")) {
+        const nlohmann::json& favorite_authors = document["favoriteAuthors"];
+        if (!favorite_authors.is_array() ||
+            favorite_authors.size() > kMaximumPersistentPluginFavorites) {
+            throw std::runtime_error("author favorites collection is invalid");
+        }
+        result.favorite_authors.reserve(favorite_authors.size());
+        for (const nlohmann::json& item : favorite_authors) {
+            if (!item.is_string()) throw std::runtime_error("author favorite record is invalid");
+            std::string author_key = item.get<std::string>();
+            if (author_key.empty() || author_key.size() > kMaximumPluginIdBytes) {
+                throw std::runtime_error("author favorite value is invalid");
+            }
+            result.favorite_authors.insert(std::move(author_key));
         }
     }
     if (!document.contains("pluginWindows")) return result;
@@ -6057,7 +6082,7 @@ void PluginManager::LoadPersistentUiWindowState() {
             throw std::runtime_error("UI window state values are invalid");
         }
         ui_window_state_last_document_ = SerializeUiWindowState(
-            state.windows, state.plugin_windows, state.favorites);
+            state.windows, state.plugin_windows, state.favorites, state.favorite_authors);
         {
             std::scoped_lock lock(plugin_window_visibility_mutex_);
             plugin_window_visibility_ = std::move(state.plugin_windows);
@@ -6065,6 +6090,7 @@ void PluginManager::LoadPersistentUiWindowState() {
         {
             std::scoped_lock lock(favorite_plugins_mutex_);
             favorite_plugins_ = std::move(state.favorites);
+            favorite_authors_ = std::move(state.favorite_authors);
         }
     } catch (const std::exception& exception) {
         Log(CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "UI window state load failed: " + std::string(exception.what()));
@@ -6087,12 +6113,15 @@ void PluginManager::SavePersistentUiWindowState(const bool force) noexcept {
             plugin_windows = plugin_window_visibility_;
         }
         std::unordered_set<std::string> favorites;
+        std::unordered_set<std::string> favorite_authors;
         {
             std::scoped_lock favorites_lock(favorite_plugins_mutex_);
             favorites = favorite_plugins_;
+            favorite_authors = favorite_authors_;
         }
         const std::string document = SerializeUiWindowState(
-            ui_resources_->ExportPersistentWindowState(), plugin_windows, favorites);
+            ui_resources_->ExportPersistentWindowState(), plugin_windows, favorites,
+            favorite_authors);
         if (document == ui_window_state_last_document_) {
             ui_window_state_last_save_ = now;
             return;
@@ -6224,6 +6253,25 @@ void PluginManager::SetPluginFavorite(
 std::unordered_set<std::string> PluginManager::FavoritePlugins() const {
     std::scoped_lock lock(favorite_plugins_mutex_);
     return favorite_plugins_;
+}
+
+void PluginManager::SetAuthorFavorite(
+    const std::string_view author_key, const bool favorite) noexcept {
+    try {
+        if (author_key.empty() || author_key.size() > kMaximumPluginIdBytes) return;
+        std::scoped_lock lock(favorite_plugins_mutex_);
+        if (favorite) {
+            favorite_authors_.insert(std::string(author_key));
+        } else {
+            favorite_authors_.erase(std::string(author_key));
+        }
+    } catch (...) {
+    }
+}
+
+std::unordered_set<std::string> PluginManager::FavoriteAuthors() const {
+    std::scoped_lock lock(favorite_plugins_mutex_);
+    return favorite_authors_;
 }
 
 void PluginManager::ReconcileWindowVisibility(LoadedPlugin& plugin) noexcept {
