@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "laoyb114514.keep-one-hp",
   "name": "Keep One HP",
-  "author": "laoyb114514",
+  "author": "laoyb114514 / yandifei",
   "license": "AGPL-3.0-only",
   "version": "1.0.0",
-  "description": "Holds hostile monsters at one drop of HP through the game's own HP lock, with a hotkey, a configurable refresh interval and boss/variant filters.",
+  "description": "Holds selected monsters at a floor HP by injecting the game's own lock element (601500101). BOSS, special Kibo and normal Kibo can be toggled separately.",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
