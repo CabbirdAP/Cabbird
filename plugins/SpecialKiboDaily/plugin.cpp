@@ -2072,8 +2072,7 @@ bool RecordSighting(Context& c, skd_wild::Seen& seen, bool polling) {
     if (polling) c.visible[key] = {seen.configId, seen.special, seen.spawn, continuing, now + scanFreshness};
     if (continuing) return false;
     const auto map = static_cast<std::uint32_t>(seen.world);
-    if (seen.source != 9)
-        seen.source = c.community.surveyedMaps.contains(map) ? 9 : 8;
+    seen.source = c.community.surveyedMaps.contains(map) ? 9 : 8;
     const auto before = c.community.wild.size();
     const bool changed = c.community.Encountered(seen.world, seen.uuid, seen.configId, seen.special, false, seen.spawn, seen.source);
     if (changed && before < c.community.wild.size() && c.clock.Synced() &&
@@ -2128,8 +2127,6 @@ bool RecordDailyKill(Context& c, std::uint64_t uuid, KillKind kind, const std::s
         sighting.spawn = 1;
     const auto tick = GetTickCount64();
     const auto oldCount = c.community.wild.size();
-    if (sighting.special && sighting.spawn > 1 && c.community.initialScanDone && c.clock.Synced())
-        sighting.source = 9;
     bool newWild = RecordSighting(c, sighting, false);
     if (c.community.wild.size() > oldCount) PushDiscovery(c, sighting);
     if (c.clock.Synced() && sighting.source == 9 && c.community.wild.size() > oldCount)
@@ -2361,7 +2358,6 @@ bool RecordCapturePoint(Context& c,const ReceiptBatch& batch) {
     auto& round=c.wildCursor.points[skd_wild::Point(batch.captureMap,static_cast<std::uint32_t>(seen.uuid>>32))];
     round.Live(0,0,true);
     seen.spawn=round.serial;
-    if (seen.spawn>1 && c.community.initialScanDone) seen.source=9;
     const auto before=c.community.wild.size();
     const auto changed=RecordSighting(c,seen,false);
     if (seen.source==9 && c.community.wild.size()>before)
@@ -2535,12 +2531,11 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
         // point arriving in the same scan as a confirmed renewal.
         if (synced) {
             for (const auto& seen : sightings)
-                if (seen.source == 9)
+                if (seen.spawn > 1)
                     changed |= c.community.activeMaps.insert(static_cast<std::uint32_t>(seen.world)).second;
         }
         for (auto seen : sightings) {
             const auto oldCount = c.community.wild.size();
-            if (seen.source == 9 && !synced) seen.source = 3;
             newSightings |= RecordSighting(c, seen, true);
             if (c.community.wild.size() > oldCount) PushDiscovery(c, seen);
             if (seen.source == 9 && c.community.wild.size() > oldCount)
@@ -2550,7 +2545,9 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
         // discoveries on that map. This flag follows the account and game day.
         const auto currentMap=c.wildCursor.onMap && c.clock.Synced() && c.clock.zone==c.dayZone
             ? static_cast<std::uint32_t>(c.wildCursor.world) : 0u;
-        changed |= c.community.FinishMapPoll(currentMap,tick,observing);
+        c.community.scanningMap = currentMap;
+        if (c.wildCursor.FinishPass(currentMap, tick, c.community.surveyedMaps.contains(currentMap)))
+            changed |= c.community.surveyedMaps.insert(currentMap).second;
         if (!c.community.initialScanDone && c.wildCursor.initialScanDone && c.clock.Synced()) {
             c.community.initialScanDone = true;
             changed = true;
@@ -4337,6 +4334,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.8.3"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.8.4"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

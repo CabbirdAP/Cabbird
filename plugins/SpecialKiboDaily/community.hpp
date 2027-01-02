@@ -458,6 +458,7 @@ struct Report : Delivery {
     Hourly timing;
     Totals totals;
     std::optional<std::array<int, 4>> field;
+    bool twoPass{};
     std::vector<std::array<int, 4>> pairs;
     std::vector<std::array<int, 6>> focus;
     // Early settlement metadata stays on this device.
@@ -487,6 +488,7 @@ inline std::string Payload(std::string_view region, std::string_view day, const 
     if (!report.draws.empty()) document["draws"] = report.draws;
     if (!report.drawsOnly && report.field) {
         document["field"] = *report.field;
+        if (report.twoPass) document["field"].push_back(2);
         if (!report.pairs.empty()) document["pairs"] = report.pairs;
         if (!report.focus.empty()) document["focus"] = report.focus;
     }
@@ -655,16 +657,8 @@ struct Book {
     // current map closes its initial group. No offline time enters the timer.
     std::set<std::uint32_t> surveyedMaps;
     std::uint32_t scanningMap{};
-    std::uint64_t scanSince{}, lastMapPoll{};
-    bool FinishMapPoll(std::uint32_t map, std::uint64_t tick, bool complete) {
-        if (!map || map!=scanningMap || tick<lastMapPoll || tick-lastMapPoll>15000) {
-            scanningMap=map;
-            scanSince=tick;
-        }
-        lastMapPoll=tick;
-        return map && complete && tick-scanSince>=300000 && surveyedMaps.insert(map).second;
-    }
     bool legacyWaves{}, legacyDefeats{};
+    bool twoPassDay{true};
     std::set<std::uint64_t> captureTargets;
     int matchedCaptures{}; // Local provenance for the pre-1.3.1 journal.
     skd_wild::Survey survey;
@@ -967,8 +961,8 @@ struct Book {
         initialScanDone = false;
         activeMaps.clear();
         surveyedMaps.clear();
+        twoPassDay = true;
         scanningMap=0;
-        scanSince=lastMapPoll=0;
         matchedCaptures = 0;
         legacyWaves = false;
         survey = {};
@@ -1058,6 +1052,7 @@ struct Book {
         timeChanged = false;
         report.totals = totals;
         report.field = stats;
+        report.twoPass = twoPassDay;
         report.pairs = pairs;
         report.focus = focus;
         report.durable = report.sent = report.conflict = report.tooLarge = false;
@@ -1136,6 +1131,7 @@ inline nlohmann::json LocalState(const Book& book) {
         if (!r.draws.empty()) reports[date]["draws"] = r.draws;
         if (r.drawsOnly) reports[date]["drawsOnly"] = true;
         if (r.field) reports[date]["field"] = *r.field;
+        if (r.field && r.twoPass) reports[date]["twoPass"] = true;
         if (!r.pairs.empty()) reports[date]["pairs"] = r.pairs;
         if (!r.focus.empty()) reports[date]["focus"] = r.focus;
         if (!r.earlyOrigin.empty()) {
@@ -1159,6 +1155,7 @@ inline nlohmann::json LocalState(const Book& book) {
     if (book.excluded) state["excluded"] = *book.excluded;
     if (!book.legacyDefeats) state["captureTargets"] = book.captureTargets;
     state["surveyedMaps"]=book.surveyedMaps;
+    state["twoPassDay"]=book.twoPassDay;
     if (!book.legacyWaves) state["activeMaps"] = book.activeMaps;
     if (!book.moments.empty()) {
         for (const auto& [id, m] : book.moments)
@@ -1191,6 +1188,7 @@ inline Book Restore(const nlohmann::json& doc, const std::string& activeDay = {}
         Book book;
         require(doc.at("version") == 2);
         book.initialScanDone = doc.value("initialScanDone", false);
+        book.twoPassDay = doc.value("twoPassDay", false);
         book.legacyDefeats = !doc.contains("captureTargets");
         if (!book.legacyDefeats) doc.at("captureTargets").get_to(book.captureTargets);
         book.legacyWaves = !doc.contains("activeMaps");
@@ -1329,6 +1327,7 @@ inline Book Restore(const nlohmann::json& doc, const std::string& activeDay = {}
             entry.at("sent").get_to(report.sent);
             entry.at("conflict").get_to(report.conflict);
             report.tooLarge = entry.value("tooLarge", false);
+            report.twoPass = entry.value("twoPass", false);
             if (entry.contains("field")) report.field = entry.at("field").get<std::array<int, 4>>();
             if (entry.contains("pairs")) entry.at("pairs").get_to(report.pairs);
             if (entry.contains("focus")) entry.at("focus").get_to(report.focus);

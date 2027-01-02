@@ -239,7 +239,7 @@ void DrawRoundCounts(const CabbirdUiServiceV1* ui, Context& c, const EncounterSt
     DailyLine(ui,StringView(c.text.Format("field.defeat_total","Defeats {0} (ordinary {1}, special {2}) · Star sightings {3}",summary)));
     const std::string_view values[]{first, again, later, ordinary};
     DailyLine(ui, StringView(c.text.Format("field.rounds",
-        "Initial sightings {0} · confirmed respawns {1} · unknown spawn time {2} · ordinary defeats {3}", values)));
+        "Initial sightings {0} · new sightings {1} · unknown spawn time {2} · ordinary defeats {3}", values)));
 }
 
 void DrawStudySamples(const CabbirdUiServiceV1* ui, const Context& c, const auto& pairs,
@@ -325,8 +325,8 @@ std::string MomentLabel(Context& c, int source, int basis) {
 void DrawField(const CabbirdUiServiceV1* ui, Context& c, const EncounterStats& stats) {
     const auto line = [&](const std::string& value) { DailyLine(ui, StringView(value)); };
     if (stats.onMap) line(stats.mapComplete
-        ? c.text.Text("field.map_done","Map scanned · new sightings count as respawns")
-        : c.text.Text("field.map_scanning","First scan · allow five minutes and a complete map scan"));
+        ? c.text.Text("field.map_done","Map surveyed · counting new sightings")
+        : c.text.Text("field.map_scanning","Initial survey · two full passes per map"));
     DrawRoundCounts(ui, c, stats.all);
     DrawExcludedDeaths(ui, c, stats.excluded);
     if (DailyButton(ui, c.text.Text("hour.today", "Compare today's hours") + "##skd-today-hours", false)) {

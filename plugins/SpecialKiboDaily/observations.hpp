@@ -59,6 +59,27 @@ struct Cursor {
     GroupSweep local;
     std::map<std::int32_t, GroupSweep> remote;
     std::map<std::uint64_t, Round> points;
+    // Per-visit progress. A finished map is persisted separately in the daily book.
+    bool localPass{}, localPopulated{};
+    unsigned passes{};
+    std::uint64_t pollTick{};
+    void RestartPass() {
+        local = {};
+        markers = 0;
+        markersRead = localPass = localPopulated = false;
+    }
+    void RestartVisit() { RestartPass(); passes = 0; }
+    bool FinishPass(std::uint32_t map, std::uint64_t tick, bool alreadyDone) {
+        const bool gap = pollTick && (tick < pollTick || tick - pollTick > 15000);
+        pollTick = tick;
+        if (!map || gap || partial) { RestartVisit(); return false; }
+        if (alreadyDone || !localPass) return false;
+        // Do not close the baseline on two empty loading frames.
+        if (!localPopulated) { RestartVisit(); return false; }
+        ++passes;
+        if (passes < 2) { RestartPass(); return false; }
+        return true;
+    }
     bool onMap{}, restored{}, partial{}, markersRead{}, initialScanDone{}, observing{};
 };
 
@@ -475,6 +496,7 @@ inline bool ReadGroups(Runtime& r, Cursor& cursor, MapScan& scan, std::int32_t s
         auto kind = r.Enum(objectType, names[type]);
         auto* list = local ? r.Invoke(groups, scan.service, {&kind}) : r.Invoke(groups, scan.service, {&scene, &kind});
         const auto count = Size(r, list);
+        if (local && count > 0) cursor.localPopulated = true;
         if (count == 0) sweep.done[type] = true;
         if (count <= 0) continue;
         auto& next = sweep.next[type];
@@ -504,6 +526,7 @@ inline bool ReadGroups(Runtime& r, Cursor& cursor, MapScan& scan, std::int32_t s
 inline void CachedGroups(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<Seen>& sightings) {
     const auto current = static_cast<std::int32_t>(cursor.world);
     scan.groupsRead = ReadGroups(r, cursor, scan, current, cursor.local, true, sightings);
+    cursor.localPass = scan.groupsRead && scan.markersReady && cursor.markersRead;
     if (!scan.service) return;
     // The map service clears this dictionary on a game-day change. Only
     // enumerate keys it actually has, never ask the game to load a map.
@@ -513,7 +536,7 @@ inline void CachedGroups(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<
     for (auto* key : r.Keys(remote)) {
         auto scene = r.Value<std::int32_t>(key);
         if (!scan.service || scene == current || !scan.Allowed(scene)) continue;
-        if (!ReadGroups(r, cursor, scan, scene, cursor.remote[scene], false, sightings)) scan.groupsRead = false;
+        ReadGroups(r, cursor, scan, scene, cursor.remote[scene], false, sightings);
     }
 }
 
@@ -629,6 +652,7 @@ inline void Nearby(Runtime& r, Cursor& cursor, MapScan& scan, std::vector<Seen>&
 // Game domain. A missing binding in one source cannot discard data already
 // obtained from the others. No map requests, object queries or movement.
 inline std::vector<Seen> Observe(Runtime& r, Cursor& cursor, std::vector<Seen>& deaths) {
+    cursor.localPass = false;
     cursor.onMap = false;
     cursor.partial = false;
     cursor.observing = false;
@@ -641,7 +665,7 @@ inline std::vector<Seen> Observe(Runtime& r, Cursor& cursor, std::vector<Seen>& 
     if (world != cursor.world) {
         cursor.world = world;
         cursor.next = 0;
-        cursor.local = {};
+        cursor.RestartVisit();
         cursor.nextLiving.clear();
         cursor.remote.clear();
     }
@@ -673,11 +697,9 @@ inline std::vector<Seen> Observe(Runtime& r, Cursor& cursor, std::vector<Seen>& 
         sightings[used++] = seen;
     }
     sightings.resize(used);
-    // Only the point timeline proves a renewal. The journal resolves first
-    // sightings per map, after combining cached groups, markers and actors.
-    for (auto& seen : sightings)
-        if (cursor.initialScanDone && seen.spawn > 1) seen.source = 9;
-    cursor.observing = scan.service && !cursor.partial && scan.markersReady && cursor.markersRead && scan.groupsRead;
+    // Keep coverage continuous while the second pass walks bounded lists.
+    cursor.observing = scan.service && !cursor.partial && scan.markersReady &&
+        (cursor.passes || cursor.localPass);
     if (cursor.observing) cursor.initialScanDone = true;
     return sightings;
 }
