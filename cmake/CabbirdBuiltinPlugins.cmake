@@ -312,21 +312,68 @@ target_link_libraries(NoCameraFade PRIVATE nlohmann_json::nlohmann_json)
 target_compile_options(NoCameraFade PRIVATE /utf-8)
 
 cabbird_add_plugin(SpecialKiboMarkers
-    SOURCES plugins/SpecialKiboMarkers/plugin.cpp plugins/SpecialKiboMarkers/map_scan.cpp
+    SOURCES plugins/SpecialKiboMarkers/plugin.cpp plugins/common/include/cabbird/kibo_markers/map_scan.cpp
+        plugins/common/include/cabbird/kibo_markers/marker_module.cpp
     MANIFEST plugins/SpecialKiboMarkers/manifest.json
     PACKAGE_NAME SpecialKiboMarkers)
 target_link_libraries(SpecialKiboMarkers PRIVATE nlohmann_json::nlohmann_json)
-target_sources(SpecialKiboMarkers PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/src/managed.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/src/teleport.cpp")
-target_include_directories(SpecialKiboMarkers PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/plugins/RouteCapture/common/include")
+target_include_directories(SpecialKiboMarkers PRIVATE plugins/common/include)
+target_compile_definitions(SpecialKiboMarkers PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 cabbird_add_plugin(SpecialKiboDaily
-    SOURCES plugins/SpecialKiboDaily/plugin.cpp
+    SOURCES plugins/SpecialKiboDaily/plugin.cpp plugins/SpecialKiboDaily/calendar_data.hpp
+        plugins/SpecialKiboDaily/map_page.hpp plugins/common/include/cabbird/kibo_markers/marker_module.cpp
+        plugins/common/include/cabbird/kibo_markers/marker_module.hpp plugins/common/include/cabbird/kibo_markers/marker_controls.hpp
+        plugins/common/include/cabbird/kibo_markers/map_scan.cpp plugins/common/include/cabbird/kibo_markers/map_scan.hpp
+        plugins/common/include/cabbird/kibo_markers/map_teleport.hpp plugins/common/include/cabbird/kibo_markers/map_overlay.hpp
+        plugins/SpecialKiboDaily/observations.hpp plugins/SpecialKiboDaily/wild_identity.hpp
+        plugins/SpecialKiboDaily/wild_survey.hpp plugins/SpecialKiboDaily/community.hpp
+        plugins/SpecialKiboDaily/hatch_receipts.hpp plugins/SpecialKiboDaily/hatch_ui.hpp
+        plugins/common/include/cabbird/gacha/tracker.hpp plugins/common/include/cabbird/gacha/gacha_data.hpp
+        plugins/common/include/cabbird/gacha/gacha_native.hpp plugins/common/include/cabbird/process_slot.hpp
+        plugins/SpecialKiboDaily/draw_tracker.hpp plugins/SpecialKiboDaily/draw_summary.hpp
+        plugins/SpecialKiboDaily/reward_upload.hpp plugins/SpecialKiboDaily/memory_receipts.hpp
+        plugins/SpecialKiboDaily/history.hpp plugins/SpecialKiboDaily/history_store.hpp
+        plugins/SpecialKiboDaily/history_view.hpp plugins/SpecialKiboDaily/history_ui.hpp
+        plugins/SpecialKiboDaily/community_http.hpp plugins/SpecialKiboDaily/community_worker.hpp
+        plugins/SpecialKiboDaily/community_query.hpp plugins/SpecialKiboDaily/community_summary.hpp
+        plugins/SpecialKiboDaily/peer_query.hpp plugins/SpecialKiboDaily/peer_ui.hpp
+        plugins/SpecialKiboDaily/community_ui.hpp plugins/SpecialKiboDaily/receipts.hpp
+        plugins/SpecialKiboDaily/rainbow_ui.hpp plugins/SpecialKiboDaily/aptitudes_ui.hpp
+        plugins/SpecialKiboDaily/notice.hpp plugins/SpecialKiboDaily/notice_ui.hpp plugins/SpecialKiboDaily/notice_worker.hpp
+        plugins/SpecialKiboDaily/notice_delivery.hpp plugins/SpecialKiboDaily/advisory_worker.hpp
+        plugins/SpecialKiboDaily/journal_backup.cpp plugins/SpecialKiboDaily/journal_backup.hpp
+        plugins/SpecialKiboDaily/journal_card.cpp plugins/SpecialKiboDaily/journal_card.hpp
+        plugins/SpecialKiboDaily/journal_tools.hpp plugins/SpecialKiboDaily/journal_files.hpp plugins/SpecialKiboDaily/export_data.hpp
+        plugins/SpecialKiboDaily/rank_observation.hpp plugins/SpecialKiboDaily/rank_proof.hpp plugins/SpecialKiboDaily/rank_profile.hpp
+        plugins/SpecialKiboDaily/rank_ui.hpp plugins/SpecialKiboDaily/rank_labels.hpp plugins/SpecialKiboDaily/rank_art.hpp
+        plugins/SpecialKiboDaily/rank_templates.hpp plugins/SpecialKiboDaily/rank_sheet.hpp
+        plugins/SpecialKiboDaily/rank_painter.hpp plugins/SpecialKiboDaily/panel_reader.hpp
+        plugins/SpecialKiboDaily/panel_details.hpp plugins/SpecialKiboDaily/profile_painter.hpp
+        plugins/SpecialKiboDaily/panel_ui.hpp plugins/common/include/cabbird/notify/base64.hpp
+        plugins/SpecialKiboDaily/rank_worker.hpp
+        plugins/SpecialKiboDaily/push.hpp plugins/SpecialKiboDaily/push_ui.hpp
+        plugins/common/include/cabbird/notify/smtp.hpp plugins/common/include/cabbird/notify/http_push.hpp
     MANIFEST plugins/SpecialKiboDaily/manifest.json
     PACKAGE_NAME SpecialKiboDaily)
+target_include_directories(SpecialKiboDaily PRIVATE plugins/common/include)
+target_link_libraries(SpecialKiboDaily PRIVATE nlohmann_json::nlohmann_json cabbird_miniz winhttp ws2_32 secur32 crypt32 bcrypt gdiplus user32 ole32)
+# Public site only. Sharing defaults on for new profiles and can be disabled in Community.
+# Distributors may explicitly set the cache entry to "" for an offline build.
+# Migrate only the previous built-in endpoint in existing build directories.
+# Keep intentional offline builds and third-party service URLs unchanged.
+if(CABBIRD_KIBO_STATS_ORIGIN STREQUAL "https://kibo-daily-production.up.railway.app")
+    set(CABBIRD_KIBO_STATS_ORIGIN "https://kibo-daily-preview.go.altare.global" CACHE STRING "Community Kibo Daily HTTPS origin, empty for offline only" FORCE)
+endif()
+set(CABBIRD_KIBO_STATS_ORIGIN "https://kibo-daily-preview.go.altare.global" CACHE STRING "Community Kibo Daily HTTPS origin, empty for offline only")
+if(NOT CABBIRD_KIBO_STATS_ORIGIN STREQUAL "" AND NOT
+        CABBIRD_KIBO_STATS_ORIGIN MATCHES "^https://[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?([.][A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$")
+    message(FATAL_ERROR "CABBIRD_KIBO_STATS_ORIGIN must be empty or an HTTPS origin (https://host.domain)")
+endif()
+target_compile_definitions(SpecialKiboDaily PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
+    CABBIRD_KIBO_STATS_ORIGIN="${CABBIRD_KIBO_STATS_ORIGIN}")
 target_compile_options(SpecialKiboDaily PRIVATE /utf-8)
+set_property(SOURCE plugins/SpecialKiboDaily/plugin.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
 
 cabbird_add_plugin(Radar
     SOURCES plugins/Radar/plugin.cpp
@@ -489,6 +536,8 @@ cabbird_add_plugin(GachaTracker
     MANIFEST plugins/GachaTracker/manifest.json
     PACKAGE_NAME GachaTracker)
 target_link_libraries(GachaTracker PRIVATE nlohmann_json::nlohmann_json bcrypt)
+target_include_directories(GachaTracker PRIVATE plugins/common/include)
+target_compile_definitions(GachaTracker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 cabbird_add_plugin(KiboSkillAuto
     SOURCES plugins/KiboSkillAuto/plugin.cpp
@@ -515,6 +564,7 @@ cabbird_add_plugin(CaptureNotify
     MANIFEST plugins/CaptureNotify/manifest.json
     PACKAGE_NAME CaptureNotify)
 target_link_libraries(CaptureNotify PRIVATE nlohmann_json::nlohmann_json ws2_32 secur32 crypt32 winhttp)
+target_include_directories(CaptureNotify PRIVATE plugins/common/include)
 target_compile_options(CaptureNotify PRIVATE /utf-8)
 
 cabbird_add_plugin(ObjectInspector

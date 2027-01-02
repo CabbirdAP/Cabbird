@@ -9,6 +9,7 @@
 #include <cmath>
 #include <map>
 #include <optional>
+#include <utility>
 
 namespace cabbird::plugins::world_hud {
 
@@ -28,6 +29,14 @@ struct HudIcon {
     CabbirdGenerationHandleV1 handle{};
     float aspect{1};
 };
+
+namespace detail {
+inline std::pair<int,int> FitReadback(float width,float height,int maxWidth,int maxHeight,unsigned heightLimit) {
+    if (heightLimit && heightLimit < unsigned(maxHeight)) maxHeight=int(heightLimit);
+    const float scale=std::min({1.f,maxWidth/width,maxHeight/height});
+    return {std::max(1,int(width*scale+.5f)),std::max(1,int(height*scale+.5f))};
+}
+}
 
 class HudIcons {
     using Runtime = native::Runtime;
@@ -57,6 +66,7 @@ class HudIcons {
         float aspect{1};
         int retries{};
         int width{},height{};
+        unsigned heightLimit{};
     };
 
 public:
@@ -119,11 +129,12 @@ public:
     // managed reference alone does not retain the Unity render resource.
     const char* LastFailure() const { return lastFailure_; }
     template<class Receive>
-    bool ReadOnce(Runtime& r, std::string_view path, Time now, Receive receive) {
+    bool ReadOnce(Runtime& r, std::string_view path, Time now, Receive receive,unsigned heightLimit=0) {
         if (pending_ && pending_->path != path) Stop(r);
         if (!pending_) {
             lastFailure_="none";
             pending_.emplace(Pending{std::string(path),now + std::chrono::milliseconds(1200)});
+            pending_->heightLimit=heightLimit;
         }
         try {
             if (now>=pending_->deadline) Failed(pending_->readback ? "gpu_timeout" : "sprite_timeout");
@@ -190,9 +201,9 @@ private:
         pending_->width=outputWidth_;
         pending_->height=outputHeight_;
         if (outputWidth_!=kIconSize) {
-            const float scale=std::min({1.f,outputWidth_/rect.width,outputHeight_/rect.height});
-            pending_->width=std::max(1,int(rect.width*scale+.5f));
-            pending_->height=std::max(1,int(rect.height*scale+.5f));
+            const auto size=detail::FitReadback(rect.width,rect.height,outputWidth_,outputHeight_,pending_->heightLimit);
+            pending_->width=size.first;
+            pending_->height=size.second;
         }
         if (surface_ && (surfaceWidth_ != pending_->width || surfaceHeight_ != pending_->height)) {
             auto old = std::exchange(surface_, std::nullopt);

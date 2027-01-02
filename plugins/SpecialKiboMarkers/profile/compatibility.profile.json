@@ -12,7 +12,8 @@
     "optionalHas": 0,
     "optionalValue": 4,
     "optionalWideValue": 8,
-    "coverageRadiusMeters": 96
+    "coverageRadiusMeters": 96,
+    "collisionMask": 2101249
   },
   "symbols": []
 }

@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "cabbird.special-kibo-markers",
   "name": "Special Kibo Markers",
-  "author": "Cabbird",
+  "author": "Cabbird / DayDreamerDD / z1364525045 / CarolBicsi",
   "license": "AGPL-3.0-only",
-  "version": "1.1.10",
-  "description": "Shows native special Kibo markers with optional automatic map-entry scans and manual full-map scans.",
+  "version": "1.1.12",
+  "description": "Displays special Kibo on the HUD and world map, with optional Alt-click teleport and configurable range, duration and hotkeys.",
   "entry": "plugin.dll",
   "api": {"major": 1, "minMinor": 0, "maxMinor": 0},
   "games": ["ap"],
@@ -13,20 +13,21 @@
   "loadPhase": "game-ready",
   "services": [
     {"id": "cabbird.core", "minVersion": 1},
+    {"id": "cabbird.unity.il2cpp", "minVersion": 2},
+    {"id": "cabbird.unity.player", "minVersion": 1, "optional": true},
+    {"id": "cabbird.unity.player-teleport", "minVersion": 1, "optional": true},
+    {"id": "cabbird.unity.player-motion", "minVersion": 1, "optional": true},
+    {"id": "cabbird.unity.metadata", "minVersion": 1},
+    {"id": "cabbird.game-lifecycle", "minVersion": 1},
+    {"id": "cabbird.localization", "minVersion": 1},
     {"id": "cabbird.ui", "minVersion": 1},
     {"id": "cabbird.window", "minVersion": 1},
     {"id": "cabbird.input", "minVersion": 1},
     {"id": "cabbird.config", "minVersion": 1},
     {"id": "cabbird.scheduler", "minVersion": 1},
-    {"id": "cabbird.unity.il2cpp", "minVersion": 2},
-    {"id": "cabbird.unity.metadata", "minVersion": 1},
-    {"id": "cabbird.game-lifecycle", "minVersion": 1},
-    {"id": "cabbird.localization", "minVersion": 1},
     {"id": "cabbird.interop.hook", "minVersion": 1},
     {"id": "cabbird.profile", "minVersion": 1},
-    {"id": "cabbird.json", "minVersion": 1},
-    {"id": "cabbird.unity.player", "minVersion": 1},
-    {"id": "cabbird.unity.player-motion", "minVersion": 1}
+    {"id": "cabbird.json", "minVersion": 1}
   ],
-  "capabilities": ["ui", "ui-window", "input", "configuration", "scheduler", "memory-read", "memory-write", "unity-il2cpp", "unity-metadata", "interop-hook", "json", "unity-player-snapshot", "unity-player-motion"]
+  "capabilities": ["ui", "ui-window", "input", "configuration", "scheduler", "memory-read", "memory-write", "unity-il2cpp", "unity-player-snapshot", "unity-player-teleport", "unity-player-motion", "unity-metadata", "interop-hook", "json"]
 }

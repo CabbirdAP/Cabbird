@@ -1,11 +1,11 @@
 {
   "schemaVersion": 2,
   "id": "cabbird.special-kibo-daily",
-  "name": "Kibo Daily",
-  "description": "Records newly obtained special, ordinary and hatched Kibos each day and resets at 04:00 local time.",
-  "author": "Stars426",
+  "name": "Azur Daily",
+  "description": "Verified restrictions shared by default. Disable in Community. Other sharing requires opt-in.",
+  "author": "z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / 银花",
   "license": "AGPL-3.0-only",
-  "version": "1.0.0",
+  "version": "1.8.6",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
@@ -19,7 +19,71 @@
     "ap-*"
   ],
   "loadPhase": "game-ready",
+  "dependencies": [
+    {"id": "uiharu.always-crit", "version": ">=0.0.0", "optional": true},
+    {"id": "carolbicsi.appearance-suite", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.auto-gift", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.auto-loot", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.auto-puzzle", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.auto-shop", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.background-mute", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.better-pose", "version": ">=0.0.0", "optional": true},
+    {"id": "sakuya.boss-kibo", "version": ">=0.0.0", "optional": true},
+    {"id": "carolbicsi.buff-tools", "version": ">=0.0.0", "optional": true},
+    {"id": "research.butterfly-loop", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.camera-tools", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.capture-book", "version": ">=0.0.0", "optional": true},
+    {"id": "yinhua.capture-notify", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.character-scale", "version": ">=0.0.0", "optional": true},
+    {"id": "local.chiyo-team-auto", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.collectibles", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.combat-tools", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.damage-replay", "version": ">=0.0.0", "optional": true},
+    {"id": "carolbcsi.damage-stats", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.easy-rotation", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.egg-hud", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.entity-overlay", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.entity-teleport", "version": ">=0.0.0", "optional": true},
+    {"id": "sakuya.equip-helper", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.exploration-tools", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.fake-uid", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.first-person", "version": ">=0.0.0", "optional": true},
+    {"id": "uiharu.fps-unlock", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.free-flight", "version": ">=0.0.0", "optional": true},
+    {"id": "yandifei.global-extermination", "version": ">=0.0.0", "optional": true},
+    {"id": "uiharu.global-speed", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.god-mode", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.home-automation", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.home-kibo-planner", "version": ">=0.0.0", "optional": true},
+    {"id": "laoyb114514.keep-one-hp", "version": ">=0.0.0", "optional": true},
+    {"id": "custom.kibo-egg-scanner", "version": ">=0.0.0", "optional": true},
+    {"id": "sixkn.kibo-organize", "version": ">=0.0.0", "optional": true},
+    {"id": "carolbicsi.kibo-release-suite", "version": ">=0.0.0", "optional": true},
+    {"id": "mayuzumi.kibo-skill-auto", "version": ">=0.0.0", "optional": true},
+    {"id": "carolbicsi.map-markers", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.move-speed", "version": ">=0.0.0", "optional": true},
+    {"id": "initcool.no-camera-fade", "version": ">=0.0.0", "optional": true},
+    {"id": "nekohiko.no-skill-cd", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.object-inspector", "version": ">=0.0.0", "optional": true},
+    {"id": "laoyb114514.performance-tuning", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.player-teleport", "version": ">=0.0.0", "optional": true},
+    {"id": "carolbicsi.radar", "version": ">=0.0.0", "optional": true},
+    {"id": "carolbicsi.rarity-scan", "version": ">=0.0.0", "optional": true},
+    {"id": "sakuya.route-capture", "version": ">=0.0.0", "optional": true},
+    {"id": "b1ank.status-bar", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.story-tools", "version": ">=0.0.0", "optional": true},
+    {"id": "wz.trial-kibo", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.unity-dump", "version": ">=0.0.0", "optional": true},
+    {"id": "lienchu.work-kibo", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.world-tools", "version": ">=0.0.0", "optional": true},
+    {"id": "cabbird.applied-energistics-2", "version": ">=0.0.0", "optional": true}
+  ],
   "services": [
+    {
+      "id": "cabbird.ipc",
+      "minVersion": 1,
+      "optional": true
+    },
     {
       "id": "cabbird.core",
       "minVersion": 1
@@ -43,12 +107,85 @@
     {
       "id": "cabbird.unity.method-hook",
       "minVersion": 1
+    },
+    {
+      "id": "cabbird.config",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.game-lifecycle",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.plugin-state",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.storage",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.scheduler",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.profile",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.json",
+      "minVersion": 1
+    },
+    {
+      "id": "cabbird.unity.player",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.unity.player-teleport",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.unity.player-motion",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.unity.metadata",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.input",
+      "minVersion": 1,
+      "optional": true
+    },
+    {
+      "id": "cabbird.interop.hook",
+      "minVersion": 1,
+      "optional": true
     }
   ],
   "capabilities": [
+    "ipc",
     "ui",
     "ui-window",
+    "ui-overlay",
+    "ui-overlay-persistent",
     "unity-il2cpp",
-    "interop-hook"
+    "interop-hook",
+    "storage",
+    "scheduler",
+    "configuration",
+    "json",
+    "input",
+    "memory-read",
+    "memory-write",
+    "unity-player-snapshot",
+    "unity-player-teleport",
+    "unity-player-motion",
+    "unity-metadata"
   ]
 }

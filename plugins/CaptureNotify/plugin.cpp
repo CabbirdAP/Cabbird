@@ -13,8 +13,8 @@
 #include <winsock2.h>
 #include <windows.h>
 
-#include "smtp.hpp"
-#include "http_push.hpp"
+#include "cabbird/notify/smtp.hpp"
+#include "cabbird/notify/http_push.hpp"
 
 #include "cabbird/plugin_support/native_capture.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
