@@ -56,7 +56,7 @@ enum class Outcome { Sent, Wait, Full, Idle, NoMill };
 struct TickResult {
     Outcome outcome{};
     int collected{}, confirmedCrop{}, confirmedUnits{}, refusedCrop{}, sentCrop{}, sentUnits{};
-    bool shortOfMaterial{};
+    bool shortOfMaterial{}, homeInitialized{};
     home_schedule::Wake wake;
 };
 
@@ -102,6 +102,10 @@ inline Object* Store(Runtime& r) {
     auto* store = r.Invoke(r.Method(HomeStore, "GetStore", HomeStore, {}, true));
     native::Require(store != nullptr, "Home store is not active");
     return store;
+}
+inline bool HomeInitialized(Runtime& r) {
+    const auto* ready = r.TryMethod(HomeStore, "get_IsHomeStoreDatasInit", "System.Boolean");
+    return ready && r.Value<bool>(r.Invoke(ready, Store(r)));
 }
 inline Object* Products(Runtime& r, Object* store) {
     auto* module = Call(r, store, "get_ProductModule", ProductModule);
@@ -162,7 +166,6 @@ inline Queue Progress(Runtime& r, Object* build, double now) {
 class State {
 public:
     void Reset() { refusedStock_.clear(); pending_.reset(); byCrop_.clear(); collecting_.clear(); }
-    void RetryRefused() { refusedStock_.clear(); }
     [[nodiscard]] bool Refused() const noexcept { return !refusedStock_.empty(); }
 
     std::vector<Building> Mills(Runtime& r, const Layout& layout) {
@@ -258,7 +261,11 @@ public:
         TickResult result;
         if (byCrop_.empty()) Recipes(r, layout);
         const auto mills = Mills(r, layout);
-        if (mills.empty()) { result.outcome = Outcome::NoMill; return result; }
+        if (mills.empty()) {
+            result.outcome = Outcome::NoMill;
+            result.homeInitialized = HomeInitialized(r);
+            return result;
+        }
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);

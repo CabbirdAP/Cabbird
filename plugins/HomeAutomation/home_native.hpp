@@ -466,31 +466,41 @@ struct CabinLogEntry {
     int actual{}, configured{};
     CabinSkipReason reason{CabinSkipReason::Missing};
 };
-// Adds one bag stack (or a capped part of it) to the seed warehouse with Req_OperateSeed(HoawtAdd).
-// Returns the amount sent, or 0 when the seed is absent from the bag.
-inline int AddSeedWarehouseOne(Runtime& r, int item, int wanted, std::uint64_t warehouseGuid) {
+inline Object* SeedBagEntry(Runtime& r, std::int32_t id) {
     auto* bag = Static(r, World, "get_BagMgr", "Azur.Gameplay.PlayerModule.BagManager");
     native::Require(bag != nullptr, "Inventory is not active");
     auto* dictionary = Call(r, bag, "getAllItem",
         "System.Collections.Generic.Dictionary<System.Int32,Azur.Gameplay.PlayerModule.BagManager.BagItemData>");
-    auto* autoData = SeedWarehouseAutoData(r);
-    native::Require(dictionary && autoData, "Seed warehouse or inventory is unavailable");
-    std::int32_t id = item;
+    native::Require(dictionary != nullptr, "Inventory items are unavailable");
     const auto present = r.Value<bool>(Call(r, dictionary, "ContainsKey", "System.Boolean",
         {"System.Int32"}, {&id}));
-    if (!present) return 0;
+    if (!present) return nullptr;
     auto* entry = Call(r, dictionary, "get_Item", "Azur.Gameplay.PlayerModule.BagManager.BagItemData",
         {"System.Int32"}, {&id});
+    native::Require(entry != nullptr, "Inventory stack is unavailable");
+    return entry;
+}
+inline bool SeedBagDecreased(Runtime& r, int item, int before) noexcept {
+    try {
+        auto* entry = SeedBagEntry(r, item);
+        return !entry || r.Read<std::int32_t>(entry, "itemNum", "System.Int32") < before;
+    } catch (...) { return false; }  // Retry unreadable inventory until the confirmation deadline.
+}
+// Returns the amount sent, or 0 when the seed is absent from the bag.
+inline int AddSeedWarehouseOne(Runtime& r, int item, int wanted, std::uint64_t warehouseGuid, int& bagCount) {
+    auto* entry = SeedBagEntry(r, item);
     if (!entry) return 0;
-    const auto bagCount = r.Read<std::int32_t>(entry, "itemNum", "System.Int32");
+    bagCount = r.Read<std::int32_t>(entry, "itemNum", "System.Int32");
     if (bagCount <= 0) return 0;
     const int amount = wanted > 0 ? std::min(wanted, bagCount) : bagCount;
     if (amount <= 0) return 0;
+    auto* autoData = SeedWarehouseAutoData(r);
+    native::Require(autoData != nullptr, "Seed warehouse is unavailable");
     auto op = r.Enum("Protocal.Cs.HomeOperateAutoWorkType", "HoawtAdd");
     const auto* method = r.Method("Lens.Gameplay.UI.Home.HomeBuildAutoData", "Req_OperateSeed", "System.Void",
         {"Protocal.Cs.HomeOperateAutoWorkType", "System.UInt32", "System.UInt32", "System.UInt64",
          "Azur.Gameplay.Core.Net.OnNetMsgCallback"});
-    std::uint32_t itemArg = static_cast<std::uint32_t>(id);
+    std::uint32_t itemArg = static_cast<std::uint32_t>(item);
     std::uint32_t numArg = static_cast<std::uint32_t>(amount);
     // Only a new cell takes the bag GUID. Merges always address the stack from this tick's snapshot.
     auto guidArg = warehouseGuid ? warehouseGuid : r.Read<std::uint64_t>(entry, "guid", "System.UInt64");

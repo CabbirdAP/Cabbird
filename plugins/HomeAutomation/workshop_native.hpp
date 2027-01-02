@@ -740,7 +740,6 @@ public:
         return result;
     }
 
-    void RetryRefused() { refusedStock_.clear(); }
     OrderResult Tick(Runtime& r, const std::vector<Building>& buildings, const std::vector<std::pair<Order, int>>& orders,
                      const std::map<int, std::set<int>>& sites, int policy, const std::vector<std::uint32_t>& disabled,
                      bool cook, bool collect, double confirmWait) {

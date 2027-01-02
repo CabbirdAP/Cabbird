@@ -87,6 +87,8 @@ struct Context {
     int applyRemovedCount{};
     bool applyWaiting{};  // waiting for the last request to show up in the warehouse
     std::uint64_t applyPendingGuid{};
+    std::set<std::uint64_t> applyPendingOldGuids;
+    int applyPendingBagCount{};
     int applyPendingCount{}, applyPendingItem{}, applyPendingConfigured{}, applyPendingActual{};
     std::int64_t applyNext{}, applyStepDeadline{}, applyDeadline{};
     std::vector<cabbird::plugins::home::CabinLogEntry> cabinLogAdded, cabinLogSkipped;
@@ -120,6 +122,7 @@ void ResetWarehouseApply(Context& c) {
     c.applyIndex = 0;
     c.applyRemovedCount = 0;
     c.applyRemovals.clear();
+    c.applyPendingOldGuids.clear();
     c.applyDuplicateKeep.clear();
     c.applyTarget.clear();
     c.applyCounts.clear();
@@ -637,6 +640,17 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
                 curCounts.reserve(cells.size());
                 for (const auto& cell : cells) curCounts.emplace_back(cell.item, cell.count, cell.guid);
                 if (curCounts != c.lastWarehouseCounts) {
+                    // The only expected change during removal is the pending stack disappearing.
+                    if (c.applyStage == 1) {
+                        if (c.applyWaiting)
+                            std::erase_if(c.lastWarehouseCounts, [&](const auto& entry) {
+                                return std::get<2>(entry) == c.applyPendingGuid;
+                            });
+                        if (curCounts != c.lastWarehouseCounts) {
+                            logLine(CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "HomeAutomation: warehouse changed during removal; stopped");
+                            ResetWarehouseApply(c);
+                        }
+                    }
                     c.seedSyncBlocked.store(false);
                     c.lastWarehouseCounts = std::move(curCounts);
                     c.warehouseStableSinceMs = now;
@@ -791,14 +805,17 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
                     }
                 }
             }
-            // Stage 2 confirms a gain on the addressed stack, even when the warehouse is full.
+            // A new warehouse GUID need not match the bag GUID. Wait for both sides of the transfer.
             if (c.applyStage == 2) {
                 if (c.applyWaiting) {
-                    const bool confirmed = std::any_of(cells.begin(), cells.end(), [&](const auto& cell) {
-                        return cell.item == c.applyPendingItem && (!c.applyPendingGuid || cell.guid == c.applyPendingGuid) &&
-                               cell.count > c.applyPendingCount;
+                    const bool gained = std::any_of(cells.begin(), cells.end(), [&](const auto& cell) {
+                        if (cell.item != c.applyPendingItem) return false;
+                        if (c.applyPendingGuid)
+                            return cell.guid == c.applyPendingGuid && cell.count > c.applyPendingCount;
+                        return cell.guid != 0 && !c.applyPendingOldGuids.contains(cell.guid) && cell.count > 0;
                     });
-                    if (readable && confirmed) {
+                    if (readable && gained && (c.applyPendingGuid ||
+                        home::SeedBagDecreased(runtime, c.applyPendingItem, c.applyPendingBagCount))) {
                         auto seed = home::DescribeSeed(runtime, c.applyPendingItem);
                         std::scoped_lock lock(c.mutex);
                         c.cabinLogAdded.push_back({std::move(seed), c.applyPendingActual, c.applyPendingConfigured});
@@ -818,9 +835,14 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
                 } else if (readable && bagStable && now >= c.applyNext && c.applyIndex < c.applyTarget.size()) {
                     const int item = c.applyTarget[c.applyIndex];
                     const int configured = c.applyCounts[c.applyIndex];
-                    const auto existing = std::find_if(cells.begin(), cells.end(),
-                        [item](const auto& cell) { return cell.item == item; });
-                    if (existing == cells.end() && cells.size() >= home::kSeedWarehouseSlots) {
+                    const WarehouseSlot* existing{};
+                    c.applyPendingOldGuids.clear();
+                    for (const auto& cell : cells) {
+                        if (cell.item != item) continue;
+                        c.applyPendingOldGuids.insert(cell.guid);
+                        if (!existing) existing = &cell;
+                    }
+                    if (!existing && cells.size() >= home::kSeedWarehouseSlots) {
                         auto seed = home::DescribeSeed(runtime, item);
                         {
                             std::scoped_lock lock(c.mutex);
@@ -828,15 +850,16 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
                         }
                         abortWarehouse("HomeAutomation: seed warehouse full; refill stopped before item " + std::to_string(item));
                     } else {
-                        c.applyPendingGuid = existing == cells.end() ? 0 : existing->guid;
-                        const int actual = home::AddSeedWarehouseOne(runtime, item, configured, c.applyPendingGuid);
+                        c.applyPendingGuid = existing ? existing->guid : 0;
+                        const int actual = home::AddSeedWarehouseOne(runtime, item, configured, c.applyPendingGuid,
+                                                                     c.applyPendingBagCount);
                         ++c.applyIndex;
                         c.applyNext = now + kWarehouseRequestGapMs;
                         if (actual > 0) {
                             c.applyPendingItem = item;
                             c.applyPendingConfigured = configured;
                             c.applyPendingActual = actual;
-                            c.applyPendingCount = existing == cells.end() ? 0 : existing->count;
+                            c.applyPendingCount = existing ? existing->count : 0;
                             c.applyWaiting = true;
                             c.applyStepDeadline = now + kWarehouseStepTimeoutMs;
                         } else {
@@ -887,6 +910,7 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             c.farmingVisible.store(false);
             c.hotkeys.CancelCapture();
         }
+        { std::scoped_lock lock(c.mutex); c.effective = c.settings; }
         c.muteRewards.store(c.muteSetting.load());
         if (!c.voiceSetting.load()) c.voiceMute.Disable();
         c.hotkeys.Update();
@@ -900,7 +924,6 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
         bool active{}, onlySimpleSeedSettings{};
         {
             std::scoped_lock lock(c.mutex);
-            c.effective = c.settings;
             active = c.effective.Active() || hasRecent(c.native.harvest) ||
                      hasRecent(c.native.ranch) || hasRecent(c.native.drops);
             onlySimpleSeedSettings = !c.effective.water && !c.effective.harvest && !c.effective.replant &&

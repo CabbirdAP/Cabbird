@@ -212,12 +212,10 @@ public:
             // Coalesce burst harvests/collections (e.g. 8 crops in 400ms steps) into one recheck.
             const auto wakeup = now + 3s;
             if (cooking_ && local_.cookWaiting) {
-                cook_.RetryRefused();
                 cookRetry_ = std::min(cookRetry_, wakeup);
                 nextTick_ = std::min(nextTick_, wakeup);
             }
             if (crafting_ && local_.goodsWaiting) {
-                goods_.RetryRefused();
                 goodsRetry_ = std::min(goodsRetry_, wakeup);
                 nextTick_ = std::min(nextTick_, wakeup);
             }
@@ -549,8 +547,11 @@ private:
             }
             goodsLeftSeen_ = std::move(nowLeft);
         } else if (!goodsLeftSeen_.empty()) {
-            for (auto& job : settings_.goods)
-                if (goodsLeftSeen_.contains(job.recipe)) job.units = 0;
+            for (auto& job : settings_.goods) {
+                if (!goodsLeftSeen_.contains(job.recipe)) continue;
+                const auto left = shared.goodsLeft.find(job.recipe);
+                job.units = left == shared.goodsLeft.end() ? 0 : left->second;
+            }
             goodsLeftSeen_.clear();
         }
     }
@@ -1593,7 +1594,7 @@ private:
                        {std::to_string(home::RemainingUnits(shown_.goodsLeft))}));
             else Text(F("workshop.goods.running", "Running, {0} goods ordered", {std::to_string(shown_.crafted)}));
         }
-        if (shown_.benches.empty()) Text(T("workshop.goods.no_site", "No workbench or studio in the home"));
+        if (shown_.benches.empty()) Text(T("workshop.goods.no_site", "No crafting facility available"));
         DrawFacilities(shown_.benches, &visibleBuildings);
         if (!running) {
             if (Selected(T("workshop.goods.manual", "Manual targets"), s.goodsMode == 0)) s.goodsMode = 0;

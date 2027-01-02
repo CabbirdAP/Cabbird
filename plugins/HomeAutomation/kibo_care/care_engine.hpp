@@ -189,7 +189,7 @@ public:
             }
             nextAccountCheckAt_ = now + 5.0;
             if (account_ != account) {
-                nextDailyRefresh_ = localDayObservedAt_ = 0.0;
+                nextDailyRefresh_ = lastRefreshedBoundary_ = localDayObservedAt_ = 0.0;
                 localDate_ = 0;
             }
             const bool refreshed = CheckDailyRefresh(r, now);
@@ -326,7 +326,7 @@ public:
         errPetFavorDailyValLimit_.reset();
         ResetDailyFavor();
         account_ = 0;
-        nextDailyRefresh_ = localDayObservedAt_ = 0.0;
+        nextDailyRefresh_ = lastRefreshedBoundary_ = localDayObservedAt_ = 0.0;
         localDate_ = 0;
         maxFavorLevelCache_ = 0;
         city_ = 0;
@@ -652,18 +652,23 @@ private:
     // Use the same daily boundary as RouteCapture. Once known, keep it across transient
     // read failures so a clock-source change cannot reset the species limits twice.
     bool CheckDailyRefresh(rt::Runtime& r, double gameTime) noexcept {
+        bool crossed{};
         try {
             const auto now = r.Value<double>(r.Invoke(r.Method("Azur.Gameplay.Core.Misc.TimeUtility",
                 "get_NowServer", "System.Double", {}, true)));
             if (std::isfinite(now) && now > 0) {
-                bool crossed{};
                 if (now >= nextDailyRefresh_) {
+                    // Consume a known boundary even if fetching its successor fails.
+                    if (nextDailyRefresh_ > lastRefreshedBoundary_) {
+                        lastRefreshedBoundary_ = nextDailyRefresh_;
+                        crossed = true;
+                    }
                     const auto next = r.Value<double>(r.Invoke(r.Method("Azur.Gameplay.Table.TDWorldFilterMarkTable",
                         "GetNextDailyRefreshTime", "System.Double", {}, true)));
                     if (next > now && next - now <= 86400.0) {
                         // On first acquisition, only reset fallback data that predates this server day.
-                        crossed = nextDailyRefresh_ > 0 ||
-                                  (localDayObservedAt_ > 0 && localDayObservedAt_ < next - 86400.0);
+                        if (!nextDailyRefresh_)
+                            crossed = localDayObservedAt_ > 0 && localDayObservedAt_ < next - 86400.0;
                         nextDailyRefresh_ = next;
                     }
                 }
@@ -673,7 +678,7 @@ private:
                 }
             }
         } catch (...) {}
-        if (nextDailyRefresh_ > 0) return false;
+        if (nextDailyRefresh_ > 0) return crossed;
         SYSTEMTIME local{};
         GetLocalTime(&local);
         const int date = local.wYear * 10000 + local.wMonth * 100 + local.wDay;
@@ -733,6 +738,8 @@ private:
 
     bool CurrentFavorDay(double sync) const noexcept {
         if (!(sync > 0)) return false;
+        if (lastRefreshedBoundary_ > 0 && nextDailyRefresh_ == lastRefreshedBoundary_)
+            return sync >= lastRefreshedBoundary_ && sync < lastRefreshedBoundary_ + 86400.0;
         if (nextDailyRefresh_ > 0)
             return sync >= nextDailyRefresh_ - 86400.0 && sync < nextDailyRefresh_;
         if (sync > static_cast<double>(std::time(nullptr))) return false;
@@ -1948,7 +1955,7 @@ private:
     std::uint32_t account_{}, speciesSkipped_{};
     int day_{}, localDate_{}, dailyMax_{}, dailyFondleMax_{}, fondleSource_{};
     bool limitsLogged_{};
-    double nextDailyRefresh_{}, localDayObservedAt_{};
+    double nextDailyRefresh_{}, lastRefreshedBoundary_{}, localDayObservedAt_{};
     double nextAccountCheckAt_{};
     std::uint64_t learnedSpeciesFavorCap_{};
     std::unordered_map<std::int32_t, std::uint64_t> speciesFavorVal_;

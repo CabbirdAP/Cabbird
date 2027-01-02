@@ -220,10 +220,7 @@ public:
         const auto version = materials_->load();
         if (version != seenMaterials_) {
             seenMaterials_ = version;
-            if (running_ && local_.waitingMaterials) {
-                nextTick_ = std::min(nextTick_, now + 3s);
-                native_.RetryRefused();
-            }
+            if (running_ && local_.waitingMaterials) nextTick_ = std::min(nextTick_, now + 3s);
         }
         // A layout error keeps the last session's run for a build that can read the home.
         if (work_.empty() && !(running_ && now >= nextTick_) && !(resumeRun_ && layoutError_.empty() && now >= resumeNext_)) return;
@@ -330,10 +327,15 @@ private:
         while (local_.log.size() > kLogLines) local_.log.pop_front();
     }
     void ReadRecipes(Runtime& r) { local_.recipes = native_.Recipes(r, layout_); }
-    void ReadMills(Runtime& r) {
+    bool ReadMills(Runtime& r) {
         local_.mills = native_.Status(r, layout_);
         home::ObserveCollections(local_.mills, pendingCollections_, *materials_);
-        local_.noMill = local_.mills.empty();
+        local_.noMill = local_.mills.empty() && HomeInitialized(r);
+        const bool busy = std::any_of(local_.mills.begin(), local_.mills.end(), [&](const auto& mill) {
+            return mill.left > 0 || (run_.autoCollect && mill.done > 0);
+        });
+        if (local_.mills.empty() || busy) local_.waitingMaterials = false;
+        return busy;
     }
     void ReadItems(Runtime& r) {
         auto items = native_.Items(r, layout_);
@@ -378,6 +380,7 @@ private:
     }
     void Halt(std::string message) {
         running_ = false;
+        local_.waitingMaterials = false;
         if (!message.empty()) Note(std::move(message));
     }
     void Begin(Runtime& r, const Settings& settings, bool resumed) {
@@ -415,10 +418,9 @@ private:
     void Tick(Runtime& r) {
         const auto result = native_.Tick(r, layout_, Jobs(), run_.reserve, run_.autoCollect != 0, run_.confirmWait);
         local_.collects += static_cast<std::uint64_t>(std::max(0, result.collected));
-        if (result.sentCrop > 0 && local_.waitingMaterials) {
-            local_.waitingMaterials = false;
+        if (result.sentCrop > 0 && local_.waitingMaterials)
             Note(T("materials.resumed", "Materials received, ordering resumed"));
-        }
+        if (result.outcome != Outcome::Idle) local_.waitingMaterials = false;
         if (const int crop = result.confirmedCrop; crop > 0) {
             const int units = result.confirmedUnits;
             local_.ordered += static_cast<std::uint64_t>(std::max(0, units));
@@ -430,14 +432,11 @@ private:
         }
         if (const int crop = result.refusedCrop; crop > 0)
             Note(F("mill.log.refused", "The mill did not take the order for {0}, skipped this run", {CropLabel(crop)}));
-        ReadRecipes(r);
-        ReadMills(r);
-        if (result.collected > 0)
-            for (const auto& mill : local_.mills)
-                if (mill.done && !mill.left) pendingCollections_[mill.guid] = mill.done;
         if (result.outcome == Outcome::NoMill) {
-            // A mill this run already worked with is gone only while the home loads again (a new login).
-            if (seenMill_ && resumeEnabled_.load()) {
+            local_.recipes.clear();
+            local_.mills.clear();
+            local_.noMill = result.homeInitialized;
+            if (!result.homeInitialized && seenMill_ && resumeEnabled_.load()) {
                 if (!waitingMill_) Note(T("mill.log.wait_home", "Waiting for the home to load"));
                 waitingMill_ = true;
                 nextTick_ = std::max(nextTick_, Clock::now() + 10s);
@@ -446,6 +445,11 @@ private:
             Halt(T("mill.log.no_mill", "Stopped: no stone mill in the home"));
             return;
         }
+        ReadRecipes(r);
+        const bool busy = ReadMills(r);
+        if (result.collected > 0)
+            for (const auto& mill : local_.mills)
+                if (mill.done && !mill.left) pendingCollections_[mill.guid] = mill.done;
         seenMill_ = true;
         waitingMill_ = false;
         // A full mill or an unfinished target sleeps until its next useful action: the queue's
@@ -457,12 +461,7 @@ private:
             nextTick_ = Clock::now() + std::chrono::milliseconds(static_cast<long long>(pause * 1000.0 + 0.5));
         }
         if (result.outcome != Outcome::Idle && !(result.outcome == Outcome::Full && run_.mode == 0 && local_.remaining.empty())) return;
-        int left = 0, done = 0;
-        for (const auto& mill : local_.mills) {
-            left += mill.left;
-            done += mill.done;
-        }
-        if (left > 0 || (run_.autoCollect && done > 0)) return;  // the queue is still working
+        if (busy) return;  // the queue is still working
         if (run_.mode == 1) {
             if (!run_.keepWatching) Halt(T("mill.log.done_list", "Finished: nothing left to process"));
             return;
