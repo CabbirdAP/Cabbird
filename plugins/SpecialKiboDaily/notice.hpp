@@ -179,9 +179,9 @@ struct Profile {
     int zone{99};
     std::map<std::string,Activity> activity;
     std::vector<Incident> cases;
-    bool named{true}, reviewed{}, approvedOnce{};
+    bool named{true}, reviewed{};
     bool Observing() const { return log && (reviewed || (informed && notices && categories)); }
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Profile,notices,alerts,categories,log,informed,zone,activity,cases,named,reviewed,approvedOnce)
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Profile,notices,alerts,categories,log,informed,zone,activity,cases,named,reviewed)
 };
 struct Store {
     std::map<std::string,Profile> profiles;
@@ -207,6 +207,7 @@ struct Service {
     std::optional<Incident> loginPreview;
     bool loginUnbound{};
     std::string disclosureReceipt;
+    std::uint64_t disclosureTick{}, disclosureMs{};
     bool disclosureReleased{};
     int lastMinute{-1}, lastPage{-1};
     std::uint64_t nextRead{};

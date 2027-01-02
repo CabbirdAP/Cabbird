@@ -16,7 +16,7 @@ void DrawAdvisory(const CabbirdUiServiceV1* ui,Context& c,bool inlineNotice=fals
             disclosure=s.loginPreview->receipt;
             msg.title=c.text.Text("case.alert_title","Daily report");
             msg.region=c.client;
-            msg.body=c.text.Text("case.once_hint","No profile. No automatic upload. In Community you can share this event once with server day, time window, term, reason category, estimate and deduplication code. No UID, original text or usage.");
+            msg.body=c.text.Text("case.once_hint","Automatic event sharing after 10 seconds. No UID or activity.");
         } else {
             if (!s.overlay) return;
             serial=s.overlaySerial;
@@ -93,9 +93,9 @@ void DrawAdvisory(const CabbirdUiServiceV1* ui,Context& c,bool inlineNotice=fals
         std::scoped_lock lock(c.mutex);
         if (!disclosure.empty()) {
             if (!available || height>vh*.95f) return;
-            if (s.disclosureReceipt!=disclosure) { s.disclosureReceipt=disclosure; s.disclosureReleased=false; }
+            if (s.disclosureReceipt!=disclosure) s.disclosureReleased=false;
             if (!down && !hot) s.disclosureReleased=true;
-            if (s.disclosureReleased && (hot || (hover && down))) ResolveLoginDisclosure(c,disclosure,false);
+            AdvanceLoginDisclosure(c,disclosure,s.disclosureReleased && (hot || (hover && down)),GetTickCount64());
             return;
         }
         if (!s.overlay || s.overlaySerial!=serial) return;
@@ -133,7 +133,7 @@ void DrawNoticeDisclosure(const CabbirdUiServiceV1* ui,Context& c,int page) {
     }
     if (!first) return;
     DailyLine(ui,StringView(c.text.Text("case.disclosure",
-        "Map, Kibo, hatch and draw records stay local by default. Opt in under Community to share anonymous daily totals, verified restrictions and daily feature usage summaries. Draws and openings are optional separately.")));
+        "Verified restriction categories are shared by default. Other sharing requires opt-in under Community.")));
     JournalRow row(ui);
     const auto review=c.text.Text("case.settings","Review sharing"), done=c.text.Text("case.close","Dismiss");
     row.Next(review,true);
@@ -301,13 +301,10 @@ bool DrawLoginIncident(const CabbirdUiServiceV1* ui,Context& c) {
     if (failed) line(c.text.Text("case.io","Local data unavailable"));
     else if (unbound) {
         if constexpr (skd_share::Configured) {
-            line(c.text.Text("case.once_hint","No profile. No automatic upload. In Community you can share this event once with server day, time window, term, reason category, estimate and deduplication code. No UID, original text or usage."));
+            line(c.text.Text("case.once_hint","Auto-share this event after 10 seconds. No UID or activity."));
             const bool cancel=DailyButton(ui,c.text.Text("case.once","Keep local")+"##skd-case-once",false);
-            const bool shareOnce=DailyButton(ui,c.text.Text("case.send_once","Share this event only")+"##skd-case-send",false);
-            if (cancel || shareOnce) {
-                std::scoped_lock guard(c.mutex);
-                ResolveLoginDisclosure(c,item.receipt,shareOnce && !cancel);
-            }
+            std::scoped_lock guard(c.mutex);
+            AdvanceLoginDisclosure(c,item.receipt,cancel,GetTickCount64());
         } else line(c.text.Text("case.private","Local"));
     } else line(item.sent ? c.text.Text("case.sent","Received") :
                 item.pending ? c.text.Text("case.pending","Queued") : c.text.Text("case.private","Local"));

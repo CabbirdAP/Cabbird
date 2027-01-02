@@ -2,10 +2,10 @@
   "schemaVersion": 2,
   "id": "cabbird.special-kibo-daily",
   "name": "Azur Daily",
-  "description": "Map, Kibo, hatch and draw records stay local by default. Opt in under Community to share anonymous daily totals, verified restrictions and daily feature usage summaries. Draws and openings are optional separately.",
+  "description": "Verified restrictions shared by default. Disable in Community. Other sharing requires opt-in.",
   "author": "z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / 银花",
   "license": "AGPL-3.0-only",
-  "version": "1.8.5",
+  "version": "1.8.6",
   "entry": "plugin.dll",
   "api": {
     "major": 1,
