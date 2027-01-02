@@ -222,10 +222,7 @@ public:
             seenMaterials_ = version;
             if (running_ && local_.waitingMaterials) {
                 nextTick_ = std::min(nextTick_, now + 3s);
-                if (!refused_.empty()) {
-                    native_.Reset();
-                    refused_.clear();
-                }
+                native_.RetryRefused();
             }
         }
         // A layout error keeps the last session's run for a build that can read the home.
@@ -237,8 +234,6 @@ public:
     void Cleanup() {
         running_ = false;
         work_.clear();
-        refused_.clear();
-        refusedStock_.clear();
         pendingCollections_.clear();
         seenMaterials_ = 0;
         native_.Reset();
@@ -269,7 +264,10 @@ public:
             return;
         }
         if (!config_.Queue(Json(settings_))) Log("mill settings could not be queued for saving");
-        if (shown_.running) Send(Kind::Options);
+        if (shown_.running) {
+            Send(Kind::Options);
+            Exchange();
+        }
     }
 
     // Lifecycle domain.
@@ -384,8 +382,6 @@ private:
     }
     void Begin(Runtime& r, const Settings& settings, bool resumed) {
         local_.waitingMaterials = false;
-        refused_.clear();
-        refusedStock_.clear();
         run_ = settings;
         seenMill_ = resumed;
         waitingMill_ = false;
@@ -417,31 +413,8 @@ private:
         else Log("mill run could not be queued for saving");
     }
     void Tick(Runtime& r) {
-        // Recover refused crops when external stock additions increase their bag count.
-        if (!refused_.empty()) {
-            bool recovered{};
-            for (const auto& recipe : local_.recipes) {
-                for (const auto& crop : recipe.crops) {
-                    const auto it = refusedStock_.find(crop.crop);
-                    if (it != refusedStock_.end() && crop.have > it->second) {
-                        refused_.erase(crop.crop);
-                        refusedStock_.erase(it);
-                        recovered = true;
-                    }
-                }
-            }
-            if (recovered) native_.Reset();
-        }
         const auto result = native_.Tick(r, layout_, Jobs(), run_.reserve, run_.autoCollect != 0, run_.confirmWait);
         local_.collects += static_cast<std::uint64_t>(std::max(0, result.collected));
-        if (result.refusedCrop > 0) {
-            refused_.insert(result.refusedCrop);
-            int have{};
-            for (const auto& recipe : local_.recipes)
-                for (const auto& crop : recipe.crops)
-                    if (crop.crop == result.refusedCrop) have = crop.have;
-            refusedStock_[result.refusedCrop] = have;
-        }
         if (result.sentCrop > 0 && local_.waitingMaterials) {
             local_.waitingMaterials = false;
             Note(T("materials.resumed", "Materials received, ordering resumed"));
@@ -495,8 +468,7 @@ private:
             return;
         }
         if (local_.remaining.empty()) Halt(T("mill.log.done_queue", "Finished: every target is done"));
-        else if (run_.keepWatching && std::any_of(local_.remaining.begin(), local_.remaining.end(),
-                     [&](const auto& entry) { return !refused_.contains(entry.first); })) {
+        else if (run_.keepWatching && result.shortOfMaterial) {
             if (!local_.waitingMaterials)
                 Note(F("materials.waiting", "Waiting for materials ({0} remaining)",
                        {std::to_string(home::RemainingUnits(local_.remaining))}));
@@ -873,8 +845,6 @@ private:
     std::vector<Command> work_;
     Shared local_;
     Settings run_;
-    std::set<int> refused_;
-    std::map<int, int> refusedStock_;
     std::map<std::uint32_t, int> pendingCollections_;
     bool running_{};
     std::atomic<std::uint64_t>* materials_{};

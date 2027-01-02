@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -86,7 +87,7 @@ public:
     static constexpr const char* kCSUint64 = "Protocal.Cs.CSUint64";
     static constexpr const char* kSCPetFavorAddInfo = "Protocal.Cs.SCPetFavorAddInfo";
     static constexpr const char* kWorkStatusEnum = "Protocal.Cs.PetStationedWorkStatusType";
-    static constexpr const char* kFavorSourceEnum = "Protocal.Cs.FavorSourceType";
+    static constexpr const char* kDailyFavorInfo = "Protocal.Cs.DailyFavorInfo";
 
     static constexpr const char* kEntityHandle = "Lens.Gameplay.Modules.BigWorld.EntityHandle";
     static constexpr const char* kEntity = "Lens.Gameplay.Modules.BigWorld.Entity";
@@ -143,7 +144,8 @@ public:
     // Per-frame Game tick: polls replies, dispatches queued caresses, handles triggers and status refresh.
     void Tick(const CabbirdIl2CppApiV2& api, const CabbirdUnityPlayerSnapshotV1& player, const Settings& settings,
               bool hotkeyPressed, bool manualTrigger, bool stopRequested,
-              const std::vector<InterceptedCaress>& intercepted, std::string& outWarning) {
+              const std::vector<InterceptedCaress>& intercepted, std::string& outWarning,
+              std::string& limitsLog, std::string& capLog) {
         if (!PlayerValid(player)) {
             PublishWorldNotReady();
             return;
@@ -177,31 +179,29 @@ public:
             nextAccountCheckAt_ = 0.0;
         }
         lastTime_ = now;
-        if (account_ == 0u || now >= nextAccountCheckAt_) {
+        if (!account_ || now >= nextAccountCheckAt_ || manualTrigger || hotkeyPressed || !intercepted.empty()) {
             const auto account = cabbird::plugins::home::Owner(r);
             if (!account) {
-                account_ = 0u;
+                // A temporarily missing player during loading does not imply an account switch.
                 nextAccountCheckAt_ = 0.0;
                 PublishWorldNotReady();
                 return;
             }
             nextAccountCheckAt_ = now + 5.0;
-            SYSTEMTIME local{};
-            GetLocalTime(&local);
-            const int day = local.wYear * 10000 + local.wMonth * 100 + local.wDay;
-            if (account_ != account || day_ != day) {
+            if (account_ != account) {
+                nextDailyRefresh_ = localDayObservedAt_ = 0.0;
+                localDate_ = 0;
+            }
+            const bool refreshed = CheckDailyRefresh(r, now);
+            if (account_ != account || refreshed) {
                 if (account_ != account) {
                     ResetScene(r);
                     hasLastResult_ = false;
                 }
                 account_ = account;
-                day_ = day;
-                speciesPetCount_.clear();
-                speciesCappedToday_.clear();
-                speciesRejectedCode_.clear();
-                speciesByGuid_.clear();
-                speciesSkipped_ = 0;
-                dailyFondleMax_ = 0;
+                ++day_;
+                ResetDailyFavor();
+                consecutiveErrors_ = 0;
                 petCooldown_.clear();
                 nextStatusRefreshAt_ = 0.0;
             }
@@ -241,7 +241,7 @@ public:
         }
 
         // Poll any active in-flight CSProtoPetCaress reply.
-        PollInFlight(r, homeMgr, petModule, caressModule, settings, inHome, now);
+        PollInFlight(r, homeMgr, petModule, caressModule, settings, inHome, now, capLog);
 
         // Handle intercepted native F StartCaress requests.
         if (!intercepted.empty() && settings.enabled != 0) {
@@ -305,6 +305,13 @@ public:
             }
         }
 
+        if (!limitsLogged_ && dailyMax_ > 0 && dailyFondleMax_ > 0) {
+            limitsLog = "Kibo Care: dailyMax=" + std::to_string(dailyMax_) +
+                        ", fondleMax=" + std::to_string(dailyFondleMax_) +
+                        ", errCode=" + (errPetFavorDailyValLimit_ ? std::to_string(*errPetFavorDailyValLimit_) : "unbound") +
+                        ", sourceType=" + std::to_string(fondleSource_);
+            limitsLogged_ = true;
+        }
         PublishStatus(true, inHome);
     }
 
@@ -316,6 +323,11 @@ public:
         } catch (...) {}
         cache_.Clear();
         enumsBound_ = false;
+        errPetFavorDailyValLimit_.reset();
+        ResetDailyFavor();
+        account_ = 0;
+        nextDailyRefresh_ = localDayObservedAt_ = 0.0;
+        localDate_ = 0;
         maxFavorLevelCache_ = 0;
         city_ = 0;
         wasInHome_ = false;
@@ -333,6 +345,7 @@ public:
         }
         queue_.clear();
         nextRoundCandidates_.clear();
+        ResetDailyFavor();
         sweepActive_ = false;
         return ok;
     }
@@ -416,6 +429,8 @@ private:
         if (enumsBound_) return;
         protoPetCaress_ = r.TryEnum(kProtoId, "CSProtoPetCaress");
         netChannelMain_ = r.TryEnum(kNetChannel, "Main");
+        errPetFavorDailyValLimit_ = r.TryEnum("Protocal.ErrCode.ErrCodeType", "ErrCodePetFavorDailyValLimit");
+        if (errPetFavorDailyValLimit_ == 0) errPetFavorDailyValLimit_.reset();  // 0 is success
         workHomeRest_ = r.TryEnum(kWorkStatusEnum, "PswstHomeRest");
         workHomeWork_ = r.TryEnum(kWorkStatusEnum, "PswstHomeWork");
         workFieldWork_ = r.TryEnum(kWorkStatusEnum, "PswstFieldWork");
@@ -624,6 +639,61 @@ private:
         return maxFavorLevelCache_;
     }
 
+    void ResetDailyFavor() noexcept {
+        speciesFavorVal_.clear();
+        speciesCappedToday_.clear();
+        speciesByGuid_.clear();
+        speciesSkipped_ = 0;
+        learnedSpeciesFavorCap_ = 0;
+        dailyMax_ = dailyFondleMax_ = fondleSource_ = 0;
+        limitsLogged_ = false;
+    }
+
+    // Use the same daily boundary as RouteCapture. Once known, keep it across transient
+    // read failures so a clock-source change cannot reset the species limits twice.
+    bool CheckDailyRefresh(rt::Runtime& r, double gameTime) noexcept {
+        try {
+            const auto now = r.Value<double>(r.Invoke(r.Method("Azur.Gameplay.Core.Misc.TimeUtility",
+                "get_NowServer", "System.Double", {}, true)));
+            if (std::isfinite(now) && now > 0) {
+                bool crossed{};
+                if (now >= nextDailyRefresh_) {
+                    const auto next = r.Value<double>(r.Invoke(r.Method("Azur.Gameplay.Table.TDWorldFilterMarkTable",
+                        "GetNextDailyRefreshTime", "System.Double", {}, true)));
+                    if (next > now && next - now <= 86400.0) {
+                        // On first acquisition, only reset fallback data that predates this server day.
+                        crossed = nextDailyRefresh_ > 0 ||
+                                  (localDayObservedAt_ > 0 && localDayObservedAt_ < next - 86400.0);
+                        nextDailyRefresh_ = next;
+                    }
+                }
+                if (nextDailyRefresh_ > now) {
+                    nextAccountCheckAt_ = std::min(nextAccountCheckAt_, gameTime + nextDailyRefresh_ - now);
+                    return crossed;
+                }
+            }
+        } catch (...) {}
+        if (nextDailyRefresh_ > 0) return false;
+        SYSTEMTIME local{};
+        GetLocalTime(&local);
+        const int date = local.wYear * 10000 + local.wMonth * 100 + local.wDay;
+        if (localDate_ == date) return false;
+        localDate_ = date;
+        localDayObservedAt_ = static_cast<double>(std::time(nullptr));
+        return true;
+    }
+
+    static std::int32_t FondleSource(rt::Runtime& r, rt::ClassInfo* cls) noexcept {
+        try {
+            auto* field = r.TryField(cls, "KIBO_CARESS_FAVOR_UP_SOURCE_TYPE", "System.Int32", true);
+            if (!field) return 0;
+            const auto source = r.Static<std::int32_t>(field);
+            if (source > 0) return source;
+            // Some builds only expose literal constants through managed reflection.
+            return std::max(0, r.Value<std::int32_t>(r.FieldBox(nullptr, field)));
+        } catch (...) { return 0; }
+    }
+
     bool EnsureCaressLimitsInitialized(rt::Runtime& r, rt::Object* caressModule) noexcept {
         if (!caressModule) return false;
         try {
@@ -640,8 +710,14 @@ private:
                 daily = r.Read<std::int32_t>(caressModule, fDaily);
                 fondle = r.Read<std::int32_t>(caressModule, fFondle);
             }
+            if (!fondleSource_) {
+                fondleSource_ = FondleSource(r, cls);
+                if (fondleSource_ > 0) limitsLogged_ = false;
+            }
+            if (daily <= 0 || fondle <= 0) return false;
+            dailyMax_ = daily;
             dailyFondleMax_ = fondle;
-            return daily > 0 && fondle > 0;
+            return true;
         } catch (...) {
             return false;
         }
@@ -655,14 +731,72 @@ private:
         return 0;
     }
 
-    bool Capped(std::int32_t species) const {
-        const auto it = speciesPetCount_.find(species);
-        return speciesCappedToday_.contains(species) ||
-               (dailyFondleMax_ > 0 && it != speciesPetCount_.end() && it->second >= dailyFondleMax_);
+    bool CurrentFavorDay(double sync) const noexcept {
+        if (!(sync > 0)) return false;
+        if (nextDailyRefresh_ > 0)
+            return sync >= nextDailyRefresh_ - 86400.0 && sync < nextDailyRefresh_;
+        if (sync > static_cast<double>(std::time(nullptr))) return false;
+        const auto stamp = static_cast<std::time_t>(sync);
+        std::tm local{};
+        return localtime_s(&local, &stamp) == 0 &&
+               (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday == localDate_;
     }
 
-    void CapSpecies(std::int32_t species, std::uint64_t current) {
-        speciesCappedToday_.insert(species);
+    void SyncDailyFavor(rt::Runtime& r, const std::vector<rt::Object*>& pets, std::int32_t capSample = 0) {
+        if (fondleSource_ <= 0) return;  // Never count unrelated sources or guess an enum ordinal.
+        auto* cls = r.TryClass(kPetData);
+        if (!cls) return;
+        auto* sync = r.TryField(cls, "dailyFavorCountSyncTime", "System.Double");
+        auto* config = r.TryField(cls, "configId", "System.Int32");
+        const auto* getInfo = r.TryMethod(cls, "GetDailyFavorInfo", kDailyFavorInfo, {"System.Int32"});
+        auto* infoCls = r.TryClass(kDailyFavorInfo);
+        if (!sync || !config || !getInfo || !infoCls) return;
+        const auto* source = r.TryMethod(infoCls, "get_sourceType", "System.UInt32");
+        const auto* value = r.TryMethod(infoCls, "get_favorVal", "System.UInt32");
+        if (!source || !value) return;
+
+        // GetDailyFavorInfo indexes dailyFavorInfoList by source. Sum all owned pets before
+        // filtering by scope, even if the pet that earned the favor is no longer stationed.
+        std::unordered_map<std::int32_t, std::uint64_t> totals;
+        bool complete = true;
+        for (auto* pet : pets) {
+            if (!pet) continue;
+            try {
+                if (!CurrentFavorDay(r.Read<double>(pet, sync))) continue;
+                const auto species = r.Read<std::int32_t>(pet, config);
+                // PetData can update before the callback. Don't import a pending gain twice.
+                if (species <= 0 || (inFlight_ && inFlight_->species == species)) continue;
+                auto type = fondleSource_;
+                auto* info = r.Invoke(getInfo, pet, {&type});
+                if (info && r.Value<std::uint32_t>(r.Invoke(source, info)) == static_cast<std::uint32_t>(type))
+                    totals[species] += r.Value<std::uint32_t>(r.Invoke(value, info));
+            } catch (...) { complete = false; }
+        }
+        for (const auto& [species, total] : totals) {
+            auto& recorded = speciesFavorVal_[species];
+            recorded = std::max(recorded, total);
+            if (recorded > learnedSpeciesFavorCap_) learnedSpeciesFavorCap_ = 0;
+        }
+        // A partial session after reload is not a common limit. Require a matching game snapshot.
+        if (capSample > 0 && complete && !learnedSpeciesFavorCap_) {
+            const auto it = totals.find(capSample);
+            if (it != totals.end() && it->second > 0 &&
+                std::none_of(speciesFavorVal_.begin(), speciesFavorVal_.end(),
+                             [&](const auto& entry) { return entry.second > it->second; }))
+                learnedSpeciesFavorCap_ = it->second;
+        }
+    }
+
+    bool Capped(std::int32_t species) const {
+        // Neither a single pet's invalid count nor PET_FAVOR_UP_FONDLE_DAILY_MAX proves a
+        // shared species limit. Only extrapolate a positive total seen at the exact server error.
+        if (speciesCappedToday_.contains(species)) return true;
+        const auto it = speciesFavorVal_.find(species);
+        return learnedSpeciesFavorCap_ && it != speciesFavorVal_.end() && it->second >= learnedSpeciesFavorCap_;
+    }
+
+    void CapSpecies(std::int32_t species, std::uint64_t current, bool confirmed) {
+        if (confirmed) speciesCappedToday_.insert(species);
         const auto same = [&](std::uint64_t guid) {
             const auto it = speciesByGuid_.find(guid);
             return it != speciesByGuid_.end() && it->second == species;
@@ -993,7 +1127,9 @@ private:
         auto* fShowBuild = petCls ? r.TryField(petCls, "showBuildGuid", "System.UInt32") : nullptr;
         const auto* mInHub = petCls ? r.TryMethod(petCls, "GetIsInHomeHub", "System.Boolean") : nullptr;
 
-        for (auto* petData : r.Items(ownDic, 16384u)) {
+        const auto pets = r.Items(ownDic, 16384u);
+        if (settings.skipCappedSameSpecies) SyncDailyFavor(r, pets);
+        for (auto* petData : pets) {
             if (!petData) continue;
             try {
                 std::uint64_t guid = 0u;
@@ -1127,7 +1263,11 @@ private:
                              std::uint64_t petGuid, double now) {
         auto* petData = TryGetOwnedPetData(r, petStore, petGuid);
         const bool limitsReady = EnsureCaressLimitsInitialized(r, caressModule);
+        if (settings.skipCappedSameSpecies) {
+            if (auto* ownDic = TryGetOwnPetDic(r, petStore)) SyncDailyFavor(r, r.Items(ownDic, 16384u));
+        }
         const auto maxLv = GetMaxFavorLevel(r);
+        speciesSkipped_ = 0;
         if (!petData || !IsPetEligible(r, petData, caressModule, limitsReady, maxLv, settings, petGuid, now)) {
             if (settings.recordCaressCount != 0) {
                 SendRecordCaressCount(r, caressModule, petGuid);
@@ -1180,6 +1320,7 @@ private:
         }
 
         if (items.empty()) {
+            speciesSkipped_ = 0;
             if (updateResultWhenEmpty || !hasLastResult_) {
                 hasLastResult_ = true;
                 lastPetCount_ = 0u;
@@ -1342,8 +1483,13 @@ private:
     }
 
     void PollInFlight(rt::Runtime& r, rt::Object* homeMgr, rt::Object* petModule, rt::Object* caressModule,
-                      const Settings& settings, bool inHome, double now) {
+                      const Settings& settings, bool inHome, double now, std::string& capLog) {
         if (!inFlight_) return;
+        if (inFlight_->account != account_ || inFlight_->day != day_) {
+            inFlight_->inbox.Reset(r);
+            inFlight_.reset();
+            return;
+        }
 
         std::optional<rt::Reply> reply;
         try {
@@ -1372,8 +1518,16 @@ private:
         const std::uint64_t petGuid = inFlight_->petGuid;
         const bool forceRecord = inFlight_->forceRecordCount;
         const auto species = inFlight_->species;
-        const bool sameCycle = (inFlight_->account == account_ && inFlight_->day == day_);
-        const bool capOnFailure = sameCycle && settings.skipCappedSameSpecies && species > 0 && inFlight_->belowMax;
+        const bool trackSpecies = settings.skipCappedSameSpecies && species > 0;
+        const bool belowMax = inFlight_->belowMax;
+        const auto cap = [&](const char* reason, bool confirmed) {
+            CapSpecies(species, petGuid, confirmed);
+            capLog = "Kibo Care: daily cap for species " + std::to_string(species) +
+                     ", reply code=" + std::to_string(reply->code) + ", reason=" + reason +
+                     ", favorVal=" + std::to_string(speciesFavorVal_[species]) +
+                     ", fondleMax=" + std::to_string(dailyFondleMax_) +
+                     ", learnedCap=" + std::to_string(learnedSpeciesFavorCap_);
+        };
         inFlight_->inbox.Reset(r);
         inFlight_.reset();
 
@@ -1397,53 +1551,34 @@ private:
                 if (settings.petUntilDailyCap != 0) {
                     nextRoundCandidates_.push_back(petGuid);
                 }
-                if (sameCycle && species > 0) {
-                    ++speciesPetCount_[species];
-                    speciesRejectedCode_.erase(species);
-                    if (settings.skipCappedSameSpecies && Capped(species)) CapSpecies(species, petGuid);
+                if (species > 0) {
+                    const auto total = speciesFavorVal_[species] += favorExpAdd;
+                    if (total > learnedSpeciesFavorCap_) learnedSpeciesFavorCap_ = 0;
+                    if (trackSpecies && Capped(species)) cap("learned favor limit", false);
                 }
             } else {
-                if (parsed && capOnFailure) CapSpecies(species, petGuid);
+                if (parsed && trackSpecies && belowMax) cap("zero favor gain", true);
                 // Server accepted request with zero favor gain (daily cap or max level reached).
                 petCooldown_[petGuid] = now + kCappedCooldownSeconds;
                 if (forceRecord && settings.recordCaressCount != 0) {
                     SendRecordCaressCount(r, caressModule, petGuid);
                 }
             }
-        } else {
-            bool speciesCapHit = false;
-            if (capOnFailure && !IsNetReconnecting(r)) {
-                // Confirm daily cap via client check, prior pets of this species today, or repeated identical rejection.
-                bool clientInvalid = false;
-                if (caressModule && EnsureCaressLimitsInitialized(r, caressModule)) {
-                    auto* petStore = TryGetPetStore(r, homeMgr, petModule);
-                    auto* petData = petStore ? TryGetOwnedPetData(r, petStore, petGuid) : nullptr;
-                    if (petData) {
-                        if (const auto* check = r.TryMethod(r.ClassOf(caressModule), "IsDailyFavorCountValid",
-                                                            "System.Boolean", {kPetData})) {
-                            try {
-                                clientInvalid = !r.Value<bool>(r.Invoke(check, caressModule, {petData}));
-                            } catch (...) {}
-                        }
-                    }
-                }
-                const auto priorCountIt = speciesPetCount_.find(species);
-                const bool pettedToday = priorCountIt != speciesPetCount_.end() && priorCountIt->second > 0;
-                const auto prevErrIt = speciesRejectedCode_.find(species);
-                const bool repeatedCode = prevErrIt != speciesRejectedCode_.end() && prevErrIt->second == reply->code;
-                speciesRejectedCode_[species] = reply->code;
-                if (clientInvalid || pettedToday || repeatedCode) {
-                    CapSpecies(species, petGuid);
-                    speciesCapHit = true;
-                }
+        } else if (trackSpecies && errPetFavorDailyValLimit_ && reply->code == *errPetFavorDailyValLimit_) {
+            if (!learnedSpeciesFavorCap_ && fondleSource_ > 0) {
+                try {
+                    auto* store = TryGetPetStore(r, homeMgr, petModule);
+                    if (auto* pets = store ? TryGetOwnPetDic(r, store) : nullptr)
+                        SyncDailyFavor(r, r.Items(pets, 16384u), species);
+                } catch (...) {}  // Optional inference must never suppress the confirmed species cap.
             }
-            if (!speciesCapHit) {
-                petCooldown_[petGuid] = now + kErrorCooldownSeconds;
-                ++consecutiveErrors_;
-                if (consecutiveErrors_ >= kMaxConsecutiveErrors && sessionPetCount_ == 0u) {
-                    queue_.clear();
-                    nextRoundCandidates_.clear();
-                }
+            cap("ErrCodePetFavorDailyValLimit", true);
+        } else {
+            petCooldown_[petGuid] = now + kErrorCooldownSeconds;
+            ++consecutiveErrors_;
+            if (consecutiveErrors_ >= kMaxConsecutiveErrors && sessionPetCount_ == 0u) {
+                queue_.clear();
+                nextRoundCandidates_.clear();
             }
         }
 
@@ -1458,16 +1593,16 @@ private:
         try {
             auto* expected = r.TryClass(kSCPetFavorAddInfo);
             if (!expected || !r.Is(payload, expected)) return false;
-            bool ok = false;
+            bool gotExp = false;
             if (const auto* getExp = r.TryMethod(r.ClassOf(payload), "get_favorExpAdd", "System.UInt32")) {
                 outExp = r.Value<std::uint32_t>(r.Invoke(getExp, payload));
-                ok = true;
+                gotExp = true;
             }
             if (const auto* getLv = r.TryMethod(r.ClassOf(payload), "get_favorLvAdd", "System.UInt32")) {
                 outLv = r.Value<std::uint32_t>(r.Invoke(getLv, payload));
-                ok = true;
+                return gotExp;
             }
-            return ok;
+            return false;
         } catch (...) {
             return false;
         }
@@ -1771,6 +1906,7 @@ private:
     }
 
     void PublishWorldNotReady() noexcept {
+        nextAccountCheckAt_ = 0.0;
         std::scoped_lock lock(statusMutex_);
         status_.worldReady = false;
         status_.inHome = false;
@@ -1808,10 +1944,14 @@ private:
     std::optional<std::int32_t> workFieldWork_;
     std::optional<std::int32_t> workRanchWork_;
     std::optional<std::int32_t> workCenter_;
+    std::optional<std::int32_t> errPetFavorDailyValLimit_;
     std::uint32_t account_{}, speciesSkipped_{};
-    int day_{}, dailyFondleMax_{};
+    int day_{}, localDate_{}, dailyMax_{}, dailyFondleMax_{}, fondleSource_{};
+    bool limitsLogged_{};
+    double nextDailyRefresh_{}, localDayObservedAt_{};
     double nextAccountCheckAt_{};
-    std::unordered_map<std::int32_t, int> speciesPetCount_, speciesRejectedCode_;
+    std::uint64_t learnedSpeciesFavorCap_{};
+    std::unordered_map<std::int32_t, std::uint64_t> speciesFavorVal_;
     std::unordered_map<std::uint64_t, std::int32_t> speciesByGuid_;
     std::unordered_set<std::int32_t> speciesCappedToday_;
     std::int32_t maxFavorLevelCache_{};

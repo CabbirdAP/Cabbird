@@ -38,6 +38,8 @@ using Reading = cabbird::plugins::home::Reading;
 // Seed warehouse requests are paced like manual clicks: one Req_OperateSeed at a time, wait for
 // the warehouse state to change, then pause before the next one.
 constexpr std::int64_t kWarehouseRequestGapMs = 150;
+constexpr std::int64_t kWarehousePlotStableMs = 3000;
+constexpr std::int64_t kWarehouseCellStableMs = 1500;
 constexpr std::int64_t kWarehouseStepTimeoutMs = 3000;
 constexpr std::int64_t kWarehouseClearDeadlineMs = 30000;
 constexpr std::int64_t kWarehouseRefillDeadlineMs = 120000;
@@ -64,27 +66,29 @@ struct Context {
     std::atomic_bool voiceSetting{}, voiceFailed{};
     std::atomic<std::uint32_t> voiceRevision{}, voiceHandled{};  // settings changed, last reconciled change
     std::atomic_bool running{}, visible{}, collectRequested{}, farmRequested{}, inventoryRequested{}, sellRequest{}, sellRunning{}, sellScanRequest{};
-    std::atomic_bool clearWarehouseRequested{}, clearBusy{};
-    std::atomic_bool applyWarehouseRequested{}, applyBusy{};
-    std::atomic_bool syncSeeds{}, pendingSeedReorder{}, farmingVisible{};
+    std::atomic_bool clearWarehouseRequested{}, applyWarehouseRequested{}, applyBusy{};
+    std::atomic_bool syncSeeds{}, seedSyncBlocked{}, farmingVisible{};
     bool simpleExpanded{};
-    std::int64_t nextSeedSync{}, lastPlantMs{}, warehouseStableSinceMs{};
-    std::vector<std::pair<int, int>> lastWarehouseCounts;
+    std::int64_t nextSeedSync{}, manualSeedUntil{}, lastPlantMs{}, warehouseStableSinceMs{}, plotsStableSinceMs{};
+    std::array<std::uint64_t, 3> lastCropCounts{};
+    std::vector<std::tuple<int, int, std::uint64_t>> lastWarehouseCounts;
     std::vector<int> seedIds;
     std::map<int, home::SeedInfo> knownSeeds;
     home::SeedCatalog seedCatalog;
     std::mutex mutex;
     std::atomic<std::uint64_t> materials{};
     Settings settings, effective;
-    int applyStage{};  // game thread only: 0 idle, 1 clearing the warehouse, 2 adding seeds one at a time
+    int applyStage{};  // game thread only: 0 idle, 1 remove, 2 add/merge
+    bool applySimple{};
+    std::vector<std::pair<int, std::uint64_t>> applyRemovals;
+    std::set<int> applyDuplicateKeep;
     std::vector<int> applyTarget, applyCounts;
-    std::size_t applyIndex{};  // next target seed to send in stage 2
+    std::size_t applyIndex{};
+    int applyRemovedCount{};
     bool applyWaiting{};  // waiting for the last request to show up in the warehouse
+    std::uint64_t applyPendingGuid{};
     int applyPendingCount{}, applyPendingItem{}, applyPendingConfigured{}, applyPendingActual{};
     std::int64_t applyNext{}, applyStepDeadline{}, applyDeadline{};
-    bool clearWaiting{};  // manual clear: waiting for the last removal to show up
-    int clearPendingCount{}, clearTotal{};
-    std::int64_t clearNext{}, clearStepDeadline{}, clearDeadline{};
     std::vector<cabbird::plugins::home::CabinLogEntry> cabinLogAdded, cabinLogSkipped;
     std::vector<cabbird::plugins::home::WarehouseSlot> warehouseSlots;
     Reading reading;
@@ -104,6 +108,23 @@ struct Context {
     std::chrono::steady_clock::time_point voiceCheck{};
     std::chrono::steady_clock::time_point voiceReleaseCheck{};
 };
+
+bool WarehouseBusy(const Context& c) {
+    return c.applyBusy.load() || c.clearWarehouseRequested.load() || c.applyWarehouseRequested.load() || c.syncSeeds.load();
+}
+
+void ResetWarehouseApply(Context& c) {
+    c.applyStage = 0;
+    c.applySimple = false;
+    c.applyWaiting = false;
+    c.applyIndex = 0;
+    c.applyRemovedCount = 0;
+    c.applyRemovals.clear();
+    c.applyDuplicateKeep.clear();
+    c.applyTarget.clear();
+    c.applyCounts.clear();
+    c.applyBusy.store(false);
+}
 
 void SetToggle(Context& c, bool Settings::* member, bool value, bool transient) {
     std::scoped_lock lock(c.mutex);
@@ -478,8 +499,9 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
         if (!voiceStable) return Ok();
         if (voiceSynced) c.voiceHandled.store(voiceRevision);
         const bool collect = c.collectRequested.exchange(false);
-        const bool farm = c.farmRequested.exchange(false);
-        const bool inventory = c.inventoryRequested.exchange(false);
+        const bool warehouseInFlight = WarehouseBusy(c);
+        const bool farm = !warehouseInFlight && c.farmRequested.exchange(false);
+        const bool inventory = !warehouseInFlight && c.inventoryRequested.exchange(false);
         const auto voiceAllowed = [&c]() noexcept -> cabbird::plugins::home::VoiceMuteWindow::Grant {
             using VoiceWindow = cabbird::plugins::home::VoiceMuteWindow;
             // Capture first: if opting out closes the window after this point, Claim rejects the lease.
@@ -493,19 +515,31 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
             if (!c.voiceMute.Ready() || c.voiceRevision.load() != revision) return {VoiceWindow::Policy::Pending, {}};
             return {VoiceWindow::Policy::Ready, token};
         };
-        const bool warehouseInFlight = c.clearBusy.load() || c.applyStage != 0 || c.applyBusy.load() ||
-                                       c.clearWarehouseRequested.load() || c.applyWarehouseRequested.load();
-        Settings tickSettings = settings;
-        bool tickInventory = inventory;
-        if (warehouseInFlight) {
-            // Mutual exclusion: never let auto-replant consume bag seeds while warehouse requests are in flight.
-            tickSettings.replant = false;
-            tickInventory = false;
+        if (warehouseInFlight) settings.replant = false;
+        const auto previousOwner = c.native.owner;
+        const auto reading = home::Tick(runtime, c.native, settings, static_cast<std::uint64_t>(now),
+            farm, collect, inventory, c.visible.load(), mute, voiceAllowed);
+        const bool ownerChanged = previousOwner && previousOwner != c.native.owner;
+        if (ownerChanged) {
+            ResetWarehouseApply(c);
+            c.manualSeedUntil = c.nextSeedSync = c.lastPlantMs = 0;
+            c.seedSyncBlocked.store(false);
+            c.clearWarehouseRequested.store(false);
+            c.applyWarehouseRequested.store(false);
+            c.syncSeeds.store(false);
+            c.lastWarehouseCounts.clear();
         }
-        const auto reading = cabbird::plugins::home::Tick(runtime, c.native, tickSettings,
-            static_cast<std::uint64_t>(now), farm, collect, tickInventory, c.visible.load(), mute, voiceAllowed);
+        const bool homeReady = reading.valid && !reading.failed;
         if (reading.materialEvents) c.materials.fetch_add(reading.materialEvents);
         if (reading.planted) c.lastPlantMs = now;
+        const std::array<std::uint64_t, 3> cropCounts{reading.crops[0], reading.crops[2], reading.crops[3]};
+        if (!homeReady || ownerChanged) {
+            c.plotsStableSinceMs = c.warehouseStableSinceMs = 0;
+        } else if (!c.plotsStableSinceMs || cropCounts != c.lastCropCounts) {
+            c.lastCropCounts = cropCounts;
+            c.plotsStableSinceMs = now;
+        }
+        const bool plotsStable = c.plotsStableSinceMs && now - c.plotsStableSinceMs >= kWarehousePlotStableMs;
         // Tick performs inventory and care work even while voice suppression is pending. Only the
         // voice-sensitive manual requests are put back, so their button press is not lost.
         if (reading.deferred) {
@@ -530,26 +564,34 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
             c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_WARNING, StringView(message));
         }
         const bool farmVisible = c.farmingVisible.load();
-        const bool startFixed = c.applyWarehouseRequested.exchange(false) && !settings.simpleSeedWarehouse;
-        const bool warehouseBusy = c.clearBusy.load() || c.applyStage != 0;
-        const bool clearReq = c.clearWarehouseRequested.load();
-        const bool manual = clearReq || startFixed || warehouseBusy;
-        if (manual) c.nextSeedSync = now + 5000;
-        const bool sync = !manual && c.syncSeeds.exchange(false);
-        const bool wantReorder = sync || c.pendingSeedReorder.load();
-        const bool dueSeedSync = reading.valid && (sync || (!manual && now >= c.nextSeedSync && (farmVisible || settings.simpleSeedWarehouse || wantReorder)));
-        const bool needSeedIo = farmVisible || warehouseBusy || clearReq || startFixed || dueSeedSync;
+        const bool clearReq = c.clearWarehouseRequested.exchange(false);
+        const bool startFixed = c.applyWarehouseRequested.exchange(false) && !settings.simpleSeedWarehouse && !clearReq;
+        const bool manual = clearReq || startFixed || c.applyStage != 0;
+        const bool sync = c.syncSeeds.exchange(false) && !manual;
+        if (manual || settings.simpleSeedWarehouse || now >= c.manualSeedUntil) c.manualSeedUntil = 0;
+        if (manual) c.nextSeedSync = std::max(c.nextSeedSync, now + 5000);
+        if (sync) {
+            c.seedSyncBlocked.store(false);
+            c.nextSeedSync = now;
+            // With automation off, a single click can still wait for the stability windows.
+            if (!settings.simpleSeedWarehouse) c.manualSeedUntil = now + kWarehouseClearDeadlineMs;
+        }
+        const bool refill = settings.simpleSeedWarehouse || c.manualSeedUntil != 0;
+        const bool dueSeedSync = homeReady && !manual && now >= c.nextSeedSync && (farmVisible || refill);
+        const bool needSeedIo = farmVisible || manual || dueSeedSync;
         std::vector<home::SeedOption> options;
-        if (needSeedIo) {
+        bool bagReadable{};
+        if (homeReady && (dueSeedSync || (farmVisible && !manual))) {
             try {
                 options = cabbird::plugins::home::ListSeeds(runtime, settings.replantSeeds);
+                bagReadable = true;
                 std::scoped_lock lock(c.mutex);
                 c.seedOptions = options;
             } catch (...) {}
         }
         if (needSeedIo) try {
             using cabbird::plugins::home::CabinLogEntry;
-            using cabbird::plugins::home::SeedInfo;
+            using CabinSkipReason = CabinLogEntry::CabinSkipReason;
             using cabbird::plugins::home::SeedWarehouse;
             using cabbird::plugins::home::WarehouseSlot;
             const auto sameOrder = [](const std::vector<WarehouseSlot>& cells, const std::vector<int>& list) {
@@ -563,55 +605,80 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
             };
             const auto abortWarehouse = [&](const std::string& reason) {
                 logLine(CABBIRD_CORE_LOG_LEVEL_V1_WARNING, reason);
-                c.applyStage = 0;
-                c.applyWaiting = false;
-                c.applyTarget.clear();
-                c.applyCounts.clear();
-                c.applyBusy.store(false);
+                if (c.applySimple) c.seedSyncBlocked.store(true);
+                c.manualSeedUntil = 0;
+                ResetWarehouseApply(c);
                 c.nextSeedSync = now + 30000;  // back off after timeout/failure
+            };
+            const auto finishWarehouse = [&] {
+                std::size_t addedCount{}, skippedCount{};
+                {
+                    std::scoped_lock lock(c.mutex);
+                    addedCount = c.cabinLogAdded.size();
+                    skippedCount = c.cabinLogSkipped.size();
+                }
+                if (addedCount > 0 || skippedCount > 0 || c.applyRemovedCount > 0) {
+                    std::string msg = "HomeAutomation: seed warehouse refill done: added " + std::to_string(addedCount) +
+                                      ", skipped " + std::to_string(skippedCount);
+                    if (c.applyRemovedCount > 0) msg += ", removed " + std::to_string(c.applyRemovedCount);
+                    logLine(CABBIRD_CORE_LOG_LEVEL_V1_INFO, msg);
+                }
+                ResetWarehouseApply(c);
             };
             // One snapshot per tick, reused by every stage and by the live grid. A failed read is
             // never treated as an empty warehouse (nullopt), so state transitions wait for data.
-            const auto snapshot = SeedWarehouse(runtime);
+            const auto snapshot = homeReady ? SeedWarehouse(runtime) : std::nullopt;
             const bool readable = snapshot.has_value();
             const std::vector<WarehouseSlot> emptyCells;
             const auto& cells = readable ? *snapshot : emptyCells;
             bool cellsStable{};
             if (readable) {
-                std::vector<std::pair<int, int>> curCounts;
+                decltype(c.lastWarehouseCounts) curCounts;
                 curCounts.reserve(cells.size());
-                for (const auto& cell : cells) curCounts.emplace_back(cell.item, cell.count);
+                for (const auto& cell : cells) curCounts.emplace_back(cell.item, cell.count, cell.guid);
                 if (curCounts != c.lastWarehouseCounts) {
+                    c.seedSyncBlocked.store(false);
                     c.lastWarehouseCounts = std::move(curCounts);
                     c.warehouseStableSinceMs = now;
-                } else if (now - c.warehouseStableSinceMs >= 1200) {
+                } else if (!c.warehouseStableSinceMs) {
+                    c.warehouseStableSinceMs = now;
+                } else if (now - c.warehouseStableSinceMs >= kWarehouseCellStableMs) {
                     cellsStable = true;
                 }
+            } else {
+                c.warehouseStableSinceMs = 0;
             }
             const bool bagStable = (c.lastPlantMs == 0) || (now - c.lastPlantMs >= 3000);
-            const bool plotsQuiet = reading.valid && reading.crops[2] == 0 && reading.crops[3] == 0;
-            if (dueSeedSync) {
-                c.nextSeedSync = now + 5000;
+            if (dueSeedSync) c.nextSeedSync = now + (c.manualSeedUntil ? 1500 : 5000);
+            if (dueSeedSync && bagReadable) {
                 auto catalog = home::SeedStocks(runtime, c.knownSeeds, c.seedIds, options, cells);
-                if (readable && (sync || settings.simpleSeedWarehouse || wantReorder)) {
+                // An unresolved row is not proof that the user deselected that stack.
+                const bool allowClear = plotsStable && cellsStable && std::all_of(cells.begin(), cells.end(),
+                    [&](const auto& cell) {
+                        const auto it = c.knownSeeds.find(cell.item);
+                        return it != c.knownSeeds.end() && it->second.config > 0 &&
+                               catalog.at(it->second.crop).at(it->second.star).seed.item == cell.item;
+                    });
+                if (readable && !c.seedSyncBlocked.load() && refill && (!c.manualSeedUntil || allowClear)) {
                     if (!bagStable) {
                         // Defer warehouse operations until recent planting requests settle on the server.
-                        c.nextSeedSync = c.lastPlantMs + 3000;
-                        if (sync) c.syncSeeds.store(true);
+                        c.nextSeedSync = std::min(c.nextSeedSync, c.lastPlantMs + 3000);
                     } else {
-                        const bool allowClear = plotsQuiet && cellsStable;
-                        if (sync && !allowClear) c.pendingSeedReorder.store(true);
-                        auto plan = home::PlanSeeds(settings, catalog, cells, wantReorder, allowClear);
-                        if (allowClear) c.pendingSeedReorder.store(false);
-                        if (!plan.items.empty()) {
-                            c.applyTarget = std::move(plan.items);
+                        auto plan = home::PlanSeeds(settings, catalog, cells, allowClear);
+                        c.manualSeedUntil = 0;
+                        if (!plan.removals.empty() || !plan.additions.empty()) {
+                            c.applySimple = true;
+                            c.applyRemovals = std::move(plan.removals);
+                            c.applyDuplicateKeep = std::move(plan.duplicateKeep);
+                            c.applyTarget = std::move(plan.additions);
                             c.applyCounts.assign(c.applyTarget.size(), 0);
                             c.applyIndex = 0;
+                            c.applyRemovedCount = 0;
                             c.applyWaiting = false;
                             c.applyNext = now;
                             c.applyDeadline = now + kWarehouseRefillDeadlineMs;
                             c.applyBusy.store(true);
-                            c.applyStage = plan.clear ? 1 : 2;
+                            c.applyStage = !c.applyRemovals.empty() ? 1 : 2;
                             std::scoped_lock lock(c.mutex);
                             c.cabinLogAdded.clear();
                             c.cabinLogSkipped.clear();
@@ -621,61 +688,16 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
                 std::scoped_lock lock(c.mutex);
                 c.seedCatalog = std::move(catalog);
             }
-            // ---- paced clearing: one Req_OperateSeed(HoawtDel) at a time, 150ms apart, waiting
-            // for the warehouse cell count to drop before the next request ----
-            if (c.clearWarehouseRequested.exchange(false) && !c.clearBusy.load() && c.applyStage == 0) {
-                c.clearBusy.store(true);
-                c.clearWaiting = false;
-                c.clearNext = now;
-                c.clearStepDeadline = 0;
-                c.clearDeadline = now + kWarehouseClearDeadlineMs;
-                c.clearTotal = 0;
+            // Manual clear and fixed Start share the same tail removal and confirmation rules.
+            if (clearReq && !readable) {
+                logLine(CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "HomeAutomation: warehouse unavailable; clear skipped");
+            } else if (clearReq && !c.applyStage) {
+                c.applyStage = 1;
+                c.applyBusy.store(true);
+                c.applyNext = now;
+                c.applyDeadline = now + kWarehouseClearDeadlineMs;
             }
-            if (c.clearBusy.load()) {
-                if (now >= c.clearDeadline) {
-                    logLine(CABBIRD_CORE_LOG_LEVEL_V1_WARNING, "HomeAutomation: seed warehouse clear timed out; stopped");
-                    c.clearBusy.store(false);
-                    c.clearWaiting = false;
-                } else if (readable) {
-                    if (cells.empty()) {
-                        logLine(CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                            "HomeAutomation: seed warehouse clear done: removed " + std::to_string(c.clearTotal) + " cells");
-                        c.clearBusy.store(false);
-                        c.clearWaiting = false;
-                    } else if (now >= c.clearNext) {
-                        if (c.clearWaiting) {
-                            if (cells.size() < static_cast<std::size_t>(c.clearPendingCount)) {
-                                c.clearWaiting = false;
-                                c.clearNext = now + kWarehouseRequestGapMs;
-                            } else if (now >= c.clearStepDeadline) {
-                                logLine(CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                                    "HomeAutomation: seed warehouse removal confirmation timed out; clear stopped");
-                                c.clearBusy.store(false);
-                                c.clearWaiting = false;
-                            }
-                        } else if (cells.size() > 1 || cellsStable || now + 2000 >= c.clearDeadline) {
-                            try {
-                                if (cabbird::plugins::home::RemoveSeedWarehouseLast(runtime) > 0) {
-                                    c.clearWaiting = true;
-                                    c.clearPendingCount = static_cast<int>(cells.size());
-                                    c.clearStepDeadline = now + kWarehouseStepTimeoutMs;
-                                    c.clearNext = now + kWarehouseRequestGapMs;
-                                    ++c.clearTotal;
-                                } else {
-                                    c.clearBusy.store(false);
-                                }
-                            } catch (const std::exception& e) {
-                                logLine(CABBIRD_CORE_LOG_LEVEL_V1_WARNING,
-                                    std::string("HomeAutomation: clearing the seed warehouse failed: ") + e.what());
-                                c.clearBusy.store(false);
-                                c.clearWaiting = false;
-                            }
-                        }
-                    }
-                }
-            }
-            // ---- Start: refill the seed warehouse from the configured replant list ----
-            if (startFixed && c.applyStage == 0 && !c.clearBusy.load()) {
+            if (startFixed && c.applyStage == 0) {
                 std::vector<int> chosen, counts;
                 {
                     std::scoped_lock lock(c.mutex);
@@ -721,123 +743,124 @@ CabbirdStatusV1 CABBIRD_CALL GameWork(void* raw, const CabbirdIl2CppApiV2* api) 
                     }
                 }
             }
-            // ---- stage 1: clear existing cells one by one before adding ----
+            // Stage 1 confirms the exact GUID. Farming Kibos can consume another cell at any time.
             if (c.applyStage == 1) {
-                if (now >= c.applyDeadline) {
-                    abortWarehouse("HomeAutomation: seed warehouse did not clear in time; refill stopped");
-                } else if (readable) {
-                    if (cells.empty()) {
+                const auto advance = [&](bool removed) {
+                    if (removed) ++c.applyRemovedCount;
+                    c.applyWaiting = false;
+                    c.applyNext = now + kWarehouseRequestGapMs;
+                    if (c.applySimple && ++c.applyIndex == c.applyRemovals.size()) {
+                        c.applyIndex = 0;
                         c.applyStage = 2;
-                        c.applyWaiting = false;
-                        c.applyNext = now;
-                    } else if (now >= c.applyNext) {
-                        if (c.applyWaiting) {
-                            if (cells.size() < static_cast<std::size_t>(c.applyPendingCount)) {
-                                c.applyWaiting = false;
-                                c.applyNext = now + kWarehouseRequestGapMs;
-                            } else if (now >= c.applyStepDeadline) {
-                                abortWarehouse("HomeAutomation: seed warehouse removal confirmation timed out; refill stopped");
-                            }
-                        } else if (cells.size() > 1 || cellsStable || now + 2000 >= c.applyDeadline) {
-                            try {
-                                if (cabbird::plugins::home::RemoveSeedWarehouseLast(runtime) > 0) {
-                                    c.applyWaiting = true;
-                                    c.applyPendingCount = static_cast<int>(cells.size());
-                                    c.applyStepDeadline = now + kWarehouseStepTimeoutMs;
-                                    c.applyNext = now + kWarehouseRequestGapMs;
-                                } else {
-                                    abortWarehouse("HomeAutomation: seed warehouse removal was not accepted; refill stopped");
-                                }
-                            } catch (const std::exception& e) {
-                                abortWarehouse(std::string("HomeAutomation: clearing the seed warehouse failed: ") + e.what());
-                            }
+                    }
+                };
+                if (now >= c.applyDeadline) {
+                    abortWarehouse("HomeAutomation: seed warehouse removal timed out");
+                } else if (c.applyWaiting) {
+                    if (readable && std::none_of(cells.begin(), cells.end(),
+                        [&](const auto& cell) { return cell.guid == c.applyPendingGuid; })) {
+                        advance(true);
+                    } else if (now >= c.applyStepDeadline) {
+                        abortWarehouse("HomeAutomation: seed warehouse removal confirmation timed out");
+                    }
+                } else if (readable && now >= c.applyNext) {
+                    const auto remove = [&](const WarehouseSlot& cell) {
+                        home::RemoveSeedWarehouseCell(runtime, cell);
+                        c.applyPendingGuid = cell.guid;
+                        c.applyWaiting = true;
+                        c.applyStepDeadline = now + kWarehouseStepTimeoutMs;
+                    };
+                    if (c.applySimple) {
+                        const auto [item, guid] = c.applyRemovals[c.applyIndex];
+                        const auto target = std::find_if(cells.begin(), cells.end(),
+                            [=](const auto& cell) { return cell.item == item && cell.guid == guid; });
+                        const bool onlyStack = c.applyDuplicateKeep.contains(item) && std::count_if(cells.begin(), cells.end(),
+                            [item](const auto& cell) { return cell.item == item; }) <= 1;
+                        if (target == cells.end() || onlyStack) advance(false);
+                        else if (plotsStable && bagStable) remove(*target);
+                    } else if (cells.empty()) {
+                        if (c.applyTarget.empty()) {
+                            logLine(CABBIRD_CORE_LOG_LEVEL_V1_INFO, "HomeAutomation: seed warehouse clear done: removed " +
+                                    std::to_string(c.applyRemovedCount) + " cells");
+                            ResetWarehouseApply(c);
+                        } else {
+                            c.applyStage = 2;
                         }
+                    } else if (cells.size() > 1 || cellsStable) {
+                        remove(cells.back());
                     }
                 }
             }
-            // ---- stage 2: add one seed per request, 150ms apart, waiting for each cell to appear ----
+            // Stage 2 confirms a gain on the addressed stack, even when the warehouse is full.
             if (c.applyStage == 2) {
-                if (now >= c.applyDeadline) {
-                    abortWarehouse("HomeAutomation: seed warehouse refill timed out; stopped");
-                } else if (readable) {
-                    if (now >= c.applyNext) {
-                        bool handled = false;
-                        if (c.applyWaiting) {
-                            int currentCount = 0;
-                            for (const auto& cell : cells)
-                                if (cell.item == c.applyPendingItem) currentCount += cell.count;
-                            if (currentCount > c.applyPendingCount) {
-                                {
-                                    std::scoped_lock lock(c.mutex);
-                                    c.cabinLogAdded.push_back(
-                                        {cabbird::plugins::home::DescribeSeed(runtime, c.applyPendingItem),
-                                         c.applyPendingActual, c.applyPendingConfigured});
-                                }
-                                c.applyWaiting = false;
-                                c.applyNext = now + kWarehouseRequestGapMs;
-                                handled = true;
-                            } else if (now >= c.applyStepDeadline) {
-                                {
-                                    std::scoped_lock lock(c.mutex);
-                                    c.cabinLogSkipped.push_back(
-                                        {cabbird::plugins::home::DescribeSeed(runtime, c.applyPendingItem),
-                                         0, c.applyPendingConfigured});
-                                }
-                                c.applyWaiting = false;
-                                c.applyNext = now + kWarehouseRequestGapMs;
-                                handled = true;
-                            }
-                        }
-                        if (!handled && !c.applyWaiting && bagStable) {
-                            while (c.applyIndex < c.applyTarget.size()) {
-                                const int item = c.applyTarget[c.applyIndex];
-                                const int configured = c.applyCounts[c.applyIndex];
-                                const int actual = cabbird::plugins::home::AddSeedWarehouseOne(runtime, item, configured);
-                                ++c.applyIndex;
-                                if (actual > 0) {
-                                    c.applyPendingItem = item;
-                                    c.applyPendingConfigured = configured;
-                                    c.applyPendingActual = actual;
-                                    c.applyPendingCount = 0;
-                                    for (const auto& cell : cells)
-                                        if (cell.item == item) c.applyPendingCount += cell.count;
-                                    c.applyWaiting = true;
-                                    c.applyStepDeadline = now + kWarehouseStepTimeoutMs;
-                                    c.applyNext = now + kWarehouseRequestGapMs;
-                                    break;
-                                }
-                                {
-                                    std::scoped_lock lock(c.mutex);
-                                    c.cabinLogSkipped.push_back(
-                                        {cabbird::plugins::home::DescribeSeed(runtime, item), 0, configured});
-                                }
-                                c.applyNext = now + kWarehouseRequestGapMs;
-                                break;
-                            }
-                        }
-                    }
-                    if (c.applyStage == 2 && c.applyIndex >= c.applyTarget.size() && !c.applyWaiting) {
-                        int addedCount = 0, skippedCount = 0;
+                if (c.applyWaiting) {
+                    const bool confirmed = std::any_of(cells.begin(), cells.end(), [&](const auto& cell) {
+                        return cell.item == c.applyPendingItem && (!c.applyPendingGuid || cell.guid == c.applyPendingGuid) &&
+                               cell.count > c.applyPendingCount;
+                    });
+                    if (readable && confirmed) {
+                        auto seed = home::DescribeSeed(runtime, c.applyPendingItem);
+                        std::scoped_lock lock(c.mutex);
+                        c.cabinLogAdded.push_back({std::move(seed), c.applyPendingActual, c.applyPendingConfigured});
+                        c.applyWaiting = false;
+                        c.applyNext = now + kWarehouseRequestGapMs;
+                    } else if (now >= c.applyStepDeadline) {
+                        auto seed = home::DescribeSeed(runtime, c.applyPendingItem);
                         {
                             std::scoped_lock lock(c.mutex);
-                            addedCount = static_cast<int>(c.cabinLogAdded.size());
-                            skippedCount = static_cast<int>(c.cabinLogSkipped.size());
+                            c.cabinLogSkipped.push_back({std::move(seed), 0, c.applyPendingConfigured, CabinSkipReason::Rejected});
                         }
-                        logLine(CABBIRD_CORE_LOG_LEVEL_V1_INFO,
-                            "HomeAutomation: seed warehouse refill done: added " + std::to_string(addedCount) +
-                            ", skipped " + std::to_string(skippedCount));
-                        c.applyStage = 0;
-                        c.applyTarget.clear();
-                        c.applyCounts.clear();
-                        c.applyBusy.store(false);
+                        abortWarehouse("HomeAutomation: seed warehouse write unconfirmed for item " +
+                                       std::to_string(c.applyPendingItem) + "; refill stopped");
                     }
+                } else if (now >= c.applyDeadline) {
+                    abortWarehouse("HomeAutomation: seed warehouse refill timed out; stopped");
+                } else if (readable && bagStable && now >= c.applyNext && c.applyIndex < c.applyTarget.size()) {
+                    const int item = c.applyTarget[c.applyIndex];
+                    const int configured = c.applyCounts[c.applyIndex];
+                    const auto existing = std::find_if(cells.begin(), cells.end(),
+                        [item](const auto& cell) { return cell.item == item; });
+                    if (existing == cells.end() && cells.size() >= home::kSeedWarehouseSlots) {
+                        auto seed = home::DescribeSeed(runtime, item);
+                        {
+                            std::scoped_lock lock(c.mutex);
+                            c.cabinLogSkipped.push_back({std::move(seed), 0, configured, CabinSkipReason::Full});
+                        }
+                        abortWarehouse("HomeAutomation: seed warehouse full; refill stopped before item " + std::to_string(item));
+                    } else {
+                        c.applyPendingGuid = existing == cells.end() ? 0 : existing->guid;
+                        const int actual = home::AddSeedWarehouseOne(runtime, item, configured, c.applyPendingGuid);
+                        ++c.applyIndex;
+                        c.applyNext = now + kWarehouseRequestGapMs;
+                        if (actual > 0) {
+                            c.applyPendingItem = item;
+                            c.applyPendingConfigured = configured;
+                            c.applyPendingActual = actual;
+                            c.applyPendingCount = existing == cells.end() ? 0 : existing->count;
+                            c.applyWaiting = true;
+                            c.applyStepDeadline = now + kWarehouseStepTimeoutMs;
+                        } else {
+                            auto seed = home::DescribeSeed(runtime, item);
+                            std::scoped_lock lock(c.mutex);
+                            c.cabinLogSkipped.push_back({std::move(seed), 0, configured});
+                        }
+                    }
+                }
+                if (c.applyStage == 2 && c.applyIndex >= c.applyTarget.size() && !c.applyWaiting && readable) {
+                    finishWarehouse();
                 }
             }
             if (readable) {
                 std::scoped_lock lock(c.mutex);
                 c.warehouseSlots = *snapshot;
             }
-        } catch (...) {}
+        } catch (...) {
+            if (c.applySimple) c.seedSyncBlocked.store(true);
+            ResetWarehouseApply(c);
+            c.manualSeedUntil = 0;
+            c.nextSeedSync = now + 30000;
+            throw;
+        }
         c.initialized = c.native.owner != 0;
         c.lastError.clear();
         { std::scoped_lock lock(c.mutex); c.reading = reading; }
@@ -881,20 +904,21 @@ void CABBIRD_CALL Update(void* raw, double delta) noexcept {
             active = c.effective.Active() || hasRecent(c.native.harvest) ||
                      hasRecent(c.native.ranch) || hasRecent(c.native.drops);
             onlySimpleSeedSettings = !c.effective.water && !c.effective.harvest && !c.effective.replant &&
-                                     !c.effective.ranch && !c.effective.collect && c.effective.simpleSeedWarehouse;
+                                     !c.effective.ranch && !c.effective.collect &&
+                                     (c.effective.simpleSeedWarehouse || c.manualSeedUntil);
         }
         const bool voiceChanged = c.voiceRevision.load() != c.voiceHandled.load();
         if (!active && !c.visible.load() && !c.collectRequested.load() && !c.farmRequested.load() &&
             !c.inventoryRequested.load() && !voiceChanged && !c.sellRequest.load() && !c.sellRunning.load() &&
-            !c.syncSeeds.load() && !c.pendingSeedReorder.load() && !c.clearWarehouseRequested.load() &&
-            !c.clearBusy.load() && !c.applyBusy.load() && !c.applyWarehouseRequested.load()) return;
+            !WarehouseBusy(c) && !c.manualSeedUntil) {
+            c.plotsStableSinceMs = c.warehouseStableSinceMs = 0;
+            return;
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now < c.next) return;
-        const bool warehouseBusy = c.applyBusy.load() || c.clearBusy.load();
-        const bool onlySimpleSeeds = !c.visible.load() && !warehouseBusy && !c.sellRunning.load() &&
-            !c.collectRequested.load() && !c.farmRequested.load() && !c.inventoryRequested.load() &&
-            !c.syncSeeds.load() && !c.clearWarehouseRequested.load() && !c.applyWarehouseRequested.load() &&
-            onlySimpleSeedSettings;
+        const bool warehouseBusy = c.applyBusy.load();
+        const bool onlySimpleSeeds = !c.visible.load() && !WarehouseBusy(c) && !c.sellRunning.load() &&
+            !c.collectRequested.load() && !c.farmRequested.load() && !c.inventoryRequested.load() && onlySimpleSeedSettings;
         c.next = now + (c.sellRunning.load() ? std::chrono::milliseconds(60)
                                              : warehouseBusy ? std::chrono::milliseconds(kWarehouseRequestGapMs)
                                              : onlySimpleSeeds ? std::chrono::milliseconds(1500)
@@ -912,27 +936,28 @@ CabbirdStatusV1 CABBIRD_CALL Cleanup(void* raw) noexcept {
         c.collectRequested.store(false); c.farmRequested.store(false); c.inventoryRequested.store(false); c.sellRequest.store(false); c.sellRunning.store(false);
         c.sellScanRequest.store(false);
         c.clearWarehouseRequested.store(false);
-        c.clearBusy.store(false);
         c.syncSeeds.store(false);
-        c.pendingSeedReorder.store(false);
+        c.manualSeedUntil = 0;
+        c.seedSyncBlocked.store(false);
         c.farmingVisible.store(false);
         c.applyWarehouseRequested.store(false);
-        c.applyBusy.store(false);
-        c.applyStage = 0;
-        c.applyWaiting = false;
-        c.applyIndex = 0;
-        c.clearWaiting = false;
-        c.clearStepDeadline = 0;
+        ResetWarehouseApply(c);
+        c.next = {};
         c.nextSeedSync = 0;
         c.lastPlantMs = 0;
         c.warehouseStableSinceMs = 0;
+        c.plotsStableSinceMs = 0;
+        c.lastCropCounts = {};
         c.lastWarehouseCounts.clear();
         c.knownSeeds.clear();
-        c.applyTarget.clear();
-        c.applyCounts.clear();
         {
             std::scoped_lock lock(c.mutex);
+            c.reading = {};
             c.seedCatalog.clear();
+            c.seedOptions.clear();
+            c.warehouseSlots.clear();
+            c.cabinLogAdded.clear();
+            c.cabinLogSkipped.clear();
             c.sellPhase = 0;
             c.sellNext = c.sellDeadline = c.sellCloseUntil = {};
             c.sellNotice.clear();
@@ -1008,7 +1033,7 @@ void DrawCabin(Context& c, const CabbirdUiServiceV1* ui, bool simple) {
         logAdded = c.cabinLogAdded;
         logSkipped = c.cabinLogSkipped;
     }
-    const bool busy = c.applyBusy.load() || c.clearBusy.load();
+    const bool busy = WarehouseBusy(c);
     const auto& text = c.text;
     const auto star = [&](int value) {
         const std::string number = std::to_string(value);
@@ -1030,7 +1055,13 @@ void DrawCabin(Context& c, const CabbirdUiServiceV1* ui, bool simple) {
                     item += text.Format("cabin.log_capped", " (configured {0}, capped by owned)", arguments);
                 }
             } else {
-                item += " ×" + std::to_string(entry.configured) + std::string(text.Text("cabin.log_missing", " (not in bag)"));
+                if (entry.configured > 0) item += " ×" + std::to_string(entry.configured);
+                using Reason = CabinLogEntry::CabinSkipReason;
+                switch (entry.reason) {
+                case Reason::Missing: item += text.Text("cabin.log_missing", " (not in bag)"); break;
+                case Reason::Full: item += text.Text("cabin.log_full", " (warehouse full)"); break;
+                case Reason::Rejected: item += text.Text("cabin.log_rejected", " (write unconfirmed)"); break;
+                }
             }
             joined += (joined.empty() ? "" : ", ") + item;
         }
@@ -1092,7 +1123,6 @@ void DrawSimpleSeeds(Context& c, const CabbirdUiServiceV1* ui, Settings& setting
     if (ui->checkbox(ui->user, StringView(text.Text("seed.auto", "Simple mode")), &enabled)) {
         settings.simpleSeedWarehouse = enabled != 0;
         SetToggle(c, &Settings::simpleSeedWarehouse, settings.simpleSeedWarehouse, false);
-        if (!settings.simpleSeedWarehouse) c.pendingSeedReorder.store(false);
     }
     if (enabled) c.replantSeedsExpanded = false;
     const auto fixed = c.replantSeedsExpanded
@@ -1113,12 +1143,11 @@ void DrawSimpleSeeds(Context& c, const CabbirdUiServiceV1* ui, Settings& setting
     if (ui->button(ui->user, StringView(label), 0, 0)) {
         order = 1 - order;
         changed = true;
-        if (settings.simpleSeedWarehouse) c.pendingSeedReorder.store(true);
     }
     ui->same_line(ui->user, 0, -1);
     const auto syncLabel = text.Text("seed.sync", "Refill farming cabin now");
     if (ui->button_enabled(ui->user, StringView(syncLabel), 0, 0,
-                           !c.clearBusy.load() && !c.applyBusy.load())) c.syncSeeds.store(true);
+                           !WarehouseBusy(c))) c.syncSeeds.store(true);
     const auto legend = text.Text("seed.stock", "(Bag / stored)");
     const auto& fields = c.seedFields;
     if (fields.TextWidth(label) + fields.TextWidth(legend) +
@@ -1143,6 +1172,8 @@ void DrawSimpleSeeds(Context& c, const CabbirdUiServiceV1* ui, Settings& setting
         for (const auto& [id, stars] : catalog) {
             const auto suffix = "###crop-" + std::to_string(id);
             auto it = std::find_if(crops.begin(), crops.end(), [id](const auto& entry) { return entry.cropId == id; });
+            int availableMask{};
+            for (const auto& entry : stars) availableMask |= 1 << (entry.first - 1);
             int selected = it != crops.end();
             ui->table_next_row(ui->user);
             if (ui->table_next_column(ui->user)) {
@@ -1163,6 +1194,7 @@ void DrawSimpleSeeds(Context& c, const CabbirdUiServiceV1* ui, Settings& setting
                 if (stockCheck(number + "★", stock(entry->second), suffix + "-" + number, checked)) {
                     if (!selected) { it = crops.insert(crops.end(), {id, 0}); selected = 1; }
                     it->starsMask ^= bit;
+                    if (!(it->starsMask & availableMask)) { crops.erase(it); it = crops.end(); selected = 0; }
                     changed = true;
                 }
             }
@@ -1173,6 +1205,7 @@ void DrawSimpleSeeds(Context& c, const CabbirdUiServiceV1* ui, Settings& setting
         std::scoped_lock lock(c.mutex);
         c.settings.simpleSeedStarOrder = order;
         c.settings.simpleSeedCrops = std::move(crops);
+        c.seedSyncBlocked.store(false);
         c.config.Queue(Json(c.settings));
     }
 }
@@ -1295,7 +1328,7 @@ void CABBIRD_CALL Draw(void* raw, const CabbirdUiServiceV1* ui) noexcept {
                     SetToggle(c, &Settings::replant, replantOn != 0, false);
                 ui->same_line(ui->user, 0, -1);
                 if (ui->button_enabled(ui->user, StringView(c.text.Text("settings.clear_seed_warehouse", "Clear seed warehouse")), 0, 0,
-                        !c.clearBusy.load() && !c.applyBusy.load()))
+                        !WarehouseBusy(c)))
                     c.clearWarehouseRequested.store(true);
                 c.seedFields.Measure(ui);
                 DrawSimpleSeeds(c, ui, settings);
@@ -1444,6 +1477,7 @@ CabbirdStatusV1 CABBIRD_CALL Load(const CabbirdHostApiV1* host, void** output) n
         try {
             if (const auto saved = c->config.Read()) {
                 c->settings = saved->get<Settings>();
+                std::erase_if(c->settings.simpleSeedCrops, [](const auto& entry) { return !entry.starsMask; });
                 // Keep the two replant arrays aligned; old configs without quantities keep only
                 // entries that have a positive amount (none => old automatic choice).
                 auto& ids = c->settings.replantSeeds;

@@ -123,6 +123,7 @@ class Panel final {
     struct Home { bool seen{}, waiting{}; };  // a run's sites: worked with once; gone now, waiting for the home to load
     struct Shared {
         bool hatching{}, cooking{}, crafting{}, cookWaiting{}, goodsWaiting{};
+        bool cookAnyQuality{};
         std::vector<Stake> stakes;
         std::vector<EggKind> kinds;
         std::vector<int> eggAffixes;
@@ -138,7 +139,7 @@ class Panel final {
         std::array<int, kQualities> detailPossible{};
         std::vector<Good> goods;
         std::vector<Site> benches;
-            std::map<int, int> cookLeft, goodsLeft;
+        std::map<int, int> cookLeft, goodsLeft;
         std::map<int, int> goodsStoppedLeft;  // remaining targets captured when the user stops a goods category
         std::uint64_t goodsStopVersion{};
         std::uint64_t hatched{}, cooked{}, crafted{}, collected{};
@@ -398,7 +399,7 @@ private:
         if (resume_.Queue(Json(state))) resumeSaved_ = std::move(state);
         else Log("workshop runs could not be queued for saving");
     }
-    // A site this run already worked with is gone only while the home loads again (a new login).
+    // Preserve a resumed run while the home is still loading.
     bool WaitForHome(Home& home) {
         if (!home.seen || !resumeEnabled_.load()) return false;
         if (!home.waiting) Note(T("workshop.log.wait_home", "Waiting for the home to load"));
@@ -655,12 +656,12 @@ private:
         const char *noSiteKey, *noSite, *sentKey, *sent, *refusedKey, *refused, *doneKey, *done, *shortKey, *shortage;
     };
     static constexpr Messages kCookMessages{
-        "workshop.log.cook_no_site", "Cooking stopped: no cooking pot in the home",
+        "workshop.log.cook_no_site", "Cooking stopped: no compatible cooking facility enabled",
         "workshop.log.cooked", "Cooking {0} x{1}", "workshop.log.cook_refused", "{0} was not taken, skipped this run",
         "workshop.log.cook_done", "Cooking finished: every target is done",
         "workshop.log.cook_short", "Cooking stopped: not enough materials for the remaining targets"};
     static constexpr Messages kGoodsMessages{
-        "workshop.log.goods_no_site", "Goods stopped: no workbench or studio in the home",
+        "workshop.log.goods_no_site", "Crafting stopped: no compatible production facility enabled",
         "workshop.log.crafted", "Crafting {0} x{1}", "workshop.log.goods_refused", "{0} was not taken, skipped this run",
         "workshop.log.goods_done", "Goods finished: every target is done",
         "workshop.log.goods_short", "Goods stopped: not enough materials for the remaining targets"};
@@ -722,10 +723,11 @@ private:
         if (local_.cookWaiting && now < cookRetry_) return home_schedule::Timed(std::chrono::duration<double>(cookRetry_ - now).count());
         std::vector<std::pair<Order, int>> orders;
         const auto add = [&](const CookJob& job, const CookRecipe& recipe, int quality, int wanted, int key,
-                             const std::map<int, int>& overrides) {
+                             const std::map<int, int>& overrides, std::optional<int> limit = std::nullopt) {
             const auto product = CookProduct(r, job.recipe, quality);
             if (!product) return;
             Order order{key, job.recipe, product, {}, {}};
+            order.limit = limit;
             for (const auto& material : CookMaterials(r, recipe, quality, overrides)) {
                 order.items.push_back(material.item);
                 order.per.push_back(material.per);
@@ -749,15 +751,28 @@ private:
             if (left == local_.cookLeft.end()) continue;
             int quality = job.quality;
             auto chosen = Overrides(job);
+            std::optional<int> limit;
             if (cookRun_.cookAnyQuality) {
                 quality = 0;
+                int shortageQuality{}, limitedQuality{};
+                auto* module = Products(r, Store(r));
                 for (int q = kQualities; q >= 1; --q) {
-                    if (!CookProduct(r, job.recipe, q)) continue;
+                    const int product = CookProduct(r, job.recipe, q);
+                    if (product <= 0) continue;
+                    const int available = ProductLimit(r, module, product);
+                    if (available <= 0) { limitedQuality = q; continue; }
+                    const auto usable = [&](const auto& materials) {
+                        if (materials.empty() || std::any_of(materials.begin(), materials.end(),
+                            [](const auto& m) { return m.item <= 0 || m.per <= 0; })) return false;
+                        shortageQuality = q;
+                        limit = available;
+                        return true;
+                    };
                     if (job.custom) {
                         const auto materials = CookMaterials(r, *recipe, q, chosen);
-                        bool enough = !materials.empty();
-                        for (const auto& material : materials)
-                            if (material.per <= 0 || material.have < material.per) { enough = false; break; }
+                        if (!usable(materials)) continue;
+                        const bool enough = std::all_of(materials.begin(), materials.end(),
+                            [](const auto& m) { return m.have >= m.per; });
                         if (enough) { quality = q; break; }
                         continue;
                     }
@@ -768,10 +783,11 @@ private:
                     for (const auto& group : recipe->groups) choices[group.group] = q;
                     for (int attempt = 0; attempt < 32; ++attempt) {
                         const auto materials = CookMaterials(r, *recipe, q, choices);
+                        if (!usable(materials)) break;
                         int shortItem{};
-                        bool enough = !materials.empty();
+                        bool enough = true;
                         for (const auto& material : materials)
-                            if (material.per <= 0 || material.have < material.per) {
+                            if (material.have < material.per) {
                                 enough = false;
                                 shortItem = material.item;
                                 break;
@@ -792,14 +808,20 @@ private:
                     }
                     if (quality) break;
                 }
-                if (quality == 0) continue;
+                // Keep a real recipe for Producer to check stock and enabled sites even when no grade fits.
+                if (!quality) quality = shortageQuality;
+                if (!quality && limitedQuality) { quality = limitedQuality; limit = 0; }
+                if (!quality) continue;
             }
-            add(job, *recipe, quality, left->second, job.recipe, chosen);
+            add(job, *recipe, quality, left->second, job.recipe, chosen, limit);
         }
-        const auto result = cook_.Tick(r, CookBuildings(r, layout_, &buildingNames_), orders,
+        auto result = cook_.Tick(r, CookBuildings(r, layout_, &buildingNames_), orders,
             cookSites_, settingsSeen_.facilityPolicy, settingsSeen_.disabledBuildings,
             true, settingsSeen_.cookCollect != 0,
             settingsSeen_.confirmWait);
+        if (result.outcome == Outcome::Idle)
+            for (const auto& [key, left] : local_.cookLeft)
+                if (left > 0 && !cookSites_.contains(StarKeyRecipe(key))) result.disabledSite = true;
         Account(result, cook_, local_.cookWaiting, settingsSeen_.cookWaitMaterials != 0, local_.cookLeft, local_.cooked, cooking_, cookHome_, false, local_.pots, settingsSeen_.cookCollect != 0,
             [&](int key) {
                 const int quality = StarKeyQuality(key);
@@ -844,10 +866,13 @@ private:
             order.picks = good->picks;
             orders.emplace_back(std::move(order), left);
         }
-        const auto result = goods_.Tick(r, GoodsBuildings(r, layout_, true, &buildingNames_), orders,
+        auto result = goods_.Tick(r, GoodsBuildings(r, layout_, true, &buildingNames_), orders,
             goodsSites_, settingsSeen_.facilityPolicy, settingsSeen_.disabledBuildings,
             false, settingsSeen_.goodsCollect != 0,
             settingsSeen_.confirmWait);
+        if (result.outcome == Outcome::Idle)
+            for (const auto& [key, left] : local_.goodsLeft)
+                if (left > 0 && !goodsSites_.contains(key)) result.disabledSite = true;
         // The rising mode keeps running for the next day's goods.
         Account(result, goods_, local_.goodsWaiting, settingsSeen_.goodsWaitMaterials != 0, local_.goodsLeft, local_.crafted, crafting_, goodsHome_, goodsRun_.goodsMode == 1, local_.benches,
             settingsSeen_.goodsCollect != 0, [&](int key) { return GoodName(key); }, kGoodsMessages);
@@ -870,7 +895,7 @@ private:
         return result.wake;
     }
 
-    // Applies one order tick to a cooking or goods run and stops it when it is done or stuck (endless: never).
+    // Rising goods stay active between days unless their production is unavailable.
     template<class Name>
     void Account(const OrderResult& result, Producer& producer, bool& waiting, bool watch,
                  std::map<int, int>& left, std::uint64_t& ordered, bool& running, Home& home, bool endless,
@@ -878,13 +903,12 @@ private:
         if (result.collected > 0)
             for (const auto& site : sites)
                 if (site.done && !site.left) pendingCollections_[site.guid] = site.done;
-        if (waiting && result.outcome == Outcome::Sent) {
-            waiting = false;
+        if (waiting && result.outcome == Outcome::Sent)
             Note(T("materials.resumed", "Materials received, ordering resumed"));
-        }
+        if (result.outcome != Outcome::Idle) waiting = false;
         local_.collected += static_cast<std::uint64_t>(std::max(0, result.collected));
         if (result.outcome == Outcome::NoSite) {
-            if (WaitForHome(home)) return;
+            if (!result.disabledSite && WaitForHome(home)) return;
             running = false;
             Note(T(m.noSiteKey, m.noSite));
             return;
@@ -900,13 +924,13 @@ private:
         if (result.outcome != Outcome::Idle && !(result.outcome == Outcome::Full && left.empty())) return;
         int busy = 0;
         for (const auto& site : sites) busy += site.left + (collect ? site.done : 0);
-        if (busy > 0 || endless) { waiting = false; return; }
-        // Only enter material-wait when at least one unrefused target is actually short of materials
-        // (and not blocked purely because all its compatible facilities are disabled).
-        if (watch && !left.empty() && (!result.disabledSite || result.shortOfMaterial) &&
-            std::any_of(left.begin(), left.end(), [&](const auto& entry) {
-                return !producer.RefusedKey(entry.first);
-            })) {
+        const bool unavailable = !result.shortOfMaterial && (result.disabledSite || result.productionLimited);
+        if (busy > 0 || (endless && !unavailable)) {
+            waiting = false;
+            return;
+        }
+        // Producer reports shortages only for unrefused orders with an enabled facility.
+        if (watch && !left.empty() && result.shortOfMaterial) {
             if (!waiting) Note(F("materials.waiting", "Waiting for materials ({0} remaining)",
                                  {std::to_string(home::RemainingUnits(left))}));
             waiting = true;
@@ -914,9 +938,11 @@ private:
         }
         waiting = false;
         running = false;
-        Note(left.empty() ? T(m.doneKey, m.done)
-                          : (result.disabledSite && !result.shortOfMaterial) ? T(m.noSiteKey, m.noSite)
-                                                                             : T(m.shortKey, m.shortage));
+        if (left.empty()) Note(T(m.doneKey, m.done));
+        else if (result.shortOfMaterial) Note(T(m.shortKey, m.shortage));
+        else if (result.disabledSite) Note(T(m.noSiteKey, m.noSite));
+        else if (result.productionLimited) Note(T("workshop.log.limit", "Stopped: production limit reached"));
+        else if (!producer.Refused()) Note(T("workshop.log.unavailable", "Stopped: remaining recipes unavailable"));
     }
 
     void Execute(Runtime& r, const Command& command) {
@@ -940,6 +966,7 @@ private:
         case Kind::StartCook:
             local_.cookWaiting = false;
             cookRun_ = settingsSeen_ = command.settings;
+            local_.cookAnyQuality = cookRun_.cookAnyQuality != 0;
             cook_.Reset();
             nextTick_ = {};
             local_.cookLeft.clear();
@@ -1086,7 +1113,7 @@ private:
             p.local_.hatching = p.hatching_;
             p.local_.cooking = p.cooking_;
             p.local_.crafting = p.crafting_;
-                p.SaveResume();
+            p.SaveResume();
             ++p.local_.version;
             return sdk::Ok();
         } catch (...) {
@@ -1383,7 +1410,7 @@ private:
                                 if (targets[q] > 0 && (*counts)[q] > 0) { total += (*counts)[q]; available = true; }
                             Text(available ? std::to_string(total) : std::string{"-"});
                         }
-                    } else if (const bool autoQuality = running ? cookRun_.cookAnyQuality : s.cookAnyQuality;
+                    } else if (const bool autoQuality = running ? shown_.cookAnyQuality : s.cookAnyQuality != 0;
                                autoQuality && job && job->units > 0) {
                         if (counts) {
                             long long total = 0;
@@ -1465,7 +1492,7 @@ private:
             ui_->table_next_row(ui_->user);
             if (!Column()) return;
             if (shown_.detail == detail_) {
-                const auto& quality = std::clamp(detailQuality_, 1, kQualities);
+                const auto quality = std::clamp(detailQuality_, 1, kQualities);
                 Text(F("workshop.cook.detail", "{0} materials:", {Label(recipe->id, recipe->name)}));
                 for (const auto& material : shown_.detailMaterialsStars[quality - 1])
                     Text(F("workshop.material", "  {0} x{1} (have {2})",

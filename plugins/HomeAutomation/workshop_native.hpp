@@ -107,7 +107,7 @@ struct Good {
 struct Site {
     std::uint32_t guid{};
     int queued{}, max{}, left{}, done{};
-    int building{}, group{}, tier{};
+    int building{}, tier{};
     std::string name;
 };
 // One cooking or goods order. key: the job it belongs to; items/per: materials and amount per unit.
@@ -115,14 +115,18 @@ struct Order {
     int key{}, recipe{}, product{};
     std::vector<int> items, per;
     std::vector<int> picks;  // ReqNormalProductStart: chosen optional material ids
+    std::optional<int> limit;  // already checked while choosing a cooking quality
 };
 enum class Outcome { Sent, Wait, Full, Idle, NoSite };
 struct OrderResult {
     Outcome outcome{};
     int confirmedKey{}, confirmedUnits{}, refusedKey{}, collected{};
-    bool shortOfMaterial{}, disabledSite{};
+    bool shortOfMaterial{}, disabledSite{}, productionLimited{};
     home_schedule::Wake wake;
 };
+inline int ProductLimit(Runtime& r, Object* module, std::int32_t product) {
+    return r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
+}
 
 inline std::vector<int> Numbers(const std::string& text, char separator) {
     std::vector<int> result;
@@ -721,9 +725,8 @@ private:
 
 class Producer {
 public:
-    void Reset() { pending_.reset(); refused_.clear(); refusedStock_.clear(); collecting_.clear(); }
-    [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
-    [[nodiscard]] bool RefusedKey(int key) const { return refused_.contains(key); }
+    void Reset() { pending_.reset(); refusedStock_.clear(); collecting_.clear(); }
+    [[nodiscard]] bool Refused() const noexcept { return !refusedStock_.empty(); }
 
     std::vector<Site> Sites(Runtime& r, const std::vector<Building>& buildings) {
         std::vector<Site> result;
@@ -732,17 +735,23 @@ public:
         for (const auto& building : buildings) {
             const auto queue = mill::Progress(r, building.data, now);
             result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done,
-                              building.id, building.group, building.tier, building.name});
+                              building.id, building.tier, building.name});
         }
         return result;
     }
 
-    void RetryRefused() { refused_.clear(); refusedStock_.clear(); }
+    void RetryRefused() { refusedStock_.clear(); }
     OrderResult Tick(Runtime& r, const std::vector<Building>& buildings, const std::vector<std::pair<Order, int>>& orders,
                      const std::map<int, std::set<int>>& sites, int policy, const std::vector<std::uint32_t>& disabled,
                      bool cook, bool collect, double confirmWait) {
         OrderResult result;
-        if (buildings.empty()) { result.outcome = Outcome::NoSite; return result; }
+        if (buildings.empty()) {
+            result.outcome = Outcome::NoSite;
+            // An initialized home with no matching building cannot resume by waiting for login.
+            if (const auto* ready = r.TryMethod(home::HomeStore, "get_IsHomeStoreDatasInit", "System.Boolean"))
+                result.disabledSite = r.Value<bool>(r.Invoke(ready, Store(r)));
+            return result;
+        }
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);
@@ -752,7 +761,7 @@ public:
             int queued = -1;
             for (const auto& building : buildings)
                 if (building.guid == pending_->building) queued = static_cast<int>(QueueItems(r, building.data).size());
-            if (Have(r, bag, pending_->item) < pending_->before || queued > pending_->queued) {
+            if (GoodsHave(r, bag, pending_->item) < pending_->before || queued > pending_->queued) {
                 result.confirmedKey = pending_->key;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
@@ -763,7 +772,6 @@ public:
                 return result;
             } else {
                 result.refusedKey = pending_->key;
-                refused_.insert(pending_->key);
                 refusedStock_[pending_->key] = pending_->stockSum;
                 pending_.reset();
                 result.outcome = Outcome::Wait;
@@ -773,23 +781,20 @@ public:
         std::map<int, int> recipeCount;
         for (const auto& [recipe, ids] : sites)
             for (int id : ids) ++recipeCount[id];
-        using Tier = std::pair<int, int>;
-        struct Candidate { const Building* building; Tier tier; int capacity, queued; };
+        using Tier = int;
+        struct Candidate { const Building* building; Tier tier; int recipes, capacity, queued; };
         std::vector<Candidate> candidates;
         for (const auto& building : buildings) {
             if (std::find(disabled.begin(), disabled.end(), building.guid) != disabled.end()) continue;
-            candidates.push_back({&building, {building.tier, recipeCount[building.id]}, MaxQueue(r, module, building.id),
+            const int capacity = MaxQueue(r, module, building.id);
+            if (capacity <= 0) continue;
+            candidates.push_back({&building, building.tier, recipeCount[building.id], capacity,
                                   static_cast<int>(QueueItems(r, building.data).size())});
         }
-        // Queue upgrades break ties within a tier without excluding sibling facilities.
+        // Prefer less flexible facilities within the same tier, but keep every sibling eligible.
         std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
-            return std::tie(a.tier, a.capacity) < std::tie(b.tier, b.capacity);
+            return std::tie(a.tier, a.recipes, a.capacity) < std::tie(b.tier, b.recipes, b.capacity);
         });
-        const auto stockSumOf = [&](const Order& order) {
-            std::int64_t sum{};
-            for (int item : order.items) sum += GoodsHave(r, bag, item);
-            return sum;
-        };
         const auto dispatch = [&](const Candidate& target, const Order& order, int units, std::int64_t stockSum) {
             const auto before = GoodsHave(r, bag, order.items.front());
             const auto guid = target.building->guid;
@@ -802,37 +807,37 @@ public:
         bool blocked{};
         // First give every recipe its own lowest tier, including high-tier exclusives.
         for (const auto& [order, wanted] : orders) {
-            if (wanted <= 0 || order.items.empty()) continue;
+            if (wanted <= 0) continue;
             const auto supported = sites.find(order.recipe);
-            if (supported == sites.end()) continue;
-            const std::int64_t stockSum = stockSumOf(order);
-            if (refused_.contains(order.key)) {
-                const auto it = refusedStock_.find(order.key);
-                if (it != refusedStock_.end() && stockSum > it->second) {
-                    refused_.erase(order.key);
-                    refusedStock_.erase(it);
-                } else {
-                    continue;
-                }
-            }
-            const bool hasEnabled = std::any_of(candidates.begin(), candidates.end(), [&](const Candidate& c) {
-                return supported->second.contains(c.building->id);
-            });
-            if (!hasEnabled) {
+            if (supported == sites.end() || std::none_of(candidates.begin(), candidates.end(), [&](const Candidate& c) {
+                    return supported->second.contains(c.building->id);
+                })) {
                 result.disabledSite = true;
                 continue;
             }
-            int units = wanted;
-            for (std::size_t i{}; i < order.items.size(); ++i)
-                units = std::min(units, order.per[i] > 0 ? GoodsHave(r, bag, order.items[i]) / order.per[i] : 0);
+            if (order.product <= 0 || order.items.empty() || order.items.size() != order.per.size() ||
+                std::any_of(order.items.begin(), order.items.end(), [](int id) { return id <= 0; }) ||
+                std::any_of(order.per.begin(), order.per.end(), [](int n) { return n <= 0; })) continue;
+            const int limit = order.limit ? *order.limit : ProductLimit(r, module, order.product);
+            if (limit <= 0) {
+                result.productionLimited = true;
+                continue;
+            }
+            int units = std::min(wanted, limit);
+            std::int64_t stockSum{};
+            for (std::size_t i{}; i < order.items.size(); ++i) {
+                const int have = GoodsHave(r, bag, order.items[i]);
+                stockSum += have;
+                units = std::min(units, have / order.per[i]);
+            }
+            if (const auto it = refusedStock_.find(order.key); it != refusedStock_.end()) {
+                if (stockSum <= it->second) continue;
+                refusedStock_.erase(it);
+            }
             if (units <= 0) {
                 result.shortOfMaterial = true;
                 continue;
             }
-            std::int32_t product = order.product;
-            const auto limit = r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
-            units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
-            if (units <= 0) continue;
             std::optional<Tier> lowestTier;
             for (const auto& candidate : candidates) {
                 if (!supported->second.contains(candidate.building->id)) continue;
@@ -926,7 +931,6 @@ private:
         return collected;
     }
     std::optional<Pending> pending_;
-    std::set<int> refused_;
     std::map<int, std::int64_t> refusedStock_;
     std::map<std::uint32_t, Clock::time_point> collecting_;
 };
