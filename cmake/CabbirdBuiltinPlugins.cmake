@@ -372,7 +372,8 @@ if(NOT CABBIRD_KIBO_STATS_ORIGIN STREQUAL "" AND NOT
 endif()
 target_compile_definitions(SpecialKiboDaily PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX
     CABBIRD_KIBO_STATS_ORIGIN="${CABBIRD_KIBO_STATS_ORIGIN}")
-target_compile_options(SpecialKiboDaily PRIVATE /utf-8 /bigobj)
+target_compile_options(SpecialKiboDaily PRIVATE /utf-8)
+set_property(SOURCE plugins/SpecialKiboDaily/plugin.cpp APPEND PROPERTY COMPILE_OPTIONS /bigobj)
 
 cabbird_add_plugin(Radar
     SOURCES plugins/Radar/plugin.cpp

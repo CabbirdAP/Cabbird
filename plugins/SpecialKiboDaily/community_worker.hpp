@@ -28,7 +28,8 @@ bool QueueSettings(Context& c) {
 
     if (!c.declined.empty()) state["declined"] = c.declined;
     if (!c.grants.empty() || !c.drawGrants.empty()) {
-        state["sharingScope"] = 3;
+        // Scope 3 also contained automatic grants. Only restore explicit choices.
+        state["sharingScope"] = 4;
         state["destination"] = skd_share::Origin;
         state["sharing"] = c.grants;
         if (!c.drawGrants.empty()) state["shareDraws"] = c.drawGrants;
@@ -63,8 +64,7 @@ bool Sharing(const Context& c) {
 // Uploads may be disabled without making the public numbers unavailable.
 bool SummaryAllowed(const Context& c) {
     return skd_share::Configured && skd_share::KnownClient(c.client) && c.clock.Synced() &&
-        SessionReady(c) && (Sharing(c) || c.declined.contains(PlayerKey(c, c.account)) ||
-            (!c.community.origin.empty() && c.community.joined.empty()));
+        SessionReady(c);
 }
 
 void CABBIRD_CALL SummaryTask(void* raw, CabbirdGenerationHandleV1 task) noexcept;

@@ -2687,22 +2687,6 @@ void ApplyScan(Context& c, const std::string& key, const std::string& today,
         changed = true;
     }
     if (!batch) c.readyUntil = std::chrono::steady_clock::now() + scanFreshness;
-    // A stored origin with an empty join date is an earlier opt-out.
-    if constexpr (skd_share::Configured) {
-        if (!batch && c.community.origin.empty() && c.community.joined.empty() &&
-            !c.community.unreadable && !c.storageError && !c.history.remaining &&
-            skd_share::KnownClient(c.client) && ShareReady(c) && c.dayZone == c.clock.zone) {
-            const auto player = PlayerKey(c, c.account);
-            if (!c.declined.contains(player)) {
-                c.grants.insert(player);
-                c.drawGrants.insert(player);
-                if (QueueSettings(c)) {
-                    c.community.Join(today);
-                    changed = true;
-                } else { c.grants.erase(player); c.drawGrants.erase(player); }
-            }
-        }
-    }
     const bool reportChanged = (!c.clearSerial || !c.community.totals.empty()) &&
         InventoryKnown(c) && c.clock.Synced() && c.dayZone == c.clock.zone &&
         c.community.Refresh(today, c.clock.Now(), c.dayZone);
@@ -2849,7 +2833,7 @@ CabbirdStatusV1 CABBIRD_CALL RecordKillRuntime(void* raw, const CabbirdIl2CppApi
         if (!data || !r.Is(data, r.Class(skd_wild::monsterType))) return Ok();
         const auto id = r.PropertyValue<std::int32_t>(data, "entityId");
         if (id <= 0 || id != r.PropertyValue<std::int32_t>(payload.owner, "EntityID")) return Ok();
-        if (!skd_wild::ConfirmedDead(r, data)) return Ok();
+        const bool confirmed = skd_wild::ConfirmedDead(r, data);
         auto* dataClass = r.ClassOf(data);
         auto* cfg = r.Invoke(r.Method(skd_wild::monsterType, "get_config", skd_wild::enemyType), data);
         if (!cfg) return Ok();
@@ -2872,6 +2856,17 @@ CabbirdStatusV1 CABBIRD_CALL RecordKillRuntime(void* raw, const CabbirdIl2CppApi
         try {
             sighting = skd_wild::Defeat(r, data, cfg, &c.wildCursor);
         } catch (...) { WildReadFailure(c); }
+        // The callback can precede the Dead state, including very fast kills
+        // between polls. Keep identity only. Nearby revalidates the same entity,
+        // world, UUID and Dead state before it can contribute to the ledger.
+        if (!confirmed) {
+            const auto actor = sighting.actor ? sighting.actor : sighting.uuid;
+            std::scoped_lock lock(c.mutex);
+            if (actor && sighting.world && sighting.world == c.wildCursor.world &&
+                account == c.account && !c.waiting && c.wildCursor.nextLiving.size() < 512)
+                c.wildCursor.nextLiving[id] = {actor, sighting};
+            return Ok();
+        }
         // The legacy three-way breakdown is optional. Species and world
         // evidence come from Defeat even when EMonsterType is NONE.
         const auto kind = boss ? KillKind::Boss : elite ? KillKind::Elite :
@@ -3083,7 +3078,7 @@ CabbirdStatusV1 LoadFilter(Context& c, const CabbirdHostApiV1* host) {
 
     if (saved.contains("declined")) saved.at("declined").get_to(c.declined);
     if constexpr (skd_share::Configured) {
-        if (saved.value("sharingScope", 0) == 3 && skd_share::StoredOrigin(saved.value("destination", "")) == skd_share::Origin &&
+        if (saved.value("sharingScope", 0) == 4 && skd_share::StoredOrigin(saved.value("destination", "")) == skd_share::Origin &&
             saved.contains("sharing") && saved.at("sharing").is_array()) {
             if (saved.contains("shareDraws")) saved.at("shareDraws").get_to(c.drawGrants);
             for (const auto& grant : saved.at("sharing"))
@@ -4334,6 +4329,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.8.4"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.8.5"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }
