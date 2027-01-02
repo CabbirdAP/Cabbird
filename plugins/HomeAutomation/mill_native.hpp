@@ -56,6 +56,7 @@ enum class Outcome { Sent, Wait, Full, Idle, NoMill };
 struct TickResult {
     Outcome outcome{};
     int collected{}, confirmedCrop{}, confirmedUnits{}, refusedCrop{}, sentCrop{}, sentUnits{};
+    bool shortOfMaterial{}, homeInitialized{};
     home_schedule::Wake wake;
 };
 
@@ -101,6 +102,10 @@ inline Object* Store(Runtime& r) {
     auto* store = r.Invoke(r.Method(HomeStore, "GetStore", HomeStore, {}, true));
     native::Require(store != nullptr, "Home store is not active");
     return store;
+}
+inline bool HomeInitialized(Runtime& r) {
+    const auto* ready = r.TryMethod(HomeStore, "get_IsHomeStoreDatasInit", "System.Boolean");
+    return ready && r.Value<bool>(r.Invoke(ready, Store(r)));
 }
 inline Object* Products(Runtime& r, Object* store) {
     auto* module = Call(r, store, "get_ProductModule", ProductModule);
@@ -160,9 +165,8 @@ inline Queue Progress(Runtime& r, Object* build, double now) {
 
 class State {
 public:
-    void Reset() { failed_.clear(); pending_.reset(); byCrop_.clear(); collecting_.clear(); }
-    // Crops whose order the mill refused in this run.
-    [[nodiscard]] bool Refused() const noexcept { return !failed_.empty(); }
+    void Reset() { refusedStock_.clear(); pending_.reset(); byCrop_.clear(); collecting_.clear(); }
+    [[nodiscard]] bool Refused() const noexcept { return !refusedStock_.empty(); }
 
     std::vector<Building> Mills(Runtime& r, const Layout& layout) {
         std::vector<Building> result;
@@ -257,7 +261,11 @@ public:
         TickResult result;
         if (byCrop_.empty()) Recipes(r, layout);
         const auto mills = Mills(r, layout);
-        if (mills.empty()) { result.outcome = Outcome::NoMill; return result; }
+        if (mills.empty()) {
+            result.outcome = Outcome::NoMill;
+            result.homeInitialized = HomeInitialized(r);
+            return result;
+        }
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);
@@ -271,12 +279,15 @@ public:
                 result.confirmedCrop = pending_->crop;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
+                // The caller must subtract confirmed units before we use its targets again.
+                result.outcome = Outcome::Wait;
+                return result;
             } else if (std::chrono::duration<double>(Clock::now() - pending_->sent).count() < confirmWait) {
                 result.outcome = Outcome::Wait;
                 return result;
             } else {
                 result.refusedCrop = pending_->crop;
-                failed_.insert(pending_->crop);
+                refusedStock_[pending_->crop] = pending_->before;
                 pending_.reset();
             }
         }
@@ -290,9 +301,17 @@ public:
         }
         for (const auto& job : jobs) {
             const auto entry = byCrop_.find(job.crop);
-            if (entry == byCrop_.end() || entry->second.locked || failed_.contains(job.crop) || job.units == 0) continue;
+            if (entry == byCrop_.end() || entry->second.locked || entry->second.per <= 0 || job.units == 0) continue;
             const auto stock = Have(r, bag, job.crop);
-            int units = entry->second.per > 0 ? (stock - std::max(0, reserve)) / entry->second.per : 0;
+            if (const auto it = refusedStock_.find(job.crop); it != refusedStock_.end()) {
+                if (stock <= it->second) continue;
+                refusedStock_.erase(it);
+            }
+            int units = (stock - std::max(0, reserve)) / entry->second.per;
+            if (units <= 0) {
+                result.shortOfMaterial = true;
+                continue;
+            }
             std::int32_t product = entry->second.product;
             const auto limit = r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
             units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
@@ -386,7 +405,7 @@ private:
             module, {&building, &recipe, &units, Units(r, crop), Units(r, per), nullptr});
     }
     std::map<int, Entry> byCrop_;
-    std::set<int> failed_;
+    std::map<int, int> refusedStock_;
     std::optional<Pending> pending_;
     std::map<std::uint32_t, Clock::time_point> collecting_;
 };

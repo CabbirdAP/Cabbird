@@ -420,9 +420,13 @@ CabbirdStatusV1 CABBIRD_CALL RunGameTick(void* raw, const CabbirdIl2CppApiV2* ap
         }
         SyncMethodHook(c, *api, payload.settings);
 
-        std::string warning;
+        std::string warning, limitsLog, capLog;
         c.engine.Tick(*api, payload.player, payload.settings, payload.hotkeyPressed, payload.manualTrigger,
-                      payload.stopRequested, payload.intercepted, warning);
+                      payload.stopRequested, payload.intercepted, warning, limitsLog, capLog);
+        if (!limitsLog.empty() && c.core && c.core->log)
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(limitsLog));
+        if (!capLog.empty() && c.core && c.core->log)
+            c.core->log(c.core->user, CABBIRD_CORE_LOG_LEVEL_V1_INFO, StringView(capLog));
         if (!warning.empty()) LogWarningOnce(c, warning);
         return Ok();
     } catch (const std::exception& e) {
@@ -706,6 +710,11 @@ void DrawTab(Context& c, const CabbirdUiServiceV1* ui) noexcept {
             ui->text(ui->user, StringView(c.text.Format("status.ready", "Homestead pettable Kibos: {0} / {1}", args)));
         }
 
+        if (status.worldReady && status.speciesSkipped) {
+            const auto count = std::to_string(status.speciesSkipped);
+            const std::string_view args[]{count};
+            ui->text(ui->user, StringView(c.text.Format("status.species_skipped", "Same species skipped: {0}", args)));
+        }
         if (status.hasLastResult) {
             if (status.lastPetCount > 0u) {
                 const auto petStr = std::to_string(status.lastPetCount);
@@ -815,6 +824,9 @@ void DrawTab(Context& c, const CabbirdUiServiceV1* ui) noexcept {
             StringView(c.text.Label("settings.skip_max_favor", "Skip Kibos already at max favor level",
                                     "kc.skipmax")),
             &c.settings.skipMaxFavorLevel);
+        ui->checkbox(ui->user,
+                     StringView(c.text.Label("settings.skip_species", "Skip the same species at daily cap", "kc.species")),
+                     &c.settings.skipCappedSameSpecies);
         ui->checkbox(
             ui->user,
             StringView(c.text.Label("settings.record_count", "Also report caress count (dailies & achievements)",

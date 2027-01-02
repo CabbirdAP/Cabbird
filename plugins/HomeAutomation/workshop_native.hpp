@@ -10,6 +10,7 @@
 //   ingots and flours on that page are raw materials and are left out. ReqNormalProductStart orders them.
 // Cooking and goods orders go out one at a time and count as taken once a material drops or a queue grows.
 #include "cabbird/plugin_support/home_names.hpp"
+#include "home_native.hpp"
 #include "mill_native.hpp"
 #include "task_schedule.hpp"
 
@@ -21,6 +22,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -28,7 +30,12 @@ namespace cabbird::plugins::workshop {
 using native::Object;
 using native::Runtime;
 using mill::Bag;
-using mill::Building;
+struct Building {
+    Object* data{};
+    std::uint32_t guid{};
+    int id{}, group{}, tier{};
+    std::string name;
+};
 using mill::Call;
 using mill::Have;
 using mill::Int;
@@ -42,9 +49,16 @@ using mill::Store;
 using mill::Text;
 using Clock = std::chrono::steady_clock;
 
-// Game configuration supplied by the package Profile.
+// Game configuration supplied by the package Profile (no compiled-in group ID fallbacks).
 struct Layout {
     std::int32_t cookGroup{}, cookShopGroup{}, workbenchGroup{}, studioGroup{}, goodsTab{}, goodsItemType{};
+    std::int32_t furnaceGroup{}, smeltGroup{}, tanneryTableGroup{}, tanneryGroup{};
+    std::int32_t spinningWheelGroup{}, textileGroup{}, elementFurnaceGroup{}, resonanceGroup{}, alchemyGroup{};
+    int Tier(int group) const {
+        if (group <= 0) return 0;
+        return group == studioGroup || group == cookShopGroup || group == smeltGroup ||
+               group == textileGroup || group == tanneryGroup;
+    }
 };
 
 struct Material {
@@ -85,27 +99,34 @@ struct Good {
     bool locked{};
     std::string name;
     std::vector<Material> materials;
-    int building{};  // buildId of the facility that offers this recipe
+    std::set<int> groups;
+    std::set<int> buildings;
     std::vector<int> picks;  // chosen optional material per materialSelect group (TDProductsMaterialGroup row ids)
     std::vector<int> optionItems;  // candidate item ids of the optional material group, for UI switching
 };
 struct Site {
     std::uint32_t guid{};
     int queued{}, max{}, left{}, done{};
-    int building{};  // buildId of the facility this queue belongs to
+    int building{}, tier{};
+    std::string name;
 };
 // One cooking or goods order. key: the job it belongs to; items/per: materials and amount per unit.
 struct Order {
     int key{}, recipe{}, product{};
     std::vector<int> items, per;
     std::vector<int> picks;  // ReqNormalProductStart: chosen optional material ids
+    std::optional<int> limit;  // already checked while choosing a cooking quality
 };
 enum class Outcome { Sent, Wait, Full, Idle, NoSite };
 struct OrderResult {
     Outcome outcome{};
     int confirmedKey{}, confirmedUnits{}, refusedKey{}, collected{};
+    bool shortOfMaterial{}, disabledSite{}, productionLimited{};
     home_schedule::Wake wake;
 };
+inline int ProductLimit(Runtime& r, Object* module, std::int32_t product) {
+    return r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
+}
 
 inline std::vector<int> Numbers(const std::string& text, char separator) {
     std::vector<int> result;
@@ -151,7 +172,8 @@ inline std::vector<std::pair<int, int>> Entries(Runtime& r, int product, const c
     }
     return result;
 }
-inline std::vector<Building> Buildings(Runtime& r, std::initializer_list<std::int32_t> groups) {
+inline std::vector<Building> Buildings(Runtime& r, const Layout& layout, std::initializer_list<std::int32_t> groups,
+                                       std::map<int, std::string>* nameCache = nullptr) {
     std::vector<Building> result;
     auto* builds = Call(r, Store(r), "GetBuildDatas",
         "System.Collections.Generic.Dictionary<System.UInt32,Lens.Gameplay.UI.Home.HomeBuildData>");
@@ -159,8 +181,17 @@ inline std::vector<Building> Buildings(Runtime& r, std::initializer_list<std::in
         if (!build) continue;
         const auto id = static_cast<std::int32_t>(r.Read<std::uint32_t>(build, "buildId", "System.UInt32"));
         const auto group = Int(r, Row(r, "TDHomeBuildingProduction", id), "get_groupId");
-        if (std::find(groups.begin(), groups.end(), group) == groups.end()) continue;
-        result.push_back({build, r.Read<std::uint32_t>(build, "guid", "System.UInt32"), id});
+        if (group <= 0 || std::find(groups.begin(), groups.end(), group) == groups.end()) continue;
+        std::string name;
+        if (nameCache) {
+            const auto [it, added] = nameCache->try_emplace(id);
+            if (added) it->second = home::BuildingName(r, build, id);
+            name = it->second;
+        } else {
+            name = home::BuildingName(r, build, id);
+        }
+        result.push_back({build, r.Read<std::uint32_t>(build, "guid", "System.UInt32"), id, group,
+                          layout.Tier(group), std::move(name)});
     }
     std::sort(result.begin(), result.end(), [](const Building& a, const Building& b) { return a.guid < b.guid; });
     return result;
@@ -694,9 +725,8 @@ private:
 
 class Producer {
 public:
-    void Reset() { pending_.reset(); refused_.clear(); collecting_.clear(); }
-    [[nodiscard]] bool Refused() const noexcept { return !refused_.empty(); }
-    [[nodiscard]] bool RefusedKey(int key) const { return refused_.contains(key); }
+    void Reset() { pending_.reset(); refusedStock_.clear(); collecting_.clear(); }
+    [[nodiscard]] bool Refused() const noexcept { return !refusedStock_.empty(); }
 
     std::vector<Site> Sites(Runtime& r, const std::vector<Building>& buildings) {
         std::vector<Site> result;
@@ -704,18 +734,23 @@ public:
         const auto now = ServerNow(r);
         for (const auto& building : buildings) {
             const auto queue = mill::Progress(r, building.data, now);
-            result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done, building.id});
+            result.push_back({building.guid, queue.count, MaxQueue(r, module, building.id), queue.left, queue.done,
+                              building.id, building.tier, building.name});
         }
         return result;
     }
 
-    // orders: candidates in priority order, each with the most units wanted now (0 = skip).
-    // allowed(building id, recipe): whether a building can make a recipe. cook: ReqCook, else ReqNormalProductStart.
-    template<class Allowed>
     OrderResult Tick(Runtime& r, const std::vector<Building>& buildings, const std::vector<std::pair<Order, int>>& orders,
-                     Allowed&& allowed, bool cook, bool collect, double confirmWait) {
+                     const std::map<int, std::set<int>>& sites, int policy, const std::vector<std::uint32_t>& disabled,
+                     bool cook, bool collect, double confirmWait) {
         OrderResult result;
-        if (buildings.empty()) { result.outcome = Outcome::NoSite; return result; }
+        if (buildings.empty()) {
+            result.outcome = Outcome::NoSite;
+            // An initialized home with no matching building cannot resume by waiting for login.
+            if (const auto* ready = r.TryMethod(home::HomeStore, "get_IsHomeStoreDatasInit", "System.Boolean"))
+                result.disabledSite = r.Value<bool>(r.Invoke(ready, Store(r)));
+            return result;
+        }
         auto* module = Products(r, Store(r));
         auto* bag = Bag(r);
         const auto now = ServerNow(r);
@@ -725,7 +760,7 @@ public:
             int queued = -1;
             for (const auto& building : buildings)
                 if (building.guid == pending_->building) queued = static_cast<int>(QueueItems(r, building.data).size());
-            if (Have(r, bag, pending_->item) < pending_->before || queued > pending_->queued) {
+            if (GoodsHave(r, bag, pending_->item) < pending_->before || queued > pending_->queued) {
                 result.confirmedKey = pending_->key;
                 result.confirmedUnits = pending_->units;
                 pending_.reset();
@@ -736,44 +771,96 @@ public:
                 return result;
             } else {
                 result.refusedKey = pending_->key;
-                refused_.insert(pending_->key);
+                refusedStock_[pending_->key] = pending_->stockSum;
                 pending_.reset();
                 result.outcome = Outcome::Wait;
                 return result;
             }
         }
-        std::vector<int> queued;
-        bool room{};
+        std::map<int, int> recipeCount;
+        for (const auto& [recipe, ids] : sites)
+            for (int id : ids) ++recipeCount[id];
+        using Tier = int;
+        struct Candidate { const Building* building; Tier tier; int recipes, capacity, queued; };
+        std::vector<Candidate> candidates;
         for (const auto& building : buildings) {
-            queued.push_back(static_cast<int>(QueueItems(r, building.data).size()));
-            room = room || queued.back() < MaxQueue(r, module, building.id);
+            if (std::find(disabled.begin(), disabled.end(), building.guid) != disabled.end()) continue;
+            const int capacity = MaxQueue(r, module, building.id);
+            if (capacity <= 0) continue;
+            candidates.push_back({&building, building.tier, recipeCount[building.id], capacity,
+                                  static_cast<int>(QueueItems(r, building.data).size())});
         }
-        // Full: every queue is taken, orders wait. Idle: a queue is free but no order can go now.
-        if (!room) {
-            result.outcome = Outcome::Full;
-            result.wake = NextWake(r, buildings, now, collect, result.collected > 0, confirmWait);
-            return result;
-        }
+        // Prefer less flexible facilities within the same tier, but keep every sibling eligible.
+        std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+            return std::tie(a.tier, a.recipes, a.capacity) < std::tie(b.tier, b.recipes, b.capacity);
+        });
+        const auto dispatch = [&](const Candidate& target, const Order& order, int units, std::int64_t stockSum) {
+            const auto before = GoodsHave(r, bag, order.items.front());
+            const auto guid = target.building->guid;
+            Send(r, module, cook, guid, order, units);
+            pending_ = Pending{order.key, units, order.items.front(), before, stockSum, guid, target.queued, Clock::now()};
+            result.outcome = Outcome::Sent;
+        };
+        struct Overflow { const Order* order; int units; std::int64_t stockSum; Tier lowestTier; const std::set<int>* supported; };
+        std::vector<Overflow> overflow;
+        bool blocked{};
+        // First give every recipe its own lowest tier, including high-tier exclusives.
         for (const auto& [order, wanted] : orders) {
-            if (wanted <= 0 || refused_.contains(order.key) || order.items.empty()) continue;
-            int units = wanted;
-            for (std::size_t i{}; i < order.items.size(); ++i)
-                units = std::min(units, order.per[i] > 0 ? GoodsHave(r, bag, order.items[i]) / order.per[i] : 0);
-            std::int32_t product = order.product;
-            const auto limit = r.Value<std::int32_t>(Call(r, module, "GetMaxCanProductNum", "System.Int32", {"System.Int32"}, {&product}));
-            units = std::min(units, limit > 0 ? limit : Int(r, Row(r, "TDProducts", product), "get_numberLimit"));
-            if (units <= 0) continue;
-            for (std::size_t i{}; i < buildings.size(); ++i) {
-                const auto& building = buildings[i];
-                if (queued[i] >= MaxQueue(r, module, building.id) || !allowed(building.id, order.recipe)) continue;
-                const auto before = GoodsHave(r, bag, order.items.front());
-                Send(r, module, cook, building.guid, order, units);
-                pending_ = Pending{order.key, units, order.items.front(), before, building.guid, queued[i], Clock::now()};
-                result.outcome = Outcome::Sent;
+            if (wanted <= 0) continue;
+            const auto supported = sites.find(order.recipe);
+            if (supported == sites.end() || std::none_of(candidates.begin(), candidates.end(), [&](const Candidate& c) {
+                    return supported->second.contains(c.building->id);
+                })) {
+                result.disabledSite = true;
+                continue;
+            }
+            if (order.product <= 0 || order.items.empty() || order.items.size() != order.per.size() ||
+                std::any_of(order.items.begin(), order.items.end(), [](int id) { return id <= 0; }) ||
+                std::any_of(order.per.begin(), order.per.end(), [](int n) { return n <= 0; })) continue;
+            const int limit = order.limit ? *order.limit : ProductLimit(r, module, order.product);
+            if (limit <= 0) {
+                result.productionLimited = true;
+                continue;
+            }
+            int units = std::min(wanted, limit);
+            std::int64_t stockSum{};
+            for (std::size_t i{}; i < order.items.size(); ++i) {
+                const int have = GoodsHave(r, bag, order.items[i]);
+                stockSum += have;
+                units = std::min(units, have / order.per[i]);
+            }
+            if (const auto it = refusedStock_.find(order.key); it != refusedStock_.end()) {
+                if (stockSum <= it->second) continue;
+                refusedStock_.erase(it);
+            }
+            if (units <= 0) {
+                result.shortOfMaterial = true;
+                continue;
+            }
+            std::optional<Tier> lowestTier;
+            for (const auto& candidate : candidates) {
+                if (!supported->second.contains(candidate.building->id)) continue;
+                if (!lowestTier) lowestTier = candidate.tier;
+                if (candidate.tier != *lowestTier) break;
+                if (candidate.queued >= candidate.capacity) continue;
+                dispatch(candidate, order, units, stockSum);
+                return result;
+            }
+            if (lowestTier) {
+                blocked = true;
+                if (policy == 1) overflow.push_back({&order, units, stockSum, *lowestTier, &supported->second});
+            }
+        }
+        // Only orders blocked by a full lowest tier reach this pass, in their original order.
+        for (const auto& job : overflow) {
+            for (const auto& candidate : candidates) {
+                if (candidate.tier <= job.lowestTier || candidate.queued >= candidate.capacity ||
+                    !job.supported->contains(candidate.building->id)) continue;
+                dispatch(candidate, *job.order, job.units, job.stockSum);
                 return result;
             }
         }
-        result.outcome = Outcome::Idle;
+        result.outcome = blocked ? Outcome::Full : Outcome::Idle;
         result.wake = NextWake(r, buildings, now, collect, result.collected > 0, confirmWait);
         return result;
     }
@@ -781,6 +868,7 @@ public:
 private:
     struct Pending {
         int key{}, units{}, item{}, before{};
+        std::int64_t stockSum{};
         std::uint32_t building{};
         int queued{};
         Clock::time_point sent;
@@ -842,29 +930,32 @@ private:
         return collected;
     }
     std::optional<Pending> pending_;
-    std::set<int> refused_;
+    std::map<int, std::int64_t> refusedStock_;
     std::map<std::uint32_t, Clock::time_point> collecting_;
 };
 
 // ------------------------------------------------------------------------------------------------
 // Recipe and goods lists
 
-inline std::vector<Building> CookBuildings(Runtime& r, const Layout& layout) {
-    return Buildings(r, {layout.cookGroup, layout.cookShopGroup});
+inline std::vector<Building> CookBuildings(Runtime& r, const Layout& layout, std::map<int, std::string>* nameCache = nullptr) {
+    return Buildings(r, layout, {layout.cookGroup, layout.cookShopGroup}, nameCache);
 }
-inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout, bool includeMaterials = false) {
-    if (!includeMaterials) return Buildings(r, {layout.workbenchGroup, layout.studioGroup});
-    // 17/18/19/21: other owned production facilities (furnace, tannery, textile, etc.).
-    return Buildings(r, {layout.workbenchGroup, layout.studioGroup, 17, 18, 19, 21, 4, 7, 8});
+inline std::vector<Building> GoodsBuildings(Runtime& r, const Layout& layout, bool includeMaterials = false,
+                                            std::map<int, std::string>* nameCache = nullptr) {
+    if (!includeMaterials) return Buildings(r, layout, {layout.workbenchGroup, layout.studioGroup}, nameCache);
+    return Buildings(r, layout, {layout.workbenchGroup, layout.studioGroup, layout.furnaceGroup, layout.smeltGroup,
+        layout.tanneryTableGroup, layout.tanneryGroup, layout.spinningWheelGroup, layout.textileGroup,
+        layout.elementFurnaceGroup, layout.resonanceGroup, layout.alchemyGroup}, nameCache);
 }
 
 // Recipes of every cooking building. sites: recipe -> building ids that list it.
-inline std::vector<CookRecipe> CookRecipes(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites) {
+inline std::vector<CookRecipe> CookRecipes(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites,
+                                           std::map<int, std::string>* nameCache = nullptr) {
     std::vector<CookRecipe> result;
     sites.clear();
     auto* module = Products(r, Store(r));
     std::set<int> seen;
-    for (const auto& pot : CookBuildings(r, layout))
+    for (const auto& pot : CookBuildings(r, layout, nameCache))
     for (auto* config : PageList(r, module, pot.id, -1)) {
         if (!config || !r.Read<bool>(config, "IsFood", "System.Boolean")) continue;
         CookRecipe recipe;
@@ -943,20 +1034,22 @@ inline int MaterialOptionRow(Runtime& r, int group, int item, std::map<std::pair
     cache.emplace(key, found);
     return found;
 }
-inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites, bool includeMaterials, int charcoalWood, const std::vector<std::pair<int,int>>& chosen, std::map<std::pair<int,int>, int>& materialRows) {
+inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, std::set<int>>& sites, bool includeMaterials, int charcoalWood, const std::vector<std::pair<int,int>>& chosen, std::map<std::pair<int,int>, int>& materialRows, std::map<int, std::string>* nameCache = nullptr) {
     std::vector<Good> result;
     sites.clear();
+    std::map<int, std::set<int>> recipeGroups;
     auto* module = Products(r, Store(r));
     auto* bag = Bag(r);
     std::set<int> seen;
-    for (const auto& building : GoodsBuildings(r, layout, includeMaterials)) {
+    for (const auto& building : GoodsBuildings(r, layout, includeMaterials, nameCache)) {
         // Workbench/studio use the trade-goods tab (1008); furnace/tannery/textile list their recipes on tab 0.
-        const auto group = Int(r, Row(r, "TDHomeBuildingProduction", building.id), "get_groupId");
+        const auto group = building.group;
         const int tab = (group == layout.workbenchGroup || group == layout.studioGroup) ? layout.goodsTab : 0;
         for (auto* config : PageList(r, module, building.id, tab)) {
             if (!config) continue;
             const auto id = r.Read<std::int32_t>(config, "Id", "System.Int32");
             sites[id].insert(building.id);
+            if (group > 0) recipeGroups[id].insert(group);
             if (!seen.insert(id).second) continue;
             const auto reward = Entries(r, id, "get_rewardId");
             if (reward.empty()) continue;
@@ -1011,9 +1104,12 @@ inline std::vector<Good> Goods(Runtime& r, const Layout& layout, std::map<int, s
                     good.picks.push_back(optionRow > 0 ? optionRow : best.first);
                 }
             } catch (const std::exception&) { /* optional groups unavailable: fall back to fixed materials only */ }
-            good.building = building.id;
             result.push_back(std::move(good));
         }
+    }
+    for (auto& good : result) {
+        good.buildings = sites.at(good.id);
+        good.groups = recipeGroups[good.id];
     }
     return result;
 }

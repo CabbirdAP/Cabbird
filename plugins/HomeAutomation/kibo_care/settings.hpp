@@ -29,6 +29,7 @@ struct Settings {
 
     int petUntilDailyCap{1};
     int skipMaxFavorLevel{1};
+    int skipCappedSameSpecies{1};
     int recordCaressCount{1};
     int showNativeHud{1};
     int interceptNativeCaress{1};
@@ -63,6 +64,7 @@ inline void Sanitize(Settings& s) noexcept {
 
     s.petUntilDailyCap = s.petUntilDailyCap ? 1 : 0;
     s.skipMaxFavorLevel = s.skipMaxFavorLevel ? 1 : 0;
+    s.skipCappedSameSpecies = s.skipCappedSameSpecies ? 1 : 0;
     s.recordCaressCount = s.recordCaressCount ? 1 : 0;
     s.showNativeHud = s.showNativeHud ? 1 : 0;
     s.interceptNativeCaress = s.interceptNativeCaress ? 1 : 0;
@@ -84,6 +86,7 @@ inline std::string_view ConfigSchemaJson() noexcept {
     "includeAllOwnedPets": { "type": "integer", "minimum": 0, "maximum": 1 },
     "petUntilDailyCap": { "type": "integer", "minimum": 0, "maximum": 1 },
     "skipMaxFavorLevel": { "type": "integer", "minimum": 0, "maximum": 1 },
+    "skipCappedSameSpecies": { "type": "integer", "minimum": 0, "maximum": 1 },
     "recordCaressCount": { "type": "integer", "minimum": 0, "maximum": 1 },
     "showNativeHud": { "type": "integer", "minimum": 0, "maximum": 1 },
     "interceptNativeCaress": { "type": "integer", "minimum": 0, "maximum": 1 },
@@ -124,6 +127,7 @@ inline std::string SerializeSettings(const Settings& raw) {
         << "\"includeAllOwnedPets\":" << s.includeAllOwnedPets << ","
         << "\"petUntilDailyCap\":" << s.petUntilDailyCap << ","
         << "\"skipMaxFavorLevel\":" << s.skipMaxFavorLevel << ","
+        << "\"skipCappedSameSpecies\":" << s.skipCappedSameSpecies << ","
         << "\"recordCaressCount\":" << s.recordCaressCount << ","
         << "\"showNativeHud\":" << s.showNativeHud << ","
         << "\"interceptNativeCaress\":" << s.interceptNativeCaress << ","
@@ -207,6 +211,7 @@ inline bool ParseSettings(const CabbirdJsonServiceV1* json, std::string_view doc
     read_toggle("includeAllOwnedPets", loaded.includeAllOwnedPets);
     read_toggle("petUntilDailyCap", loaded.petUntilDailyCap);
     read_toggle("skipMaxFavorLevel", loaded.skipMaxFavorLevel);
+    read_toggle("skipCappedSameSpecies", loaded.skipCappedSameSpecies);
     read_toggle("recordCaressCount", loaded.recordCaressCount);
     read_toggle("showNativeHud", loaded.showNativeHud);
     read_toggle("interceptNativeCaress", loaded.interceptNativeCaress);

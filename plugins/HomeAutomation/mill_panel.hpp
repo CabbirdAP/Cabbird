@@ -8,6 +8,7 @@
 // The item tab lists the home items in the bag with their ids.
 // A run still going when the game closes is saved with what it has left and picked up in the next session.
 // Bind in Load, Draw in Render, Update and Cleanup in Game, Stop in Lifecycle.
+#include "home_native.hpp"
 #include "mill_native.hpp"
 #include "cabbird/plugin_support/spatial.hpp"
 #include "cabbird/sdk/localization.hpp"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +32,72 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace cabbird::plugins::home_ui {
+
+// Render-owned. Keep an edit buffer per stable control ID so clearing an input does not reinsert zero.
+struct Fields {
+    struct Edit {
+        std::array<char, 16> buffer{};
+        int value{-1};
+    };
+    std::map<std::string, Edit> edits;
+    float scale{1}, digit{9}, available{};
+    const CabbirdUiServiceV1* ui{};
+
+    void Measure(const CabbirdUiServiceV1* service) {
+        ui = service;
+        scale = 1;
+        digit = 9;
+        float w{}, h{};
+        if (ui->struct_size >= offsetof(CabbirdUiServiceV1, overlay_measure_text) + sizeof(ui->overlay_measure_text) &&
+            ui->overlay_measure_text) {
+            ui->overlay_measure_text(ui->user, StringView("0"), 0, &w, &h);
+            scale = std::clamp(h / 16.f, 1.f, 4.f);
+            digit = std::max(w, 9.f * scale);
+        }
+        float width{}, height{};
+        if (ui->struct_size >= offsetof(CabbirdUiServiceV1, get_window_size) + sizeof(ui->get_window_size) &&
+            ui->get_window_size) ui->get_window_size(ui->user, &width, &height);
+        available = std::max(0.f, (width > 0 ? width : 640.f) - 48.f * scale);
+    }
+    float TextWidth(std::string_view label) const {
+        float w{}, h{};
+        if (ui->struct_size >= offsetof(CabbirdUiServiceV1, overlay_measure_text) + sizeof(ui->overlay_measure_text) &&
+            ui->overlay_measure_text) ui->overlay_measure_text(ui->user, StringView(label), 0, &w, &h);
+        return w > 0 ? w : digit * static_cast<float>(label.size());
+    }
+    std::uint32_t TargetTable(int columns) const {
+        // At high zoom, proportional sizing can give nearly all the width to long recipe names.
+        return available < static_cast<float>(columns) * (digit * 8 + 24 * scale)
+            ? CABBIRD_UI_TABLE_V1_NONE : CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP;
+    }
+    float Input() const { return std::max(160.f * scale, digit * 8 + 80.f * scale); }
+    std::string Field(const std::string& label, float width) const {
+        const bool stack = width + TextWidth(label) + 8 * scale > available;
+        if (stack) ui->text_wrapped(ui->user, StringView(label));
+        ui->set_next_item_width(ui->user, width > available ? -1.f : width);
+        return (stack ? "" : label) + "###" + label;
+    }
+    bool Quantity(const std::string& id, int& value, std::int64_t maximum, float width = -1) {
+        auto& edit = edits[id];
+        if (edit.value != value) {
+            edit.value = value;
+            auto* first = edit.buffer.data();
+            *std::to_chars(first, first + edit.buffer.size() - 1, value).ptr = '\0';
+        }
+        ui->set_next_item_width(ui->user, width);
+        if (!ui->input_text(ui->user, StringView(id), edit.buffer.data(), edit.buffer.size(),
+                            CABBIRD_UI_TEXT_INPUT_V1_DIGITS)) return false;
+        std::int64_t parsed{};
+        const std::string_view input(edit.buffer.data());
+        if (!input.empty()) std::from_chars(input.data(), input.data() + input.size(), parsed);
+        value = static_cast<int>(std::min(parsed, maximum));
+        edit.value = parsed > maximum ? -1 : value;
+        return true;
+    }
+};
+} // namespace cabbird::plugins::home_ui
 
 namespace cabbird::plugins::mill {
 using namespace std::chrono_literals;
@@ -50,7 +118,7 @@ struct Settings {
     std::vector<QueueEntry> queue;
     int reserve{0};   // crops of each kind always kept
     int autoCollect{1};
-    int keepWatching{1};  // list mode: keep running and process new harvests
+    int keepWatching{1};
     float interval{2.f};     // seconds between two checks of the mill
     float confirmWait{5.f};  // seconds an order may take before it counts as refused
     bool operator==(const Settings&) const = default;
@@ -76,14 +144,14 @@ class Panel final {
     struct Range2 { float low, high; };
     static constexpr Range2 kInterval{1.f, 30.f}, kConfirmWait{2.f, 30.f};
 
-    enum class Kind { Start, Stop, Refresh, Items };
+    enum class Kind { Start, Stop, Refresh, Items, Options };
     struct Command {
         Kind kind{};
         Settings settings;  // Start: the settings of this run
         bool resumed{};     // Start: picked up from the last session
     };
     struct Shared {
-        bool running{}, resuming{};
+        bool running{}, resuming{}, waitingMaterials{};
         std::vector<Recipe> recipes;
         std::vector<Item> items;
         std::vector<Mill> mills;
@@ -96,7 +164,9 @@ class Panel final {
     };
 
 public:
-    CabbirdStatusV1 Bind(const CabbirdHostApiV1* host, const Localizer& text, const CabbirdCoreServiceV1* core) {
+    CabbirdStatusV1 Bind(const CabbirdHostApiV1* host, const Localizer& text, const CabbirdCoreServiceV1* core,
+                         std::atomic<std::uint64_t>* materials) {
+        materials_ = materials;
         text_ = &text;
         core_ = core;
         const auto status = config_.Bind(host, "home-automation-mill", Schema());
@@ -147,6 +217,11 @@ public:
             inbox_.clear();
         }
         const auto now = Clock::now();
+        const auto version = materials_->load();
+        if (version != seenMaterials_) {
+            seenMaterials_ = version;
+            if (running_ && local_.waitingMaterials) nextTick_ = std::min(nextTick_, now + 3s);
+        }
         // A layout error keeps the last session's run for a build that can read the home.
         if (work_.empty() && !(running_ && now >= nextTick_) && !(resumeRun_ && layoutError_.empty() && now >= resumeNext_)) return;
         static_cast<void>(il2cpp->with_runtime_v2(il2cpp->user, Work, this));
@@ -156,8 +231,11 @@ public:
     void Cleanup() {
         running_ = false;
         work_.clear();
+        pendingCollections_.clear();
+        seenMaterials_ = 0;
         native_.Reset();
         local_.running = false;
+        local_.waitingMaterials = false;
         ++local_.version;
         std::scoped_lock guard(lock_);
         inbox_.clear();
@@ -173,6 +251,7 @@ public:
             !ui->same_line || !ui->separator || !ui->set_next_item_width || !ui->slider_float || !ui->text || !ui->text_wrapped)
             return;
         ui_ = ui;
+        fields_.Measure(ui);
         Exchange();
         const auto before = settings_;
         DrawContent();
@@ -182,6 +261,10 @@ public:
             return;
         }
         if (!config_.Queue(Json(settings_))) Log("mill settings could not be queued for saving");
+        if (shown_.running) {
+            Send(Kind::Options);
+            Exchange();
+        }
     }
 
     // Lifecycle domain.
@@ -244,9 +327,15 @@ private:
         while (local_.log.size() > kLogLines) local_.log.pop_front();
     }
     void ReadRecipes(Runtime& r) { local_.recipes = native_.Recipes(r, layout_); }
-    void ReadMills(Runtime& r) {
+    bool ReadMills(Runtime& r) {
         local_.mills = native_.Status(r, layout_);
-        local_.noMill = local_.mills.empty();
+        home::ObserveCollections(local_.mills, pendingCollections_, *materials_);
+        local_.noMill = local_.mills.empty() && HomeInitialized(r);
+        const bool busy = std::any_of(local_.mills.begin(), local_.mills.end(), [&](const auto& mill) {
+            return mill.left > 0 || (run_.autoCollect && mill.done > 0);
+        });
+        if (local_.mills.empty() || busy) local_.waitingMaterials = false;
+        return busy;
     }
     void ReadItems(Runtime& r) {
         auto items = native_.Items(r, layout_);
@@ -291,9 +380,11 @@ private:
     }
     void Halt(std::string message) {
         running_ = false;
+        local_.waitingMaterials = false;
         if (!message.empty()) Note(std::move(message));
     }
     void Begin(Runtime& r, const Settings& settings, bool resumed) {
+        local_.waitingMaterials = false;
         run_ = settings;
         seenMill_ = resumed;
         waitingMill_ = false;
@@ -327,6 +418,9 @@ private:
     void Tick(Runtime& r) {
         const auto result = native_.Tick(r, layout_, Jobs(), run_.reserve, run_.autoCollect != 0, run_.confirmWait);
         local_.collects += static_cast<std::uint64_t>(std::max(0, result.collected));
+        if (result.sentCrop > 0 && local_.waitingMaterials)
+            Note(T("materials.resumed", "Materials received, ordering resumed"));
+        if (result.outcome != Outcome::Idle) local_.waitingMaterials = false;
         if (const int crop = result.confirmedCrop; crop > 0) {
             const int units = result.confirmedUnits;
             local_.ordered += static_cast<std::uint64_t>(std::max(0, units));
@@ -338,11 +432,11 @@ private:
         }
         if (const int crop = result.refusedCrop; crop > 0)
             Note(F("mill.log.refused", "The mill did not take the order for {0}, skipped this run", {CropLabel(crop)}));
-        ReadRecipes(r);
-        ReadMills(r);
         if (result.outcome == Outcome::NoMill) {
-            // A mill this run already worked with is gone only while the home loads again (a new login).
-            if (seenMill_ && resumeEnabled_.load()) {
+            local_.recipes.clear();
+            local_.mills.clear();
+            local_.noMill = result.homeInitialized;
+            if (!result.homeInitialized && seenMill_ && resumeEnabled_.load()) {
                 if (!waitingMill_) Note(T("mill.log.wait_home", "Waiting for the home to load"));
                 waitingMill_ = true;
                 nextTick_ = std::max(nextTick_, Clock::now() + 10s);
@@ -351,6 +445,11 @@ private:
             Halt(T("mill.log.no_mill", "Stopped: no stone mill in the home"));
             return;
         }
+        ReadRecipes(r);
+        const bool busy = ReadMills(r);
+        if (result.collected > 0)
+            for (const auto& mill : local_.mills)
+                if (mill.done && !mill.left) pendingCollections_[mill.guid] = mill.done;
         seenMill_ = true;
         waitingMill_ = false;
         // A full mill or an unfinished target sleeps until its next useful action: the queue's
@@ -361,19 +460,21 @@ private:
             const double pause = home_schedule::PauseSeconds(result.wake, run_.interval);
             nextTick_ = Clock::now() + std::chrono::milliseconds(static_cast<long long>(pause * 1000.0 + 0.5));
         }
-        if (result.outcome != Outcome::Idle) return;
-        int left = 0, done = 0;
-        for (const auto& mill : local_.mills) {
-            left += mill.left;
-            done += mill.done;
-        }
-        if (left > 0 || (run_.autoCollect && done > 0)) return;  // the queue is still working
+        if (result.outcome != Outcome::Idle && !(result.outcome == Outcome::Full && run_.mode == 0 && local_.remaining.empty())) return;
+        if (busy) return;  // the queue is still working
         if (run_.mode == 1) {
             if (!run_.keepWatching) Halt(T("mill.log.done_list", "Finished: nothing left to process"));
             return;
         }
         if (local_.remaining.empty()) Halt(T("mill.log.done_queue", "Finished: every target is done"));
-        else if (native_.Refused()) Halt(T("mill.log.short_refused", "Stopped: the remaining targets lack crops or were refused by the mill"));
+        else if (run_.keepWatching && result.shortOfMaterial) {
+            if (!local_.waitingMaterials)
+                Note(F("materials.waiting", "Waiting for materials ({0} remaining)",
+                       {std::to_string(home::RemainingUnits(local_.remaining))}));
+            local_.waitingMaterials = true;
+            nextTick_ = Clock::now() + std::chrono::milliseconds(static_cast<long long>(
+                home_schedule::PauseSeconds(home_schedule::Timed(25), run_.interval) * 1000));
+        } else if (native_.Refused()) Halt(T("mill.log.short_refused", "Stopped: the remaining targets lack crops or were refused by the mill"));
         else Halt(T("mill.log.short", "Stopped: not enough crops for the remaining targets"));
     }
     void Execute(Runtime& r, const Command& command) {
@@ -393,6 +494,16 @@ private:
             return;
         case Kind::Items:
             ReadItems(r);
+            return;
+        case Kind::Options:
+            run_.keepWatching = command.settings.keepWatching;
+            run_.autoCollect = command.settings.autoCollect;
+            run_.reserve = command.settings.reserve;
+            run_.interval = command.settings.interval;
+            run_.confirmWait = command.settings.confirmWait;
+            if (running_)
+                nextTick_ = std::min(nextTick_, Clock::now() +
+                    std::chrono::duration_cast<Clock::duration>(std::chrono::duration<float>(run_.interval)));
             return;
         }
     }
@@ -458,13 +569,14 @@ private:
         return ui_->button_enabled(ui_->user, StringView(label), 0, 0, enabled) != 0;
     }
     bool Selected(const std::string& label, bool selected) {
-        return ui_->button_selected ? ui_->button_selected(ui_->user, StringView(label), 0, 0, selected, 1) != 0
+        return ui_->struct_size >= offsetof(CabbirdUiServiceV1, button_selected) + sizeof(ui_->button_selected) &&
+               ui_->button_selected ? ui_->button_selected(ui_->user, StringView(label), 0, 0, selected, 1) != 0
                                     : ui_->button(ui_->user, StringView((selected ? "> " : "") + label), 0, 0) != 0;
     }
     void Check(const std::string& label, int& value) { ui_->checkbox(ui_->user, StringView(label), &value); }
     void Slider(const std::string& label, float& value, Range2 range) {
-        ui_->set_next_item_width(ui_->user, 160);
-        ui_->slider_float(ui_->user, StringView(label), &value, range.low, range.high);
+        const auto field = fields_.Field(label, 180.f * fields_.scale);
+        ui_->slider_float(ui_->user, StringView(field), &value, range.low, range.high);
         value = std::clamp(value, range.low, range.high);
     }
     bool Column() { return ui_->table_next_column(ui_->user) != 0; }
@@ -525,7 +637,10 @@ private:
         }
         if (running) {
             SameLine();
-            Text(F("mill.status.running", "Running, {0} ordered, collected {1} times",
+            if (shown_.waitingMaterials)
+                Text(F("materials.waiting", "Waiting for materials ({0} remaining)",
+                       {std::to_string(home::RemainingUnits(shown_.remaining))}));
+            else Text(F("mill.status.running", "Running, {0} ordered, collected {1} times",
                    {std::to_string(shown_.ordered), std::to_string(shown_.collects)}));
         }
         if (shown_.resuming && !running) {
@@ -573,7 +688,7 @@ private:
         }
         const bool manual = s.mode == 0;
         const int columns = manual ? 5 : 4;
-        if (!ui_->begin_table(ui_->user, StringView("mill-recipes"), columns, CABBIRD_UI_TABLE_V1_SIZING_STRETCH_PROP, 0, 0))
+        if (!ui_->begin_table(ui_->user, StringView("mill-recipes"), columns, fields_.TargetTable(columns), 0, 0))
             return;
         ui_->table_next_row(ui_->user);
         if (Column()) Text(T("mill.col.crop", "Crop -> product"));
@@ -595,10 +710,8 @@ private:
                         Text(manual ? std::to_string(Target(s, crop.crop))
                                     : (Listed(s, crop.crop) ? T("mill.yes", "Yes") : std::string{"-"}));
                     } else if (manual) {
-                        std::uint32_t units = static_cast<std::uint32_t>(Target(s, crop.crop));
-                        ui_->set_next_item_width(ui_->user, -1);
-                        if (ui_->input_uint32(ui_->user, StringView(id), &units, 1, 10))
-                            SetTarget(s, crop.crop, static_cast<int>(std::min<std::uint32_t>(units, kMaximumUnits)));
+                        int units = Target(s, crop.crop);
+                        if (fields_.Quantity(id, units, kMaximumUnits)) SetTarget(s, crop.crop, units);
                     } else {
                         int value = Listed(s, crop.crop) ? 1 : 0;
                         if (ui_->checkbox(ui_->user, StringView(id), &value)) {
@@ -618,11 +731,12 @@ private:
     void DrawOptions() {
         auto& s = settings_;
         std::uint32_t reserve = static_cast<std::uint32_t>(s.reserve);
-        ui_->set_next_item_width(ui_->user, 160);
-        if (ui_->input_uint32(ui_->user, StringView(T("mill.option.reserve", "Keep of each crop")), &reserve, 1, 10))
+        const auto field = fields_.Field(T("mill.option.reserve", "Keep of each crop"), fields_.Input());
+        if (ui_->input_uint32(ui_->user, StringView(field), &reserve, 1, 10))
             s.reserve = static_cast<int>(std::min<std::uint32_t>(reserve, kMaximumReserve));
         Check(T("mill.option.collect", "Collect finished products"), s.autoCollect);
         if (s.mode == 1) Check(T("mill.option.watch", "Keep running for new harvests"), s.keepWatching);
+        else Check(T("materials.watch", "Wait for materials"), s.keepWatching);
         Slider(T("mill.option.interval", "Fallback check interval (s)"), s.interval, kInterval);
         Slider(T("mill.option.confirm", "Order confirm wait (s)"), s.confirmWait, kConfirmWait);
     }
@@ -711,6 +825,7 @@ private:
     std::string layoutError_;
 
     // Render-owned.
+    home_ui::Fields fields_;
     Settings settings_;
     std::array<char, kFilterCapacity> filter_{};
     std::vector<Command> outbox_;
@@ -729,7 +844,10 @@ private:
     std::vector<Command> work_;
     Shared local_;
     Settings run_;
+    std::map<std::uint32_t, int> pendingCollections_;
     bool running_{};
+    std::atomic<std::uint64_t>* materials_{};
+    std::uint64_t seenMaterials_{};
     Clock::time_point nextTick_{};
 };
 } // namespace cabbird::plugins::mill
