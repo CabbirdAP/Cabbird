@@ -18,6 +18,85 @@ inline std::shared_ptr<skd_rank::BuildView> PetData(const CaptureEntry& e,
         {"genes",genes},{"traits",skd_share::TalentSet(e.talentIds)},{"factor",e.currentFactor.value_or(-1)}};
     return view;
 }
+// PetStore returns the final attribute (flat values or basis points), not
+// a comprehension tier. Use the dictionary to distinguish absent from zero.
+// Read only the chosen pet, never the whole inventory or an ally.
+inline Json CompanionStats(Runtime& r,Object* pet,std::uint64_t guid) noexcept {
+    try{
+        if(!pet||!guid||!Peaceful(r)||r.Read<std::uint64_t>(pet,"guid","System.UInt64")!=guid)return nullptr;
+        Object* mine{};
+        if(CurrentPlayer(r,mine).empty()||!mine)return nullptr;
+        auto* store=r.GetProperty(mine,"petData","Lens.Gameplay.UI.PetStore");
+        if(!store)return nullptr;
+        constexpr auto type="Lens.Gameplay.UI.PetAttrCalcContext";
+        auto* ctx=r.Invoke(r.Method(type,"Create",type,{"Lens.Gameplay.UI.PetData"},true),nullptr,{pet});
+        if(!ctx||r.Read<std::uint64_t>(ctx,"guid","System.UInt64")!=guid)return nullptr;
+        auto* values=r.Invoke(r.Method(r.ClassOf(store),"GetPetAttrs",
+            "System.Collections.Generic.Dictionary<System.Int32,System.Single>",{"System.UInt64",type}),store,{&guid,ctx});
+        if(!values)return nullptr;
+        auto* final=r.Method(r.ClassOf(store),"GetPetAttrFinalValue","System.Int32",{"System.UInt64","System.UInt32"});
+        auto* get=r.Method(r.ClassOf(values),"get_Item","System.Single",{"System.Int32"});
+        std::map<int,std::int64_t> result;
+        for(auto* key:r.Keys(values,512)){
+            int id=r.Value<int>(key);
+            if(!std::binary_search(VisibleStats.begin(),VisibleStats.end(),id))continue;
+            try{
+            auto attr=static_cast<std::uint32_t>(id);
+            const auto observed=r.Value<float>(r.Invoke(get,values,{&id}));
+            if(!std::isfinite(observed))continue;
+            // Formatting follows the same game getter as inventory_native.
+            const auto shown=r.Value<std::int32_t>(r.Invoke(final,store,{&guid,&attr}));
+            if(shown==0&&std::abs(observed)>=1.f)continue;
+            const bool flat=id==1||id==3||id==5||id==229||id==230;
+            const auto raw=std::int64_t(shown)*(flat?10000LL:1LL);
+            if(ReadingAllowed(id,raw))result.emplace(id,raw);
+            }catch(...){continue;}
+        }
+        if(!result.contains(5)||result.at(5)<=0||!result.contains(1)||!result.contains(3))return nullptr;
+        Json rows=Json::array();
+        for(const auto& [id,raw]:result)rows.push_back({id,raw});
+        return rows;
+    }catch(...){return nullptr;}
+}
+
+// These fields belong only to the explicitly selected current snapshot.
+// A later level or work assignment cannot enrich a capture retroactively.
+inline void ExtraCompanion(Runtime& r,Object* pet,const CaptureEntry& e,Json& doc){
+    if(auto stats=CompanionStats(r,pet,e.guid);stats.is_array())doc["stats"]=std::move(stats);
+    if(e.currentCrown>0 && e.currentCrown<=6)doc["crown"]=e.currentCrown;
+    try{
+        auto rank=r.Read<std::uint32_t>(pet,"rank","System.UInt32");
+        if(rank<=100)doc["rank"]=rank;
+        auto favor=r.Read<std::uint32_t>(pet,"favorLv","System.UInt32");
+        if(favor<=1000)doc["favor"]=favor;
+    }catch(...){}
+    try{
+        auto* list=r.Ref(pet,"comprehension","System.Collections.Generic.List<Protocal.Cs.Comprehension>");
+        auto readings=Json::array({nullptr,nullptr,nullptr,nullptr,nullptr,nullptr});
+        bool any=false;
+        for(auto* row:r.Items(list,16))if(row){
+            const auto id=r.PropertyValue<std::uint32_t>(row,"attrId");
+            const auto at=std::ranges::find(skd_share::Axes,id);
+            if(at==skd_share::Axes.end())continue;
+            const auto v=r.PropertyValue<int>(row,"value");
+            if(v<=0)continue;
+            readings[std::size_t(at-skd_share::Axes.begin())]=v;
+            any=true;
+        }
+        if(any)doc["potential"]=std::move(readings);
+    }catch(...){}
+    try{
+        auto* list=Call(r,pet,"GetLaborInfoList","System.Collections.Generic.List<Protocal.Cs.laborInfo>");
+        std::map<int,int> limits;
+        for(auto* row:r.Items(list,32))if(row){
+            const auto id=r.PropertyValue<std::uint32_t>(row,"laborId");
+            const auto limit=r.PropertyValue<std::uint32_t>(row,"upperLaborGrade");
+            for(const auto& w:doc.at("work"))
+                if(w[0]==id&&limit>0&&limit<=10000&&w[1]<=limit)limits.emplace(int(id),int(limit));
+        }
+        for(const auto& [id,limit]:limits)doc["ceilings"].push_back({id,limit});
+    }catch(...){}
+}
 inline std::shared_ptr<skd_rank::BuildView> SelectedPet(Runtime& r,
         const InventoryItem& item,const std::string& day) {
     CaptureEntry e{};
@@ -29,6 +108,9 @@ inline std::shared_ptr<skd_rank::BuildView> SelectedPet(Runtime& r,
     if(!patch)return {};
     auto view=PetData(e,genes,*patch,day);
     if(!view)return {};
+    if(ReadSixStats(r,item.pet,e))view->data["values"]=MeasuredSix(e);
+    ExtraCompanion(r,item.pet,e,view->data);
+    PetGuide(r,item.pet,e.configId,*view);
     view->names[e.configId]=PetName(r,e.configId);
     view->localFactors=e.factorNames;
     view->localTalents=e.talentNames;

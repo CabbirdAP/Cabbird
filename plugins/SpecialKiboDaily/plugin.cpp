@@ -1386,7 +1386,7 @@ bool CalculateSixStats(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noe
     } catch (...) { return false; }
 }
 
-bool ReadSixStats(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcept {
+bool ReadStoredSixStats(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcept {
     try {
         constexpr auto dictionaryType =
             "System.Collections.Generic.Dictionary<System.Int32,Lens.Gameplay.Modules.BigWorld.AttrInfo>";
@@ -1406,7 +1406,15 @@ bool ReadSixStats(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcept
         entry.hasSix = true;
         return true;
     } catch (...) {}
-    return CalculateSixStats(r, pet, entry);
+    return false;
+}
+bool ReadSixStats(rt::Runtime& r, rt::Object* pet, CaptureEntry& entry) noexcept {
+    if(!pet)return false;
+    if(ReadStoredSixStats(r,pet,entry)&&!MeasuredSix(entry).empty())return true;
+    entry.hasSix=false;
+    if(CalculateSixStats(r,pet,entry)&&!MeasuredSix(entry).empty())return true;
+    entry.hasSix=false;
+    return false;
 }
 
 std::string ReadPetGradeLetter(rt::Runtime& r, std::uint64_t guid) noexcept {
@@ -4329,6 +4337,6 @@ CABBIRD_SDK_EXPORT CabbirdStatusV1 CABBIRD_CALL CabbirdPluginEntryV1(CabbirdPlug
         return MakeStatus(CABBIRD_STATUS_V1_INVALID_ARGUMENT);
     *descriptor = {sizeof(*descriptor), CABBIRD_PLUGIN_API_V1_MAJOR, CABBIRD_PLUGIN_API_V1_MINOR,
         StringView(CABBIRD_DAILY_ID), StringView("Azur Daily"),
-        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.8.2"), Load, Start, Stop, Unload, Update, Draw};
+        StringView("z1364525045 / Stars426 / Sakuya / Cabbird / DayDreamerDD / CarolBicsi / \xE9\x93\xB6\xE8\x8A\xB1"), StringView("1.8.3"), Load, Start, Stop, Unload, Update, Draw};
     return Ok();
 }

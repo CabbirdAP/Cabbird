@@ -9,13 +9,6 @@ namespace local_panel {
 using Json=nlohmann::json;
 using Snapshot=skd_rank::BuildView;
 
-skd_rank::Subject Picture(const Snapshot& view,bool pet) {
-    const auto& data=view.data;
-    const int id=data.value(pet?"species":"hero",0);
-    if (pet && id>0 && id<=99999999) return {skd_rank::Subject::PetArt,id};
-    if (!pet && id>=100000 && id<200000) return {skd_rank::Subject::HeroArt,id};
-    return {};
-}
 
 // An unresolved game display name may have an internal "#number" fallback.
 // Keep missing names explicit rather than exporting a database key.
@@ -32,138 +25,170 @@ bool HasPartner(const skd_rank::Builds& b) {
     return pet!=doc.end() && pet->is_number_integer() && *pet>0;
 }
 
-// Use only the preview the player picked. The rest of the roster is
-// never traversed for artwork, and hiding a pet also cancels its read.
-skd_rank::ArtList Illustrations(const skd_rank::Builds& builds) {
-    using Slot=::skd_export::Images;
-    using S=skd_rank::Subject;
-    const auto& doc=builds.preview->data;
-    skd_rank::ArtList out{};
-    if(builds.pets){
-        out[Slot::Background]={S::PetBackground,doc.value("species",0)};
-        return out;
-    }
-    out[Slot::Background]={S::Area,0};
-    if(!builds.hideCardPet && HasPartner(builds))
-        out[Slot::Partner]={S::PetArt,doc.at("pet").get<int>()};
-    const auto item=[&](std::size_t at, S::Kind kind, const Json& row) {
-        if(row.is_array()&&!row.empty()&&row.front().is_number_integer())
-            out[at]={kind,row.front().get<int>()};
-    };
-    if(doc.contains("gear")){
-        const auto& rows=doc.at("gear");
-        for(std::size_t i=0;i<rows.size() && i<5;++i)item(Slot::Gear+i,S::Equipment,rows.at(i));
-    }
-    if(doc.contains("soul"))item(Slot::Gear+5,S::Soul,doc.at("soul"));
-    if(doc.contains("skills")){
-        const auto& rows=doc.at("skills");
-        for(std::size_t i=0;i<rows.size() && i<6;++i)item(Slot::Skill+i,S::Ability,rows.at(i));
-    }
-    return out;
-}
-
 bool Prepare(Context& c,const skd_rank::Builds& b,const std::string& day,Context::Export& job) {
     if(!b.preview || day.empty())return false;
     const auto& view=*b.preview;
     const auto& doc=view.data;
     const auto label=[&](std::string_view id){return RankLabel(c,id);};
-    const auto missing=label("panelMissing"),empty=label("panelEmpty");
+    const auto missing=label("panelMissing");
     const auto name=[&](int id){
         const auto found=view.names.find(id);
         return found==view.names.end()?missing:Caption(found->second,missing);
     };
     const auto number=[](const Json& n){return std::to_string(n.get<std::int64_t>());};
     const auto attr=[&](int id){return label("attr"+std::to_string(id));};
-    auto& card=job.card;
-    card={};
-    job.kind=3;
-    card.title=c.text.Text("window.title","Azur Daily")+" · "+label(b.pets?"kibo":"actor");
-    card.date=day;
-    card.actor=!b.pets;
-    card.note=label("localCard")+"  ·  v"+doc.at("patch").get<std::string>();
-
-    const auto add=[&](std::string title,bool paired=false)->auto& {
-        return card.panel.emplace_back(::skd_export::PanelSection{std::move(title),paired,{}}).rows;
+    auto page=std::make_shared<::skd_export::ScorePage>();
+    auto model=std::make_shared<::skd_export::SheetModel>();
+    page->mode=b.landscape?"B2":"B4";
+    auto& first=page->entries.emplace_back();
+    first.header=label("sheetDaily")+"  /  "+label(c.client=="cn"?"sheetCN":c.client=="jp"?"sheetJP":"sheetGL");
+    first.meta="v"+doc.at("patch").get<std::string>()+"   ·   "+day;
+    first.title=label(b.pets?"kibo":"actor");
+    auto& m=*model;
+    first.art=doc.at(b.pets?"species":"hero").get<int>();
+    m.hero=!b.pets;m.unit=name(first.art);m.level="Lv."+number(doc.at("level"));
+    for(int element:view.guide.elements)m.type.push_back({{}, {},8000000+element});
+    m.tone=view.guide.elements.empty()?0:view.guide.elements.front();
+    const auto value=[](int id,const Json& v){return RankValue(v.get<double>()/(id==6?1.:10000.),PercentStat(id));};
+    const auto join=[&](const std::string& title,const std::vector<std::string>& vals){
+        std::string line;
+        bool head=true;
+        auto flush=[&](){if(line.empty())return;m.effects.push_back({head?title:"",line});line.clear();head=false;};
+        int count=0;
+        for(const auto& s:vals){
+            if(s.empty())continue;
+            if(++count>3||line.size()+s.size()>95){flush();count=1;}
+            if(!line.empty())line+="    ";
+            line+=s;
+        }
+        flush();
     };
-    const auto petSections=[&](const Json& pet,bool bound) {
-        const auto form=pet.at("form").get<unsigned>();
-        const std::string description="Lv."+number(pet.at("level"))+"  ·  "+
-            (form?SpecialTypeText(c.text,form):label("petPlain"));
-        const auto species=name(pet.at("species").get<int>());
-        if(!bound) { card.variants=species;card.battle=description; }
-        else { card.partnerName=species;card.partnerLevel=description; }
-        auto& axes=add(bound?label("partnerName")+"  ·  "+species+"  "+description:label("cardPet"),true);
-        for(std::size_t i=0;i<skd_share::Axes.size();++i) {
-            const int grade=pet.at("axes").at(i).get<int>();
-            axes.emplace_back(attr(skd_share::Axes[i]),grade>=1 && grade<=9?
-                std::string(skd_share::Letters[grade-1]):missing);
-        }
-        const auto& work=pet.at("work");
-        if(!work.empty()){
-            auto& trades=add(c.text.Text("labor.other","Trade"),true);
-            for(const auto& row:work)
-                trades.emplace_back(LaborName(c.text,row.at(0).get<int>()),number(row.at(1)));
-        }
-        auto& traits=add(label("petFactors")+"  ·  "+label("traits"));
-        const auto names=[&](std::string_view key,const std::vector<std::string>& values,const Json& ids){
-            if(values.empty()){traits.emplace_back(label(key),ids.empty()?empty:missing);return;}
-            for(const auto& value:values)traits.emplace_back(label(key),Caption(value,missing));
+    const auto stats=[&](const Json& obj,bool appendix){
+        std::map<int,Json> map;
+        if(obj.contains("stats"))for(const auto& r:obj.at("stats"))map.emplace(r[0].get<int>(),r[1]);
+        std::vector<std::string> tail;
+        auto emit=[&](int id){
+            if(!map.contains(id))return;
+            auto val=value(id,map.at(id));
+            if(!appendix&&m.stats.size()<14)m.stats.push_back({attr(id),val,
+                (id==1||id==3||id==5||id==6||id==7||id==8||id==21||id==22||id==23||id==24||id==29||id==105||id==229||id==230||id==231)?8100000+id:0});
+            else tail.push_back(attr(id)+" "+val);
+            map.erase(id);
         };
-        names("petFactors",bound?view.boundFactors:view.localFactors,pet.at("genes"));
-        names("traits",bound?view.boundTalents:view.localTalents,pet.at("traits"));
+        for(int id:{5,1,3,7,230,229,8,222,6,105,21,22,23,24,29,231})emit(id);
+        while(!map.empty())emit(map.begin()->first);
+        join(appendix?label("partnerName"):label("cardStats"),tail);
     };
-    if (b.pets) {
+    const auto petArt=[](const Json& pet){
+        int id=pet.at("species").get<int>(),form=pet.at("form").get<int>(),variant=pet.value("variant",0);
+        if(form==1||form==3)return variant>0&&variant<=3?id+7000000+(variant-1)*100000:0;
+        return id+6000000;
+    };
+    const auto petDetails=[&](const Json& pet,bool bound){
+        const int form=pet.at("form").get<int>();
+        auto kind=form?SpecialTypeText(c.text,form):label("petPlain");
+        if(bound){
+            m.partner={label("partnerName"),name(pet.at("species").get<int>()),petArt(pet)};
+            m.effects.push_back({m.partner.label,m.partner.value+"  Lv."+number(pet.at("level"))+"  "+kind});
+        }else{
+            m.kind=kind;m.art=petArt(pet);m.subtitle=label("cardPet");
+            first.score=m.level;first.tag=kind;
+        }
+        stats(pet,bound);
+        std::vector<std::string> axes,base,work,life;
+        int full=0;
+        for(std::size_t i=0;i<6;++i){
+            const int id=skd_share::Axes[i],g=pet.at("axes").at(i).get<int>();
+            const std::string grade=g>=1&&g<=9?std::string(skd_share::Letters[g-1]):missing;
+            if(g==9)++full;
+            std::string points;
+            if(pet.contains("potential")&&!pet.at("potential")[i].is_null())points=number(pet.at("potential")[i]);
+            axes.push_back(attr(id)+" "+grade+(points.empty()?"":" ("+points+")"));
+            if(!bound){
+                first.axes.push_back({attr(id),grade,(g*10000+4)/9});
+                auto& part=m.gear.emplace_back();
+                part.name=attr(id);part.detail=grade;
+                if(!points.empty())part.rows.push_back({label("panelPoints"),points});
+            }
+            if(pet.contains("values")&&pet.at("values").size()==6){
+                const auto& r=pet.at("values")[i];
+                auto v=value(id,r[0])+(r[1].get<double>()<0?" ":" + ")+value(id,r[1]);
+                if(!bound&&!pet.contains("stats"))m.stats.push_back({attr(id),v,8100000+id});
+                else base.push_back(attr(id)+" "+v);
+            }
+        }
+        if(bound)join(label("cardPet"),axes);
+        for(const auto& k:{"rank","favor","crown"})if(pet.contains(k))
+            life.push_back(label(std::string("life")+k)+" "+number(pet.at(k)));
+        if(!bound){
+            for(const auto& s:life)m.extra+=s+"   ";
+            m.extra+=label("fullAxes")+" "+std::to_string(full)+" / 6";
+            if(m.stats.empty())for(std::size_t i=0;i<6;++i)m.stats.push_back({m.gear[i].name,m.gear[i].detail,8100000+int(skd_share::Axes[i])});
+        }else join(label("partnerName"),life);
+        for(const auto& r:pet.at("work")){
+            int jobId=r[0].get<int>();
+            auto v=number(r[1]);
+            if(pet.contains("ceilings"))for(const auto& limit:pet.at("ceilings"))if(limit[0]==jobId)v+=" / "+number(limit[1]);
+            auto labor=LaborName(c.text,jobId);
+            work.push_back(labor+" "+v);
+            if(!bound&&m.skills.size()<6)m.skills.push_back({labor,v,8200000+jobId});
+        }
+        join(label("petFactors"),bound?view.boundFactors:view.localFactors);
+        join(label("traits"),bound?view.boundTalents:view.localTalents);
+        join(c.text.Text("labor.other","Trade"),work);
+        join(label("panelBase"),base);
+    };
+    if(b.pets){
         if(doc.at("day")!=day)return false;
-        petSections(doc,false);
-    } else {
-        card.variants=name(doc.at("hero").get<int>());
-        card.battle="Lv."+number(doc.at("level"))+"  ·  "+label("phase")+"  "+number(doc.at("rank"))+
-            " / "+number(doc.at("star"))+" / "+number(doc.at("grade"));
-        auto& stats=add(label("cardStats"),true);
-        if(doc.value("stable",false))for(const auto& row:doc.at("stats")){
-            const int id=row.at(0).get<int>();
-            const auto value=row.at(1).get<double>()/(id==6?1.:10000.);
-            stats.emplace_back(attr(id),RankValue(value,PercentStat(id)));
-        }
-        if(stats.empty()){
-            for(int id:{1,3,5})stats.emplace_back(attr(id),missing);
-        }
-        auto& gear=add(label("cardGear"));
-        const auto equip=[&](std::string_view slot,const Json& row){
-            std::string item=missing;
-            if(row.is_array() && row.empty())item=empty;
-            else if(row.is_array() && row.size()>=3){
-                item=name(row.at(0).get<int>())+"  Lv."+number(row.at(1))+"  ★"+number(row.at(2));
-                if(row.size()==4)item+="  Q"+number(row.at(3));
+        petDetails(doc,false);
+    }else{
+        m.art=first.art;m.back=8700000+first.art;m.emblem=8300000+first.art;
+        m.stage=std::clamp(doc.at("grade").get<int>(),0,6);
+        m.steps=view.guide.stages;
+        m.kind=number(doc.at("star"))+"★    "+label("liferank")+" "+number(doc.at("rank"))+"    "+label("tuning")+" "+number(doc.at("grade"));
+        if(m.stage&&m.steps.size()>=std::size_t(m.stage))m.subtitle=m.steps[m.stage-1];
+        first.tag=m.kind;
+        auto equip=[&](const Json& row,bool weapon){
+            if(!row.is_array()||row.size()<3)return;
+            const int id=row[0].get<int>();
+            ::skd_export::SheetPart part;
+            part.name=name(id);part.id=id;part.detail="Lv."+number(row[1])+"   "+number(row[2])+"★";
+            if(auto ref=view.guide.parts.find(id);ref!=view.guide.parts.end()){
+                const auto& data=ref->second;
+                if(!data.quality.empty())part.detail=data.quality+"  "+part.detail;
+                for(const auto& n:data.attrs)part.rows.push_back({n.label,RankValue(n.value/(n.percent?10000.:1.),n.percent)});
+                for(const auto& [idx,skill]:data.skills)part.rows.push_back({skill.first,"Lv."+std::to_string(skill.second)});
             }
-            gear.emplace_back(label(slot),std::move(item));
+            if(weapon)m.weapon=std::move(part);else m.gear.push_back(std::move(part));
         };
-        constexpr std::array slots{"weapon","top","legs","head","wrist"};
-        for(std::size_t i=0;i<slots.size();++i)equip(slots[i],doc.at("gear").at(i));
-        equip("soul",doc.at("soul"));
-        if(!doc.at("skills").empty()){
-            auto& skills=add(label("skill"),true);
-            for(const auto& row:doc.at("skills")){
-                auto title=name(row.at(0).get<int>());
-                if(title==missing)title=label("ability")+" "+std::to_string(skills.size()+1);
-                skills.emplace_back(std::move(title),"Lv."+number(row.at(1)));
-            }
+        for(std::size_t i=0;i<doc.at("gear").size();++i)equip(doc.at("gear")[i],i==0);
+        equip(doc.at("soul"),false);
+        for(const auto& bonus:view.guide.sets)m.effects.push_back({bonus.title+" · "+std::to_string(bonus.count)+label("setCount"),bonus.detail});
+        if(doc.value("stable",false))stats(doc,false);
+        if(!m.stats.empty()){first.caption=m.stats[0].label;first.score=m.stats[0].value;}
+        else m.base=label("panelMissing");
+        std::vector<std::string> skillNames,stages;
+        for(const auto& r:doc.at("skills")){
+            int id=r[0].get<int>();auto lv="Lv."+number(r[1]);auto title=name(id);
+            if(m.skills.size()<6)m.skills.push_back({title,lv,id});
+            skillNames.push_back(title+" "+lv);
         }
-        if(!b.hideCardPet && HasPartner(b)){
-            card.companionAt=card.panel.size();
-            const auto partner=doc.find("companion");
-            if(partner!=doc.end() && partner->is_object() && partner->at("species")==doc.at("pet") &&
-               partner->at("patch")==doc.at("patch") && partner->at("day")==day)
-                petSections(*partner,true);
-            else add(label("partnerName")).emplace_back(label("kibo"),name(doc.at("pet").get<int>()));
+        join(label("skill"),skillNames);
+        for(int i=0;i<m.stage&&i<int(m.steps.size());++i)if(!m.steps[i].empty())stages.push_back(std::to_string(i+1)+" · "+m.steps[i]);
+        if(stages.size()>1)join(label("tuning"),stages);
+        if(!b.hideCardPet&&HasPartner(b)){
+            if(doc.contains("companion")&&doc.at("companion").at("species")==doc.at("pet")&&doc.at("companion").at("patch")==doc.at("patch")&&doc.at("companion").at("day")==day)
+                petDetails(doc.at("companion"),true);
+            else m.partner={label("partnerName"),name(doc.at("pet").get<int>()),doc.at("pet").get<int>()};
         }
     }
-    job.message=card.title+"  "+day+"\n"+card.variants+"  "+card.battle+"\n";
-    for(const auto& section:card.panel){
-        job.message+="\n"+section.heading+"\n";
-        for(const auto& [what,value]:section.rows)job.message+=what+"  "+value+"\n";
-    }
-    job.message+="\n"+card.note;
+    const auto& ramps=::skd_export::Templates().at("artTones");
+    m.tone=ramps.value(std::to_string(m.art),m.tone);
+    first.profile=std::move(model);
+    page->Prepare();
+    job.kind=3;job.card={};job.card.ranking=true;job.card.date=day;job.card.title=label("sheetDaily");
+    job.card.sheet=std::move(page);
+    job.message=job.card.sheet->Caption();
     return true;
 }
 } // namespace local_panel
@@ -178,8 +203,15 @@ bool DrawLocalPanelCard(const CabbirdUiServiceV1* ui,Context& c,const skd_rank::
         line(text("panelExpired"));
         return false;
     }
-    const auto picture=local_panel::Picture(*b.preview,b.pets);
-    const auto requested=local_panel::Illustrations(b);
+    Context::Export draft;
+    std::string selectedDay;
+    {std::scoped_lock lock(c.mutex);selectedDay=c.ledger.date;}
+    if(b.sheetInput.lock()==b.preview&&b.sheetHidesPet==b.hideCardPet&&b.sheetLandscape==b.landscape&&
+       b.sheetDay==selectedDay&&b.sheetLocale==c.text.Locale())draft.card.sheet=b.localSheet;
+    if(!draft.card.sheet){
+        try{if(!local_panel::Prepare(c,b,selectedDay,draft))return false;}catch(...){return false;}
+    }
+    const auto [picture,requested]=skd_rank::ScoreArt(*draft.card.sheet);
     auto& live=c.ranks.builds;
     // All reads of the mutable selection are under the account lock. Use
     // the immutable preview to prepare the job after releasing it.
@@ -195,6 +227,8 @@ bool DrawLocalPanelCard(const CabbirdUiServiceV1* ui,Context& c,const skd_rank::
         std::scoped_lock lock(c.mutex);
         if(!current())return false;
         day=c.ledger.date;
+        live.sheetInput=b.preview;live.sheetHidesPet=b.hideCardPet;live.sheetLandscape=b.landscape;
+        live.sheetDay=selectedDay;live.sheetLocale=c.text.Locale();live.localSheet=draft.card.sheet;
         busy=c.exporting;
         if(live.localCardSource.lock()==b.preview && c.exportKind==3) {
             saved=c.exportSuccess;
@@ -220,6 +254,11 @@ bool DrawLocalPanelCard(const CabbirdUiServiceV1* ui,Context& c,const skd_rank::
             return true;
         }
     }
+    if(DailyButton(ui,text(b.landscape?"sheetSquare":"sheetWide")+"###daily-local-ratio",false)){
+        std::scoped_lock lock(c.mutex);
+        if(current()){live.landscape=!b.landscape;live.localCardSource.reset();}
+        return true;
+    }
     if(loading){line(text("working"));return false;}
     if(!DailyButton(ui,text("export")+"###daily-local-save",true)){
         if(!notice.empty()){
@@ -230,7 +269,7 @@ bool DrawLocalPanelCard(const CabbirdUiServiceV1* ui,Context& c,const skd_rank::
     }
     try{
         Context::Export job;
-        if(!local_panel::Prepare(c,b,day,job)){failure();return true;}
+        if(day!=selectedDay||!local_panel::Prepare(c,b,day,job)){failure();return true;}
         std::scoped_lock lock(c.mutex);
         if(!current() || c.exporting || c.ledger.date!=day)return true;
         if(picture.kind!=skd_rank::Subject::None && c.ranks.art.wanted==picture && c.ranks.art.extras==requested){

@@ -18,6 +18,14 @@ class ScorePainter {
     Artwork draw;
     const REAL width,height;
     const std::string ink,faint,accent,top,end,pane,edge;
+    std::string paintToken(const char* name,std::size_t index) const {
+        if(page.Detailed()){
+            const auto& tones=Templates().at("tones");
+            auto i=static_cast<std::size_t>(first.profile->tone);
+            return tones.at(i<tones.size()?i:0).at(index).get<std::string>();
+        }
+        return preset.at(name).get<std::string>();
+    }
     static Color color(const std::string& hex){
         const auto v=std::stoul(hex,nullptr,16);
         const auto rgb=hex.size()==8?v>>8:v;
@@ -79,7 +87,8 @@ class ScorePainter {
         fmt.SetLineAlignment(StringAlignmentCenter);
         SolidBrush brush(color(tint.empty()?ink:tint));
         for(REAL size=z.size;;size-=1){
-            Font font(L"Microsoft YaHei UI",size,weight,UnitPixel);
+            const bool numeral=page.Detailed() && content.find_first_not_of(L"0123456789Lv. /+#,%×★–—-")==content.npos;
+            Font font(numeral?L"Segoe UI":L"Microsoft YaHei UI",size,weight,UnitPixel);
             RectF m;
             if(font.GetLastStatus()!=Ok || g.MeasureString(content.c_str(),-1,&font,PointF(0,0),&fmt,&m)!=Ok)
                 throw std::runtime_error("score font");
@@ -197,6 +206,7 @@ class ScorePainter {
             text(e.label+" "+e.value,{cx+std::cos(angle(i))*105*k-42*k,cy+std::sin(angle(i))*97*k-13*k,84*k,26*k,15*k,1});
         }
     }
+    #include "profile_painter.hpp"
     void single(){
         const auto splash=zone("splash"),band=zone("strip"),veil=zone("veil");
         const int id=subject(first);
@@ -251,11 +261,12 @@ class ScorePainter {
 public:
     ScorePainter(Graphics& canvas,const Card& source,const Layout& layout):
         g(canvas),card(source),page(*source.sheet),first(page.entries.at(0)),
-        preset(Templates().at(page.mode)),draw(g),width(float(layout.width)),height(float(layout.height)),
-        ink(preset.at("ink")),faint(preset.at("faint")),accent(preset.at("accent")),
-        top(preset.at("top")),end(preset.at("end")),pane(preset.at("pane")),edge(preset.at("edge")){}
+        preset(Templates().at(page.Detailed()?(page.mode=="B2"?"P2":"P4"):page.mode)),draw(g),width(float(layout.width)),height(float(layout.height)),
+        ink(paintToken("ink",7)),faint(paintToken("faint",6)),accent(paintToken("accent",5)),
+        top(paintToken("top",1)),end(paintToken("end",2)),pane(paintToken("pane",3)),edge(paintToken("edge",4)){}
     void paint(){
         gradient({0,0,width,height},top,end,true);
+        if(page.Detailed()){profile();return;}
         if(page.mode=="B1")collection();
         else if(page.mode=="B3")report();
         else single();

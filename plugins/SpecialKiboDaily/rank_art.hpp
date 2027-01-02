@@ -10,10 +10,18 @@ namespace skd_rank {
 // Only fixed game paths or verified IDs are accepted. No filename, URL or
 // portrait data comes from a browser, and no game texture leaves this PC.
 struct Subject {
-    enum Kind { None, Hero, Pet, Egg, HeroArt, PetArt, PetBackground, Area, Equipment, Soul, Ability, SoulArt, SmallSoulArt, HeroTile } kind{};
+    enum Kind { None, Hero, Pet, Egg, HeroArt, PetArt, PetBackground, Area, Equipment, Soul, Ability, SoulArt, SmallSoulArt, HeroTile, PetVariant, Element, GradeItem, Labor, AttributeIcon, GradeBackdrop } kind{};
     int id{};
     bool operator==(const Subject&)const=default;
     static Subject ForScore(int id,bool large) {
+        if(id>=6500000 && id<=6599999)return {PetArt,id-6000000};
+        if(id>=7500000 && id<=7799999)return {PetVariant,id};
+        if(id>=8000000 && id<8000010)return {Element,id-8000000};
+        if(id>8100000 && id<8101000)return {AttributeIcon,id-8100000};
+        if(id>=8800000 && id<8900000)return {GradeBackdrop,id-8700000};
+        if(id>=8200001 && id<=8200099)return {Labor,id-8200000};
+        if(id>=8400000 && id<8500000)return {GradeItem,id-8300000};
+        if(id>=10000000 && id<20000000)return {Ability,id};
         if(id>=10000 && id<100000){
             // atlas_heroes_data uses the large icon where no banner is available.
             static constexpr int iconOnly[]={10098,10123,10148,10196,10197,10198,
@@ -44,7 +52,26 @@ struct Subject {
     std::string Path(cabbird::plugins::native::Runtime& rt) const {
         using namespace cabbird::plugins::world_hud;
         if(kind==Area)return "UI/Texture/KiboArea/tex_kibo_area_bg_100.png";
-        if(id<=0 || id>99999999)return {};
+        if(kind==PetVariant){
+            if(id<7500000 || id>7799999)return {};
+            // Use the distinct costume's own card art. Never substitute
+            // the standard icon when this asset isn't in the current game.
+            const auto variant=1+(id-7500000)/100000;
+            return "UI/Texture/PetBoxIcon/tex_pet_kibo_card_kibo_"+
+                std::to_string(500000+id%100000)+"_s"+std::to_string(variant)+".png";
+        }
+        if(kind==GradeBackdrop&&id>=100000&&id<200000)
+            return "UI/Texture/HeroGrade/tex_hero_grade_"+std::to_string(id)+"_bg_unlock.png";
+        if(kind==AttributeIcon && id>0 && id<1000){
+            constexpr auto cls="Azur.Gameplay.Table.TDBattleInfo";
+            auto* row=TableRow(rt,"Azur.Gameplay.Table.TDBattleInfoTable",cls,id);
+            if(row && Get<int>(rt,row,"get_attrVal")==id)
+                return IconPath(rt,row,"get_icon","UI/Atlas/BSCommon/");
+            return {};
+        }
+        if(kind==GradeItem&&id>=100000&&id<200000)
+            return "UI/Icon/Item/tex_icon_item_hero_grade_"+std::to_string(id)+".png";
+        if((id<=0 && !(kind==Element && id==0)) || id>99999999)return {};
         if(kind==Hero || kind==HeroArt || kind==HeroTile){
             if(id<100000 || id>=200000)return {};
             if(id==199001 || id==199002)return "UI/Texture/HeroGet/tex_icon_hero_get_"+std::to_string(id)+".png";
@@ -56,6 +83,8 @@ struct Subject {
             auto* row=TableRow(rt,type+"Table",type,id);
             return row && Get<int>(rt,row,"get_id")==id?row:nullptr;
         };
+        if(kind==Element && id<10)return IconPath(rt,table("ElementType"),"get_petElem","UI/Icon/PetElem/");
+        if(kind==Labor && id<100)return IconPath(rt,table("HomeLaborType"),"get_icon","UI/Icon/HomeTalentItem/");
         if(kind==Equipment)return IconPath(rt,table("Accessory"),"get_texture","UI/Icon/EquipmentItem/");
         if(kind==SoulArt || kind==SmallSoulArt){
             auto* row=table("Soulessence");

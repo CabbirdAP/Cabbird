@@ -1,5 +1,19 @@
 #pragma once
 
+// Numeric observations use the same units as the permanent panel.
+inline skd_share::Comparisons::Six MeasuredSix(const CaptureEntry& entry){
+    skd_share::Comparisons::Six values;
+    if(!entry.hasSix)return values;
+    for(std::size_t i=0;i<entry.six.size();++i){
+        const auto [base,extra]=entry.six[i];
+        if(!std::isfinite(base)||!std::isfinite(extra)||std::abs(base)>10000000.f||std::abs(extra)>10000000.f)return {};
+        const auto multiplier=i==3?1.0:10000.0;
+        values.push_back({std::llround(base*multiplier),std::llround(extra*multiplier)});
+    }
+    if(!skd_share::Comparisons::ValidSix(values))values.clear();
+    return values;
+}
+
 // Never include the active account, inventory, encounters or object identifiers
 // in a closed-day detail file. Row numbers are local to this one list.
 void RememberNames(DailyRecords& day, const CaptureEntry& entry) {
@@ -34,10 +48,21 @@ void SealDay(Context& c, const std::string& today, bool online) {
     skd_share::Comparisons comparisons;
     if (seal && baseline && !c.clearSerial && !book.unreadable) {
         skd_share::Comparisons::Genes genes;
-        for (auto* list : {&c.ledger.captures,&c.normalCaptures,&c.eggCaptures})
-            for (const auto& item:*list) if (item.initialSnapshot && !item.initialGenes.empty())
-                genes.emplace(item.guid,item.initialGenes);
-        comparisons=skd_share::Comparisons::Freeze(book,genes);
+        skd_share::Comparisons::Measurements measurements;
+        std::map<std::uint64_t,int> levels;
+        for(auto* list:{&c.ledger.captures,&c.normalCaptures,&c.eggCaptures}){
+            for(const auto& item:*list){
+                if(!item.initialSnapshot||!item.guid)continue;
+                const auto it=book.observations.find(item.guid);
+                if(it==book.observations.end()||it->second.group.species!=item.configId||
+                   static_cast<unsigned>(it->second.group.special)!=item.special||
+                   it->second.aptitude.levels!=item.initialAptitude.levels)continue;
+                if(!item.initialGenes.empty())genes.emplace(item.guid,item.initialGenes);
+                if(item.lv>0&&item.lv<=999)levels.emplace(item.guid,item.lv);
+                if(auto values=MeasuredSix(item);!values.empty())measurements.emplace(item.guid,std::move(values));
+            }
+        }
+        comparisons=skd_share::Comparisons::Freeze(book,genes,measurements,levels);
     }
     const auto excluded = book.excludedCounts;
     book.Roll(today, date, c.clock.Now(), online);

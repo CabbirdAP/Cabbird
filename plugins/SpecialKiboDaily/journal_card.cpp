@@ -49,7 +49,7 @@ struct Layout {
             scale=Templates().at("scale").get<unsigned>();
             if(layout.contains("page")){
                 width=layout.at("page").at(0).get<unsigned>();
-                height=layout.at("page").at(1).get<unsigned>();
+                height=layout.at("page").at(1).get<unsigned>()+card.sheet->Extension();
             }else{
                 width=layout.at("width").get<unsigned>();
                 const auto n=static_cast<unsigned>(card.sheet->entries.size());
@@ -59,7 +59,7 @@ struct Layout {
                     height+=(n+cols-1)/cols*layout.at("step").at(1).get<unsigned>();
                 }else height+=n*layout.at("step").get<unsigned>();
             }
-            return width<=1200 && height<=2000 && scale==2;
+            return width<=1200 && height<=(card.sheet->Detailed()?2880u:2000u) && scale==2;
         }
         if(card.additional.size()>3||(!card.ranking&&!card.additional.empty()))return false;
         if(card.panel.empty()){

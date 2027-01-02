@@ -69,7 +69,24 @@ inline std::string DeviceProof(std::string_view input,std::string_view scope){
     return result;
 }
 
+// Plain presentation values from the selected live game objects. Excluded
+// from BuildView::data, so localized names, tables and art never travel
+// through the rank protocol or the saved profile.
+struct LocalGuide {
+    struct Number {std::string label; int value{}; bool percent{};};
+    struct Part {
+        std::string quality;
+        std::vector<Number> attrs;
+        std::map<int,std::pair<std::string,int>> skills;
+    };
+    struct Bonus {std::string title; int count{}; std::string detail;};
+    std::vector<int> elements;
+    std::map<int,Part> parts;
+    std::vector<std::string> stages;
+    std::vector<Bonus> sets;
+};
 struct BuildView {
+    LocalGuide guide;
     std::uint64_t boundGuid{};
     int sameSpecies{};
     std::vector<std::string> boundFactors,boundTalents;
@@ -79,7 +96,11 @@ struct BuildView {
 };
 struct Builds {
     bool pets{},petMore{},attachPet{},verify{},stale{};
-    bool hideCardPet{};
+    bool hideCardPet{},landscape{};
+    std::weak_ptr<const BuildView> sheetInput;
+    std::shared_ptr<const skd_export::ScorePage> localSheet;
+    std::string sheetDay,sheetLocale;
+    bool sheetHidesPet{},sheetLandscape{};
     std::weak_ptr<const BuildView> localCardSource;
     Picker picker;
     std::shared_ptr<const std::map<int,int>> actorLevels;

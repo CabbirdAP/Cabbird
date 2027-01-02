@@ -71,13 +71,25 @@ struct OpeningProof {
 // Frozen at the same rollover as the V2 totals. No object IDs, actor IDs,
 // positions, timestamps, specimen names, acquisition order or later upgrades.
 struct Comparisons {
-    using Individual = std::tuple<int,int,int,int,int,std::array<int,6>,int,std::vector<int>,LaborGrades,std::vector<int>>;
+    // Six base/bonus pairs are fixed point on the wire. An empty vector
+    // means that no contemporary numeric reading was available.
+    using Six = std::vector<std::array<std::int64_t,2>>;
+    using Individual = std::tuple<int,int,int,int,int,std::array<int,6>,int,std::vector<int>,LaborGrades,std::vector<int>,Six,int>;
+    static bool ValidSix(const Six& values){
+        if(values.size()!=6 || values[0][0]<=0)return false;
+        for(std::size_t i=0;i<6;++i){
+            const auto limit=i==3?1000000LL:100000000000LL;
+            if(values[i][0]<0||values[i][0]>limit||values[i][1]<-limit||values[i][1]>limit)return false;
+        }
+        return true;
+    }
+    using Measurements = std::map<std::uint64_t,Six>;
     using Run = std::array<int,7>;
     std::vector<Individual> individuals;
     std::vector<Run> runs;
 
     using Genes = std::map<std::uint64_t,std::vector<int>>;
-    static Comparisons Freeze(const Book& book, const Genes& genes={}) {
+    static Comparisons Freeze(const Book& book, const Genes& genes={}, const Measurements& measuredSix={}, const std::map<std::uint64_t,int>& levels={}) {
         Comparisons out;
         for (const auto& [guid,a] : book.observations) {
             const auto& g = a.group;
@@ -85,7 +97,8 @@ struct Comparisons {
                 !a.aptitude.Complete() || !book.totals.contains(g)) continue;
             out.individuals.emplace_back(g.species,g.source,g.special,g.egg.id,g.egg.mask,
                 a.aptitude.levels,a.factor.value_or(-1),a.talents,a.labor,
-                genes.contains(guid) ? genes.at(guid) : std::vector<int>{});
+                genes.contains(guid) ? genes.at(guid) : std::vector<int>{},
+                measuredSix.contains(guid)?measuredSix.at(guid):Six{},levels.contains(guid)?levels.at(guid):0);
             if (out.individuals.size() > 2048) { out.individuals.clear(); break; }
         }
         std::ranges::sort(out.individuals);
@@ -121,8 +134,13 @@ struct Comparisons {
         return out;
     }
 
+    static nlohmann::json Packed(const std::vector<Individual>& rows) {
+        nlohmann::json result=rows;
+        for(auto& row:result)if(row.back()==0){row.erase(11);if(row.back().empty())row.erase(10);}
+        return result;
+    }
     void Write(nlohmann::json& doc) const {
-        if (!individuals.empty()) doc["individuals"] = individuals;
+        if (!individuals.empty()) doc["individuals"] = Packed(individuals);
         if (!runs.empty()) doc["runs"] = runs;
     }
 
@@ -132,9 +150,16 @@ struct Comparisons {
         try {
             if (const auto it=doc.find("individuals"); it!=doc.end() && it->is_array() && it->size()<=2048) {
                 auto source=*it;
-                for(auto& item:source) if(item.is_array() && item.size()==9)item.push_back(nlohmann::json::array());
+                for(auto& item:source)if(item.is_array()){
+                    if(item.size()==9)item.push_back(nlohmann::json::array());
+                    if(item.size()==10)item.push_back(nlohmann::json::array());
+                    if(item.size()==11)item.push_back(0);
+                }
                 auto values=source.get<std::vector<Individual>>();
-                if (nlohmann::json(values)==source) individuals=std::move(values);
+                if(nlohmann::json(values)==source){
+                    for(auto& v:values)if(!ValidSix(std::get<10>(v)))std::get<10>(v).clear();
+                    individuals=std::move(values);
+                }
             }
             if (const auto it=doc.find("runs"); it!=doc.end() && it->is_array() && it->size()<=3) {
                 auto values=it->get<std::vector<Run>>();
@@ -155,7 +180,7 @@ struct Comparisons {
             if (!receipt.contains("talents")) std::get<7>(row).clear();
             if (!receipt.contains("labor")) std::get<8>(row).clear();
         }
-        doc["individuals"]=std::move(rows);
+        doc["individuals"]=Packed(rows);
     }
 };
 

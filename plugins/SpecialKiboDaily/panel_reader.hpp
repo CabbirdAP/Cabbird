@@ -114,6 +114,15 @@ inline void Equipment(Runtime& r, Object* hero,std::uint64_t owner,skd_rank::Bui
     out["gear"]=gear;
 }
 
+// All externally shown entries in the CN and JP battle catalogues, plus
+// permanent defensive, cooldown and element-specific modifiers. No flags,
+// temporary fight modules or hidden internal counters are copied.
+inline constexpr std::array VisibleStats{1,3,5,6,7,8,21,22,23,24,29,31,32,33,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,101,102,105,115,118,122,123,124,125,127,129,131,133,222,227,228,229,230,231};
+inline bool ReadingAllowed(int id,std::int64_t value){
+    if(!std::binary_search(VisibleStats.begin(),VisibleStats.end(),id))return false;
+    if(id==1||id==3||id==5||id==229||id==230)return value>=0&&value<=100000000000LL;
+    return value>=(id>=51&&id<=70?-10000:0)&&value<=1000000;
+}
 inline Json Standing(Runtime& r,Object* hero) noexcept {
     try {
         if (!Peaceful(r)) return nullptr;
@@ -126,14 +135,14 @@ inline Json Standing(Runtime& r,Object* hero) noexcept {
         auto* displayed=r.GetProperty(hero,"displayAttrInfoDic","@ref");
         if (!displayed)return nullptr;
         std::map<int,std::int64_t> attrs;
-        constexpr std::array fields{1,3,5,6,7,8,21,22,23,24,29,105,229,230,231};
         for(auto* a:r.Items(displayed,512)) {
             if (!a || r.TypeName(a)!="Azur.Gameplay.PlayerModule.AttrInfo")return nullptr;
             const auto id=Int(r,a,"id");
-            if(std::ranges::find(fields,id)==fields.end())continue;
-            if(Int(r,a,"deadTime")>0 || Int(r,a,"extraLimit")>0)return nullptr;
+            if(!std::binary_search(VisibleStats.begin(),VisibleStats.end(),id))continue;
+            if(Int(r,a,"deadTime")>0 || Int(r,a,"extraLimit")>0)continue;
             const auto v=r.Read<std::int64_t>(a,"attrValue","System.Int64");
-            if (v<0 || !attrs.emplace(id,v).second)return nullptr;
+            if(!ReadingAllowed(id,v))continue;
+            if(!attrs.emplace(id,v).second)return nullptr;
         }
         if(!attrs.contains(1)||!attrs.contains(3)||!attrs.contains(5))return nullptr;
         Json result=Json::array();
@@ -142,6 +151,7 @@ inline Json Standing(Runtime& r,Object* hero) noexcept {
     } catch (...) {return nullptr;}
 }
 
+#include "panel_details.hpp"
 #include "companion_reader.hpp"
 
 inline std::shared_ptr<skd_rank::BuildView> Capture(Runtime& r,Object* actor,int id,
@@ -199,6 +209,7 @@ inline std::shared_ptr<skd_rank::BuildView> Capture(Runtime& r,Object* actor,int
         out["stable"]=true;
         out["stats"]=std::move(stats);
     }
+    HeroGuide(r,id,*view);
     return view;
 }
 

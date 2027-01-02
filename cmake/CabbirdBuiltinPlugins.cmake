@@ -349,6 +349,7 @@ cabbird_add_plugin(SpecialKiboDaily
         plugins/SpecialKiboDaily/rank_ui.hpp plugins/SpecialKiboDaily/rank_labels.hpp plugins/SpecialKiboDaily/rank_art.hpp
         plugins/SpecialKiboDaily/rank_templates.hpp plugins/SpecialKiboDaily/rank_sheet.hpp
         plugins/SpecialKiboDaily/rank_painter.hpp plugins/SpecialKiboDaily/panel_reader.hpp
+        plugins/SpecialKiboDaily/panel_details.hpp plugins/SpecialKiboDaily/profile_painter.hpp
         plugins/SpecialKiboDaily/panel_ui.hpp plugins/common/include/cabbird/notify/base64.hpp
         plugins/SpecialKiboDaily/rank_worker.hpp
         plugins/SpecialKiboDaily/push.hpp plugins/SpecialKiboDaily/push_ui.hpp
