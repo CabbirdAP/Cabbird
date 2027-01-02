@@ -26,7 +26,7 @@ enum Options : std::uint32_t { AutoPick = 1, SkipAnimation = 2, CloseTutorial = 
 enum Action : std::uint32_t {
     SkipCurrent = 1, StartBulk = 2, StopBulk = 4, Unstuck = 8, Dismiss = 16,
     AdvanceTask = 32, StopTask = 64, RescueTask = 128, FindTask = 256, TeleportTask = 512,
-    CloseTutorialOnce = 1024, SkipGuideOnce = 2048, AcceptSideQuests = 4096
+    CloseTutorialOnce = 1024, SkipGuideOnce = 2048, AcceptSideQuests = 4096, RebuildPortal = 8192
 };
 
 struct Reward final { const char* id; const char* key; const char* english; };
@@ -138,6 +138,7 @@ public:
             Button(ui, text, "task.stop", "Stop task request", StopTask);
         }
         Button(ui, text, "task.rescue", "Recover task objects", RescueTask);
+        Button(ui, text, "task.rebuild_portal", "Rebuild missing task portal", RebuildPortal);
         Button(ui, text, "task.find", "Find tracked target", FindTask);
         ui->same_line(ui->user, 0, 6);
         Button(ui, text, "task.teleport", "Teleport to tracked target", TeleportTask);
@@ -662,7 +663,7 @@ private:
         CheckTeleport(now);
         if ((commands & AcceptSideQuests) || tasks::SideQuestBatch::Busy(acceptance_.Status())) {
             const bool interrupt = tasks_.Pending() || teleport_pending_ || bulk_.load() || reward_requests ||
-                (commands & (StopTask | AdvanceTask | RescueTask | TeleportTask | SkipCurrent | Unstuck |
+                (commands & (StopTask | AdvanceTask | RescueTask | RebuildPortal | TeleportTask | SkipCurrent | Unstuck |
                              Dismiss | CloseTutorialOnce | SkipGuideOnce));
             try {
                 acceptance_.Tick(values, cabbird::plugins::ReadPlayer(player_), now,
@@ -672,7 +673,7 @@ private:
                 Report("error.action", error.what(), false);
             }
         }
-        const bool action = commands & (AdvanceTask | StopTask | RescueTask | FindTask | TeleportTask | CloseTutorialOnce | SkipGuideOnce);
+        const bool action = commands & (AdvanceTask | StopTask | RescueTask | RebuildPortal | FindTask | TeleportTask | CloseTutorialOnce | SkipGuideOnce);
         const bool skip_books = auto_skip_intent_.load(std::memory_order_relaxed) || bulk_.load();
         const bool work = action || reward_requests || tutorial_manual_ || guide_pending_ || task_pending_.load() ||
             (selected & (CloseTutorial | SkipGuide)) || skip_books || books_.Watching(now);
@@ -721,6 +722,12 @@ private:
                 std::vector<std::string> warnings;
                 tasks_.Rescue(values, &warnings);
                 for (const auto& warning : warnings) Report("error.action", warning, false);
+            }
+            if (commands & RebuildPortal) {
+                std::vector<std::string> diagnostics;
+                tasks_.RebuildPortal(values, &diagnostics);
+                for (const auto& line : diagnostics) Report("error.action", line, false);
+                Report("status.rebuild_portal", "Rebuild attempt finished; see log", true);
             }
             if (commands & (FindTask | TeleportTask)) FindPosition(values, (commands & TeleportTask) != 0);
             if (reward_requests) Claim(values, reward_requests);

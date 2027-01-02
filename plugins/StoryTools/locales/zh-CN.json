@@ -34,6 +34,8 @@
     "task.accept-timeout": "已确认 {0} 条，最后一条超时，请查看任务列表",
     "task.accept-failed": "接取中断，已接取 {0} 条，请查看任务列表",
     "task.rescue": "任务物件救援",
+    "task.rebuild_portal": "重建任务传送门",
+    "status.rebuild_portal": "已尝试重建任务传送门，结果见日志",
     "task.find": "查询追踪目标位置",
     "task.teleport": "传送至追踪目标",
     "task.position": "目标：{0}，{1}，{2}",
