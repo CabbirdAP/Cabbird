@@ -342,6 +342,161 @@ public:
             if (diagnostics) *diagnostics = std::move(errors);
         }
     }
+    static std::vector<int> CollectTargetIds(game::Values& v, const Target& target,
+                                             const std::function<void(const std::string&)>& note) {
+        auto* manager = Manager(v);
+        auto* node = Node(v, manager, target.task, target.node);
+        std::vector<int> ids;
+        const auto add = [&](int id, const char* source) {
+            if (id <= 0) return;
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) {
+                ids.push_back(id);
+                note("Rebuild: candidate id=" + std::to_string(id) + " from " + source);
+            }
+        };
+        const auto collect = [&](Object* obj, const char* source) {
+            if (!obj) return;
+            for (auto key : {"npcId", "createNpcId", "worldMapId", "targetId", "objectId", "entityId", "id"})
+                add(v.Int(v.Get(obj, key)), source);
+            if (auto* mapData = v.Get(obj, "mapData")) add(v.Int(v.Get(mapData, "targetId")), "mapData.targetId");
+            for (auto* mapData : v.Items(v.Get(obj, "mapDatas"))) add(v.Int(v.Get(mapData, "targetId")), "mapDatas.targetId");
+        };
+        for (auto* condition : v.Items(v.Get(node, "conditionList"))) {
+            const auto type = ShortType(v, condition);
+            note("Rebuild: condition=" + type + " index=" + std::to_string(v.Int(v.Get(condition, "index"))) +
+                 " status=" + std::to_string(v.Int(v.Get(condition, "status"))) +
+                 " sceneId=" + std::to_string(v.Int(v.Get(condition, "sceneId"))));
+            collect(condition, type.c_str());
+        }
+        // GetTaskTraceInfosBySceneId is unavailable on some game builds; use the
+        // task-scoped trace API instead and never let a missing method abort collection.
+        try {
+            for (auto* trace : v.Items(v.Call(manager, "GetTaskTraceInfos", {v.Box(target.task)})))
+                collect(trace, "GetTaskTraceInfos");
+        } catch (const std::exception& error) {
+            note(std::string("Rebuild: trace info unavailable: ") + error.what());
+        }
+        return ids;
+    }
+
+    // Rebuild a missing task portal/world object whose state is stuck complete=1.
+    // The game exposes MapService.SetIgnoreServerActive / MarkObjectActiveState /
+    // RefreshMapObjectState and DungeonManager.CreateWorldObject /
+    // RefreshWorldObjectStatus; call them against the tracked object's id and
+    // log every step so we can see which one actually recreates the portal.
+    static void RebuildPortal(game::Values& v, std::vector<std::string>* diagnostics = nullptr) {
+        const auto note = [&](const std::string& text) {
+            if (diagnostics) diagnostics->push_back(text);
+        };
+        const auto target = Resolve(v);
+        const int city = World(v);
+        auto* map = Map(v);
+        auto& api = v.r.Api().v1;
+        Object* dungeon{};
+        for (auto* getter : {"get_Instance", "get_Instance_Singleton", "get_Singleton"}) {
+            try { dungeon = v.Static("Azur.Gameplay.Dungeon.DungeonManager", getter); } catch (...) {}
+            if (dungeon) break;
+        }
+        note("Rebuild: task=" + std::to_string(target.task) + " node=" + std::to_string(target.node) +
+             " scene=" + std::to_string(city) + " dungeon=" + (dungeon ? "1" : "0"));
+        if (dungeon) {
+            try { note("Rebuild: currentDungeonTaskId=" + std::to_string(v.Int(v.Call(dungeon, "GetCurrentDungeonTaskId", {})))); }
+            catch (const std::exception& error) { note(std::string("Rebuild: GetCurrentDungeonTaskId failed: ") + error.what()); }
+        }
+        const auto ids = CollectTargetIds(v, target, note);
+        if (ids.empty()) { note("Rebuild: no target object id found"); return; }
+        const auto describe = [&](int id) {
+            for (auto* name : {"GetObjectActiveDebugInfo", "IsObjectNeedCreate", "IsServerObjectNeedCreate",
+                               "IsLocalObjectActive", "GetObjectCompleteState"}) {
+                try {
+                    auto* result = v.Call(map, name, {v.Box(id)});
+                    const auto text = v.Text(result);
+                    note("Rebuild: " + std::string(name) + "(" + std::to_string(id) + ") = " + (text.empty() ? result ? "object" : "null" : text));
+                } catch (const std::exception& error) {
+                    note("Rebuild: " + std::string(name) + " failed: " + error.what());
+                }
+            }
+        };
+        const auto invokeAdaptive = [&](const n::MethodInfo* method, Object* owner, std::string_view label,
+                                        int id, int task, int scene) -> bool {
+            const std::uint32_t count = api.il2cpp_method_get_param_count(method);
+            std::vector<Object*> args;
+            args.reserve(count);
+            for (std::uint32_t i{}; i < count; ++i) {
+                auto* expected = api.il2cpp_method_get_param(method, i);
+                if (!expected || v.r.Api().il2cpp_type_is_byref(expected)) return false;
+                auto* cls = v.r.Api().il2cpp_class_from_type(expected);
+                if (!cls || !v.r.Api().il2cpp_class_is_valuetype(cls)) { args.push_back(nullptr); continue; }
+                const char* raw = api.il2cpp_type_get_name(expected);
+                const std::string type = raw ? raw : "";
+                const int value = i == 0 ? id : (i == 1 ? task : scene);
+                Object* boxed{};
+                if (type == "System.Boolean") boxed = v.Box(true);
+                else if (type == "System.Int32" || type.rfind("@enum32", 0) == 0) boxed = v.Box<std::int32_t>(value);
+                else if (type == "System.UInt32") boxed = v.Box<std::uint32_t>(value > 0 ? static_cast<std::uint32_t>(value) : 0u);
+                else if (type == "System.Int64") boxed = v.Box<std::int64_t>(value);
+                else if (type == "System.UInt64") boxed = v.Box<std::uint64_t>(value > 0 ? static_cast<std::uint64_t>(value) : 0ull);
+                else if (type == "System.Single") boxed = v.Box(0.0f);
+                else if (type == "System.Double") boxed = v.Box(0.0);
+                else return false;
+                args.push_back(v.Convert(expected, boxed));
+            }
+            try {
+                auto* result = v.Invoke(method, owner, args);
+                std::string outcome = "ok";
+                if (api.il2cpp_type_get_name(api.il2cpp_method_get_return_type(method)) == std::string("System.Boolean"))
+                    outcome = v.Bool(result) ? "true" : "false";
+                note("Rebuild: invoked " + std::string(label) + "(" + std::to_string(count) + ") -> " + outcome);
+                return true;
+            } catch (const std::exception& error) {
+                note("Rebuild: " + std::string(label) + " failed: " + error.what());
+                return false;
+            }
+        };
+        const auto gather = [&](std::vector<std::pair<std::string, const n::MethodInfo*>>& out,
+                                Object* owner, std::initializer_list<std::string_view> names) {
+            if (!owner) return;
+            auto* cls = api.il2cpp_object_get_class(owner);
+            void* iterator{};
+            while (const auto* method = api.il2cpp_class_get_methods(cls, &iterator)) {
+                const char* raw = api.il2cpp_method_get_name(method);
+                if (!raw) continue;
+                for (auto name : names) {
+                    if (name == raw) { out.emplace_back(std::string(raw), method); break; }
+                }
+            }
+        };
+        for (const int id : ids) {
+            note("Rebuild: ---- target id=" + std::to_string(id) + " ----");
+            describe(id);
+            std::vector<std::pair<std::string, const n::MethodInfo*>> candidates;
+            gather(candidates, dungeon,
+                   {"RefreshWorldObjectStatus", "CreateWorldObject", "CreateWorldObjects", "CreateWorldMapByTag",
+                    "RequestDungeonTaskTraceRefresh"});
+            gather(candidates, map,
+                   {"SetIgnoreServerActive", "MarkObjectActiveState", "RefreshMapObjectState", "Refreshing",
+                    "ResetWorldMapData", "RequestDynamicMapObjectIds"});
+            for (const auto& [name, method] : candidates)
+                invokeAdaptive(method, name == "RefreshWorldObjectStatus" || name == "CreateWorldObject" ||
+                               name == "CreateWorldObjects" || name == "CreateWorldMapByTag" ||
+                               name == "RequestDungeonTaskTraceRefresh" ? dungeon : map,
+                               name, id, target.task, city);
+            try {
+                const bool active = v.Bool(v.Call(map, "IsObjectActive", {v.Box(id)}));
+                const bool complete = v.Bool(v.Call(map, "IsObjectComplete", {v.Box(id)}));
+                note("Rebuild: after id=" + std::to_string(id) + " active=" + (active ? "1" : "0") +
+                     " complete=" + (complete ? "1" : "0"));
+                if (active) {
+                    Discover(v, id);
+                    Interact(v, map, id, nullptr);
+                    note("Rebuild: sent discover + interact for id=" + std::to_string(id));
+                }
+            } catch (const std::exception& error) {
+                note(std::string("Rebuild: verify failed: ") + error.what());
+            }
+        }
+    }
+
 private:
     using TargetKey = std::tuple<int, int, int>;
     static constexpr auto kWorld = "Lens.Gameplay.Modules.Azur.AzurWorld";

@@ -132,14 +132,6 @@ public:
         const auto luaValue = [&](Object* object) { const auto type = r.TypeName(object); return type == "XLua.LuaTable" || type == "XLua.LuaFunction"; };
         return a == b || (a && b && luaValue(a) && luaValue(b) && Lua().Same(a, b));
     }
-private:
-    std::optional<cabbird::plugins::xlua::Values> lua_;
-    std::uint64_t Integer(Object* value) {
-        const auto type = r.TypeName(value);
-        if (type == "System.UInt64") return r.Value<std::uint64_t>(value);
-        if (type == "System.Int64") { const auto n = r.Value<std::int64_t>(value); n::Require(n >= 0, "Game identity is negative"); return static_cast<std::uint64_t>(n); }
-        const double n = Number(value); n::Require(std::isfinite(n) && n >= 0 && n <= 9007199254740991.0 && std::floor(n) == n, "Game identity is not exact"); return static_cast<std::uint64_t>(n);
-    }
     Object* Convert(const n::TypeInfo* expected, Object* value) {
         auto* cls = r.Api().il2cpp_class_from_type(expected);
         n::Require(cls && !r.Api().il2cpp_type_is_byref(expected), "Game argument metadata is invalid");
@@ -156,14 +148,25 @@ private:
         if (type == "System.Double") return Box(Number(value));
         throw std::runtime_error("Game value argument type mismatch: " + type);
     }
-    Object* Invoke(const n::MethodInfo* method, Object* owner, std::initializer_list<Object*> args) {
-        std::vector<void*> parameters; parameters.reserve(args.size()); std::uint32_t i{};
-        for (auto* argument : args) {
-            const auto* expected = r.Api().v1.il2cpp_method_get_param(method, i++);
-            auto* converted = Convert(expected, argument);
+    Object* Invoke(const n::MethodInfo* method, Object* owner, std::span<Object* const> args) {
+        std::vector<void*> parameters; parameters.reserve(args.size());
+        for (std::uint32_t i{}; i < args.size(); ++i) {
+            const auto* expected = r.Api().v1.il2cpp_method_get_param(method, i);
+            auto* converted = Convert(expected, args[i]);
             parameters.push_back(r.Api().il2cpp_class_is_valuetype(r.Api().il2cpp_class_from_type(expected)) ? r.Payload(converted) : converted);
         }
         return r.Invoke(method, owner, parameters);
+    }
+    Object* Invoke(const n::MethodInfo* method, Object* owner, std::initializer_list<Object*> args) {
+        return Invoke(method, owner, std::span<Object* const>(args.begin(), args.size()));
+    }
+private:
+    std::optional<cabbird::plugins::xlua::Values> lua_;
+    std::uint64_t Integer(Object* value) {
+        const auto type = r.TypeName(value);
+        if (type == "System.UInt64") return r.Value<std::uint64_t>(value);
+        if (type == "System.Int64") { const auto n = r.Value<std::int64_t>(value); n::Require(n >= 0, "Game identity is negative"); return static_cast<std::uint64_t>(n); }
+        const double n = Number(value); n::Require(std::isfinite(n) && n >= 0 && n <= 9007199254740991.0 && std::floor(n) == n, "Game identity is not exact"); return static_cast<std::uint64_t>(n);
     }
 };
 } // namespace story_extension::game
