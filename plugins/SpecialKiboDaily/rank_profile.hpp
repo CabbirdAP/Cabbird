@@ -92,7 +92,7 @@ struct Builds {
     std::shared_ptr<const BuildView> preview,checking;
     std::size_t index{};
     int request{},slot{},selectedLevel{};
-    bool open{},error{},confirm{},remove{},participate{},settlement{},remember{};
+    bool open{},error{},confirm{},remove{},participate{};
     unsigned retries{};
     ULONGLONG expires{};
 };
@@ -164,6 +164,22 @@ inline bool CardSet(const nlohmann::json& doc,const std::string& region) {
                 row.at("summary").contains("value") && row.at("summary").at("value").is_number();
         });
 }
+// A cached page may predate the retirement of clear-time comparisons.
+// Remove whole rows and the corresponding formatted values together.
+inline void RemoveClearResults(nlohmann::json& page) {
+    auto& rows=page.at("items");
+    auto display=page.find("display");
+    for (auto i=rows.size();i>0;--i) {
+        const auto& row=rows[i-1];
+        if (row.at("code")!="E10" && !(row.at("code")=="E07" && row.at("summary").contains("dungeon"))) continue;
+        if (display!=page.end()) for (auto key:{"values","sheets"}) {
+            if (!display->contains(key)) continue;
+            auto& values=display->at(key);
+            if (values.is_array() && i<=values.size()) values.erase(i-1);
+        }
+        rows.erase(i-1);
+    }
+}
 inline bool Seal(const Local& profile,const std::string& scope,std::string& sealed) {
     if (!profile.key.empty() && !Key(profile.key)) return false;
     nlohmann::json data{{"v",1},{"key",profile.key},{"linked",profile.linked},{"pending",profile.pending},
@@ -191,7 +207,10 @@ inline bool Restore(Local& profile,const std::string& scope,const std::string& r
     profile.exists=!profile.key.empty()&&!profile.pending;
     if (!profile.exists) return true;
     doc.at("acks").get_to(profile.receipts);
-    if (CardSet(doc.at("result"),region)) profile.cache=std::move(doc.at("result"));
+    if (CardSet(doc.at("result"),region)) {
+        profile.cache=std::move(doc.at("result"));
+        RemoveClearResults(profile.cache);
+    }
     return true;
 }
 
@@ -266,6 +285,8 @@ struct Panel {
     Message state{};
     std::shared_ptr<const nlohmann::json> cached;
     std::size_t selected{};
+    std::size_t sheetMode{};
+    std::shared_ptr<const skd_export::ScorePage> prepared;
     Builds builds;
     std::string lastPanel;
     ULONGLONG panelAcknowledged{};
@@ -273,7 +294,7 @@ struct Panel {
     bool open{},known{},confirm{},erase{},offline{},copied{},hide{},preview{};
     void Reset() {
         open=known=confirm=erase=offline=copied=hide=preview=false;
-        owner.clear();Wipe(code);review.Clear();cached.reset();offset=0;selected=0;
+        owner.clear();Wipe(code);review.Clear();cached.reset();offset=0;selected=0;sheetMode=0;prepared.reset();
         devices=linked=pending=false;ClearInput();
         state=Message::Idle;until=retryAt=panelAcknowledged=0;lastPanel.clear();builds={};art.Select({});
     }

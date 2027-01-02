@@ -10,6 +10,7 @@
 #include <string_view>
 
 namespace skd_export {
+struct ScorePage;
 struct Portrait {
     unsigned width{},height{};
     std::vector<std::uint32_t> pixels;
@@ -24,7 +25,7 @@ struct PanelSection {
 // Additional game textures are used only by the local file writer. Do not
 // persist their lookup keys, inventory data or player identity in the card.
 struct Images {
-    enum : std::size_t { Background, Partner, Gear, Skill=Gear+6, Count=Skill+6 };
+    enum : std::size_t { Background, Partner, Gear, Skill=Gear+6, Count=43 };
     std::array<std::shared_ptr<const Portrait>,Count> slots;
 };
 struct Card {
@@ -39,6 +40,7 @@ struct Card {
     bool actor{};
     std::size_t companionAt{};
     std::string partnerName,partnerLevel;
+    std::shared_ptr<const ScorePage> sheet;
 };
 bool SaveDailyCard(const std::filesystem::path&, const Card&, std::string_view) noexcept;
 } // namespace skd_export

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
-#include "journal_card.hpp"
+#include "rank_sheet.hpp"
 #include <cabbird/plugin_support/world_hud_data.hpp>
 #include <cabbird/plugin_support/world_hud_icons.hpp>
 #include <cabbird/sdk/services/game_lifecycle.h>
@@ -10,33 +10,28 @@ namespace skd_rank {
 // Only fixed game paths or verified IDs are accepted. No filename, URL or
 // portrait data comes from a browser, and no game texture leaves this PC.
 struct Subject {
-    enum Kind { None, Hero, Pet, Egg, Memory, HeroArt, PetArt, PetBackground, Area, Equipment, Soul, Ability } kind{};
+    enum Kind { None, Hero, Pet, Egg, HeroArt, PetArt, PetBackground, Area, Equipment, Soul, Ability, SoulArt, SmallSoulArt, HeroTile } kind{};
     int id{};
     bool operator==(const Subject&)const=default;
-    static Subject From(const nlohmann::json& row) {
-        const auto& data=row.at("summary");
-        const auto number=[](const nlohmann::json& value){
-            return value.is_number_integer() && value>0 && value<=99999999?value.get<int>():0;
-        };
-        auto get=[&](const char* key){const auto v=data.find(key);return v==data.end()?0:number(*v);};
-        const auto name=row.value("code","");
-        if(name.size()!=3)return {};
-        if(name[0]=='B'||name[0]=='C'){
-            if(const auto id=get("species"))return {Pet,id};
-            if(name[0]=='C'&&get("egg"))return {Egg,get("egg")};
+    static Subject ForScore(int id,bool large) {
+        if(id>=10000 && id<100000){
+            // atlas_heroes_data uses the large icon where no banner is available.
+            static constexpr int iconOnly[]={10098,10123,10148,10196,10197,10198,
+                10216,10217,10218,10219,10220,10221,10222,10223,10224,10225,
+                10237,10238,10239,10240,10241,10252,10253};
+            return {std::ranges::find(iconOnly,id)==std::end(iconOnly)?SoulArt:SmallSoulArt,id};
         }
-        if(name[0]=='D')return {Memory,0};
-        int hero=name[0]=='E'?get("hero"):name[0]=='A'?get("item"):0;
-        if(!hero && name=="A09"){
-            const auto a=data.find("awards");
-            if(a!=data.end() && a->is_array() && a->size()==1)hero=number(a->front());
-        }
-        return hero>=100000&&hero<200000?Subject{Hero,hero}:Subject{};
+        if(id==198003 || (id>=500000 && id<600000))return {Pet,id};
+        if(id>=100000 && id<200000)return {large?HeroArt:HeroTile,id};
+        if(id>=1000000 && id<1500000)return {Equipment,id};
+        if(id>0 && id<=99999999)return {Egg,id};
+        return {};
     }
     static std::string Layer(cabbird::plugins::native::Runtime& rt,
-                             cabbird::plugins::native::Object* row,std::string_view prefix) {
-        if(!rt.Api().v1.il2cpp_array_length)return {};
-        const auto* method=rt.TryMethod(rt.Api().v1.il2cpp_object_get_class(row),"get_kiboBoxCardIcon","System.String[]");
+                             cabbird::plugins::native::Object* row,std::string_view prefix,
+                             const char* getter="get_kiboBoxCardIcon") {
+        if(!row || !rt.Api().v1.il2cpp_array_length)return {};
+        const auto* method=rt.TryMethod(rt.Api().v1.il2cpp_object_get_class(row),getter,"System.String[]");
         auto* layers=method?rt.Invoke(method,row):nullptr;
         if(!layers)return {};
         const auto count=(std::min)(std::size_t(rt.Api().v1.il2cpp_array_length(layers)),std::size_t(5));
@@ -48,13 +43,12 @@ struct Subject {
     }
     std::string Path(cabbird::plugins::native::Runtime& rt) const {
         using namespace cabbird::plugins::world_hud;
-        if(kind==Memory)return "UI/Icon/SystemIcon/tex_unlock_soulessence_icon.png";
         if(kind==Area)return "UI/Texture/KiboArea/tex_kibo_area_bg_100.png";
         if(id<=0 || id>99999999)return {};
-        if(kind==Hero || kind==HeroArt){
+        if(kind==Hero || kind==HeroArt || kind==HeroTile){
             if(id<100000 || id>=200000)return {};
             if(id==199001 || id==199002)return "UI/Texture/HeroGet/tex_icon_hero_get_"+std::to_string(id)+".png";
-            if(kind==HeroArt)return "UI/Texture/HeroL/tex_icon_hero_l_"+std::to_string(id)+".png";
+            if(kind==HeroArt || kind==HeroTile)return "UI/Texture/HeroL/tex_icon_hero_l_"+std::to_string(id)+".png";
             return "UI/Icon/HeroHeadBig/tex_hero_head_big_"+std::to_string(id)+".png";
         }
         const auto table=[&](const char* name){
@@ -63,6 +57,16 @@ struct Subject {
             return row && Get<int>(rt,row,"get_id")==id?row:nullptr;
         };
         if(kind==Equipment)return IconPath(rt,table("Accessory"),"get_texture","UI/Icon/EquipmentItem/");
+        if(kind==SoulArt || kind==SmallSoulArt){
+            auto* row=table("Soulessence");
+            // Both CN and JP expose get_icon as a string array. Prefer the
+            // same banner art as the public atlas, then B and S icons.
+            const bool big=kind==SoulArt;
+            std::string path;
+            if(big)path=Layer(rt,row,"UI/Texture/SoulEssence/SoulEssenceGachaM/","get_icon");
+            if(path.empty())path=Layer(rt,row,"UI/Icon/SoulEssenceB/","get_icon");
+            return path.empty()?IconPath(rt,row,"get_icon","UI/Icon/SoulEssenceS/"):path;
+        }
         if(kind==Soul)return IconPath(rt,table("Soulessence"),"get_icon","UI/Icon/SoulEssenceS/");
         if(kind==Ability)return IconPath(rt,table("Skill"),"get_icon","UI/Icon/SkillIcon/");
         if(kind==Egg)return IconPath(rt,table("PetEgg"),"get_eggImg","UI/Icon/PetEgg/");
@@ -78,6 +82,14 @@ struct Subject {
 };
 
 using ArtList=std::array<Subject,skd_export::Images::Count>;
+inline std::pair<Subject,ArtList> ScoreArt(const skd_export::ScorePage& page) {
+    std::pair<Subject,ArtList> out{};
+    if(page.ids.empty())return out;
+    out.first=Subject::ForScore(page.ids[0],true);
+    for(std::size_t i=1;i<page.ids.size() && i<=out.second.size();++i)
+        out.second[i-1]=Subject::ForScore(page.ids[i],false);
+    return out;
+}
 
 // Mutex protects selection and the immutable published image. The reader,
 // current target and all Unity references stay on the Game lane.
@@ -105,20 +117,20 @@ struct CardArt {
         images={};
         cursor=0;
         fallback=false;
-        deadline=GetTickCount64()+(list==ArtList{}?1800:2600);
+        deadline=GetTickCount64()+(list==ArtList{}?1800:list[14].kind==Subject::None?2600:4800);
         work.store(true);
     }
     // One readback at a time. Always prefer the subject over optional art.
     // The entire batch has a fixed deadline, including any fallback.
     Subject Next()const {
         auto s=cursor?extras[cursor-1]:wanted;
-        if(fallback)s.kind=s.kind==Subject::HeroArt?Subject::Hero:Subject::Pet;
+        if(fallback)s.kind=(s.kind==Subject::HeroArt||s.kind==Subject::HeroTile)?Subject::Hero:Subject::Pet;
         return s;
     }
     void Complete(std::uint64_t batch, std::shared_ptr<const skd_export::Portrait> bitmap) {
         if(batch!=generation || !work.load())return;
         auto kind=Next().kind;
-        if(!bitmap && (kind==Subject::HeroArt || kind==Subject::PetArt) && GetTickCount64()<deadline){
+        if(!bitmap && (kind==Subject::HeroArt || kind==Subject::HeroTile || kind==Subject::PetArt) && GetTickCount64()<deadline){
             fallback=true;
             return;
         }

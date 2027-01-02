@@ -23,12 +23,6 @@ bool DrawPanelPicker(const CabbirdUiServiceV1* ui,Context& c,const CommunityView
         if(c.ranks.owner!=owner || c.shareEpoch!=view.epoch)return true;
         b=c.ranks.builds;
     }
-    const bool result=b.preview && b.preview->data.contains("battle");
-    const auto mayCompare=[&](){
-        if(!result)return false;
-        const auto& s=b.preview->data.at("battle");
-        return s.value("scope",1)==0 && s.value("enemy",0)>0;
-    };
     if(!b.open){
         if(!busy && button("petPanel")){
             change([](auto& data){data={};data.open=data.pets=true;data.request=-2;});
@@ -47,7 +41,7 @@ bool DrawPanelPicker(const CabbirdUiServiceV1* ui,Context& c,const CommunityView
     if(b.stale)line(text("changedPick"));
     if(b.verify){
         line(text("verifyPick"));
-        if(button("cancel"))change([](auto& data){data.verify=data.confirm=data.remember=false;data.request=0;});
+        if(button("cancel"))change([](auto& data){data.verify=data.confirm=false;data.request=0;});
         return true;
     }
     const auto summary=[&](const auto& item){
@@ -114,16 +108,8 @@ bool DrawPanelPicker(const CabbirdUiServiceV1* ui,Context& c,const CommunityView
     };
     if(b.remove || b.confirm){
         line(text(b.pets?(b.remove?"petRemove":"petSelect"):(b.remove?"removePanel":"selectPanel"))+"  "+(b.slot?"B":"A"));
-        if(b.confirm && result)line(text("withBattle"));
         if(b.confirm&&b.preview&&b.preview->data.contains("companion"))
             line(text(b.attachPet?"boundYes":"boundNo"));
-        if(!b.pets){
-            line(text("resultLimit"));
-            if(b.confirm&&mayCompare()&&button(b.remember?"resultOn":"resultOff")){
-                change([&](auto& data){if(data.preview==b.preview&&data.confirm)data.remember=!b.remember;});
-                return true;
-            }
-        }
         if(b.confirm&&!b.pets)line(text("unchanged"));
         const auto start=[&](bool participate){
             change([&](auto& data){
@@ -141,9 +127,9 @@ bool DrawPanelPicker(const CabbirdUiServiceV1* ui,Context& c,const CommunityView
         } else if(!b.preview || b.expires<=GetTickCount64())line(text("panelExpired"));
         else if(view.joined) {
             if(button("savePrivate",true))start(false);
-            if(!b.pets && (b.preview->data.value("stable",false) || mayCompare()) && button("savePublic"))start(true);
+            if(!b.pets && b.preview->data.value("stable",false) && button("savePublic"))start(true);
         } else line(text("disabled"));
-        if(button("cancel"))change([](auto& data){data.confirm=data.remove=data.remember=data.attachPet=false;});
+        if(button("cancel"))change([](auto& data){data.confirm=data.remove=data.attachPet=false;});
         return true;
     }
     line(text(b.pets?"petInfo":"panelInfo"));
@@ -240,7 +226,7 @@ bool DrawPanelPicker(const CabbirdUiServiceV1* ui,Context& c,const CommunityView
         if(b.petOffset>=size*2)move("petFirst",0);
         return true;
     }
-    if(b.error)line(text(b.settlement?"noBattle":"actorError"));
+    if(b.error)line(text("actorError"));
     if(b.request){line(text("readingActor"));return true;}
     if(button("refreshActor"))change([](auto& data){data={};data.open=true;data.request=-1;});
     if(!b.actors||b.actors->empty())return true;
@@ -277,16 +263,14 @@ bool DrawPanelPicker(const CabbirdUiServiceV1* ui,Context& c,const CommunityView
         nav.Next(text("nextActor"),false);
         if(button("nextActor")){move(b.index+1);return true;}
     }
-    const auto preview=[&](bool includeBattle){
+    if(button("previewActor",true)){
         change([&](auto& data){
             if(data.actors!=b.actors || data.index!=b.index)return;
-            data.request=it->first;data.settlement=includeBattle;data.error=data.stale=data.attachPet=false;
+            data.request=it->first;data.error=data.stale=data.attachPet=false;
             data.retries=0;data.preview.reset();data.checking.reset();
         });
-    };
-    if(button("previewActor",true)){preview(false);return true;}
-    line(text("whenBattle"));
-    if(button("readBattle")){preview(true);return true;}
+        return true;
+    }
     if(!b.preview)return true;
     if(b.expires<=GetTickCount64()){line(text("panelExpired"));return true;}
     const auto& payload=b.preview->data;
@@ -327,17 +311,7 @@ bool DrawPanelPicker(const CabbirdUiServiceV1* ui,Context& c,const CommunityView
         }
     }else if(pet.is_number_integer()&&pet!=0)line(text("boundMissing"));
     for(const auto& s:payload.at("skills"))print("skill",title(s[0])+" · Lv."+s[1].dump());
-    if(result){
-        const auto& s=payload.at("battle");
-        line(text(s.value("scope",1)?"bossOnly":"fullStage"));
-        print("stageId",title(s.at("dungeon")));print("difficulty",s.at("difficulty").dump());
-        print("scene",s.at("scene").dump());print("encMode",s.at("mode").dump());
-        if(s.value("enemy",0)>0)print("enemy",title(s.at("enemy")));
-        print("party",s.at("party").dump());print("elapsed",s.at("seconds").dump());
-        print("damage",s.at("damage").dump());print("heal",s.at("healing").dump());
-        if(!mayCompare())line(text("reviewOnly"));
-    }
-    if(!payload.value("stable",false))line(text(mayCompare()?"statsUnknown":"panelUnstable"));
+    if(!payload.value("stable",false))line(text("panelUnstable"));
     else for(const auto& s:payload.at("stats")){
         const int id=s.at(0).get<int>();
         print("attr"+std::to_string(id),RankValue(s.at(1).get<double>()/(id==6?1.:10000.),PercentStat(id)));

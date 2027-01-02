@@ -80,7 +80,7 @@ std::string RankTerm(const nlohmann::json& page,const nlohmann::json& row,
         const auto& cohort=row.at("cohort").get_ref<const std::string&>();
         const auto start=cohort.find('/',cohort.find('/')+1);
         if (start!=cohort.npos) key="banner:"+cohort.substr(start+1,cohort.find('/',start+1)-start-1);
-    } else if (field=="dungeon") key="stage:"+key;
+    } else if (field=="stage") key="stage:"+key;
     else if (field=="enemy" || field=="form") key=std::string(field)+":"+key;
     auto label=RankWord(page,key);
     return label.empty()?"#"+id.dump():label;
@@ -89,7 +89,7 @@ std::string RankTerm(const nlohmann::json& page,const nlohmann::json& row,
 std::string RankCaption(Context& c,const nlohmann::json& page,const nlohmann::json& row) {
     const auto& fields=row.at("summary");
     auto title=RankLabel(c,row.value("code",""));
-    for (const auto* key:{"dungeon","skill","hero","species","egg","pool"}) {
+    for (const auto* key:{"stage","skill","hero","species","egg","pool"}) {
         if (!fields.contains(key)) continue;
         title+=" · "+RankTerm(page,row,key,fields.at(key));
         break;
@@ -118,7 +118,6 @@ std::string RankDisplayValue(Context& c,const nlohmann::json& page,std::size_t i
     auto text=RankValue(value,s.value("method","")=="wilson" || code=="A10" || (stat && PercentStat(stat)));
     if(c.text.Locale()=="en-US") {
         if(code=="A01" || code=="A02" || code=="A03" || code=="A04" || code=="A11") text+=" pulls";
-        if(code=="E10") text+=" DMG";
         if(code=="E06") text+=" DPS";
         if(code=="E08") text+=" stagger/s";
         if(code=="B13" || code=="C07") text+=" rainbow";
@@ -204,11 +203,6 @@ RankFields RankDetails(Context& c,const nlohmann::json& page,std::size_t index) 
     }
     if(code=="E07"){
         add("simSupport",RankDisplayValue(c,page,index));
-        named("dungeon","stageId");named("enemy","enemy");
-    }
-    if(row.at("code")=="E10") {
-        named("dungeon","stageId");actual("difficulty","difficulty");actual("seconds","elapsed");
-        actual("party","party");named("enemy","enemy");actual("mode","encMode");actual("scene","scene");
     }
     named("hero","actor");actual("level","level");named("item","got");
     named("skill","ability");
@@ -295,67 +289,154 @@ RankFields CardFields(Context& c,const std::string& code,const RankFields& field
     if(code[0]=='B'||code[0]=='C')select({"kibo","form","egg","score","grade","factor","fit","penalty","traits","defeated","renewed","minutes","captureTotal","eggTotal","period"});
     if(code[0]=='D')select({"pool","score","rate","products","rareCount","kinds","tail","duplicates","productRate"});
     if(code[0]=='E'){
-        select({"actor","stageId","enemy","score"});
-        if(!fields.empty()&&(code=="E01"||code=="E03"||code=="E11"))result.push_back(fields.front());
-        select({"level","weapon","soul","partnerName","ability","skill","difficulty"});
+        select({"actor","enemy","score"});
+        if(!fields.empty()&&(code=="E01"||code=="E03"||code=="E07"||code=="E11"))result.push_back(fields.front());
+        select({"level","weapon","soul","partnerName","ability","skill"});
     }
     for(const auto& value:fields)
         if(result.size()<8&&std::ranges::find(result,value)==result.end())result.push_back(value);
     return result;
 }
 
-void FillRankCard(Context& c,Context::Export& job,const nlohmann::json& cache,
-                  const nlohmann::json& row,const RankFields& fields,bool hide) {
-    auto values=CardFields(c,row.value("code",""),fields,hide);
-    job.kind=3;
-    auto& card=job.card;
-    card.ranking=true;
-    card.additional.clear();
-    if(values.size()>5)card.additional.assign(values.begin()+5,values.end());
-    card.title=RankLabel(c,"open");
-    card.date=cache.value("asOf","").substr(0,10);
-    card.variants=RankLabel(c,row.value("code",""));
-    card.battle=ClientCaption(c);
-    if (const auto version=cache.value("batchRef",""); version.size()==12) {
-        const auto time=cache.value("asOf","");
-        if (time.size()>=16) card.battle+=" · "+time.substr(11,5)+" UTC";
-        card.battle+=" · "+version;
+// Shared display tickets are an optional addition to compact results. A
+// cached page from an older build is still exportable without network I/O.
+::skd_export::ScoreEntry LocalRankEntry(Context& c,const nlohmann::json& page,std::size_t index,bool hide) {
+    using namespace ::skd_export;
+    const auto& row=page.at("items").at(index);
+    const auto& s=row.at("summary");
+    const auto code=row.value("code","");
+    const auto txt=[&](std::string_view id){return RankLabel(c,id);};
+    ScoreEntry e;
+    const auto server=txt(c.client=="cn"?"sheetCN":c.client=="jp"?"sheetJP":"sheetGL");
+    const auto date=page.value("asOf","").substr(0,10);
+    const auto edition=page.value("batchRef",""),rule=page.value("rule","");
+    e.header=txt("sheetDaily")+"  /  "+server+"  ·  "+txt("sheet"+code.substr(0,1));
+    e.meta=rule+(edition.size()==12?"   ·   "+edition:"")+"   ·   "+date;
+    e.stamp=txt("sheetStamp");
+    e.title=txt(code);
+    const int rank=row.at("rank"),n=row.at("n"),tied=row.at("tied"),below=n-rank-tied+1;
+    const bool solo=n==1,same=code=="E03" && tied==n;
+    e.tag=txt(solo?"sheetSolo":same?"same":tied>1?"sheetTie":"sheetPos");
+    e.place=solo || same?txt("sheetCount")+" "+std::to_string(n):"#"+std::to_string(rank)+" / "+std::to_string(n);
+    e.badge=e.tag;
+    e.legend=txt("sheetAgainst");
+    e.strip={{txt("sheetCount"),std::to_string(n)}};
+    if(!solo && !same){
+        e.strip.push_back({txt("sheetPlace"),std::to_string(rank-1)});
+        e.strip.push_back({txt("sheetTies"),std::to_string(tied)});
+        e.strip.push_back({txt("sheetLower"),std::to_string(below)});
+        e.mark=RankValue(std::round((below+tied*.5)/n*10000.)/10000.,true);
+        e.note=e.strip[tied>1?2:3].label+" "+std::to_string(tied>1?tied:below);
     }
-    card.note=RankLabel(c,"sample");
-    card.labels={RankLabel(c,"position"),RankLabel(c,"players"),RankLabel(c,"tied"),
-        RankLabel(c,"ahead"),RankLabel(c,"version"),RankLabel(c,"asof")};
-    card.stats={std::to_string(row.value("rank",0)),std::to_string(row.value("n",0)),
-        std::to_string(row.value("tied",0)),std::to_string(row.value("ahead",0)),cache.value("rule",""),card.date};
-    if (row.value("n",0)==1) {
-        card.stats[0]=card.stats[2]=card.stats[3]="—";
-        card.note=RankLabel(c,"single");
+    e.cover=code[0]=='A'?104001:code[0]=='B'?500020:code[0]=='C'?500573:code[0]=='D'?10014:101010;
+    // Start from public rank + cohort size. No species, pool, date of play,
+    // equipment, award, or original summary is copied into a hidden export.
+    if(hide){
+        e.rows={{txt("sheetServer"),server},{txt("sheetDate"),date},{txt("sheetVersion"),rule}};
+        e.caption=e.tag;e.score=e.place;e.tag=txt("sheetHidden");e.place.clear();e.note.clear();
+        e.badge.clear();
+        return e;
     }
-    if (row.value("n",0)>1 && row.value("code","")=="E03" && row.value("tied",0)==row.value("n",0)) {
-        card.stats[0]="—";
-        card.note=RankLabel(c,"same");
+    e.caption=txt("sheetValue");
+    e.score=s.value("method","")=="wilson"?RankValue(s.value("rate",0.),true):RankDisplayValue(c,page,index);
+    const auto caption=RankCaption(c,page,row);
+    if(caption.starts_with(e.title+" · "))e.sub=caption.substr(e.title.size()+4);
+    const auto id=[](const nlohmann::json& v){
+        return v.is_number_integer() && v>0 && v<=99999999?v.get<int>():0;
+    };
+    const auto name=[&](int v){
+        const auto text=RankWord(page,std::to_string(v));
+        return text.empty()?"#"+std::to_string(v):text;
+    };
+    for(const auto* key:{"hero","species","item","egg"}){
+        const auto it=s.find(key);
+        if(it!=s.end() && (e.art=id(*it))!=0)break;
     }
-    job.message=card.title+"  "+card.battle+"\n"+card.variants+"\n"+card.note+"\n";
-    for (std::size_t i=0;i<card.labels.size();++i)
-        job.message+=card.labels[i]+"  "+card.stats[i]+"\n";
-    for (const auto& [label,text] : values) job.message+=label+"  "+text+"\n";
-    values.emplace_back(RankLabel(c,"position"),card.stats[0]);
-    values.emplace_back(RankLabel(c,"players"),card.stats[1]);
-    values.emplace_back(RankLabel(c,"tied"),card.stats[2]);
-    values.emplace_back(RankLabel(c,"ahead"),card.stats[3]);
-    values.emplace_back(RankLabel(c,"version"),card.stats[4]);
-    for (std::size_t i=0;i<card.names.size();++i) {
-        card.names[i]=values[i].first;card.amounts[i]=values[i].second;
+    if(s.contains("axes") && s.at("axes").is_array() && s.at("axes").size()==6){
+        static constexpr const char* labels[]={"attr5","attr1","attr3","attr7","attr230","attr229"};
+        for(const auto& a:s.at("axes")){
+            const auto v=id(a);
+            if(!v || std::size_t(v)>skd_share::Letters.size()){e.axes.clear();break;}
+            e.axes.push_back({txt(labels[e.axes.size()]),std::string(skd_share::Letters[v-1]),(v*10000+4)/9});
+        }
     }
+    std::vector<ScoreField> slots;
+    if(code[0]=='A'){
+        e.pool=e.sub.empty()?e.title:e.sub;
+        e.pullTitle=txt("sheetPulls")+"  /  "+e.pool;
+        e.pullCount=txt("sheetBanner");e.pullNote=txt("sheetBreak");
+        e.record=txt("sheetBrief");
+        if(s.contains("n") && s.contains("gold"))
+            e.detail=txt("pullTotal")+" "+s.at("n").dump()+"    "+txt("five")+" "+s.at("gold").dump();
+        if(s.contains("prizes") && s.at("prizes").is_array()){
+            for(const auto& prize:s.at("prizes")){
+                if(prize.size()!=3 || !prize.is_array() || !id(prize[0]) || e.prizes.size()==7)continue;
+                const auto key=id(prize[0]),gap=id(prize[1]),count=id(prize[2]);
+                auto cost=gap?std::to_string(gap)+" "+txt("sheetUnit"):std::string("—");
+                if(count>1)cost+=" ×"+std::to_string(count);
+                e.prizes.push_back({name(key),cost,key});
+                if(!e.art)e.art=key;
+                if(slots.size()<5)slots.push_back(e.prizes.back());
+            }
+            if(!e.prizes.empty())e.record=txt("five");
+        }
+    }else if(code[0]=='E'){
+        const auto append=[&](const nlohmann::json& data){
+            if(data.is_array() && data.size()>=2 && id(data[0]) && data[1].is_number_integer() && slots.size()<6)
+                slots.push_back({name(id(data[0])),"Lv."+data[1].dump(),id(data[0])});
+        };
+        if(s.contains("weapon"))append(s.at("weapon"));
+        if(s.contains("gear") && s.at("gear").is_array())for(const auto& piece:s.at("gear"))append(piece);
+        if(s.contains("soul"))append(s.at("soul"));
+    }
+    if(e.art)e.name=name(e.art);
+    if(slots.empty())for(const auto& a:e.axes)slots.push_back({a.label,a.value});
+    if(!slots.empty())e.strip=std::move(slots);
+    for(const auto& [key,value]:CardFields(c,code,RankDetails(c,page,index),false)){
+        if(e.rows.size()==6)break;
+        if(value.empty() || value.size()>112 || key==txt("grade"))continue;
+        e.rows.push_back({key,value});
+    }
+    return e;
+}
+
+std::shared_ptr<const ::skd_export::ScorePage> RankSheet(Context& c,const nlohmann::json& cache,
+        std::size_t index,const std::string& mode,bool hide){
+    using namespace ::skd_export;
+    if(hide && mode!="B2" && mode!="B4")return {};
+    auto page=std::make_shared<ScorePage>();
+    page->mode=mode;
+    for(const auto i:ScoreSelection(cache.at("items"),index,mode)){
+        ScoreEntry entry;
+        if(hide || !ReadEntry(cache,i,c.text.Locale(),entry))
+            entry=LocalRankEntry(c,cache,i,hide);
+        page->entries.emplace_back(std::move(entry));
+    }
+    if(!page->Fits())return {};
+    page->Prepare();
+    return page;
 }
 
 bool ExportRank(Context& c,const std::string& owner,const nlohmann::json& cache,
-                const nlohmann::json& row,Context::Export job,bool hide) {
+                std::shared_ptr<const ::skd_export::ScorePage> sheet) {
+    if(!sheet || !sheet->Fits())return false;
+    Context::Export job;
+    job.kind=3;
     auto& card=job.card;
+    card.ranking=true;
+    card.title=RankLabel(c,"sheetDaily");
+    card.date=cache.value("asOf","").substr(0,10);
+    card.sheet=std::move(sheet);
+    job.message=card.sheet->Caption();
+    const auto [subject,list]=skd_rank::ScoreArt(*card.sheet);
     std::scoped_lock lock(c.mutex);
     if (!SessionReady(c) || PlayerKey(c,c.account)!=owner || c.exporting ||
-         !c.ranks.cached || c.ranks.cached.get()!=&cache) return false;
-    if(!hide && c.ranks.art.wanted==skd_rank::Subject::From(row))
+        !c.ranks.cached || c.ranks.cached.get()!=&cache ||
+        !c.ranks.preview || c.ranks.prepared!=card.sheet) return false;
+    if(c.ranks.art.wanted==subject && c.ranks.art.extras==list){
         card.portrait=c.ranks.art.ready;
+        card.images=c.ranks.art.images;
+    }
     job.owner=c.account;
     job.day=c.ledger.date;
     std::scoped_lock persist(c.persistMutex);
@@ -378,6 +459,8 @@ bool DrawRanks(const CabbirdUiServiceV1* ui,Context& c,const CommunityView& view
     skd_rank::BrowserReview review;
     std::shared_ptr<const nlohmann::json> result;
     std::size_t index{};
+    std::size_t mode{};
+    std::shared_ptr<const ::skd_export::ScorePage> sheet;
     RankMessage state{};
     std::array<char,64> input{};
     bool devices{},linked{},pending{},accept{},detach{},preview{};
@@ -401,7 +484,7 @@ bool DrawRanks(const CabbirdUiServiceV1* ui,Context& c,const CommunityView& view
         state=p.state;open=p.open;known=p.known;confirm=p.confirm;erase=p.erase;
         busy=!!p.task||p.retryAt>GetTickCount64();
         offline=p.offline;result=p.cached;index=p.selected;code=p.code;offset=p.offset;
-        hide=p.hide;copied=p.copied;preview=p.preview;
+        hide=p.hide;copied=p.copied;preview=p.preview;mode=p.sheetMode;sheet=p.prepared;
         exporting=c.exporting;
         if (c.exportKind==3) {saved=c.exportSuccess;notice=c.exportNotice;}
     }
@@ -495,7 +578,7 @@ bool DrawRanks(const CabbirdUiServiceV1* ui,Context& c,const CommunityView& view
     JournalRow top(ui);
     top.Next(txt("back"),true);
     if (button("back")) {
-        edit([](auto& p){p.open=p.confirm=p.erase=p.copied=p.preview=false;skd_rank::Wipe(p.code);p.ClearInput();});
+        edit([](auto& p){p.open=p.confirm=p.erase=p.copied=p.preview=false;p.prepared.reset();p.art.Select({});skd_rank::Wipe(p.code);p.ClearInput();});
         return true;
     }
     if(!preview&&!confirm&&!erase&&!busy){
@@ -545,7 +628,7 @@ bool DrawRanks(const CabbirdUiServiceV1* ui,Context& c,const CommunityView& view
             if (HAS_UI_FIELD(ui,set_next_item_width)) ui->set_next_item_width(ui->user,-1.f);
             ui->combo(ui->user,StringView("##daily-rank-choice"),choices.data(),choices.size(),&selected);
             if (selected!=index && selected<rows.size()) {
-                edit([&](auto& p){if (p.cached==result) p.selected=selected;});
+                edit([&](auto& p){if (p.cached==result){p.selected=selected;p.prepared.reset();p.sheetMode=0;}});
                 return true;
             }
         } else if(!preview)line(txt(row.value("code","")));
@@ -558,47 +641,83 @@ bool DrawRanks(const CabbirdUiServiceV1* ui,Context& c,const CommunityView& view
             line(txt("position")+"  "+std::to_string(rank)+" / "+std::to_string(n)+"   "+txt("tied")+"  "+std::to_string(tied));
             line(txt("below")+"  "+std::to_string(below)+"   "+txt("middle")+"  "+RankValue((below+tied*0.5)/n,true));
         }
-        const auto subject=hide?skd_rank::Subject{}:skd_rank::Subject::From(row);
-        bool loadingArt{},hasArt{};
-        edit([&](auto& p){
-            if(p.cached!=result)return;
-            p.art.Select(subject);
-            hasArt=!!p.art.ready;
-            loadingArt=subject.kind!=skd_rank::Subject::None&&p.art.work.load()&&GetTickCount64()<p.art.deadline;
-        });
-        const auto values=RankDetails(c,*result,index);
         if(preview&&!exporting){
-            Context::Export job;
-            FillRankCard(c,job,*result,row,values,hide);
-            line(txt("previewCard")+" · "+job.card.battle+" · "+job.card.date);
-            line(job.card.variants);
-            line(job.card.note);
-            const auto& out=job.card;
-            for(std::size_t i=0;i<out.stats.size();i+=2)
-                line(out.labels[i]+" "+out.stats[i]+"   "+out.labels[i+1]+" "+out.stats[i+1]);
-            if(!hide)for(std::size_t i=0;i<out.names.size();++i)
-                line(out.names[i]+"  "+out.amounts[i]);
-            for(const auto& [label,value]:out.additional)line(label+"  "+value);
-            if(hasArt)line(txt("withArt"));
-            if(loadingArt)line(txt("working"));
-            JournalRow controls(ui);
-            if(!loadingArt){
-                controls.Next(txt("export"),true);
-                if(button("export",true)){
-                    if(ExportRank(c,owner,*result,row,std::move(job),hide))edit([](auto& p){p.preview=false;});
+            std::vector<std::string> formats{"B2","B4"},labels{txt("sheetWide"),txt("sheetSquare")};
+            const auto offer=[&](const char* key,const char* label){
+                const auto count=::skd_export::ScoreSelection(rows,index,key).size();
+                if(count){
+                    formats.emplace_back(key);
+                    labels.push_back(txt(label)+" · "+std::to_string(count));
+                }
+            };
+            if(!hide && rows.size()>1)offer("B1","sheetSet");
+            if(!hide && row.at("code")=="A05")offer("B3","sheetPulls");
+            if(mode>=formats.size())mode=0;
+            if(HAS_UI_FIELD(ui,combo)){
+                line(txt("sheetLayout"));
+                std::vector<CabbirdStringViewV1> views;
+                for(auto& label:labels)views.push_back(StringView(label));
+                auto selected=mode;
+                if(HAS_UI_FIELD(ui,set_next_item_width))ui->set_next_item_width(ui->user,-1.f);
+                ui->combo(ui->user,StringView("##daily-rank-layout"),views.data(),views.size(),&selected);
+                if(selected!=mode && selected<formats.size()){
+                    edit([&](auto& p){
+                        if(p.cached==result){p.sheetMode=selected;p.prepared.reset();}
+                    });
                     return true;
                 }
             }
-            controls.Next(txt("cancel"),loadingArt);
-            if(button("cancel"))edit([](auto& p){p.preview=false;});
+            if(!sheet || sheet->mode!=formats[mode]){
+                try{sheet=RankSheet(c,*result,index,formats[mode],hide);}
+                catch(...){sheet.reset();}
+            }
+            bool loadingArt{},hasArt{};
+            if(sheet){
+                const auto [subject,extras]=skd_rank::ScoreArt(*sheet);
+                edit([&](auto& p){
+                    if(p.cached!=result || !p.preview || p.hide!=hide || p.selected!=index)return;
+                    p.prepared=sheet;
+                    p.art.Select(subject,extras);
+                    hasArt=p.art.wanted==subject && !!p.art.ready;
+                    loadingArt=subject.kind!=skd_rank::Subject::None && p.art.work.load() &&
+                               GetTickCount64()<p.art.deadline;
+                });
+                const auto& first=sheet->entries.front();
+                line(first.header);
+                if(sheet->entries.size()>1)line(txt("sheetIssue")+" · "+std::to_string(sheet->entries.size()));
+                for(const auto& e:sheet->entries){
+                    line((sheet->mode=="B3"?e.pool:e.title)+"  "+e.score+"  "+e.place);
+                    if(sheet->mode=="B3")line(e.detail);
+                    else if(!e.sub.empty())line(e.sub);
+                }
+                if(sheet->entries.size()==1 && sheet->mode!="B3"){
+                    line(first.tag+(first.mark.empty()?"":"  ·  "+first.legend+" "+first.mark));
+                    for(const auto& part:first.rows)line(part.label+"  "+part.value);
+                    for(const auto& part:first.strip)line(part.label+"  "+part.value);
+                }else if(sheet->mode=="B3")line(first.legend);
+                if(loadingArt)line(txt("sheetMedia"));
+                else line(txt(hasArt?"withArt":"sheetMedia"));
+            }else line(txt("failed"));
+            JournalRow controls(ui);
+            if(sheet && !loadingArt){
+                controls.Next(txt("export"),true);
+                if(button("export",true)){
+                    if(ExportRank(c,owner,*result,sheet))
+                        edit([](auto& p){p.preview=false;p.prepared.reset();p.art.Select({});});
+                    return true;
+                }
+            }
+            controls.Next(txt("cancel"),loadingArt || !sheet);
+            if(button("cancel"))edit([](auto& p){p.preview=false;p.prepared.reset();p.art.Select({});});
             return true;
         }
+        const auto values=RankDetails(c,*result,index);
         JournalRow share(ui);
         share.Next(txt(hide?"details":"hide"),true);
         if (button(hide?"details":"hide")) edit([](auto& p){p.hide=!p.hide;});
         if (!exporting) share.Next(txt("previewCard"),false);
         if (exporting) line(txt("busyExport"));
-        else if (button("previewCard"))edit([](auto& p){p.preview=true;});
+        else if (button("previewCard"))edit([](auto& p){p.preview=true;p.sheetMode=0;p.prepared.reset();});
         else if (!notice.empty()) line(saved?txt("save")+"  "+notice:txt("storage"));
         for (const auto& [what,value]:values) line(what+"  "+value);
         if (row.at("summary").contains("axes")) line(txt("gradeHint"));

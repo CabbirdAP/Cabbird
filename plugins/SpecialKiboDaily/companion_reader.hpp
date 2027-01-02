@@ -61,10 +61,10 @@ inline void ConfirmSelection(Context& c,skd_rank::Builds& b,
                             const std::shared_ptr<skd_rank::BuildView>& now){
     b.verify=false;b.request=0;
     if(!b.preview||!now||!SamePreview(*now,*b.preview)||GetTickCount64()>=b.expires){
-        b.preview.reset();b.confirm=b.remember=false;b.stale=true;
+        b.preview.reset();b.confirm=false;b.stale=true;
         return;
     }
-    if(!RequestRank(c,RankCommand::SavePanel))b.confirm=b.remember=false;
+    if(!RequestRank(c,RankCommand::SavePanel))b.confirm=false;
 }
 
 inline int LocalPoints(Runtime& r,Object* pet,std::array<int,6>& grades) noexcept {

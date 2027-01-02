@@ -6,6 +6,7 @@
 // @9617c739ea, worker/templates/wish-report.html. See journal_portable.hpp for
 // the MIT notices included in both the plug-in and the offline document.
 #include "journal_card.hpp"
+#include "rank_sheet.hpp"
 #include <windows.h>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -41,6 +42,25 @@ struct Layout {
     unsigned width=720,height{},scale=2;
     std::vector<Sheet> sheets;
     bool Prepare(const Card& card){
+        if(card.sheet){
+            if(!card.ranking || !card.panel.empty() || !card.sheet->Fits())return false;
+            const auto& mode=card.sheet->mode;
+            const auto& layout=Templates().at(mode);
+            scale=Templates().at("scale").get<unsigned>();
+            if(layout.contains("page")){
+                width=layout.at("page").at(0).get<unsigned>();
+                height=layout.at("page").at(1).get<unsigned>();
+            }else{
+                width=layout.at("width").get<unsigned>();
+                const auto n=static_cast<unsigned>(card.sheet->entries.size());
+                height=layout.at("topInset").get<unsigned>()+layout.at("bottomInset").get<unsigned>();
+                if(mode=="B1"){
+                    const auto cols=layout.at("columns").get<unsigned>();
+                    height+=(n+cols-1)/cols*layout.at("step").at(1).get<unsigned>();
+                }else height+=n*layout.at("step").get<unsigned>();
+            }
+            return width<=1200 && height<=2000 && scale==2;
+        }
         if(card.additional.size()>3||(!card.ranking&&!card.additional.empty()))return false;
         if(card.panel.empty()){
             height=932+static_cast<unsigned>(card.additional.size())*78;
@@ -87,12 +107,12 @@ public:
         p.AddArc(x+w-d,y+h-d,d,d,0,90);p.AddArc(x,y+h-d,d,d,90,90);
         p.CloseFigure();
     }
-    bool image(const Picture& src,RectF r,bool cover=false,REAL opacity=1){
+    bool image(const Picture& src,RectF r,bool cover=false,REAL opacity=1,REAL valign=.5f){
         if(!Valid(src))return false;
         const int w=int(src->width),h=int(src->height);
         Bitmap art(w,h,w*4,PixelFormat32bppARGB,reinterpret_cast<BYTE*>(const_cast<std::uint32_t*>(src->pixels.data())));
         const REAL sx=r.Width/w,sy=r.Height/h,k=cover?(std::max)(sx,sy):(std::min)(sx,sy);
-        RectF to{r.X+(r.Width-w*k)/2,r.Y+(r.Height-h*k)/2,w*k,h*k};
+        RectF to{r.X+(r.Width-w*k)/2,r.Y+(r.Height-h*k)*valign,w*k,h*k};
         ColorMatrix matrix{{{1,0,0,0,0},{0,1,0,0,0},{0,0,1,0,0},{0,0,0,opacity,0},{0,0,0,0,1}}};
         ImageAttributes attrs;
         attrs.SetWrapMode(WrapModeTileFlipXY);
@@ -292,6 +312,7 @@ public:
         return true;
     }
 };
+#include "rank_painter.hpp"
 } // namespace
 
 static bool WritePng(IStream*,Gdiplus::Bitmap&);
@@ -307,7 +328,8 @@ static bool Render(IStream* target,const Card& card,const Layout& layout) {
         canvas.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         canvas.Clear(layout.sheets.empty()?Color(240,237,242):Color(12,10,7));
         Artwork draw(canvas);
-        if(layout.sheets.empty()){
+        if(card.sheet)ScorePainter(canvas,card,layout).paint();
+        else if(layout.sheets.empty()){
             if(!draw.report(card,layout))return false;
         }else for(const auto& section:layout.sheets){
             if(!draw.showcase(card,section))return false;
@@ -505,6 +527,14 @@ bool SaveDailyCard(const std::filesystem::path& path, const Card& card, std::str
         std::string png;
         if(!stream.data || !layout.Prepare(card) || !Render(stream.data,card,layout) || !stream.Read(png))return false;
         std::ostringstream html;
+        if(card.sheet){
+            html<<"<!doctype html><html><head><meta charset=utf-8>"
+                  "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; base-uri 'none'; form-action 'none'\">"
+                  "<meta name=viewport content=\"width=device-width, initial-scale=1\"><title>"
+                <<Escape(card.title)<<"</title></head><body><img src=\"data:image/png;base64,"
+                <<skd_encoding::Base64(png)<<"\" alt=\""<<Escape(card.sheet->Caption())
+                <<"\" width=\"100%\"></body></html>";
+        }else{
         html<<"<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">"
               "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';img-src data:;base-uri 'none';form-action 'none';style-src 'unsafe-inline'\">"
               "<title>"<<Escape(card.title)<<" · "<<Escape(card.date)<<"</title>"
@@ -519,6 +549,7 @@ bool SaveDailyCard(const std::filesystem::path& path, const Card& card, std::str
             <<" src=\"data:image/png;base64,"<<skd_encoding::Base64(png)<<"\" alt=\""<<Escape(card.title+" "+card.date)
             <<"\"></details><details><summary>"<<Escape(card.title)<<" · "<<Escape(card.date)<<"</summary><pre>"
             <<Escape(body)<<"</pre></details></main>";
+        }
         if (!html) return false;
         NewFile image(path),document(page);
         if (image.handle==INVALID_HANDLE_VALUE || document.handle==INVALID_HANDLE_VALUE ||

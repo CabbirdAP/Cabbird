@@ -36,6 +36,7 @@ CabbirdStatusV1 CABBIRD_CALL ReadCardArt(void* raw,const CabbirdIl2CppApiV2* api
     auto& art=c.ranks.art;
     using Subject=skd_rank::Subject;
     Subject subject;
+    bool primary{};
     std::uint64_t batch{};
     std::shared_ptr<const ::skd_export::Portrait> bitmap;
     try{
@@ -46,19 +47,21 @@ CabbirdStatusV1 CABBIRD_CALL ReadCardArt(void* raw,const CabbirdIl2CppApiV2* api
             if(!art.work.load())return Ok();
             batch=art.generation;
             if(GetTickCount64()<art.deadline)subject=art.Next();
+            primary=art.cursor==0;
         }
         if(art.started!=subject || art.path.empty()){
             if(art.reader.HasWork()||art.reader.NeedsCleanup())art.reader.Stop(rt);
             art.started=subject;
             art.path=subject.kind==Subject::None?std::string{}:subject.Path(rt);
         }
-        const bool large=subject.kind==Subject::HeroArt||subject.kind==Subject::PetArt||
+        const bool large=(primary && (subject.kind==Subject::SoulArt || subject.kind==Subject::Pet)) ||
+                         subject.kind==Subject::HeroArt||subject.kind==Subject::PetArt||
                          subject.kind==Subject::Area||subject.kind==Subject::PetBackground;
         if(!art.path.empty()&&!art.reader.ReadOnce(rt,art.path,std::chrono::steady_clock::now(),
             [&](const auto& source,float){
                 bitmap=skd_rank::CardArt::Copy(source);
                 return bool(bitmap);
-            },large?768u:192u))return Ok();
+            },large?768u:(subject.kind==Subject::HeroTile || subject.kind==Subject::SoulArt)?288u:192u))return Ok();
     }catch(...){bitmap.reset();}
     art.path.clear();
     std::scoped_lock lock(c.mutex);
@@ -209,18 +212,15 @@ bool RequestRank(Context& c,RankCommand command,int offset=0) {
         if(b.pets){
             if(b.participate)return false;
             task->loadout["subject"]="companion";
-        }else if(save&&b.remember){
-            if(!b.preview->data.contains("battle"))return false;
-            task->loadout["remember"]=true;
         }
         // Only collapse immediate double submits in this signed-in session.
         // A later retry still reaches the server in case another device wrote.
         if(save&&panel.panelAcknowledged&&GetTickCount64()-panel.panelAcknowledged<15000 &&
            panel.lastPanel==task->loadout.dump()){
-            b.confirm=b.remember=false;panel.state=RankMessage::Ready;
+            b.confirm=false;panel.state=RankMessage::Ready;
             return false;
         }
-        b.confirm=b.remove=b.remember=false;
+        b.confirm=b.remove=false;
     }
     if (!RankActive(c,*task)) { panel.state=RankMessage::Unavailable; return false; }
     panel.task=std::move(task);
@@ -427,6 +427,7 @@ bool SendRank(Context& c,RankTask& job) {
             action="mine";
             packet["offset"]=job.offset;
             packet["compact"]=true;
+            packet["sheets"]=1;
             packet["lang"]=job.locale;
             job.fetching=true;
         }
@@ -492,10 +493,11 @@ RankMessage FinishRank(Context& c,RankTask& job,unsigned& delay) {
     if (job.fetching) {
         if (!skd_rank::CardSet(packet,job.client)) return RankMessage::Failed;
         job.profile.cache=packet;
+        skd_rank::RemoveClearResults(job.profile.cache);
         job.profile.cache["offset"]=job.offset;
         if (!SaveRank(c,job)) return RankMessage::Storage;
         if (job.partial) return RankMessage::Partial;
-        return packet.at("items").empty()?RankMessage::None:RankMessage::Ready;
+        return job.profile.cache.at("items").empty()?RankMessage::None:RankMessage::Ready;
     }
     if(skd_rank::DeviceOp(job.command)){
         const auto outcome=packet.value("status","");
@@ -632,6 +634,7 @@ void CABBIRD_CALL RankStep(void* raw,CabbirdGenerationHandleV1 handle) noexcept 
             panel.known=job->profile.exists;
             panel.linked=job->profile.linked;
             panel.pending=job->profile.pending;
+            panel.prepared.reset();panel.preview=false;panel.sheetMode=0;
             if (job->profile.cache.is_object()) {
                 panel.offset=job->profile.cache.value("offset",0);
                 panel.selected=0;

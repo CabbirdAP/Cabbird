@@ -202,7 +202,6 @@ inline std::shared_ptr<skd_rank::BuildView> Capture(Runtime& r,Object* actor,int
     return view;
 }
 
-#include "panel_battle.hpp"
 
 inline void Poll(Context& c,Runtime& r,Object* mine,const std::string& key,
                  const std::vector<InventoryItem>& inventory,bool direct=false,int pending=0,
@@ -210,7 +209,6 @@ inline void Poll(Context& c,Runtime& r,Object* mine,const std::string& key,
     int wanted{};std::uint64_t epoch{},guid{};
     std::size_t offset{};
     std::string day;
-    bool battle{};std::int64_t now{};
     {
         std::scoped_lock lock(c.mutex);
         const auto& p=c.ranks;
@@ -220,8 +218,6 @@ inline void Poll(Context& c,Runtime& r,Object* mine,const std::string& key,
         if(direct&&(pending!=wanted||prior!=p.builds.scan))return;
         day=c.ledger.date;
         if(p.builds.pets){guid=p.builds.petGuid;offset=p.builds.petOffset;}
-        battle=p.builds.settlement;
-        if(battle && c.clock.Synced())now=c.clock.Now();
     }
     std::shared_ptr<skd_rank::BuildView> view;
     if(wanted==-2||wanted==-3){
@@ -242,13 +238,6 @@ inline void Poll(Context& c,Runtime& r,Object* mine,const std::string& key,
             } else if (id==wanted) {
                 if(view)throw std::runtime_error("Ambiguous character");
                 view=Capture(r,actor,id,inventory,day,direct?mine:nullptr);
-                if (battle && view) {
-                    auto row=Settlement(r,who,actor,id,view->data.at("level").get<int>(),now);
-                    if (!row.is_object()) throw std::runtime_error("No current settlement");
-                    RememberTitle(r,*view,"Dungeon",row.value("dungeon",0));
-                    RememberTitle(r,*view,"Enemy",row.value("enemy",0));
-                    view->data["battle"]=std::move(row);
-                }
             }
         }
         Object* again{};
@@ -256,7 +245,7 @@ inline void Poll(Context& c,Runtime& r,Object* mine,const std::string& key,
     } catch (...) {view.reset();names->clear();}
     std::scoped_lock lock(c.mutex);
     auto& p=c.ranks;auto& b=p.builds;
-    if(!b.open || b.request!=wanted || b.settlement!=battle || epoch!=c.shareEpoch || !SessionReady(c) ||
+    if(!b.open || b.request!=wanted || epoch!=c.shareEpoch || !SessionReady(c) ||
        c.account!=key || p.owner!=PlayerKey(c,key))return;
     if(b.selectedLevel && wanted>0) {
         if(!view || view->data.value("level",0)!=b.selectedLevel)view.reset();
